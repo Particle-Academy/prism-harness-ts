@@ -389,11 +389,40 @@ function replayOrder(rows: readonly JsonObject[], synthesise = true): readonly J
     if (!isToolStep(row)) continue;
     // Directly after the step: its results, then what is synthesised for
     // its calls with none; every other row follows, in stored order.
-    out.push(...(owned.get(index) ?? []));
+    out.push(...firstResults(owned.get(index) ?? []));
     const extra = synthesised.get(index);
     if (extra !== undefined) out.push(extra);
   }
 
+  return out;
+}
+
+/**
+ * One step's result rows, as the placement merge sends them (DECISION 7,
+ * round 17): a later row leaves out every result an EARLIER row of the
+ * step already held (the same key, call id + tool name + canonical
+ * arguments, occurrence by occurrence), so the model is sent the FIRST
+ * result, the one the outcome readers count, never a later same-key one
+ * (a copy a host wrote after a row of another kind). A row left with no
+ * results and no decisions is dropped; any other row keeps its keys.
+ */
+function firstResults(rows: readonly JsonObject[]): JsonObject[] {
+  const held = new Map<string, number>();
+  const out: JsonObject[] = [];
+  for (const row of rows) {
+    if (!Array.isArray(row.tool_results)) { out.push(row); continue; }
+    const entries = list(row.tool_results);
+    const here = new Map<string, number>();
+    const kept = entries.filter((entry) => {
+      const key = foldKey(entry);
+      here.set(key, (here.get(key) ?? 0) + 1);
+      return here.get(key)! > (held.get(key) ?? 0);
+    });
+    for (const [key, count] of here) held.set(key, Math.max(held.get(key) ?? 0, count));
+    if (kept.length === entries.length) { out.push(row); continue; }
+    if (kept.length === 0 && list(row.tool_approval_responses).length === 0) continue;
+    out.push({ ...row, tool_results: kept });
+  }
   return out;
 }
 
