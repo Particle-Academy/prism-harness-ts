@@ -462,3 +462,42 @@ describe('item 5: the row index is never stale', () => {
     expect(pendingApprovalIds([...rows])).toEqual([]);
   });
 });
+
+// ---------------------------------------------------------------------------
+// DECISION 7 (coordinator, from Py #94): the replay and the outcome readers
+// AGREE. A later result with the SAME key (id + tool + canonical arguments)
+// written after a host row is never what the model is sent: the FIRST one,
+// the one the outcome readers count, is.
+// ---------------------------------------------------------------------------
+
+describe('decision 7: the first result per call is the one replayed', () => {
+  it('raw rows: a same-key result written after a host row is not sent; the first one is', () => {
+    const rows: JsonObject[] = [
+      { type: 'user', content: 'Go' },
+      { type: 'assistant', content: '', tool_calls: [{ id: 'f1', name: 'free', arguments: { n: 1 } }], additional_content: {}, tool_approval_requests: [] },
+      { type: 'tool_result', tool_results: [{ tool_call_id: 'f1', tool_name: 'free', args: { n: 1 }, result: 'first', tool_call_result_id: null, artifacts: [] }], tool_approval_responses: [] },
+      { type: 'user', content: 'Host row.' },
+      { type: 'tool_result', tool_results: [{ tool_call_id: 'f1', tool_name: 'free', args: { n: 1 }, result: 'later', tool_call_result_id: null, artifacts: [] }], tool_approval_responses: [] },
+    ];
+    const sent = replayView(rows).filter((row) => row.type === 'tool_result').flatMap((row) => (row.tool_results ?? []) as JsonObject[]).map((entry) => entry.result);
+    expect(sent).toEqual(['first']);
+    expect(unansweredInOwnRun(replayView(rows))).toEqual([]);
+  });
+
+  it('the request SENT after such a stored thread carries the first result, the one the readers count', async () => {
+    const r = new Rig();
+    await r.runtime.send(r.session(), 'Hello');
+    await r.durable.raw(r.threadKey(), [
+      { type: 'assistant', content: '', tool_calls: [{ id: 'f1', name: 'free', arguments: { n: 1 } }], additional_content: {}, tool_approval_requests: [] },
+      { type: 'tool_result', tool_results: [{ tool_call_id: 'f1', tool_name: 'free', args: { n: 1 }, result: 'first', tool_call_result_id: null, artifacts: [] }], tool_approval_responses: [] },
+      { type: 'user', content: 'Host row.' },
+      { type: 'tool_result', tool_results: [{ tool_call_id: 'f1', tool_name: 'free', args: { n: 1 }, result: 'later', tool_call_result_id: null, artifacts: [] }], tool_approval_responses: [] },
+    ]);
+    expect(outcomes(await r.rows(), 1, 'free')[0]).toBe('first');
+    r.queue.push({ text: 'Next.', finishReason: 'stop' });
+    await r.runtime.send(r.session(), 'Next.');
+    const sent = r.requests.at(-1)!.messages.filter((row) => row.type === 'tool_result').flatMap((row) => (row.tool_results ?? []) as JsonObject[]).filter((entry) => entry.tool_call_id === 'f1').map((entry) => entry.result);
+    expect(sent).toEqual(['first']);
+    await everyRequestValid(r);
+  });
+});
