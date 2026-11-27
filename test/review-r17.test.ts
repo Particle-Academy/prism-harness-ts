@@ -501,3 +501,36 @@ describe('decision 7: the first result per call is the one replayed', () => {
     await everyRequestValid(r);
   });
 });
+
+// ---------------------------------------------------------------------------
+// DECISION 8 (coordinator; the reference's shape, parity-r17 UPDATE 1): a
+// parked turn none of whose approvals is still pending (a row written while
+// it parked replaced its step) is NOT awaiting approval: finishReason and
+// stoppedBecause are "replaced" (nothing waits) or "parked_elsewhere" (a
+// newer step's approvals wait), with no pending approvals.
+// ---------------------------------------------------------------------------
+
+describe('decision 8: a parked turn whose step was replaced meanwhile', () => {
+  for (const path of ['send', 'sendStructured'] as const) {
+    for (const written of ['a user row', 'a newer step'] as const) {
+      it(`${path}, ${written} recorded when the step asks for approval: ${written === 'a user row' ? 'replaced' : 'parked_elsewhere'}, nothing pending, nothing ran`, async () => {
+        const r = new Rig();
+        const writes: Promise<unknown>[] = [];
+        r.events.listen((event) => {
+          if (event.type !== 'tool_approval_asked' || writes.length > 0) return;
+          writes.push(r.session().thread().record([written === 'a user row'
+            ? { type: 'user', content: 'Something else.' }
+            : { type: 'assistant', content: '', tool_calls: [{ id: 'newer', name: 'echo', arguments: { n: 8 } }], additional_content: {}, tool_approval_requests: [{ approval_id: 'apr_newer', tool_call_id: 'newer', arguments_format: 1 }] }]));
+        });
+        r.queue.push(r.calls([['echo', { n: 1 }, 'c1']]));
+        const schema: JsonObject = { type: 'object', properties: { ok: { type: 'boolean' } }, required: ['ok'] };
+        const response = path === 'send' ? await r.runtime.send(r.session(), 'Go') : await r.runtime.sendStructured(r.session(), 'Go', schema);
+        await Promise.all(writes);
+        const want = written === 'a user row' ? 'replaced' : 'parked_elsewhere';
+        expect({ finishReason: response.finishReason, stoppedBecause: response.stoppedBecause, pending: response.pendingApprovals }).toEqual({ finishReason: want, stoppedBecause: want, pending: [] });
+        expect(r.echoed).toEqual([]);
+        expect(pendingApprovalIds(await r.rows())).toEqual(written === 'a user row' ? [] : ['apr_newer']);
+      });
+    }
+  }
+});
