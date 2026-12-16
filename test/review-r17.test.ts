@@ -532,3 +532,49 @@ describe('decision 8: a parked turn whose step was replaced meanwhile', () => {
     }
   }
 });
+
+// ---------------------------------------------------------------------------
+// DECISION 8 AS AMENDED (round-17 security review, TS F1): a decision
+// recorded while the turn is stopping leaves its step paused, the decided call
+// waiting for the next resume. The turn is never reported "replaced" or
+// "parked_elsewhere" then; it stays awaiting approval, listing only what is
+// still undecided, and the resume runs an approved call once.
+// ---------------------------------------------------------------------------
+
+describe('decision 8 as amended: approvals decided while the turn stops', () => {
+  for (const path of ['send', 'sendStructured'] as const) {
+    for (const by of ['a listener', 'an ungated tool'] as const) {
+      it(`${path}, approved by ${by}: still awaiting approval, nothing undecided, the resume runs it once`, async () => {
+        const r = new Rig();
+        const writes: Promise<unknown>[] = [];
+        const approveAll = async (): Promise<void> => {
+          for (const id of pendingApprovalIds(await r.rows())) await recordApproval(r.session(), id, true);
+        };
+        if (by === 'a listener') {
+          r.events.listen((event) => {
+            if (event.type !== 'tool_approval_asked' || writes.length > 0) return;
+            writes.push(approveAll());
+          });
+          r.queue.push(r.calls([['echo', { n: 1 }, 'c1']]));
+        } else {
+          r.during.free = approveAll;
+          r.queue.push(r.calls([['free', { n: 7 }, 'u1'], ['echo', { n: 1 }, 'c1']]));
+        }
+        const schema: JsonObject = { type: 'object', properties: { ok: { type: 'boolean' } }, required: ['ok'] };
+        const response = path === 'send' ? await r.runtime.send(r.session(), 'Go') : await r.runtime.sendStructured(r.session(), 'Go', schema);
+        await Promise.all(writes);
+        expect({ finishReason: response.finishReason, stoppedBecause: response.stoppedBecause }).toEqual({ finishReason: 'awaiting_approval', stoppedBecause: null });
+        // An ungated tool's decision lands before the re-read, so nothing is
+        // undecided; a listener's async decision may land after it, so the
+        // approval may still be listed (it was undecided when read). Never
+        // "replaced" either way.
+        if (by === 'an ungated tool') expect(response.pendingApprovals).toEqual([]);
+        expect(pendingApprovalIds(await r.rows())).toEqual([]);
+        expect(r.echoed).toEqual([]);
+        r.queue.push({ text: 'Done.', finishReason: 'stop' });
+        await r.runtime.send(r.session(), '');
+        expect(r.echoed).toEqual([1]);
+      });
+    }
+  }
+});
