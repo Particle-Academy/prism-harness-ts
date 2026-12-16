@@ -830,24 +830,45 @@ describe('G-391.6 A: tools that outlast their turn', () => {
     expect(response.stoppedBecause).toBe('cancelled');
   });
 
-  it.each(['failed', 'completed'] as const)('cancelling a run that ended (%s) while its step was held: ended_holding, then cancelled; the run keeps its status', async (ended) => {
+  it.each(['failed', 'completed'] as const)('cancelling a run that ended (%s) while its step was held cancels the held tools, not the run', async (ended) => {
     const r = new Rig();
-    r.queue.push(r.calls(['write_doc', 'call_w']));
+    r.queue.push(r.calls(['write_doc', 'call_a'], ['write_doc', 'call_b']));
     const response = await r.runtime.send(r.session(), 'go');
     if (ended === 'failed') await r.session().failRun(response.runId, 'listener');
     else await r.session().completeRun(response.runId, 'stop');
 
     expect(await r.session().cancelPendingTools()).toBe(true);
 
-    expect(r.events.filter((event) => event.type === 'run.cancel_requested' || event.type === 'run.cancelled')
-      .map((event) => (event.type === 'run.cancel_requested' ? `requested:${event.state}` : 'cancelled'))).toEqual(['requested:ended_holding', 'cancelled']);
-    const pair = r.events.filter((event) => event.type === 'run.cancel_requested' || event.type === 'run.cancelled');
-    expect(pair.every((event) => event.runId === response.runId && event.sessionKey === r.session().key())).toBe(true);
-    expect((await r.session().run())?.status).toBe(ended);
+    const closing = new Set(['run.cancel_requested', 'run.cancelled', 'run.held_tools_cancelled']);
+    expect(r.events.filter((event) => closing.has(event.type)).map((event) => (event.type === 'run.cancel_requested' ? `requested:${event.state}`
+      : event.type === 'run.held_tools_cancelled' ? `held-cancelled:${event.toolCallIds.join(',')}` : 'cancelled'))).toEqual(['requested:ended_holding', 'held-cancelled:call_a,call_b']);
+    const held = r.events.find((event) => event.type === 'run.held_tools_cancelled');
+    expect(held).toMatchObject({ sessionKey: r.session().key(), runId: response.runId, parentRunId: null, rootRunId: expect.any(String), turnId: null });
+    const run = (await r.session().run())!;
+    // The run keeps its status (billing and UX read it); the HELD TOOLS are what was cancelled.
+    expect(run.status).toBe(ended);
+    expect(run.held_cancelled).toBe(true);
+    expect(Object.hasOwn(run, 'cancel_requested')).toBe(false);
     expect(await r.session().pendingTools()).toEqual([]);
-    expect(await r.storedResults('call_w')).toEqual(['Tool call was interrupted, it may have run']);
+    expect(await r.storedResults('call_a')).toEqual(['Tool call was interrupted, it may have run']);
+    // A second cancel finds nothing running.
+    expect(await r.session().cancelPendingTools()).toBe(false);
     expect(await r.session().completeTool(r.capabilities[0]!, 'late')).toBe('already_done');
     expect(r.requests).toHaveLength(1);
+  });
+
+  it('an awaiting_tool run that is cancelled ends cancelled: cancel_requested, then run.cancelled, no held-tools event', async () => {
+    const r = new Rig();
+    r.queue.push(r.calls(['write_doc', 'call_w']));
+    await r.runtime.send(r.session(), 'go');
+
+    expect(await r.session().cancelPendingTools()).toBe(true);
+
+    expect(r.events.filter((event) => ['run.cancel_requested', 'run.cancelled', 'run.held_tools_cancelled'].includes(event.type)).map((event) => event.type))
+      .toEqual(['run.cancel_requested', 'run.cancelled']);
+    const run = (await r.session().run())!;
+    expect(run.status).toBe('cancelled');
+    expect(Object.hasOwn(run, 'held_cancelled')).toBe(false);
   });
 
   it('LEAK TEST: the raw capability appears in no event, step, log, store value, thread row or response', async () => {
