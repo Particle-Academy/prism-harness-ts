@@ -421,3 +421,30 @@ describe('A9 (decided): the first stored result of a host step\'s ungated call s
     everyCallAnswered(r);
   });
 });
+
+describe('thr-0055 tail: the open call of a host step at the tail of the thread', () => {
+  const sentFor = (request: LlmRequest, id: string): string | undefined => (request.messages as JsonObject[])
+    .flatMap((row) => (row.type === 'tool_result' ? row.tool_results as JsonObject[] : []))
+    .find((entry) => entry.tool_call_id === id)?.result as string | undefined;
+  const hostTail = async (r: Rig): Promise<void> => {
+    await r.session().thread().record([{ type: 'user', content: 'Go' },
+      { type: 'assistant', content: '', additional_content: {}, tool_calls: [{ id: 'h1', name: 'free', arguments: { n: 7 } }], tool_approval_requests: [] }]);
+  };
+
+  for (const [label, prompt, answer] of [
+    ['a resume', '', 'Tool call was interrupted, it may have run'],
+    ['a new message', 'Next.', 'Tool call was not run because a later step replaced it'],
+  ] as const) {
+    it(`${label} answers it in every request it sends ("${answer}"), and never runs it`, async () => {
+      const r = new Rig();
+      await hostTail(r);
+      await r.runtime.send(r.session(), prompt);
+
+      expect(r.freed).toEqual([]);
+      expect(r.echoed).toEqual([]);
+      expect(r.requests.length).toBeGreaterThan(0);
+      for (const request of r.requests) expect(sentFor(request, 'h1')).toBe(answer);
+      everyCallAnswered(r);
+    });
+  }
+});
