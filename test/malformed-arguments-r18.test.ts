@@ -58,6 +58,15 @@ describe('malformed stored arguments (thr-0055)', () => {
     expect(calls.some((call) => 'arguments_malformed' in call)).toBe(false);
   });
 
+  it('a flag a host stored on a usable call is not carried: only the view sets it', () => {
+    const rows = asStored([
+      { type: 'user', content: 'Go', harness: true },
+      { type: 'assistant', content: '', tool_calls: [{ id: 'a', name: 't', arguments: { n: 1 }, arguments_malformed: true }], tool_approval_requests: [] },
+    ]);
+    const calls = [...callsOf(requestView(rows)), ...callsOf(threadView(rows))];
+    expect(calls.some((call) => 'arguments_malformed' in call)).toBe(false);
+  });
+
   it.each(PROVIDERS)('the %s request oracle refuses a flagged call instead of sending it', (provider) => {
     expect(() => body(provider, requestView(asStored(place)))).toThrow('malformed_tool_call_arguments');
   });

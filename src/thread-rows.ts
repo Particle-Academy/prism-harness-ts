@@ -21,6 +21,13 @@ export type ToolCallRow = {
   id: string;
   name: string;
   arguments: JsonObject;
+  /**
+   * Set (true) only in the views (threadView(), the request view) on a call
+   * whose stored arguments could not be used; `arguments` is then the RAW
+   * stored value, not an object. An LlmClient must refuse such a call rather
+   * than send it (prism-ts: malformed_tool_call_arguments).
+   */
+  arguments_malformed?: true;
   result_id: string | null;
   reasoning_id: string | null;
   reasoning_summary: JsonValue[] | null;
@@ -2111,6 +2118,20 @@ function normalise(row: JsonObject, view: JsonObject[]): JsonObject | null {
           ...(request.arguments_format === ARGUMENTS_AS_SENT ? { arguments_format: ARGUMENTS_AS_SENT } : {}),
         })),
       );
+      // A call whose stored arguments are not usable (malformed_tool_call_arguments)
+      // keeps its RAW stored value in the view, flagged `arguments_malformed: true`
+      // (round 18, thr-0055, the reference's shape). It is never sent as it is: a
+      // client refuses it before building the request (prism-ts 0.13.0's replay
+      // guard), so neither the raw text nor a made-up {} reaches a provider.
+      const stored = stepCalls(row);
+      if (stored.some((call) => usableArguments(call.arguments) === null)) {
+        normalised.tool_calls = normalised.tool_calls.map((call, at) => {
+          const raw = stored[at]!.arguments;
+          if (usableArguments(raw) !== null) return call;
+          const { id, name, arguments: _usable, ...rest } = call;
+          return { id, name, arguments: raw as JsonValue, arguments_malformed: true, ...rest } as unknown as ToolCallRow;
+        });
+      }
       STORED_ARGUMENT_KEYS.set(normalised, keys);
       return normalised;
     }

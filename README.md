@@ -465,6 +465,15 @@ stores Prism's messages:
 | `assistant` | `content`, `tool_calls` (`id`, `name`, `arguments`, `result_id`, `reasoning_id`, `reasoning_summary`), `additional_content`, `tool_approval_requests` |
 | `tool_result` | `tool_results` (`tool_call_id`, `tool_name`, `args`, `result`, `tool_call_result_id`, `artifacts`), `tool_approval_responses` |
 
+A call's `arguments` is normally an object. When the stored arguments could
+not be used (a row a host recorded with arguments that do not decode to a map
+of named values), the call carries `arguments_malformed: true` and `arguments`
+is the raw stored value, which may be a string. **A client must refuse such a
+request rather than send it**: never send the raw value, and never substitute
+`{}`, which would tell the model the call took no arguments. prism-ts refuses
+it with `malformed_tool_call_arguments`; a client of your own should do the
+same. An empty arguments string is not malformed: it is sent as `{}`.
+
 Consecutive tool result rows reach the client as one, so each call's result is
 sent to the provider once. Return a call's provider ids as `resultId`,
 `reasoningId` and `reasoningSummary`, and provider state for the turn as
