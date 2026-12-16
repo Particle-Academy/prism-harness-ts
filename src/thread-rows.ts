@@ -442,16 +442,30 @@ export function withoutCopiedCalls(rows: readonly JsonObject[], replaced: readon
   return changed ? out : [...rows];
 }
 
+/**
+ * The arguments part of a copy key (round 18, coordinator ruling on callKey):
+ * a stored string that decodes to a JSON object or list IS that value; no
+ * arguments at all are {}; any other scalar, or a string that does not
+ * decode, is keyed by a marker and its raw value, never as {} (two calls
+ * whose arguments are unreadable strings are different calls unless the
+ * strings are equal).
+ */
+function argumentsKey(value: JsonValue | undefined): string {
+  if (value === undefined || value === null) return '{}';
+  let decoded: JsonValue | undefined = value;
+  if (typeof value === 'string') {
+    try { decoded = JSON.parse(value) as JsonValue; } catch { decoded = undefined; }
+  }
+  if (decoded !== undefined && decoded !== null && typeof decoded === 'object') return sortedJson(decoded);
+  return `\u0000raw:${JSON.stringify(value)}`;
+}
+
 /** A call's identity as a copy is judged (the reference's callKey()): null for no non-empty string id. */
 function copyKey(call: JsonObject): string | null {
   if (typeof call.id !== 'string' || call.id === '') return null;
   const id = call.id;
   const name = typeof call.name === 'string' ? call.name : '';
-  // A JSON string decoded first; arguments that are no object or list (a
-  // scalar, a string that is no JSON) are digested as {}.
-  const decoded = typeof call.arguments === 'string' ? (() => { try { return JSON.parse(call.arguments) as JsonValue; } catch { return null; } })() : call.arguments;
-  const usable = usableArguments(decoded) ?? (Array.isArray(decoded) ? decoded : {});
-  return `${id.length}:${id}|${name.length}:${name}|${sortedJson(usable)}`;
+  return `${id.length}:${id}|${name.length}:${name}|${argumentsKey(call.arguments)}`;
 }
 
 /** Every provider item id an assistant row would send (r18-READY section 1): non-empty strings only. */
