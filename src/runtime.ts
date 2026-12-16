@@ -236,6 +236,25 @@ export interface AgentRuntimeOptions {
   clock?: Clock;
 }
 
+/**
+ * A response's tool calls as a LIST, in order (round 18, N1). A client may
+ * key them from 1, as a core does when a reasoning item comes first: a sparse
+ * array, or a JSON object {"1": call, "2": call}. Either is read as the list
+ * of its calls in key order; anything else that is not a list is refused
+ * before anything is stored, never stored as a map.
+ */
+function responseToolCalls(value: unknown): LlmToolCall[] {
+  if (value === undefined || value === null) return [];
+  if (Array.isArray(value)) return (value as (LlmToolCall | undefined)[]).filter((call): call is LlmToolCall => call !== undefined);
+  if (typeof value === 'object' && Object.getPrototypeOf(value) === Object.prototype) {
+    const keys = Object.keys(value);
+    if (keys.every((key) => /^(0|[1-9][0-9]{0,8})$/.test(key))) {
+      return keys.map(Number).sort((a, b) => a - b).map((key) => (value as Record<string, LlmToolCall>)[String(key)]!).filter((call) => call !== undefined);
+    }
+  }
+  throw new TypeError('The model client returned tool calls that are not a list.');
+}
+
 /** The system clock in whole Unix seconds (the run lease's default clock). */
 export const systemSeconds: Clock = () => Math.floor(Date.now() / 1000);
 
@@ -1519,7 +1538,7 @@ export class AgentRuntime {
       // A client can hand back arguments it could not parse. Such a call is
       // recorded with none, asks nobody and runs nothing: the model is told.
       const unusable = new Set<LlmToolCall>();
-      const toolCalls = (response.toolCalls ?? []).map((call) => {
+      const toolCalls = responseToolCalls(response.toolCalls).map((call) => {
         const usable = usableArguments(call.arguments);
         if (usable !== null) return usable === call.arguments ? call : { ...call, arguments: usable };
         const recorded: LlmToolCall = { ...call, arguments: {} };
