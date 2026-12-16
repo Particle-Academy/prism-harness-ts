@@ -1,0 +1,155 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  AgentRuntime,
+  MemorySessionStore,
+  ModeRegistry,
+  PrismHarness,
+  ToolRegistry,
+  recordApproval,
+  type Durability,
+  type JsonObject,
+  type LlmRequest,
+  type LlmResponse,
+  type Session,
+} from '../src/index.js';
+import { pendingApprovalIds, unresolvedApprovalIds } from '../src/thread-rows.js';
+import { body, unanswered } from './support/sent-requests.js';
+
+// G-387 round 18, Lane C (BRIEF-R18 A15, A16, A18): the turn's verdict when a
+// NEWER step waits, and the runtime's own step read by identity. Ported from
+// the Lane C probes (sandbox lanec-ts/probe-r17.test.ts P1, P2) and the
+// decided-host-step variant. Offline; every store is in memory.
+
+const network = vi.fn(() => { throw new Error('A test tried to use the network.'); });
+beforeEach(() => { vi.stubGlobal('fetch', network); });
+afterEach(() => { expect(network).not.toHaveBeenCalled(); vi.unstubAllGlobals(); });
+
+class Store extends MemorySessionStore {
+  constructor(private readonly kind: Durability) { super(); }
+  override durability(): Durability { return this.kind; }
+}
+
+class Rig {
+  readonly requests: LlmRequest[] = [];
+  readonly queue: LlmResponse[] = [];
+  readonly runtime: AgentRuntime;
+  readonly harness: PrismHarness;
+  readonly echoed: number[] = [];
+  readonly freed: number[] = [];
+  during: Record<'echo' | 'free', (() => Promise<void>) | null> = { echo: null, free: null };
+  /** Runs inside the model request with this index (0-based), before it answers. */
+  duringRequest: Map<number, () => Promise<void>> = new Map();
+
+  constructor() {
+    const modes = new ModeRegistry({ default: 'work', modes: { work: { system_prompt: 'Work.', tools: ['echo', 'free'], max_steps: 8, requires_approval: ['echo'] } } });
+    const hooked = async (tool: 'echo' | 'free'): Promise<void> => { const hook = this.during[tool]; this.during[tool] = null; if (hook !== null) await hook(); };
+    const tools = new ToolRegistry()
+      .register({ name: 'echo', handle: async (args: JsonObject) => { this.echoed.push(Number(args.n)); await hooked('echo'); return `ran:${String(args.n)}`; } })
+      .register({ name: 'free', handle: async (args: JsonObject) => { this.freed.push(Number(args.n)); await hooked('free'); return `free:${String(args.n)}`; } });
+    this.runtime = new AgentRuntime({
+      modes, tools,
+      client: async (request) => {
+        const index = this.requests.length;
+        this.requests.push(request);
+        await this.duringRequest.get(index)?.();
+        return this.queue.shift() ?? { text: 'Done.', finishReason: 'stop' };
+      },
+    });
+    const durable = new Store('durable');
+    const ephemeral = new Store('volatile');
+    this.harness = new PrismHarness({ drivers: { ephemeral: () => ephemeral, durable: () => durable }, stores: { ephemeral: 'ephemeral', durable: 'durable' }, runtime: this.runtime });
+  }
+
+  session(): Session { return this.harness.for({ type: 'User', id: 1 }).session('chat') as unknown as Session; }
+  calls(calls: [string, JsonObject, string][]): LlmResponse {
+    return { text: '', finishReason: 'tool_calls', toolCalls: calls.map(([name, args, id]) => ({ id, name, arguments: args })) };
+  }
+  async rows(): Promise<JsonObject[]> { return await this.session().thread().readerRows(); }
+  hostStep(id: string, tool: string, n: number, approval: string | null): JsonObject {
+    return { type: 'assistant', content: '', tool_calls: [{ id, name: tool, arguments: { n } }], additional_content: {},
+      tool_approval_requests: approval === null ? [] : [{ approval_id: approval, tool_call_id: id, arguments_format: 1 }] };
+  }
+}
+
+const code = (error: unknown): string => (error as { code?: string }).code ?? String(error);
+
+/** Every request the model was sent answers every call it carries (a provider refuses one that does not). */
+function everyCallAnswered(r: Rig): void {
+  r.requests.forEach((request, at) => expect(unanswered('openai_chat', body('openai_chat', request.messages as JsonObject[])), `request ${at}`).toEqual([]));
+}
+
+describe('A15 / A17: the turn\'s verdict when a NEWER step was approved while it ran', () => {
+  it('P1: a newer step recorded and approved during the turn: the turn ends parked_elsewhere (something waits), never replaced, and the next resume runs the approved call once', async () => {
+    const r = new Rig();
+    r.queue.push(r.calls([['free', { n: 1 }, 'u1'], ['echo', { n: 2 }, 'c2']]));
+    r.during.free = async () => {
+      await r.session().thread().record([r.hostStep('h9', 'echo', 9, 'apr_h9')]);
+      await recordApproval(r.session(), 'apr_h9', true);
+    };
+    const outer = await r.runtime.send(r.session(), 'Go');
+    const rows = await r.rows();
+
+    expect(pendingApprovalIds(rows)).toEqual([]);
+    expect(unresolvedApprovalIds(rows)).toEqual(['apr_h9']);
+    expect(outer.finishReason).toBe('parked_elsewhere');
+    expect(outer.pendingApprovals).toEqual([]);
+
+    r.queue.push({ text: 'Done.', finishReason: 'stop' });
+    await r.runtime.send(r.session(), '');
+    expect(r.echoed).toEqual([9]);
+    everyCallAnswered(r);
+  });
+});
+
+describe('A16 / A18: a newer step with an OPEN call or a DECIDED approval stops the run; the runtime reads its own step by identity', () => {
+  for (const gatedToo of [true, false]) {
+    it(`P2 (${gatedToo ? 'with' : 'without'} a gated call): a host step with an open UNGATED call written while the outer tool runs: the run takes no further model step`, async () => {
+      const r = new Rig();
+      r.queue.push(r.calls([['free', { n: 1 }, 'u1']]));
+      r.during.free = async () => { await r.session().thread().record([r.hostStep('h1', 'free', 50, null)]); };
+      r.queue.push(r.calls(gatedToo ? [['free', { n: 2 }, 'u2'], ['echo', { n: 3 }, 'c3']] : [['free', { n: 2 }, 'u2']]));
+      const outcome = await r.runtime.send(r.session(), 'Go').then((response) => response.finishReason, code);
+
+      expect(outcome).toBe('parked_elsewhere');
+      expect(r.requests).toHaveLength(1);
+      expect(r.freed).toEqual([1]);
+      everyCallAnswered(r);
+    });
+  }
+
+  it('A18: a host step whose request was approved (decided, not started) while the outer tool runs: the run stops, and the person\'s approval is never voided', async () => {
+    const r = new Rig();
+    r.queue.push(r.calls([['free', { n: 1 }, 'u1']]));
+    r.during.free = async () => {
+      await r.session().thread().record([r.hostStep('h7', 'echo', 7, 'apr_h7')]);
+      await recordApproval(r.session(), 'apr_h7', true);
+    };
+    r.queue.push(r.calls([['free', { n: 2 }, 'u2']]));
+    const outcome = await r.runtime.send(r.session(), 'Go').then((response) => response.finishReason, code);
+
+    expect(outcome).toBe('parked_elsewhere');
+    expect(r.requests).toHaveLength(1);
+    expect(unresolvedApprovalIds(await r.rows())).toEqual(['apr_h7']);
+    r.queue.push({ text: 'Done.', finishReason: 'stop' });
+    await r.runtime.send(r.session(), '');
+    expect(r.echoed).toEqual([7]);
+    everyCallAnswered(r);
+  });
+
+  it('A16: a host step written DURING the model request (after the guard read): the runtime\'s own step is the row it recorded, not the denial written before it; its ungated call runs and is answered', async () => {
+    const r = new Rig();
+    r.queue.push(r.calls([['free', { n: 1 }, 'u1']]));
+    r.duringRequest.set(0, async () => { await r.session().thread().record([r.hostStep('h1', 'free', 50, null)]); });
+    r.queue.push({ text: 'Done.', finishReason: 'stop' });
+    const outcome = await r.runtime.send(r.session(), 'Go').then((response) => response.finishReason, code);
+
+    expect(r.freed).toEqual([1]);
+    expect(outcome).toBe('stop');
+    const stored = (await r.session().thread().messages()).map((entry) => entry.message);
+    const own = stored.findIndex((row) => row.type === 'assistant' && JSON.stringify(row.tool_calls).includes('"u1"'));
+    const results = stored.slice(own + 1).filter((row) => row.type === 'tool_result')
+      .flatMap((row) => (row.tool_results as JsonObject[]).filter((entry) => entry.tool_call_id === 'u1').map((entry) => entry.result));
+    expect(results).toEqual(['free:1']);
+    everyCallAnswered(r);
+  });
+});
