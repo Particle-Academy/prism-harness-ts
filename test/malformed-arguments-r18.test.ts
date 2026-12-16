@@ -6,9 +6,11 @@ import { readerRows } from '../src/thread.js';
 import { body, PROVIDERS } from './support/sent-requests.js';
 
 /**
- * Round 18, thr-0055 (coordinator ruling): a call whose stored arguments are
- * not usable keeps its RAW stored value in the views, flagged
- * `arguments_malformed: true`. Only "" is {} (thr-0056). It is never sent as
+ * Round 18, thr-0055 (release lead ruling): a call whose arguments are not
+ * usable is recorded and viewed as the reference's core records it: the marker
+ * "]" (UNUSABLE_ARGUMENTS_RECORD), flagged `arguments_malformed: true`. The raw
+ * text is never stored or sent, and "]" can never decode, so a record read back
+ * never runs. Only "" is {} (thr-0056). It is never sent as
  * it is: a client refuses it before building the request (prism-ts 0.13.0,
  * malformed_tool_call_arguments), which the request oracle here models.
  */
@@ -32,10 +34,10 @@ const callsOf = (rows: JsonObject[]): JsonObject[] => rows.filter((row) => row.t
 describe('malformed stored arguments (thr-0055)', () => {
   const place = corpus.cases.find((candidate) => candidate.id === 'thr-0055')!.place!;
 
-  it('the request view carries the raw stored value, flagged, never a made-up {}', () => {
+  it('the request view carries the marker "]", flagged, never the raw text and never a made-up {}', () => {
     const calls = callsOf(requestView(asStored(place)));
     // The host's identical raw copy is dropped; its different raw value is another call.
-    expect(calls.map((call) => call.arguments)).toEqual(['not json', 'other raw']);
+    expect(calls.map((call) => call.arguments)).toEqual([']', ']']);
     for (const call of calls) {
       expect(Object.keys(call).slice(0, 4)).toEqual(['id', 'name', 'arguments', 'arguments_malformed']);
       expect(call.arguments_malformed).toBe(true);
@@ -45,7 +47,7 @@ describe('malformed stored arguments (thr-0055)', () => {
   it('the reader view carries the same flag', () => {
     const calls = callsOf(threadView(asStored(place)));
     expect(calls.length).toBeGreaterThan(0);
-    expect(calls.every((call) => call.arguments_malformed === true && typeof call.arguments === 'string')).toBe(true);
+    expect(calls.every((call) => call.arguments_malformed === true && call.arguments === ']')).toBe(true);
   });
 
   it('a usable call, and "" (thr-0056), carry no flag', () => {
@@ -94,7 +96,8 @@ describe('malformed stored arguments (thr-0055)', () => {
     await expect(runtime.send(session, 'Again.')).rejects.toThrow('malformed_tool_call_arguments');
     expect(sent).toHaveLength(1);
     const flagged = callsOf(sent[0]!.messages as JsonObject[]).find((call) => call.id === 'h1');
-    expect(flagged).toMatchObject({ arguments: 'not json', arguments_malformed: true });
+    expect(flagged).toMatchObject({ arguments: ']', arguments_malformed: true });
+    expect(JSON.stringify(sent[0]!.messages)).not.toContain('not json');
     expect(ran).toEqual([]);
   });
 });
