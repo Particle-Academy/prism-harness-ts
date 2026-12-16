@@ -146,6 +146,9 @@ export function deadlineOf(call: JsonObject): number {
 
 /** The view a host may read. */
 export function pendingView(record: JsonObject | null): PendingToolView[] {
+  // A cancelled run's record (hashes only) lists nothing (READY R2).
+  if (record !== null && record.cancelled === true) return [];
+
   return recordCalls(record).map((call) => ({
     toolCallId: typeof call.tool_call_id === 'string' ? call.tool_call_id : null,
     toolName: typeof call.tool_name === 'string' ? call.tool_name : '',

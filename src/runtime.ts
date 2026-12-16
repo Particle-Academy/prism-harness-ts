@@ -2576,7 +2576,8 @@ export class AgentRuntime {
       chain,
       current: primary,
       retries: this.#setting(session, 'step_retries') ?? 2,
-      backoffMs: this.#setting(session, 'fallback_backoff_ms') ?? 0,
+      // Capped (READY R8): a misconfigured backoff never parks a run for minutes.
+      backoffMs: Math.min(this.#setting(session, 'fallback_backoff_ms') ?? 0, MAX_FALLBACK_BACKOFF_MS),
     };
   }
 
@@ -2803,8 +2804,10 @@ function validateRuntimeConfig(config: RuntimeConfig): void {
 async function assertNotAwaitingTool(session: Session, now: () => number): Promise<void> {
   if ((await session.pendingToolRecord()) === null) return;
   const refused = await session.changePendingTools(async (record): Promise<{ record: JsonObject | null | undefined; value: 'refused' | null }> => {
-    // A cancelled run's record only answers late completions: nothing waits.
-    if (record === null || record.cancelled === true) return { record: undefined, value: null };
+    if (record === null) return { record: undefined, value: null };
+    // A cancelled run's record answered late completions until now: nothing
+    // waits on it, and the next request drops it (READY R2).
+    if (record.cancelled === true) return { record: null, value: null };
     const due = dueCalls(record, now());
     // Anything still pending refuses; what settled is saved.
     if (!recordCalls(record).every(callSettled)) return { record: due > 0 ? record : undefined, value: 'refused' as const };
@@ -2819,6 +2822,9 @@ async function assertNotAwaitingTool(session: Session, now: () => number): Promi
   });
   if (refused === 'refused') throw HarnessError.awaitingTool();
 }
+
+/** The longest wait between two fallback attempts (READY R8). */
+const MAX_FALLBACK_BACKOFF_MS = 5000;
 
 /** What a settled record resumes: the run, and the context it is resumed under. */
 interface ResumeTarget {
@@ -2887,7 +2893,7 @@ async function settleIfDone(session: Session, record: JsonObject, now: () => num
         run_id: record.run_id ?? null,
         cancelled: true,
         held: [],
-        calls: recordCalls(record).map((call) => ({ id: call.id ?? null, hash: call.hash ?? null, tool_call_id: call.tool_call_id ?? null, tool_name: call.tool_name ?? null, status: 'cancelled' })),
+        calls: recordCalls(record).map((call) => ({ id: call.id ?? null, hash: call.hash ?? null, status: 'cancelled' })),
       },
       resume: null,
     };
