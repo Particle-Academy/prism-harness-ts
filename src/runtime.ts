@@ -44,6 +44,7 @@ import {
   ownRequests,
   revocableApprovalIds,
   stepResultsByPosition as answeredCalls,
+  stepAnswers,
   startedRow,
   UNSTARTED_RESULT,
   START_DENIED_RESULT,
@@ -1628,6 +1629,11 @@ export class AgentRuntime {
         }
         // Answered since the step (replaced): its one outcome stands, and it never runs.
         if (!runnable.has(call)) continue;
+        // Checked again before EACH call (round 18, Lane C A19), read under
+        // the thread lock: a row written while an earlier call of the batch
+        // ran may have answered this one, and the first outcome stands. Its
+        // started row is then answered by that row: the call never runs.
+        if (stepIndex !== -1 && stepAnswers(await thread.settledReaderRows(), stepIndex)[at] === 'result') continue;
         if (autoAllowed.has(call)) {
           // Checked again at the moment it would run: a revoke since the step
           // began refuses it rather than letting the old answer stand.

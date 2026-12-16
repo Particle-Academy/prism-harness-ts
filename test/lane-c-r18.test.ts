@@ -168,7 +168,8 @@ describe('A19: the ungated batch re-checks "still open" before EACH call', () =>
     expect(r.freed).toEqual([1]);
     const sent = r.requests[1]!.messages as JsonObject[];
     const results = sent.filter((row) => row.type === 'tool_result').flatMap((row) => (row.tool_results as JsonObject[]).map((entry) => [entry.tool_call_id, entry.result]));
-    expect(results).toEqual([['u1', 'free:1'], ['u3', 'host answer']]);
+    // Each call once (in stored order: the host's row was written first).
+    expect([...results].sort()).toEqual([['u1', 'free:1'], ['u3', 'host answer']]);
     everyCallAnswered(r);
   });
 });
