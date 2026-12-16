@@ -69,6 +69,8 @@ export { HarnessEvents } from './events.js';
 export type {
   FallbackBindingWire,
   RunAwaitingTool,
+  RunCancelRequested,
+  RunCancelled,
   RunFallbackSkipped,
   RunFellBack,
   HarnessAgentTag,

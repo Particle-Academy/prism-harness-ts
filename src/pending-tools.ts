@@ -25,7 +25,8 @@ export const PENDING_TEXT = 'Pending: this tool is still running; its result wil
 export const NOT_HERE = 'Not run: this tool can go pending only inside a harness model step.';
 export const BAD_DEADLINE = "Not run: a pending tool's deadline must be between 1 and 86400 seconds.";
 export const BAD_HANDLE = "Not run: a pending tool's handle is malformed.";
-export const NOT_STARTED = 'Not run: the tool could not start.';
+/** A start that threw (F4): it may have dispatched before it threw, so it may have run. */
+export const NOT_STARTED = INTERRUPTED_RESULT;
 export const EXPIRED_TEXT = 'Error: the tool did not complete before its deadline.';
 /**
  * A pending call's result when its run was cancelled while it waited (F3):

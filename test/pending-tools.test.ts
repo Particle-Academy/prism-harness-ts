@@ -48,7 +48,15 @@ class Store extends MemorySessionStore {
   override durability(): Durability { return this.kind; }
   /** Refuse a task-list write that holds a task (a store failing right after the step is held). */
   failHolds = false;
+  /** Called after the pending record is written (a cancel landing between the write and the start). */
+  afterPendingWrite: (() => void) | null = null;
   override async put(key: string, payload: JsonObject, ttlSeconds: number | null = null): Promise<void> {
+    if (this.afterPendingWrite !== null && key.endsWith(':pending-tools')) {
+      await super.put(key, payload, ttlSeconds);
+      this.afterPendingWrite();
+      this.written.push(`${key}=${JSON.stringify(payload)}`);
+      return;
+    }
     if (this.failHolds && key.endsWith(':tasks') && JSON.stringify(payload).includes('"state":"held"')) throw new Error('store write failed');
     this.written.push(`${key}=${JSON.stringify(payload)}`);
     return super.put(key, payload, ttlSeconds);
@@ -805,6 +813,21 @@ describe('G-391.6 A: tools that outlast their turn', () => {
     expect(await r.session().pendingToolRecord()).toBeNull();
     expect(response.stoppedBecause).toBe('cancelled');
     expect(r.requests).toHaveLength(1);
+  });
+
+  it('a cancel that lands between the durable write and the start: the entry is dropped and start is never called', async () => {
+    const r = new Rig();
+    const context = new RunContext(RunLedger.start('host-root'), new RunBudget(8));
+    r.durable.afterPendingWrite = () => { context.ledger.cancel(); };
+    r.queue.push(r.calls(['write_doc', 'call_w']));
+
+    const response = await r.runtime.send(r.session(), 'go', undefined, context);
+    r.durable.afterPendingWrite = null;
+
+    expect(r.starts).toBe(0);
+    expect(await r.storedResults('call_w')).toEqual(['Not run: the run was cancelled.']);
+    expect(await r.session().pendingToolRecord()).toBeNull();
+    expect(response.stoppedBecause).toBe('cancelled');
   });
 
   it.each(['failed', 'completed'] as const)('cancelling a run that ended (%s) while its step was held: ended_holding, then cancelled; the run keeps its status', async (ended) => {

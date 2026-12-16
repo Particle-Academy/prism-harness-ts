@@ -30,6 +30,8 @@ export type HarnessEvent =
   | RunFellBack
   | RunFallbackSkipped
   | RunAwaitingTool
+  | RunCancelRequested
+  | RunCancelled
   | ToolAutoAllowed
   | ToolApprovalAsked
   | ToolApproved
@@ -235,6 +237,34 @@ export interface RunAwaitingTool extends HarnessAgentTag {
   rootRunId: string;
   toolCallIds: readonly string[];
   deadlineAt: number;
+  at: string;
+}
+
+/**
+ * A cancel reached a run (G-391.6 A; the reference's `RunCancelRequested`).
+ * `state` says what the run was doing: `awaiting_tool` (waiting on tools that
+ * outlast its turn), `ended_holding` (it had already ended, failed or
+ * completed, with its step still held) or `running` (inside its step; it
+ * settles when the step is held). Always followed by `run.cancelled` once the
+ * held calls are settled.
+ */
+export interface RunCancelRequested extends HarnessAgentTag {
+  type: 'run.cancel_requested';
+  sessionKey: string;
+  runId: string;
+  parentRunId: string | null;
+  turnId: string | null;
+  state: 'awaiting_tool' | 'ended_holding' | 'running';
+  at: string;
+}
+
+/** A cancelled run's held calls are settled (G-391.6 A): it never resumes. Closes `run.cancel_requested`. */
+export interface RunCancelled extends HarnessAgentTag {
+  type: 'run.cancelled';
+  sessionKey: string;
+  runId: string;
+  parentRunId: string | null;
+  turnId: string | null;
   at: string;
 }
 
