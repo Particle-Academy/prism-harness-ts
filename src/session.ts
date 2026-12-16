@@ -13,7 +13,7 @@ import type { ModelBinding } from './subagents.js';
 import type { AgentRuntime } from './runtime.js';
 import { PlansDisabled } from './plans/refusal.js';
 import type { PlanHandle, Plans } from './plans/plans.js';
-import { pendingView, type CompleteOutcome, type PendingToolView } from './pending-tools.js';
+import { pendingView, recordCalls, type CompleteOutcome, type PendingToolView } from './pending-tools.js';
 
 /**
  * Who a session belongs to.
@@ -39,7 +39,7 @@ const RUN_HISTORY = 20;
 export interface RunState extends JsonObject {
   id: string;
   /** `awaiting_tool` (G-391.6 A): the run's step started a tool that outlasts the turn. */
-  status: 'running' | 'completed' | 'failed' | 'awaiting_tool';
+  status: 'running' | 'completed' | 'failed' | 'awaiting_tool' | 'cancelled';
   mode?: string;
   provider?: string;
   model?: string;
@@ -233,7 +233,12 @@ export class Session {
    */
   #threadOf(): Thread {
     const store = this.#addressIndex ? indexedStore(this.#rawDurable, this.#addressIndex, this.address, 'durable', 'thread') : this.#durable;
-    return new Thread(store, `${this.key()}:thread`);
+    // The conversation is not cleared under a turn waiting on a tool (F8):
+    // its held step belongs to this thread.
+    return new Thread(store, `${this.key()}:thread`, async () => {
+      const record = await this.pendingToolRecord();
+      if (record !== null && record.cancelled !== true && recordCalls(record).length > 0) throw HarnessError.awaitingTool();
+    });
   }
 
   async findThread(): Promise<Thread | null> {
@@ -929,6 +934,16 @@ export class Session {
     return this.#finishRun(id, 'awaiting_tool', { finish_reason: 'awaiting_tool', tool_calls: [...toolCalls] });
   }
 
+  /**
+   * The run was cancelled while it waited on a tool (G-391.6 A, F3): status
+   * `cancelled`. A run that is not the one in flight is left alone.
+   *
+   * @internal Written by the runtime.
+   */
+  async cancelRun(id: string): Promise<this> {
+    return this.#finishRun(id, 'cancelled', { finish_reason: 'cancelled' });
+  }
+
   // -- tools that outlast their turn (G-391.6 A) -------------------------------
 
   /**
@@ -954,6 +969,19 @@ export class Session {
   async expirePendingTools(): Promise<number> {
     if (this.#runtime === null) throw HarnessError.noAgentRuntime('expire pending tools');
     return this.#runtime.expirePendingTools(this);
+  }
+
+  /**
+   * Cancel the turn waiting on tools that outlast it (G-391.6 A, F3): every
+   * pending call settles with a fixed "Not run" result, the step is
+   * recorded, held tasks go back to their workers and the run ends
+   * `cancelled`. It never resumes, and a later completion reads
+   * `already_done`. False when no turn waits on a tool.
+   */
+  async cancelPendingTools(): Promise<boolean> {
+    this.#assertWritable();
+    if (this.#runtime === null) throw HarnessError.noAgentRuntime('cancel pending tools');
+    return this.#runtime.cancelPendingTools(this);
   }
 
   /** The calls this session's turn is waiting on: never a hash, never a capability. */
@@ -1095,7 +1123,7 @@ export class Session {
     return this;
   }
 
-  async #finishRun(id: string, status: 'completed' | 'failed' | 'awaiting_tool', extra: JsonObject): Promise<this> {
+  async #finishRun(id: string, status: 'completed' | 'failed' | 'awaiting_tool' | 'cancelled', extra: JsonObject): Promise<this> {
     const current = await this.run();
 
     // A run that is not the one in flight does not overwrite it. A late worker

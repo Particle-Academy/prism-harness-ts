@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import type { JsonObject, JsonValue } from './json.js';
 import { isJsonObject } from './json.js';
 import { HarnessError } from './errors.js';
@@ -234,6 +235,7 @@ export class StoreTaskSource implements AgentTaskSource {
 
       records[index] = claimed;
       await this.#write(records, stored.nextId);
+      turnClaims.getStore()?.add(claimKey(this.#key, claimed.id, worker));
 
       return new StoredAgentTask(claimed);
     });
@@ -415,20 +417,21 @@ export class StoreTaskSource implements AgentTaskSource {
   }
 
   /**
-   * Hold every live claim on this list for a tool of run `run` that outlasts
-   * its turn (G-391.6 A), until `until` (integer unix seconds). The worker
-   * stays the holder. The number held.
+   * Hold the live claims on this list that `claims` names (those the run's
+   * own turn made, F11) for a tool of run `run` that outlasts its turn
+   * (G-391.6 A), until `until` (integer unix seconds). The worker stays the
+   * holder. The number held.
    *
    * @internal The harness runtime.
    */
-  async holdClaimed(run: string, call: string, until: number): Promise<number> {
+  async holdClaimed(run: string, call: string, until: number, claims: ReadonlySet<string>): Promise<number> {
     return this.#store.withLock(this.#key, async () => {
       const now = this.#seconds();
       const stored = await this.#read();
       const { records, changed } = expireLeases(stored.records, now);
       let held = 0;
       for (const [index, record] of records.entries()) {
-        if (record.state !== 'claimed' || record.claimed_by === null) continue;
+        if (record.state !== 'claimed' || record.claimed_by === null || !claims.has(claimKey(this.#key, record.id, record.claimed_by))) continue;
         records[index] = makeHeld(record, run, call, Math.floor(until));
         held += 1;
       }
@@ -507,6 +510,27 @@ export class StoreTaskSource implements AgentTaskSource {
  * looks at the values it was given and then vanish at serialisation, taking the
  * key with it.
  */
+/**
+ * The claims made inside one harness turn (G-391.6 F11): which tasks a run
+ * that goes pending may hold. A claim made anywhere else (a host's worker,
+ * another run) is not that run's to hold.
+ */
+const turnClaims = new AsyncLocalStorage<Set<string>>();
+
+/** @internal Run a harness turn, recording the claims made inside it. */
+export function trackingClaims<T>(turn: () => T): T {
+  return turnClaims.run(new Set(), turn);
+}
+
+/** @internal The claims made inside the current turn so far; empty outside one. */
+export function claimsOfThisTurn(): ReadonlySet<string> {
+  return turnClaims.getStore() ?? new Set();
+}
+
+function claimKey(list: string, id: string, worker: string): string {
+  return JSON.stringify([list, id, worker]);
+}
+
 function makeRecord(
   id: string,
   instruction: string,

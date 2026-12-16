@@ -119,6 +119,8 @@ export class Thread {
   constructor(
     private readonly store: SessionStore,
     private readonly key: string,
+    /** Asked before `clear()`; throws to refuse (a session's turn waiting on a tool, G-391.6 F8). */
+    private readonly beforeClear: (() => Promise<void>) | null = null,
   ) {}
 
   /** Existence probe only: never starts a log, migrates data or acquires a lock. */
@@ -302,6 +304,7 @@ export class Thread {
    * side effect of clearing session state.
    */
   async clear(): Promise<void> {
+    if (this.beforeClear !== null) await this.beforeClear();
     const store = this.store;
     forgetThreadSnapshot(this.key);
 

@@ -475,7 +475,9 @@ describe('G-391.6 A: tools that outlast their turn', () => {
   it('F1: a resume offers only the tools the turn was narrowed to', async () => {
     const r = new Rig();
     r.queue.push(r.calls(['write_doc', 'call_w']), { text: 'Done.', finishReason: 'stop' });
-    const context = new RunContext(RunLedger.start('host-root'), new RunBudget(5, 1));
+    // No cost cap here: this fake client reports no cost, and an unmetered
+    // step under a cost cap stops the run (as it would have without the wait).
+    const context = new RunContext(RunLedger.start('host-root'), new RunBudget(5, null));
 
     await r.runtime.send(r.session(), 'go', ['write_doc'], context);
     expect(r.requests[0]!.tools.map((tool) => tool.name)).toEqual(['write_doc']);
@@ -496,6 +498,18 @@ describe('G-391.6 A: tools that outlast their turn', () => {
     // The one step the cap allowed was spent before the tool went pending.
     expect(r.requests).toHaveLength(1);
     expect(await r.storedResults('call_w')).toEqual(['written']);
+  });
+
+  it('F1: a resume spends against the turn\'s original cost cap', async () => {
+    const r = new Rig();
+    r.queue.push({ ...r.calls(['write_doc', 'call_w']), costUsd: 0.5 }, { text: 'Over budget.', finishReason: 'stop', costUsd: 0.5 });
+    const context = new RunContext(RunLedger.start('host-root'), new RunBudget(5, 0.5));
+
+    await r.runtime.send(r.session(), 'go', undefined, context);
+    expect(await r.session().completeTool(r.capabilities[0]!, 'written')).toBe('ok');
+
+    expect(r.requests).toHaveLength(1);
+    expect((await r.session().run())?.finish_reason).toBe('budget_exhausted');
   });
 
   it('F1: with no context, a resume continues the mode\'s step budget from what the turn used', async () => {
@@ -586,6 +600,13 @@ describe('G-391.6 A: tools that outlast their turn', () => {
     expect(await r.session().completeTool(r.capabilities[1]!, 'late')).toBe('already_done');
     // Nothing to cancel twice.
     expect(await r.session().cancelPendingTools()).toBe(false);
+    // A later tool may go pending again; the cancelled run's capabilities are then unknown.
+    r.queue.push(r.calls(['write_doc', 'call_c']));
+    expect((await r.runtime.send(r.session(), 'write again')).finishReason).toBe('awaiting_tool');
+    expect(await r.session().completeTool(r.capabilities[0]!, 'late')).toBe('unknown');
+    r.queue.push({ text: 'written', finishReason: 'stop' });
+    expect(await r.session().completeTool(r.capabilities[2]!, 'third')).toBe('ok');
+    expect(await r.storedResults('call_c')).toEqual(['third']);
   });
 
   it('F8: the conversation cannot be cleared while a call is pending', async () => {

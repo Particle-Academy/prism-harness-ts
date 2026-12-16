@@ -26,6 +26,8 @@ export const BAD_DEADLINE = "Not run: a pending tool's deadline must be between 
 export const BAD_HANDLE = "Not run: a pending tool's handle is malformed.";
 export const NOT_STARTED = 'Not run: the tool could not start.';
 export const EXPIRED_TEXT = 'Error: the tool did not complete before its deadline.';
+/** A pending call's result when its run was cancelled while it waited (F3). */
+export const CANCELLED_TEXT = 'Not run: the run was cancelled before this tool completed.';
 
 export const MIN_PENDING_DEADLINE = 1;
 export const MAX_PENDING_DEADLINE = 86400;
@@ -43,7 +45,7 @@ export interface PendingToolView {
   toolName: string;
   deadlineAt: number;
   handle: string | null;
-  status: 'starting' | 'pending' | 'done' | 'expired';
+  status: 'starting' | 'pending' | 'done' | 'expired' | 'cancelled';
 }
 
 /** A call a run is waiting on, as `AgentResponse.awaitingTool` lists it. */
@@ -135,7 +137,7 @@ export function callFor(record: JsonObject | null, capability: string): number |
 }
 
 export function settled(call: JsonObject): boolean {
-  return call.status === 'done' || call.status === 'expired';
+  return call.status === 'done' || call.status === 'expired' || call.status === 'cancelled';
 }
 
 export function deadlineOf(call: JsonObject): number {
@@ -149,7 +151,7 @@ export function pendingView(record: JsonObject | null): PendingToolView[] {
     toolName: typeof call.tool_name === 'string' ? call.tool_name : '',
     deadlineAt: deadlineOf(call),
     handle: typeof call.handle === 'string' ? call.handle : null,
-    status: call.status === 'starting' || call.status === 'done' || call.status === 'expired' ? call.status : 'pending',
+    status: call.status === 'starting' || call.status === 'done' || call.status === 'expired' || call.status === 'cancelled' ? call.status : 'pending',
   }));
 }
 

@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { validateAgent } from './address.js';
 import type { JsonObject, JsonValue } from './json.js';
+import { isJsonObject } from './json.js';
 import { recordingInRun, withThreadSnapshots } from './thread.js';
 import type { Thread, ThreadMessage } from './thread.js';
 import {
@@ -52,6 +53,7 @@ import {
 } from './thread-rows.js';
 import {
   EXPIRED_TEXT,
+  CANCELLED_TEXT,
   NOT_HERE,
   NOT_STARTED,
   PENDING_TEXT,
@@ -69,6 +71,7 @@ import {
   type CompleteOutcome,
 } from './pending-tools.js';
 import { usableArguments } from './tool-arguments.js';
+import { claimsOfThisTurn, trackingClaims } from './store-task-source.js';
 import { admitAttachments } from './attachments.js';
 import { HarnessError } from './errors.js';
 import { errorCode, failureName, runFailure } from './failures.js';
@@ -94,6 +97,7 @@ import {
   carriesProviderFiles,
   classifyAvailability,
   narrowedChain,
+  bindingOf,
   portableRows,
   rateLimitDetails,
   sleepingTimer,
@@ -273,6 +277,13 @@ export interface AgentRuntimeOptions {
    */
   limitWindows?: LimitWindows;
   /**
+   * The base URL each provider is configured with, when the host's client
+   * knows it (G-391.6 F10): rate-limit windows are kept per account AND per
+   * endpoint, so two tenants of one provider name never share one. Null or
+   * absent: the provider name alone.
+   */
+  providerBaseUrl?: (provider: string) => string | null;
+  /**
    * The clock pending tools' deadlines and task holds read (G-391.6 A), in
    * unix seconds. Defaults to the system clock.
    */
@@ -412,6 +423,7 @@ export class AgentRuntime {
   #toolPolicy: ToolPolicy;
   readonly #fallbackTimer: FallbackTimer;
   readonly #limitWindows: LimitWindows;
+  readonly #providerBaseUrl: ((provider: string) => string | null) | null;
   readonly #now: () => number;
 
   constructor(options: AgentRuntimeOptions) {
@@ -439,6 +451,8 @@ export class AgentRuntime {
     if (options.limitWindows !== undefined && !(options.limitWindows instanceof LimitWindows)) throw new TypeError('limitWindows must be a LimitWindows.');
     this.#fallbackTimer = options.fallbackTimer ?? sleepingTimer;
     this.#limitWindows = options.limitWindows ?? new LimitWindows();
+    if (options.providerBaseUrl !== undefined && typeof options.providerBaseUrl !== 'function') throw new TypeError('providerBaseUrl must be a function of the provider name.');
+    this.#providerBaseUrl = options.providerBaseUrl ?? null;
     if (options.now !== undefined && typeof options.now !== 'function') throw new TypeError('now must be a function returning unix seconds.');
     this.#now = options.now ?? (() => Date.now() / 1000);
   }
@@ -453,15 +467,14 @@ export class AgentRuntime {
    * Under the session lock. When every call of the held step has settled,
    * its results are written (attributed to the run that went pending), its
    * held tasks return to their workers, the record is removed, and the turn
-   * resumes as a NEW run (event `run.resumed`) unless the step also asked a
-   * person, who then answers as usual. A failure of that resumed run is
-   * thrown here, as `send()` would throw it; the completion stays recorded.
+   * resumes (#resumeAfterTool) unless the step also asked a person, who then
+   * answers as usual.
    */
   async completeTool(session: Session, capability: string, output: unknown): Promise<CompleteOutcome> {
     // The format first, before any read.
     if (!wellFormed(capability)) return 'unknown';
     const text = outputText(output);
-    const result = await this.#pendingLocked(session, (live) => live.changePendingTools<{ outcome: CompleteOutcome; resume: string | null }>(async (record) => {
+    const result = await this.#pendingLocked(session, (live) => live.changePendingTools<{ outcome: CompleteOutcome; resume: ResumeTarget | null }>(async (record) => {
       const index = record === null ? null : callFor(record, capability);
       if (record === null || index === null) return { record: undefined, value: { outcome: 'unknown' as CompleteOutcome, resume: null } };
       const calls = recordCalls(record);
@@ -471,7 +484,10 @@ export class AgentRuntime {
       if (call.status !== 'pending') return { record: undefined, value: { outcome: 'unknown' as CompleteOutcome, resume: null } };
       const now = this.pendingNow();
       let outcome: CompleteOutcome;
-      if (deadlineOf(call) <= now) {
+      if (record.cancel_requested === true) {
+        // A cancelled run's calls end cancelled (F3): a late output is never recorded.
+        outcome = 'already_done';
+      } else if (deadlineOf(call) <= now) {
         call.status = 'expired';
         call.output = EXPIRED_TEXT;
         outcome = 'expired';
@@ -480,12 +496,11 @@ export class AgentRuntime {
         call.output = text;
         outcome = 'ok';
       }
-      // Every other overdue call settles as expired too.
-      expireOverdue(calls, now);
-      if (!calls.every(callSettled) || typeof record.step_position !== 'number') return { record, value: { outcome, resume: null } };
-      const resumes = await settleRecord(live, record, () => this.pendingNow());
+      // Every other call that is due settles too: cancelled, or past its deadline.
+      dueCalls(record, now);
+      const settledNow = await settleIfDone(live, record, () => this.pendingNow());
 
-      return { record: null, value: { outcome, resume: resumes ? resumeTarget(record) : null } };
+      return { record: settledNow.record, value: { outcome, resume: settledNow.resume } };
     }));
     if (result.resume !== null) await this.#resumeAfterTool(session, result.resume);
 
@@ -494,19 +509,49 @@ export class AgentRuntime {
 
   /** Settle every pending call past its deadline as expired (G-391.6 A); see `Session.expirePendingTools()`. */
   async expirePendingTools(session: Session): Promise<number> {
-    const result = await this.#pendingLocked(session, (live) => live.changePendingTools<{ count: number; resume: string | null }>(async (record) => {
-      if (record === null) return { record: undefined, value: { count: 0, resume: null as string | null } };
-      const calls = recordCalls(record);
-      const count = expireOverdue(calls, this.pendingNow());
+    const result = await this.#pendingLocked(session, (live) => live.changePendingTools<{ count: number; resume: ResumeTarget | null }>(async (record) => {
+      if (record === null) return { record: undefined, value: { count: 0, resume: null } };
+      const count = dueCalls(record, this.pendingNow());
       if (count === 0) return { record: undefined, value: { count, resume: null } };
-      if (!calls.every(callSettled) || typeof record.step_position !== 'number') return { record, value: { count, resume: null } };
-      const resumes = await settleRecord(live, record, () => this.pendingNow());
+      const settledNow = await settleIfDone(live, record, () => this.pendingNow());
 
-      return { record: null, value: { count, resume: resumes ? resumeTarget(record) : null } };
+      return { record: settledNow.record, value: { count, resume: settledNow.resume } };
     }));
     if (result.resume !== null) await this.#resumeAfterTool(session, result.resume);
 
     return result.count;
+  }
+
+  /**
+   * Cancel the turn that waits on tools that outlast it (G-391.6 A, F3);
+   * see `Session.cancelPendingTools()`. The request is durable first; then,
+   * under the session lock, every pending call settles with the cancelled
+   * text, the step is recorded, held tasks go back and the run ends
+   * `cancelled`. It never resumes. When another request holds the lock, the
+   * flag stands and the next completion, expiry or turn settles it first.
+   * False when nothing waits on a tool.
+   */
+  async cancelPendingTools(session: Session): Promise<boolean> {
+    const flagged = await session.changePendingTools(async (record) => {
+      if (record === null || record.cancelled === true || record.cancel_requested === true) return { record: undefined, value: false };
+      record.cancel_requested = true;
+
+      return { record, value: true };
+    });
+    if (!flagged) return false;
+    try {
+      await this.#pendingLocked(session, (live) => live.changePendingTools(async (record) => {
+        if (record === null || record.cancelled === true) return { record: undefined, value: null };
+        dueCalls(record, this.pendingNow());
+        const settledNow = await settleIfDone(live, record, () => this.pendingNow());
+
+        return { record: settledNow.record, value: null };
+      }));
+    } catch (error) {
+      if (!(error instanceof HarnessError && error.code === 'session_locked')) throw error;
+    }
+
+    return true;
   }
 
   /**
@@ -524,17 +569,31 @@ export class AgentRuntime {
   }
 
   /**
-   * The turn a settled step resumes: exactly an empty-prompt `send()`, with
-   * that path's own events. Not when the run that went pending no longer is
-   * the session's run awaiting its tool (it was cancelled or replaced). A
-   * failure is reported (class name only) and swallowed: the completion
-   * stays recorded and its outcome is returned.
+   * The turn a settled step resumes (F1): an empty-prompt turn with that
+   * path's own events, under the context the held run had: the same tool
+   * offer (narrowing and authorization again on top), the same caps, with
+   * what it had already spent counted against them, the same actor, turn id
+   * and fallback narrowing. Only a run whose context was stored whole is
+   * resumed here; any other is left for the host. Not when the run that went
+   * pending no longer is the session's run awaiting its tool. A failure is
+   * reported (class name only) and swallowed: the completion stays recorded
+   * and its outcome is returned.
    */
-  async #resumeAfterTool(session: Session, runId: string): Promise<void> {
+  async #resumeAfterTool(session: Session, target: ResumeTarget): Promise<void> {
     try {
       const current = await session.run();
-      if (current === null || current.id !== runId || current.status !== 'awaiting_tool') return;
-      await this.send(session, '');
+      if (current === null || current.id !== target.runId || current.status !== 'awaiting_tool') return;
+      const runId = randomUUID();
+      const stored = target.resume;
+      const ledger = new RunLedger(runId, stored.startedAt);
+      ledger.recordSteps(stored.stepsUsed);
+      ledger.recordCost(stored.costUsd);
+      for (let unmetered = 0; unmetered < stored.unmeteredRuns; unmetered += 1) ledger.recordCost(null);
+      if (session.agent !== null && stored.agentSpend !== null) ledger.carryAgentSpend(session.agent, stored.agentSpend.cost_usd, stored.agentSpend.unmetered_runs);
+      let context = new RunContext(ledger, new RunBudget(stored.maxSteps, stored.maxCostUsd, stored.maxSeconds, stored.maxOutputTokensPerCall),
+        null, 0, { actor: stored.actor, turnId: stored.turnId });
+      if (stored.fallback !== null) context = context.withFallback(stored.fallback);
+      await this.#turn(session, '', stored.tools, context, [], undefined, { ...this.#observerStepping(context), runId });
     } catch (error) {
       try {
         process.emitWarning(`prism-harness could not resume a turn after its pending tool settled: ${failureName(error)}.`);
@@ -1154,7 +1213,8 @@ export class AgentRuntime {
     // its own records reaches no other turn, nested or not.
     // One read of the thread serves every reader before the turn's first
     // write (BRIEF-R16 item 7, withThreadSnapshots).
-    return inOwnTurnScope(() => withThreadSnapshots(() => this.#turnIn(session, prompt, toolNames, context, additionalContent, schema, stepping)));
+    // The claims this turn's own tools make are its own (F11).
+    return trackingClaims(() => inOwnTurnScope(() => withThreadSnapshots(() => this.#turnIn(session, prompt, toolNames, context, additionalContent, schema, stepping))));
   }
 
   async #turnIn(
@@ -1606,18 +1666,22 @@ export class AgentRuntime {
       // One attempt at a time (G-391.6). A plan with an empty chain changes
       // nothing: one call, its failure thrown as before.
       const attempted: FallbackBinding[] = [];
+      const ownBinding = bindingOf(provider, model);
       let rows = sent;
       let response: LlmResponse;
       for (;;) {
         const binding = plan?.current ?? null;
         if (binding !== null) attempted.push(binding);
         const replay = replayView(rows);
+        // Whoever answers this attempt: another binding's own content never
+        // travels to it, with or without a chain (F6): a mark names the step's answerer.
+        const target = binding ?? ownBinding;
         try {
           response = await this.#client({
             systemPrompt,
             // The conversation as this binding may receive it: another
             // binding's own content never travels (G-415).
-            messages: plan === null ? replay : portableRows(replay, binding!, plan.primary),
+            messages: portableRows(replay, target, plan?.primary ?? ownBinding),
             tools: offered,
             provider: binding?.provider ?? provider,
             model: binding?.model ?? model,
@@ -1645,7 +1709,7 @@ export class AgentRuntime {
         }
         if (plan !== null) {
           plan.current = binding!;
-          this.#limitWindows.observe(binding!, response.rateLimits ?? []);
+          this.#limitWindows.observe(binding!, response.rateLimits ?? [], false, null, this.#baseUrl(binding!.provider));
         }
         break;
       }
@@ -1903,7 +1967,7 @@ export class AgentRuntime {
       // G-391.6 A: a call went pending. The run holds its step and takes no
       // further model step, unless every such call already settled.
       if (inStep.opened.length > 0) {
-        const awaiting = await this.#holdStep(session, runId, run, recordedStep?.position ?? 0, inStep, called, text);
+        const awaiting = await this.#holdStep(session, runId, run, recordedStep?.position ?? 0, inStep, called, text, offered, schema !== undefined);
         if (awaiting !== null) return awaiting;
       }
 
@@ -1958,6 +2022,35 @@ export class AgentRuntime {
   }
 
   /**
+   * What a resume needs to run as the held run would have (F1), or null
+   * when that cannot be stored faithfully and the resume is the host's: a
+   * structured turn (its schema is the caller's), a subagent child or any run
+   * below the root (its parent decides), a run under a model binding, a
+   * run tree reference or a plan's shared budget, or a run already cancelled.
+   */
+  #resumeContext(runId: string, run: RunContext, offered: readonly HarnessTool[], structured: boolean, agent: string | null): JsonObject | null {
+    if (structured || run.parentRunId !== null || run.depth !== 0 || run.binding !== null || this.#childRefs.has(runId) || run.ledger.cancelled) return null;
+    const allowance = RunTrees.allowanceOf(runId);
+    if (allowance !== null && allowance.plan_left !== null) return null;
+    const ledger = run.ledger;
+    return {
+      tools: offered.map((tool) => tool.name),
+      max_steps: run.budget.maxSteps,
+      max_cost_usd: run.budget.maxCostUsd,
+      max_seconds: run.budget.maxSeconds,
+      max_output_tokens_per_call: run.budget.maxOutputTokensPerCall,
+      steps_used: ledger.steps,
+      cost_usd: ledger.costUsd,
+      unmetered_runs: ledger.unmeteredRuns,
+      started_at: Math.floor(Date.now() - ledger.elapsedSeconds() * 1000),
+      actor: run.actor,
+      turn_id: run.turnId,
+      fallback: run.fallback === null ? null : run.fallback.map((binding) => binding.toJSON()),
+      agent_spend: agent === null ? null : { cost_usd: ledger.agentCostUsd(agent), unmetered_runs: ledger.agentUnmeteredRuns(agent) },
+    };
+  }
+
+  /**
    * Hold a step whose calls went pending (G-391.6 A): each call is now
    * `pending` with its tool call id; the session's live claims become
    * `held`; the run's status is `awaiting_tool` and `run.awaiting_tool` is
@@ -1965,7 +2058,8 @@ export class AgentRuntime {
    * (completed while the step ran): its results are written and the step
    * goes on as any other.
    */
-  async #holdStep(session: Session, runId: string, run: RunContext, position: number, inStep: InStep, called: readonly string[], text: string): Promise<AgentResponse | null> {
+  async #holdStep(session: Session, runId: string, run: RunContext, position: number, inStep: InStep, called: readonly string[], text: string, offered: readonly HarnessTool[], structured: boolean): Promise<AgentResponse | null> {
+    const resume = this.#resumeContext(runId, run, offered, structured, session.agent);
     const awaiting = await session.changePendingTools(async (record) => {
       if (record === null || record.run_id !== runId) return { record: undefined, value: [] as AwaitingTool[] };
       const calls = recordCalls(record);
@@ -1976,7 +2070,8 @@ export class AgentRuntime {
         if (entry.status === 'starting') entry.status = 'pending';
       }
       record.step_position = position;
-      if (calls.every(callSettled)) {
+      record.resume = resume;
+      if (calls.every(callSettled) && record.cancel_requested !== true) {
         await settleRecord(session, record, () => this.pendingNow());
         return { record: null, value: [] as AwaitingTool[] };
       }
@@ -1991,9 +2086,10 @@ export class AgentRuntime {
     });
     if (awaiting.length === 0) return null;
     const deadlineAt = Math.min(...awaiting.map((call) => call.deadlineAt));
-    // Every live claim on the session's own list waits with the run: never
-    // reclaimed, never lease-expired, until the tool settles.
-    await session.tasks({ now: () => this.pendingNow() }).holdClaimed(runId, awaiting[0]!.toolCallId, deadlineAt);
+    // The claims THIS run made on the session's own list wait with it (F11):
+    // never reclaimed, never lease-expired, until the latest of its pending
+    // calls' deadlines. A claim anyone else holds is not this run's to hold.
+    await session.tasks({ now: () => this.pendingNow() }).holdClaimed(runId, awaiting[0]!.toolCallId, Math.max(...awaiting.map((call) => call.deadlineAt)), claimsOfThisTurn());
     await session.awaitTool(runId, called);
     try {
       await this.#releases.get(runId)?.();
@@ -2010,6 +2106,14 @@ export class AgentRuntime {
       deadlineAt,
       at: new Date().toISOString(),
       ...(session.agent === null ? {} : { harnessAgent: session.agent }),
+    });
+    // Cancelled while its step ran (F3): settled now, never resumed.
+    await session.changePendingTools(async (record) => {
+      if (record === null || record.run_id !== runId || record.cancel_requested !== true || record.cancelled === true) return { record: undefined, value: null };
+      dueCalls(record, this.pendingNow());
+      const settledNow = await settleIfDone(session, record, () => this.pendingNow());
+
+      return { record: settledNow.record, value: null };
     });
 
     return {
@@ -2436,6 +2540,17 @@ export class AgentRuntime {
     };
   }
 
+  /** A provider's configured base URL, for its limit windows; null when the host names none (or its resolver fails). */
+  #baseUrl(provider: string): string | null {
+    if (this.#providerBaseUrl === null) return null;
+    try {
+      const url: unknown = this.#providerBaseUrl(provider);
+      return typeof url === 'string' && url !== '' ? url : null;
+    } catch {
+      return null;
+    }
+  }
+
   /**
    * The run's sequential fallback (G-391.6), or null when its chain is empty
    * (a plan with no chain changes nothing at all). Every binding, the primary
@@ -2482,7 +2597,7 @@ export class AgentRuntime {
     // A 429 marks the failed binding's window full before candidates are read.
     if (reason === 'rate_limited') {
       const details = rateLimitDetails(failure);
-      this.#limitWindows.observe(failed, details.rateLimits, true, details.retryAfter);
+      this.#limitWindows.observe(failed, details.rateLimits, true, details.retryAfter, this.#baseUrl(failed.provider));
     }
     // G-285 is not on this base: the in-process cancel is what is read here.
     if (reason === null || attempted.length > plan.retries || run.ledger.cancelled || run.ledger.exhaustion(run.budget) !== null) return null;
@@ -2494,7 +2609,7 @@ export class AgentRuntime {
         this.#events?.emit({ type: 'run.fallback_skipped', ...tag, binding: candidate.toJSON(), reason: 'non_portable_content', at: new Date().toISOString() });
         continue;
       }
-      if (this.#limitWindows.state(candidate) === 'exhausted') {
+      if (this.#limitWindows.state(candidate, this.#baseUrl(candidate.provider)) === 'exhausted') {
         this.#events?.emit({ type: 'run.fallback_skipped', ...tag, binding: candidate.toJSON(), reason: 'limit_exhausted', at: new Date().toISOString() });
         continue;
       }
@@ -2540,8 +2655,10 @@ export class AgentRuntime {
     };
     // DURABLE BEFORE THE JOB STARTS.
     const opened = await session.changePendingTools(async (record) => {
-      if (record !== null && record.run_id !== runId) return { record: undefined, value: false };
-      const next: JsonObject = record ?? { run_id: runId, parent_run_id: inStep.parentRunId, held: [], calls: [] };
+      // A cancelled run's record (hashes only, F3) gives way to a new pending call.
+      const live = record !== null && record.cancelled === true ? null : record;
+      if (live !== null && live.run_id !== runId) return { record: undefined, value: false };
+      const next: JsonObject = live ?? { run_id: runId, parent_run_id: inStep.parentRunId, held: [], calls: [] };
       next.calls = [...recordCalls(next), entry];
 
       return { record: next, value: true };
@@ -2686,37 +2803,140 @@ function validateRuntimeConfig(config: RuntimeConfig): void {
 async function assertNotAwaitingTool(session: Session, now: () => number): Promise<void> {
   if ((await session.pendingToolRecord()) === null) return;
   const refused = await session.changePendingTools(async (record): Promise<{ record: JsonObject | null | undefined; value: 'refused' | null }> => {
-    if (record === null) return { record: undefined, value: null };
-    const calls = recordCalls(record);
-    const expired = expireOverdue(calls, now());
-    // Anything still pending refuses; the expiries are saved.
-    if (!calls.every(callSettled)) return { record: expired > 0 ? record : undefined, value: 'refused' as const };
+    // A cancelled run's record only answers late completions: nothing waits.
+    if (record === null || record.cancelled === true) return { record: undefined, value: null };
+    const due = dueCalls(record, now());
+    // Anything still pending refuses; what settled is saved.
+    if (!recordCalls(record).every(callSettled)) return { record: due > 0 ? record : undefined, value: 'refused' as const };
     // A record whose step was never held (its run ended inside the step)
     // has no results to write: its calls read as interrupted.
-    if (typeof record.step_position === 'number') await settleRecord(session, record, now);
-    else if (typeof record.run_id === 'string') await session.tasks({ now }).releaseHeld(record.run_id);
-
-    return { record: null, value: null };
+    if (typeof record.step_position !== 'number') {
+      if (typeof record.run_id === 'string') await session.tasks({ now }).releaseHeld(record.run_id);
+      return { record: null, value: null };
+    }
+    // Settled WITHOUT a resume: this request is the continuation.
+    return { record: (await settleIfDone(session, record, now)).record, value: null };
   });
   if (refused === 'refused') throw HarnessError.awaitingTool();
 }
 
-/** Mark every unsettled call past its deadline expired, with the deadline error. The number marked. */
-function expireOverdue(calls: readonly JsonObject[], now: number): number {
+/** What a settled record resumes: the run, and the context it is resumed under. */
+interface ResumeTarget {
+  runId: string;
+  resume: StoredResume;
+}
+
+interface StoredResume {
+  tools: string[];
+  maxSteps: number;
+  maxCostUsd: number | null;
+  maxSeconds: number | null;
+  maxOutputTokensPerCall: number | null;
+  stepsUsed: number;
+  costUsd: number;
+  unmeteredRuns: number;
+  startedAt: number;
+  actor: string | null;
+  turnId: string | null;
+  fallback: FallbackBinding[] | null;
+  agentSpend: { cost_usd: number; unmetered_runs: number } | null;
+}
+
+/**
+ * Settle what is due (F3): every unsettled call of a cancelled run as
+ * cancelled, otherwise every unsettled call past its deadline as expired.
+ * The number settled.
+ */
+function dueCalls(record: JsonObject, now: number): number {
+  const cancelled = record.cancel_requested === true;
   let count = 0;
-  for (const call of calls) {
-    if (callSettled(call) || deadlineOf(call) > now) continue;
-    call.status = 'expired';
-    call.output = EXPIRED_TEXT;
+  for (const call of recordCalls(record)) {
+    if (callSettled(call)) continue;
+    if (cancelled) {
+      call.status = 'cancelled';
+      call.output = CANCELLED_TEXT;
+    } else if (deadlineOf(call) <= now) {
+      call.status = 'expired';
+      call.output = EXPIRED_TEXT;
+    } else {
+      continue;
+    }
     count += 1;
   }
 
   return count;
 }
 
-/** The run a settled record resumes: never a child run (its parent decides). */
-function resumeTarget(record: JsonObject): string | null {
-  return typeof record.run_id === 'string' && (record.parent_run_id === null || record.parent_run_id === undefined) ? record.run_id : null;
+/**
+ * When every call of a held record has settled: write the step, return held
+ * tasks, and say what follows. A cancelled run ends `cancelled` and keeps a
+ * record of its calls' hashes only, so a late completion reads
+ * `already_done`; it never resumes. Otherwise the record goes, and the run
+ * resumes when its step asked no person and its context was stored whole.
+ */
+async function settleIfDone(session: Session, record: JsonObject, now: () => number): Promise<{ record: JsonObject | null; resume: ResumeTarget | null }> {
+  if (!recordCalls(record).every(callSettled) || typeof record.step_position !== 'number') return { record, resume: null };
+  const resumes = await settleRecord(session, record, now);
+  if (record.cancel_requested === true) {
+    const runId = typeof record.run_id === 'string' ? record.run_id : null;
+    const current = runId === null ? null : await session.run();
+    if (runId !== null && current?.id === runId && current.status === 'awaiting_tool') await session.cancelRun(runId);
+
+    return {
+      record: {
+        run_id: record.run_id ?? null,
+        cancelled: true,
+        held: [],
+        calls: recordCalls(record).map((call) => ({ id: call.id ?? null, hash: call.hash ?? null, tool_call_id: call.tool_call_id ?? null, tool_name: call.tool_name ?? null, status: 'cancelled' })),
+      },
+      resume: null,
+    };
+  }
+
+  return { record: null, resume: resumes ? resumeTarget(record) : null };
+}
+
+/** The run a settled record resumes, with its stored context: never a child run, and never one whose context was not stored whole. */
+function resumeTarget(record: JsonObject): ResumeTarget | null {
+  if (typeof record.run_id !== 'string' || (record.parent_run_id !== null && record.parent_run_id !== undefined)) return null;
+  const resume = storedResume(record.resume);
+
+  return resume === null ? null : { runId: record.run_id, resume };
+}
+
+/** A stored resume context, read strictly: anything malformed is no resume at all (the host's). */
+function storedResume(value: JsonValue | undefined): StoredResume | null {
+  if (!isJsonObject(value)) return null;
+  const count = (entry: JsonValue | undefined): entry is number => typeof entry === 'number' && Number.isSafeInteger(entry) && entry >= 0;
+  const money = (entry: JsonValue | undefined): entry is number => typeof entry === 'number' && Number.isFinite(entry) && entry >= 0;
+  const text = (entry: JsonValue | undefined): entry is string | null => entry === null || (typeof entry === 'string' && entry !== '');
+  const { tools, max_steps, max_cost_usd, max_seconds, max_output_tokens_per_call, steps_used, cost_usd, unmetered_runs, started_at, actor, turn_id, fallback, agent_spend } = value;
+  if (!Array.isArray(tools) || !tools.every((name) => typeof name === 'string')) return null;
+  if (!count(max_steps) || !count(steps_used) || !money(cost_usd) || !count(unmetered_runs) || unmetered_runs > 10_000 || !count(started_at)) return null;
+  if ((max_cost_usd !== null && !money(max_cost_usd)) || (max_seconds !== null && !money(max_seconds))) return null;
+  if (max_output_tokens_per_call !== null && !(count(max_output_tokens_per_call) && max_output_tokens_per_call > 0)) return null;
+  if (!text(actor) || !text(turn_id)) return null;
+  let bindings: FallbackBinding[] | null = null;
+  if (fallback !== null) {
+    if (!Array.isArray(fallback)) return null;
+    bindings = [];
+    for (const entry of fallback) {
+      const binding = FallbackBinding.fromJson(entry);
+      if (binding === null) return null;
+      bindings.push(binding);
+    }
+  }
+  let agentSpend: StoredResume['agentSpend'] = null;
+  if (agent_spend !== null) {
+    if (!isJsonObject(agent_spend) || !money(agent_spend.cost_usd) || !count(agent_spend.unmetered_runs)) return null;
+    agentSpend = { cost_usd: agent_spend.cost_usd, unmetered_runs: agent_spend.unmetered_runs };
+  }
+
+  return {
+    tools: tools as string[], maxSteps: max_steps, maxCostUsd: max_cost_usd as number | null, maxSeconds: max_seconds as number | null,
+    maxOutputTokensPerCall: max_output_tokens_per_call as number | null, stepsUsed: steps_used, costUsd: cost_usd, unmeteredRuns: unmetered_runs,
+    startedAt: started_at, actor: actor as string | null, turnId: turn_id as string | null, fallback: bindings, agentSpend,
+  };
 }
 
 /**

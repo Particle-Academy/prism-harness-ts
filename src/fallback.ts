@@ -304,15 +304,28 @@ export class LimitWindows {
     return Math.floor(this.#clock());
   }
 
+  /**
+   * Whose windows these are: the binding's account label, its provider, and
+   * the base URL that provider is configured with (null: none known). Two
+   * tenants on one provider name with different endpoints never share a
+   * window; two on one endpoint share one unless the host sets `account`.
+   */
+  static keyOf(binding: FallbackBinding, baseUrl: string | null): string {
+    return `${binding.windowKey()}\n${baseUrl ?? ''}`;
+  }
+
   /** Record windows read from a response or a 429 (`limited`: the binding is full now, whatever the windows say). */
-  observe(binding: FallbackBinding, limits: readonly RateLimitWindow[], limited = false, retryAfter: number | null = null): void {
-    const key = binding.windowKey();
+  observe(binding: FallbackBinding, limits: readonly RateLimitWindow[], limited = false, retryAfter: number | null = null, baseUrl: string | null = null): void {
+    const key = LimitWindows.keyOf(binding, baseUrl);
     const now = this.now();
     const windows = this.#windows.get(key) ?? new Map();
     let empty = false;
     for (const limit of windowsFrom(limits)) {
       const remaining = limit.remaining === null ? null : Math.max(0, limit.remaining);
-      windows.set(limit.name, { limit: limit.limit, remaining, resetsAt: limit.resetsAt });
+      // A window read EMPTY that never says when it resets holds for the
+      // default retry time, then is read again: never forever.
+      const resetsAt = limit.resetsAt === null && remaining !== null && remaining <= 0 ? now + LimitWindows.DEFAULT_RETRY_SECONDS : limit.resetsAt;
+      windows.set(limit.name, { limit: limit.limit, remaining, resetsAt });
       empty ||= remaining !== null && remaining <= 0;
     }
     if (limited && !empty) {
@@ -326,8 +339,8 @@ export class LimitWindows {
   }
 
   /** `unknown`, `available` or `exhausted`. */
-  state(binding: FallbackBinding): 'unknown' | 'available' | 'exhausted' {
-    const windows = this.#windows.get(binding.windowKey());
+  state(binding: FallbackBinding, baseUrl: string | null = null): 'unknown' | 'available' | 'exhausted' {
+    const windows = this.#windows.get(LimitWindows.keyOf(binding, baseUrl));
     if (windows === undefined) return 'unknown';
     const now = this.now();
     let known = false;
@@ -409,15 +422,37 @@ export function answeredBy(row: JsonObject): FallbackBinding | null {
  * additional_content reduced to the harness's own keys, its provider
  * options dropped. Copies are request-only: the thread keeps the original.
  */
-export function portableRows(rows: readonly JsonObject[], target: FallbackBinding, primary: FallbackBinding): JsonObject[] {
+export function portableRows(rows: readonly JsonObject[], target: FallbackBinding | null, primary: FallbackBinding | null): JsonObject[] {
+  // The calls of the step last stripped: their results' provider ids go too.
+  let foreign = new Set<string>();
+
   return rows.map((row) => {
+    if (row.type === 'tool_result') {
+      if (foreign.size === 0 || !Array.isArray(row.tool_results)) return row;
+      return {
+        ...row,
+        tool_results: row.tool_results.map((entry) => (isJsonObject(entry) && typeof entry.tool_call_id === 'string' && foreign.has(entry.tool_call_id)
+          ? { ...entry, tool_call_result_id: null } : entry)),
+      };
+    }
     if (row.type !== 'assistant') return row;
+    foreign = new Set();
     const answered = answeredBy(row);
-    const own = answered === null ? target.equals(primary) : target.equals(answered);
+    // An unmarked step is the primary's; a binding that is not an
+    // identifier (no chain) owns only unmarked steps. A mark that cannot be
+    // read names nobody, so the step is nobody's to receive.
+    const marked = isJsonObject(row.additional_content) && Object.hasOwn(row.additional_content, ANSWERED_BY);
+    const own = answered === null
+      ? !marked && (target === null || primary === null || target.equals(primary))
+      : (target !== null && target.equals(answered));
     if (own) return row;
     const copy: JsonObject = { ...row };
     if (Array.isArray(row.tool_calls)) {
-      copy.tool_calls = row.tool_calls.map((call) => (isJsonObject(call) ? { ...call, reasoning_id: null, reasoning_summary: null } : call));
+      copy.tool_calls = row.tool_calls.map((call) => {
+        if (!isJsonObject(call)) return call;
+        if (typeof call.id === 'string') foreign.add(call.id);
+        return { ...call, result_id: null, reasoning_id: null, reasoning_summary: null };
+      });
     }
     const content = isJsonObject(row.additional_content) ? row.additional_content : {};
     copy.additional_content = Object.fromEntries(Object.entries(content).filter(([key]) => OWN_KEYS.includes(key)));
@@ -425,6 +460,15 @@ export function portableRows(rows: readonly JsonObject[], target: FallbackBindin
 
     return copy;
   });
+}
+
+/** The binding a provider/model pair names, or null when either is not an identifier. */
+export function bindingOf(provider: string, model: string): FallbackBinding | null {
+  try {
+    return new FallbackBinding(provider, model);
+  } catch {
+    return null;
+  }
 }
 
 /**
