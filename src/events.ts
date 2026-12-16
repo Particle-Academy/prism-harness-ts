@@ -27,6 +27,9 @@ export type HarnessEvent =
   | RunFinished
   | RunFailed
   | RunStepped
+  | RunFellBack
+  | RunFallbackSkipped
+  | RunAwaitingTool
   | ToolAutoAllowed
   | ToolApprovalAsked
   | ToolApproved
@@ -168,6 +171,70 @@ export interface RunFailed extends HarnessAgentTag {
    */
   failure: string;
   steps: number;
+  at: string;
+}
+
+/** One provider/model binding on the wire (G-391.6): never a credential. */
+export interface FallbackBindingWire {
+  provider: string;
+  model: string;
+  account: string | null;
+}
+
+/**
+ * A step's call failed on an availability failure and the step is being
+ * tried on the next binding the host listed (G-391.6).
+ *
+ * `reason` is `rate_limited`, `overloaded`, `server_error`, `connection` or
+ * `stalled` (reserved for G-391.5; nothing produces it yet). A switch loses
+ * the provider's prompt cache: `cacheLost` says so. `primaryMayStillBill` is
+ * true only for `stalled`, so a ledger counts both calls.
+ */
+export interface RunFellBack extends HarnessAgentTag {
+  type: 'run.fell_back';
+  sessionKey: string;
+  runId: string;
+  parentRunId: string | null;
+  rootRunId: string;
+  from: FallbackBindingWire;
+  to: FallbackBindingWire;
+  reason: 'rate_limited' | 'overloaded' | 'server_error' | 'connection' | 'stalled';
+  primaryMayStillBill: boolean;
+  cacheLost: true;
+  at: string;
+}
+
+/**
+ * A listed binding was passed over for a step (G-391.6):
+ * `non_portable_content` (the conversation carries a provider file id, and
+ * nothing is re-uploaded) or `limit_exhausted` (a window read for its account
+ * and provider is empty and not yet reset).
+ */
+export interface RunFallbackSkipped extends HarnessAgentTag {
+  type: 'run.fallback_skipped';
+  sessionKey: string;
+  runId: string;
+  parentRunId: string | null;
+  rootRunId: string;
+  binding: FallbackBindingWire;
+  reason: 'non_portable_content' | 'limit_exhausted';
+  at: string;
+}
+
+/**
+ * A run's step started a tool that outlasts the turn, and the run is waiting
+ * for it (G-391.6 A). Its run status is `awaiting_tool`; `run.finished` is NOT
+ * emitted. The ids of the pending calls and the latest deadline (unix
+ * seconds); never a capability, never a hash.
+ */
+export interface RunAwaitingTool extends HarnessAgentTag {
+  type: 'run.awaiting_tool';
+  sessionKey: string;
+  runId: string;
+  parentRunId: string | null;
+  rootRunId: string;
+  toolCallIds: readonly string[];
+  deadlineAt: number;
   at: string;
 }
 

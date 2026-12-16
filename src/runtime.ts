@@ -66,6 +66,20 @@ import type { HarnessTool, ToolAuthorizer, ToolRegistry } from './tools.js';
 import { settleWithRefusalScope } from './refusals.js';
 import { RunStepTagger, StepChannel, type RunStep, type ToolCallOutcome } from './steps.js';
 import { planApprovalGate } from './plans/tools.js';
+import {
+  ANSWERED_BY,
+  FallbackBinding,
+  LimitWindows,
+  assertPriced,
+  carriesProviderFiles,
+  classifyAvailability,
+  narrowedChain,
+  portableRows,
+  rateLimitDetails,
+  sleepingTimer,
+  type FallbackTimer,
+  type RateLimitWindow,
+} from './fallback.js';
 
 /**
  * What the runtime needs from a model, and NOTHING MORE.
@@ -142,6 +156,13 @@ export interface LlmResponse {
    * with the wrong shape, because the caller's next move differs.
    */
   structured?: JsonValue | null;
+  /**
+   * The rate-limit windows the provider reported with this response
+   * (G-391.6), read into the runtime's `LimitWindows` for the binding that
+   * answered. Optional; a client that cannot read them sends none, and an
+   * unread window is unknown, never full.
+   */
+  rateLimits?: readonly RateLimitWindow[];
 }
 
 export type LlmClient = (request: LlmRequest) => Promise<LlmResponse>;
@@ -214,6 +235,17 @@ export interface AgentRuntimeOptions {
    * `ToolPolicy.none()`: everything that needs approval asks.
    */
   toolPolicy?: ToolPolicy;
+  /**
+   * Waits between fallback attempts (G-391.6), `fallback_backoff_ms` each.
+   * Defaults to a real timer; inject one in tests so nothing sleeps.
+   */
+  fallbackTimer?: FallbackTimer;
+  /**
+   * What this runtime has read about each (account, provider)'s rate-limit
+   * windows (G-391.6). One per runtime by default; share one between runtimes
+   * of one process to share what they read.
+   */
+  limitWindows?: LimitWindows;
 }
 
 /** One human decision on a pending approval. `approvalId` is `PendingApproval.id`. */
@@ -269,6 +301,23 @@ export interface RuntimeConfig {
    * agent with a ceiling fails closed (`budget_unpriced`) once one does.
    */
   spend_ceiling?: number | null;
+  /**
+   * One cap per model step for retries and fallbacks together (G-391.6;
+   * G-391.5 shares it): a step makes at most `1 + step_retries` calls.
+   * Whole, non-negative. Default 2.
+   */
+  step_retries?: number;
+  /** Milliseconds waited between a step's attempts, through the fallback timer. Whole, non-negative. Default 0. */
+  fallback_backoff_ms?: number;
+  /**
+   * Trusted, host-supplied prices by provider then model:
+   * `{ inputPerMTok, outputPerMTok, cacheWritePerMTok?, cacheReadPerMTok?, multiplier?, tiers?, billing? }`,
+   * the PHP reference's price shape (G-391.6). When a run's fallback chain is
+   * not empty, EVERY binding (the primary too) must have a valid price here
+   * before the first call, or the run is refused `budget_unpriced`. Not used
+   * for anything else: this runtime charges what the client reports.
+   */
+  pricing?: Record<string, Record<string, unknown>> | null;
 }
 
 export interface EffectiveTool {
@@ -320,6 +369,8 @@ export class AgentRuntime {
   readonly #narrowRequestedTools: boolean;
   readonly #stepEvents: boolean;
   #toolPolicy: ToolPolicy;
+  readonly #fallbackTimer: FallbackTimer;
+  readonly #limitWindows: LimitWindows;
 
   constructor(options: AgentRuntimeOptions) {
     if (options.stepEvents !== undefined && typeof options.stepEvents !== 'boolean') throw new TypeError('stepEvents must be a boolean');
@@ -340,6 +391,12 @@ export class AgentRuntime {
     }));
     validateRuntimeConfig(this.#config);
     this.#toolPolicy = this.#admitPolicy(options.toolPolicy ?? ToolPolicy.none());
+    if (options.fallbackTimer !== undefined && (typeof options.fallbackTimer !== 'object' || options.fallbackTimer === null || typeof options.fallbackTimer.wait !== 'function')) {
+      throw new TypeError('fallbackTimer must have a wait(milliseconds) method.');
+    }
+    if (options.limitWindows !== undefined && !(options.limitWindows instanceof LimitWindows)) throw new TypeError('limitWindows must be a LimitWindows.');
+    this.#fallbackTimer = options.fallbackTimer ?? sleepingTimer;
+    this.#limitWindows = options.limitWindows ?? new LimitWindows();
   }
 
   /** The host tool policy in force. */
@@ -1287,7 +1344,7 @@ export class AgentRuntime {
           }
         }
 
-        return this.#loop(session, mode, turn, runId, provider, model, offered, called, systemPrompt, schema, steps, stored.length);
+        return this.#loop(session, mode, turn, runId, provider, model, offered, called, systemPrompt, schema, steps, stored.length, context?.fallback ?? null);
       });
     } catch (error) {
       // THE MODEL'S OWN WORDS DO NOT BELONG IN A RUN ROW OR AN EVENT. A schema
@@ -1365,10 +1422,13 @@ export class AgentRuntime {
     schema?: Readonly<JsonObject>,
     steps?: RunStepTagger,
     history = Number.POSITIVE_INFINITY,
+    runFallback: readonly FallbackBinding[] | null = null,
   ): Promise<AgentResponse> {
     const thread = session.thread();
     let text = '';
     let finishReason = 'stop';
+    // Its sequential fallback, priced before the first call (G-391.6).
+    const plan = this.#fallbackPlan(session, mode, provider, model, runFallback);
 
     for (;;) {
       // BEFORE the step, never after. Checking afterwards means the step that
@@ -1395,19 +1455,64 @@ export class AgentRuntime {
       if (pausedAt !== null && pausedAt >= history && isToolStep(sent[pausedAt]) && pendingApprovalIds(sent).length > 0) throw HarnessError.parkedElsewhere();
 
       steps?.stepStart();
-      const response = await this.#client({
-        systemPrompt,
-        messages: replayView(sent),
-        tools: offered,
-        provider,
-        model,
-        providerOptions: mode.providerOptions,
-        ...(run.budget.maxOutputTokensPerCall === null ? {} : { maxOutputTokens: run.budget.maxOutputTokensPerCall }),
-        ...(schema === undefined ? {} : { schema }),
-      });
+      // One attempt at a time (G-391.6). A plan with an empty chain changes
+      // nothing: one call, its failure thrown as before.
+      const attempted: FallbackBinding[] = [];
+      let rows = sent;
+      let response: LlmResponse;
+      for (;;) {
+        const binding = plan?.current ?? null;
+        if (binding !== null) attempted.push(binding);
+        const replay = replayView(rows);
+        try {
+          response = await this.#client({
+            systemPrompt,
+            // The conversation as this binding may receive it: another
+            // binding's own content never travels (G-415).
+            messages: plan === null ? replay : portableRows(replay, binding!, plan.primary),
+            tools: offered,
+            provider: binding?.provider ?? provider,
+            model: binding?.model ?? model,
+            // A provider's options go only to that provider.
+            providerOptions: plan === null || binding!.provider === plan.primary.provider ? mode.providerOptions : {},
+            ...(run.budget.maxOutputTokensPerCall === null ? {} : { maxOutputTokens: run.budget.maxOutputTokensPerCall }),
+            ...(schema === undefined ? {} : { schema }),
+          });
+        } catch (failure) {
+          if (plan === null) throw failure;
+          // Every attempt is a model step to the ledger: a fallback never
+          // resets a step or cost budget. A failed call is charged what the
+          // client says it cost (`costUsd` on the error), nothing otherwise.
+          run.ledger.recordSteps(1);
+          const spent = failedCost(failure);
+          if (spent !== null) run.ledger.recordCost(spent, session.agent);
+          if (await this.#fallBack(session, runId, run, plan, failure, attempted, rows) === null) throw failure;
+          // The next attempt is admitted like the first: a newer step parked
+          // on the session stops it, and so does the agent's ceiling.
+          rows = await thread.readerRows();
+          const parkedAt = pausedStepIndex(rows);
+          if (parkedAt !== null && parkedAt >= history && isToolStep(rows[parkedAt]) && pendingApprovalIds(rows).length > 0) throw HarnessError.parkedElsewhere();
+          if (session.agent !== null && ceiling !== null) run.ledger.assertAgentCeiling(session.agent, ceiling);
+          continue;
+        }
+        if (plan !== null) {
+          plan.current = binding!;
+          this.#limitWindows.observe(binding!, response.rateLimits ?? []);
+        }
+        break;
+      }
 
       run.ledger.recordSteps(1);
       run.ledger.recordCost(response.costUsd ?? null, session.agent);
+      // Which binding answered the step, on the row, only when the run has a
+      // chain: rows are unchanged for everyone not using fallback. A mark the
+      // client sent itself is never kept.
+      const answered = plan === null ? null : attempted.at(-1)!;
+      if (response.additionalContent !== undefined && Object.hasOwn(response.additionalContent, ANSWERED_BY)) {
+        const { [ANSWERED_BY]: _forged, ...rest } = response.additionalContent;
+        response = { ...response, additionalContent: rest };
+      }
+      if (answered !== null) response = { ...response, additionalContent: { ...(response.additionalContent ?? {}), [ANSWERED_BY]: answered.toJSON() } };
       text = response.text;
       finishReason = response.finishReason;
 
@@ -2105,6 +2210,81 @@ export class AgentRuntime {
   }
 
   /**
+   * The run's sequential fallback (G-391.6), or null when its chain is empty
+   * (a plan with no chain changes nothing at all). Every binding, the primary
+   * too, is priced BEFORE the first call: an unpriced one refuses the run
+   * (`budget_unpriced`) at start, never at failover.
+   */
+  #fallbackPlan(session: Session, mode: AgentMode, provider: string, model: string, runFallback: readonly FallbackBinding[] | null): FallbackPlan | null {
+    if (mode.fallback.length === 0) return null;
+    // The primary is a binding too, held to the same identifier rule.
+    let primary: FallbackBinding;
+    try {
+      primary = new FallbackBinding(provider, model);
+    } catch {
+      throw new HarnessError('mode_malformed', `Harness mode [${mode.name}] declares a fallback list, but the run's own provider/model is not a fallback identifier.`);
+    }
+    const chain = narrowedChain(mode.fallback, runFallback, primary);
+    if (chain.length === 0) return null;
+    const pricing = this.#setting(session, 'pricing') ?? null;
+    for (const binding of [primary, ...chain]) assertPriced(pricing, binding);
+
+    return {
+      primary,
+      chain,
+      current: primary,
+      retries: this.#setting(session, 'step_retries') ?? 2,
+      backoffMs: this.#setting(session, 'fallback_backoff_ms') ?? 0,
+    };
+  }
+
+  /**
+   * After a step's attempt failed: the binding to try next (the plan already
+   * on it), or null when the step must fail with the original failure. Falls
+   * back only when the failure is an availability failure, the step has
+   * attempts left (one call plus `step_retries`), the run is not cancelled
+   * and has budget left, and a listed binding remains that this step has not
+   * tried, that is portable for this conversation and not known to be out of
+   * limit. (No tool can have started during an attempt: this runtime runs a
+   * step's tools after the client returns. A streamed step yields nothing to
+   * the host before its client call returns.)
+   */
+  async #fallBack(session: Session, runId: string, run: RunContext, plan: FallbackPlan, failure: unknown, attempted: readonly FallbackBinding[], rows: readonly JsonObject[]): Promise<FallbackBinding | null> {
+    const reason = classifyAvailability(failure);
+    const failed = attempted.at(-1) ?? plan.current;
+    // A 429 marks the failed binding's window full before candidates are read.
+    if (reason === 'rate_limited') {
+      const details = rateLimitDetails(failure);
+      this.#limitWindows.observe(failed, details.rateLimits, true, details.retryAfter);
+    }
+    // G-285 is not on this base: the in-process cancel is what is read here.
+    if (reason === null || attempted.length > plan.retries || run.ledger.cancelled || run.ledger.exhaustion(run.budget) !== null) return null;
+    const tag = { sessionKey: session.key(), runId, parentRunId: run.parentRunId, rootRunId: run.rootRunId, ...(session.agent === null ? {} : { harnessAgent: session.agent }) };
+    const files = carriesProviderFiles(rows);
+    for (const candidate of [plan.primary, ...plan.chain]) {
+      if (attempted.some((done) => done.equals(candidate))) continue;
+      if (files && (candidate.provider !== plan.primary.provider || candidate.account !== plan.primary.account)) {
+        this.#events?.emit({ type: 'run.fallback_skipped', ...tag, binding: candidate.toJSON(), reason: 'non_portable_content', at: new Date().toISOString() });
+        continue;
+      }
+      if (this.#limitWindows.state(candidate) === 'exhausted') {
+        this.#events?.emit({ type: 'run.fallback_skipped', ...tag, binding: candidate.toJSON(), reason: 'limit_exhausted', at: new Date().toISOString() });
+        continue;
+      }
+      this.#events?.emit({
+        type: 'run.fell_back', ...tag, from: failed.toJSON(), to: candidate.toJSON(), reason,
+        primaryMayStillBill: reason === 'stalled', cacheLost: true, at: new Date().toISOString(),
+      });
+      if (plan.backoffMs > 0) await this.#fallbackTimer.wait(plan.backoffMs);
+      plan.current = candidate;
+
+      return candidate;
+    }
+
+    return null;
+  }
+
+  /**
    * Refuse a document the caller cannot use, naming which of the two it is.
    *
    * Text holding no document at all and a document with the wrong shape are
@@ -2198,9 +2378,34 @@ function validateRuntimeConfig(config: RuntimeConfig): void {
     const value = config[key];
     if (value !== undefined && (!Number.isSafeInteger(value) || value < (key === 'lock_ttl' ? 1 : 0))) throw new TypeError('Agent lock settings must be whole seconds with positive TTL and nonnegative wait.');
   }
+  for (const key of ['step_retries', 'fallback_backoff_ms'] as const) {
+    const value: unknown = config[key];
+    if (value !== undefined && (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0)) throw new TypeError(`Agent ${key} must be a whole, non-negative number.`);
+  }
+  const pricing: unknown = config.pricing;
+  if (pricing !== undefined && pricing !== null && (typeof pricing !== 'object' || Array.isArray(pricing))) throw new TypeError('Agent pricing must be a map of provider to model to price, or null.');
   const ceiling: unknown = config.spend_ceiling;
   if (ceiling !== undefined && ceiling !== null && (typeof ceiling !== 'number' || !Number.isFinite(ceiling) || ceiling <= 0)) {
     throw new TypeError('Agent spend_ceiling must be a positive finite number of USD or null.');
+  }
+}
+
+/** One run's sequential fallback (G-391.6): sticky on the binding that last answered. */
+interface FallbackPlan {
+  readonly primary: FallbackBinding;
+  readonly chain: readonly FallbackBinding[];
+  current: FallbackBinding;
+  readonly retries: number;
+  readonly backoffMs: number;
+}
+
+/** What a failed client call says it cost, when it says (a finite, non-negative `costUsd`). */
+function failedCost(failure: unknown): number | null {
+  try {
+    const cost: unknown = typeof failure === 'object' && failure !== null ? (failure as { costUsd?: unknown }).costUsd : undefined;
+    return typeof cost === 'number' && Number.isFinite(cost) && cost >= 0 ? cost : null;
+  } catch {
+    return null;
   }
 }
 

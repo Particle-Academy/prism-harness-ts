@@ -27,6 +27,18 @@ export type { AddressIndexPage } from './address-index.js';
 export type { AgentHarnessConfig, HarnessOptions } from './harness.js';
 
 export { AgentMode, ModeRegistry } from './modes.js';
+
+export {
+  ANSWERED_BY,
+  FALLBACK_IDENTIFIER,
+  FallbackBinding,
+  LimitWindows,
+  MAX_FALLBACK_BINDINGS,
+  ProviderUnavailable,
+  classifyAvailability,
+  statusReason,
+} from './fallback.js';
+export type { FallbackReason, FallbackTimer, RateLimitWindow } from './fallback.js';
 export type { ModeConfig, ModeRegistryConfig } from './modes.js';
 
 export { MAX_DEPTH, RunBudget, RunContext, RunLedger, Subagent, bindingRoute, isAgentId, subagentFromConfig } from './subagents.js';
@@ -45,6 +57,10 @@ export type {
 
 export { HarnessEvents } from './events.js';
 export type {
+  FallbackBindingWire,
+  RunAwaitingTool,
+  RunFallbackSkipped,
+  RunFellBack,
   HarnessAgentTag,
   HarnessEvent,
   HarnessListener,
