@@ -888,6 +888,26 @@ describe('durable cross-process cancel (G-285)', () => {
     expect(r.names()).toEqual(['run.finished']);
   });
 
+  it('never reads a run_cancelled thrown by host code as a cancel', async () => {
+    // Host code (a tool, a provider client) that throws the harness's own
+    // refusal is not a person's cancel: only the durable flag (or the run's
+    // own ledger) is. The run fails, with run.failed, and nothing reads cancelled.
+    for (const where of ['tool', 'client'] as const) {
+      const r = await Rig.make();
+      if (where === 'tool') r.during.search = async () => { throw HarnessError.runCancelled(); };
+      else r.onRequest = async (request) => { if (request === 2) throw HarnessError.runCancelled(); };
+      r.calls([['search', { query: 'tigers' }]]);
+      r.text('Never.');
+
+      await r.turn('send');
+      const runId = await r.runId();
+      expect((await r.web().run())?.status, where).not.toBe('cancelled');
+      expect(await cancelRequestedFor(r.web(), runId), where).toBe(false);
+      expect(r.names(), where).not.toContain('run.cancelled');
+      if (where === 'client') expect(r.names(), where).toEqual(['run.failed']);
+    }
+  });
+
   it('keeps the running call\'s own result beside the refusal when a cancel races it', async () => {
     const r = await Rig.make();
     const outcome: string[] = [];
