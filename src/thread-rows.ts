@@ -352,60 +352,78 @@ function withoutRepeatedItemIds(rows: readonly JsonObject[]): JsonObject[] {
   return out;
 }
 
-/**
- * G-418, reader level (round 18, r18-READY section 1 (a); the reference's
- * ProviderItems::withoutCopiedCalls(), applied before EVERY reader and the
- * replay): a HOST assistant row's tool call is a COPY, and no call at all,
- * when its id is a non-empty string and a row the runtime wrote (anywhere in
- * the thread) or an EARLIER host row carries a call with the same id, the
- * same tool name and the same canonical arguments (two identical calls in
- * ONE host row both stay: the model may issue a call twice) (a JSON-string arguments value decoded first). A copied call is
- * removed from the row's tool_calls (the list shape stays), with every
- * approval request that names it and no kept call; a row that lost a call
- * loses its output_items and content_blocks (not its own any more). A call
- * that reuses an id with another tool or other arguments is a different
- * call and stays. Rows the runtime wrote are never changed.
- *
- * @internal
- */
 /** Reader rows withoutCopiedCalls() left with no call: no step and no segment boundary. */
 const COPY_EMPTIED = new WeakSet<JsonObject>();
 
-export function withoutCopiedCalls(rows: readonly JsonObject[]): JsonObject[] {
-  const key = (call: JsonObject): string | null => {
-    const id = nonEmpty(call.id);
-    if (id === null) return null;
-    const name = text(call.name);
-    // As the reference's callKey(): a JSON string decoded first; arguments
-    // that are no object or list (a scalar, a string that is no JSON) are
-    // digested as {}.
-    const decoded = typeof call.arguments === 'string' ? (() => { try { return JSON.parse(call.arguments) as JsonValue; } catch { return null; } })() : call.arguments;
-    const usable = usableArguments(decoded) ?? (Array.isArray(decoded) ? decoded : {});
-    const digest = sortedJson(usable);
-    return `${id.length}:${id}|${name.length}:${name}|${digest}`;
-  };
+/**
+ * G-418, reader level (round 18, r18-READY section 1 (a), fourth edition;
+ * the reference's ProviderItems::withoutCopiedCalls(), applied before EVERY
+ * reader and the replay). A HOST assistant row's tool call is a COPY, and no
+ * call at all, when an EARLIER row (the runtime's or a host's) carries a call
+ * with the same non-empty id, tool name and canonical arguments (a
+ * JSON-string arguments value decoded first) AND the row shows it is a copy
+ * rather than the model asking again:
+ *  - that earlier call has no result yet (a model asks again only after it
+ *    was sent the answer; a replaced denial, written because a later step
+ *    arrived, answers nothing here);
+ *  - or the row re-carries an approval id an earlier row asked for;
+ *  - or the row's provider content carries an item id an earlier row's
+ *    provider content carries.
+ * Otherwise it is the model asking the same thing again under a reused id
+ * (Gemini names a call by its function) and stays a call. Two identical calls
+ * in ONE row are both calls. A copied call is removed from the row's
+ * tool_calls (the list shape stays), with every approval request that names
+ * it and no kept call; a row that lost a call loses its output_items and
+ * content_blocks. Rows the runtime wrote are never changed.
+ *
+ * `replaced`: per row, whether its STORED form carries a replaced-denial mark
+ * (the reference reads the stored payload, so a host row's forged mark
+ * counts here too: it can only make a later row read as a copy).
+ *
+ * @internal
+ */
+export function withoutCopiedCalls(rows: readonly JsonObject[], replaced: readonly boolean[] = []): JsonObject[] {
   // No host row holds a call with an id: nothing can be a copy, and no
   // argument is digested (a long argument list is read once, not twice).
   if (!rows.some((row) => row.harness !== true && row.type === 'assistant' && Array.isArray(row.tool_calls)
     && row.tool_calls.some((call) => isObject(call) && nonEmpty(call.id) !== null))) return [...rows];
-  const carried = new Set<string>();
-  for (const row of rows) {
-    if (row.harness !== true || !isToolStep(row)) continue;
-    for (const call of stepCalls(row)) { const k = key(call); if (k !== null) carried.add(k); }
-  }
+  const carried = new Map<string, number>();
+  const open = new Map<string, number>();
+  const askedIds = new Set<string>();
+  const itemIds = new Set<string>();
+  const answerOne = (result: JsonObject): void => {
+    const id = nonEmpty(result.tool_call_id);
+    if (id === null) return;
+    const exact = isObject(result.args) ? copyKey({ id, name: typeof result.tool_name === 'string' ? result.tool_name : '', arguments: result.args }) : null;
+    if (exact !== null && (open.get(exact) ?? 0) > 0) { open.set(exact, open.get(exact)! - 1); return; }
+    const name = typeof result.tool_name === 'string' ? result.tool_name : '';
+    const prefix = `${id.length}:${id}|${name.length}:${name}|`;
+    for (const [key, count] of open) if (count > 0 && key.startsWith(prefix)) { open.set(key, count - 1); return; }
+  };
   let changed = false;
-  const out = rows.map((row) => {
-    if (row.harness === true || row.type !== 'assistant' || !Array.isArray(row.tool_calls)) return row;
+  const out = rows.map((row, index) => {
+    if (row.type === 'tool_result') {
+      if (replaced[index] !== true && !Object.hasOwn(row, SUPERSEDED_KEY) && !Object.hasOwn(row, 'harness_replaced')) {
+        for (const result of list(row.tool_results)) answerOne(result);
+      }
+      return row;
+    }
+    if (row.type !== 'assistant' || !Array.isArray(row.tool_calls)) return row;
+    const asked = list(row.tool_approval_requests).flatMap((request) => (typeof request.approval_id === 'string' || typeof request.approval_id === 'number' ? [String(request.approval_id)] : []));
+    const items = isObject(row.additional_content) ? contentItemIds(row.additional_content) : [];
+    const copiesState = asked.some((id) => askedIds.has(id)) || items.some((id) => itemIds.has(id));
     const removed: string[] = [];
     const kept: JsonValue[] = [];
-    const here: string[] = [];
+    const own = new Map<string, number>();
     for (const call of row.tool_calls) {
-      const k = isObject(call) ? key(call) : null;
-      if (k !== null && carried.has(k)) { removed.push(text((call as JsonObject).id)); continue; }
-      if (k !== null) here.push(k);
+      const k = isObject(call) ? copyKey(call) : null;
+      if (row.harness !== true && k !== null && carried.has(k) && (copiesState || (open.get(k) ?? 0) > 0)) { removed.push(text((call as JsonObject).id)); continue; }
+      if (k !== null) own.set(k, (own.get(k) ?? 0) + 1);
       kept.push(call);
     }
-    for (const k of here) carried.add(k);
+    for (const [k, count] of own) { carried.set(k, (carried.get(k) ?? 0) + count); open.set(k, (open.get(k) ?? 0) + count); }
+    for (const id of asked) askedIds.add(id);
+    for (const id of items) itemIds.add(id);
     if (removed.length === 0) return row;
     changed = true;
     const keptIds = new Set(kept.filter(isObject).map((call) => text(call.id)));
@@ -424,6 +442,18 @@ export function withoutCopiedCalls(rows: readonly JsonObject[]): JsonObject[] {
   return changed ? out : [...rows];
 }
 
+/** A call's identity as a copy is judged (the reference's callKey()): null for no non-empty string id. */
+function copyKey(call: JsonObject): string | null {
+  if (typeof call.id !== 'string' || call.id === '') return null;
+  const id = call.id;
+  const name = typeof call.name === 'string' ? call.name : '';
+  // A JSON string decoded first; arguments that are no object or list (a
+  // scalar, a string that is no JSON) are digested as {}.
+  const decoded = typeof call.arguments === 'string' ? (() => { try { return JSON.parse(call.arguments) as JsonValue; } catch { return null; } })() : call.arguments;
+  const usable = usableArguments(decoded) ?? (Array.isArray(decoded) ? decoded : {});
+  return `${id.length}:${id}|${name.length}:${name}|${sortedJson(usable)}`;
+}
+
 /** Every provider item id an assistant row would send (r18-READY section 1): non-empty strings only. */
 function providerItemIds(row: JsonObject): string[] {
   const ids: string[] = [];
@@ -438,7 +468,7 @@ function contentItemIds(additional: JsonObject): string[] {
   for (const item of list(additional.output_items)) {
     const id = nonEmpty(item.id);
     if (id !== null) ids.push(id);
-    const callId = item.type === 'function_call' ? nonEmpty(item.call_id) : null;
+    const callId = typeof item.type === 'string' && item.type.endsWith('_call') ? nonEmpty(item.call_id) : null;
     if (callId !== null) ids.push(callId);
   }
   for (const block of list(additional.content_blocks)) { const id = nonEmpty(block.id); if (id !== null) ids.push(id); }

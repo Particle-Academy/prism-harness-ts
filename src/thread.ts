@@ -73,7 +73,11 @@ const ROW_MARKS: readonly string[] = [ANSWERS_STEP_KEY, STARTED_KEY, ENDED_BY_ST
  */
 export function readerRows(entries: readonly { message: JsonObject; harness?: boolean }[]): JsonObject[] {
   // G-418 (round 18): an exact host copy of a call is no call, for every reader.
-  return withoutCopiedCalls(entries.map((entry) => readerRow(entry.message, entry.harness === true)));
+  // A replaced denial (written because a later step arrived) answers no call
+  // for the copy rule, read from the STORED row as the reference reads it.
+  const replaced = entries.map((entry) => entry.message.type === 'tool_result'
+    && (Object.hasOwn(entry.message, SUPERSEDED_KEY) || Object.hasOwn(entry.message, 'harness_replaced')));
+  return withoutCopiedCalls(entries.map((entry) => readerRow(entry.message, entry.harness === true)), replaced);
 }
 
 function readerRow(message: JsonObject, harness: boolean): JsonObject {
