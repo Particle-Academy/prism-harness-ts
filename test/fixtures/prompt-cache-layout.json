@@ -1,0 +1,552 @@
+{
+    "openai-default": {
+        "input": {
+            "provider": "openai",
+            "model": "gpt-4o",
+            "base": "You are the support persona.",
+            "contexts": [
+                {
+                    "text": "Shared handbook",
+                    "stable": true
+                },
+                {
+                    "text": "<memory>tea</memory>",
+                    "stable": false
+                }
+            ],
+            "policy": {
+                "system": "5m",
+                "conversation": "on",
+                "key": "auto"
+            },
+            "toolNames": [
+                "lookup",
+                "weather"
+            ],
+            "hostMarks": [],
+            "position": "conversation",
+            "newUserTurn": true
+        },
+        "layout": {
+            "cache": {
+                "system": "5m",
+                "conversation": "on",
+                "key": "auto"
+            },
+            "contextPosition": "conversation",
+            "systemBlocks": [
+                {
+                    "text": "You are the support persona.\n\nShared handbook",
+                    "stable": true,
+                    "cacheTtl": null
+                }
+            ],
+            "contextMessages": [
+                {
+                    "role": "system",
+                    "content": "<memory>tea</memory>"
+                }
+            ],
+            "conversationMark": false,
+            "promptCacheKey": "phk1_f0042522db1a5c16ff43708325d271d9",
+            "prefixDigest": "83ff277cba99dbaf24820e623e3c1c5e8af9d5f356aac9fd8ba80860f5cb8044",
+            "dropped": []
+        }
+    },
+    "openai-resume": {
+        "input": {
+            "provider": "openai",
+            "model": "gpt-4o",
+            "base": "You are the support persona.",
+            "contexts": [
+                {
+                    "text": "<memory>tea</memory>",
+                    "stable": false
+                }
+            ],
+            "policy": {
+                "system": "5m",
+                "conversation": "on",
+                "key": "auto"
+            },
+            "toolNames": [
+                "lookup",
+                "weather"
+            ],
+            "hostMarks": [],
+            "position": "conversation",
+            "newUserTurn": false
+        },
+        "layout": {
+            "cache": {
+                "system": "5m",
+                "conversation": "on",
+                "key": "auto"
+            },
+            "contextPosition": "system_block",
+            "systemBlocks": [
+                {
+                    "text": "You are the support persona.",
+                    "stable": true,
+                    "cacheTtl": null
+                },
+                {
+                    "text": "<memory>tea</memory>",
+                    "stable": false,
+                    "cacheTtl": null
+                }
+            ],
+            "contextMessages": [],
+            "conversationMark": false,
+            "promptCacheKey": "phk1_f0042522db1a5c16ff43708325d271d9",
+            "prefixDigest": "e6595ffe3de66ea912478124568ef3c4596f890a12b32a058463cc5f446c1639",
+            "dropped": []
+        }
+    },
+    "anthropic-default": {
+        "input": {
+            "provider": "anthropic",
+            "model": "claude-sonnet-5-5",
+            "base": "You are the support persona.",
+            "contexts": [
+                {
+                    "text": "<memory>tea</memory>",
+                    "stable": false
+                }
+            ],
+            "policy": {
+                "system": "5m",
+                "conversation": "on",
+                "key": "auto"
+            },
+            "toolNames": [
+                "lookup",
+                "weather"
+            ],
+            "hostMarks": [],
+            "position": "conversation",
+            "newUserTurn": true
+        },
+        "layout": {
+            "cache": {
+                "system": "5m",
+                "conversation": "on",
+                "key": "auto"
+            },
+            "contextPosition": "system_block",
+            "systemBlocks": [
+                {
+                    "text": "You are the support persona.",
+                    "stable": true,
+                    "cacheTtl": "5m"
+                },
+                {
+                    "text": "<memory>tea</memory>",
+                    "stable": false,
+                    "cacheTtl": null
+                }
+            ],
+            "contextMessages": [],
+            "conversationMark": true,
+            "promptCacheKey": null,
+            "prefixDigest": "e325d72cf45b9572c36efc5c528ef551bec4023dbd5ee32ee1e95158344b71f9",
+            "dropped": []
+        }
+    },
+    "anthropic-1h-host-tool-5m": {
+        "input": {
+            "provider": "anthropic",
+            "model": "claude-sonnet-5-5",
+            "base": "P",
+            "contexts": [],
+            "policy": {
+                "system": "1h",
+                "conversation": "on",
+                "key": "auto"
+            },
+            "toolNames": [
+                "t"
+            ],
+            "hostMarks": [
+                {
+                    "at": "tools",
+                    "ttl": "5m"
+                }
+            ],
+            "position": "conversation",
+            "newUserTurn": true
+        },
+        "layout": {
+            "cache": {
+                "system": "1h",
+                "conversation": "on",
+                "key": "auto"
+            },
+            "contextPosition": "system_block",
+            "systemBlocks": [
+                {
+                    "text": "P",
+                    "stable": true,
+                    "cacheTtl": null
+                }
+            ],
+            "contextMessages": [],
+            "conversationMark": true,
+            "promptCacheKey": null,
+            "prefixDigest": "02ee4c579132c461df666860c673a3af4ada7b1b25ed04985f2254f17c4c4f29",
+            "dropped": [
+                {
+                    "mark": "system",
+                    "reason": "ttl_order"
+                }
+            ]
+        }
+    },
+    "anthropic-3-host": {
+        "input": {
+            "provider": "anthropic",
+            "model": "claude-sonnet-5-5",
+            "base": "P",
+            "contexts": [],
+            "policy": {
+                "system": "5m",
+                "conversation": "on",
+                "key": "auto"
+            },
+            "toolNames": [],
+            "hostMarks": [
+                {
+                    "at": "tools",
+                    "ttl": "5m"
+                },
+                {
+                    "at": "tools",
+                    "ttl": "5m"
+                },
+                {
+                    "at": "messages",
+                    "ttl": "5m"
+                }
+            ],
+            "position": "conversation",
+            "newUserTurn": true
+        },
+        "layout": {
+            "cache": {
+                "system": "5m",
+                "conversation": "on",
+                "key": "auto"
+            },
+            "contextPosition": "system_block",
+            "systemBlocks": [
+                {
+                    "text": "P",
+                    "stable": true,
+                    "cacheTtl": "5m"
+                }
+            ],
+            "contextMessages": [],
+            "conversationMark": false,
+            "promptCacheKey": null,
+            "prefixDigest": "a4904f6a63de5f6c86126f23ea7333dd6df857c4e5879d4816d885d973c690ea",
+            "dropped": [
+                {
+                    "mark": "conversation",
+                    "reason": "budget"
+                }
+            ]
+        }
+    },
+    "anthropic-host-auto": {
+        "input": {
+            "provider": "anthropic",
+            "model": "claude-sonnet-5-5",
+            "base": "P",
+            "contexts": [],
+            "policy": {
+                "system": "5m",
+                "conversation": "on",
+                "key": "auto"
+            },
+            "toolNames": [],
+            "hostMarks": [
+                {
+                    "at": "auto",
+                    "ttl": "5m"
+                }
+            ],
+            "position": "conversation",
+            "newUserTurn": true
+        },
+        "layout": {
+            "cache": {
+                "system": "5m",
+                "conversation": "on",
+                "key": "auto"
+            },
+            "contextPosition": "system_block",
+            "systemBlocks": [
+                {
+                    "text": "P",
+                    "stable": true,
+                    "cacheTtl": "5m"
+                }
+            ],
+            "contextMessages": [],
+            "conversationMark": false,
+            "promptCacheKey": null,
+            "prefixDigest": "a4904f6a63de5f6c86126f23ea7333dd6df857c4e5879d4816d885d973c690ea",
+            "dropped": [
+                {
+                    "mark": "conversation",
+                    "reason": "host_automatic"
+                }
+            ]
+        }
+    },
+    "anthropic-legacy": {
+        "input": {
+            "provider": "anthropic",
+            "model": "claude-sonnet-5-5",
+            "base": "P",
+            "contexts": [
+                {
+                    "text": "<memory>tea</memory>",
+                    "stable": false
+                }
+            ],
+            "policy": {
+                "system": "5m",
+                "conversation": "on",
+                "key": "auto"
+            },
+            "toolNames": [],
+            "hostMarks": [],
+            "position": "system_prompt",
+            "newUserTurn": true
+        },
+        "layout": {
+            "cache": {
+                "system": "5m",
+                "conversation": "on",
+                "key": "auto"
+            },
+            "contextPosition": "system_prompt",
+            "systemBlocks": [
+                {
+                    "text": "P\n\n<memory>tea</memory>",
+                    "stable": false,
+                    "cacheTtl": null
+                }
+            ],
+            "contextMessages": [],
+            "conversationMark": true,
+            "promptCacheKey": null,
+            "prefixDigest": "4955370164178c4914969a3c384657852bdeb0ed032ce6d696f9a7d43cd3fd5b",
+            "dropped": []
+        }
+    },
+    "mistral-unicode": {
+        "input": {
+            "provider": "mistral",
+            "model": "mistral-large-latest",
+            "base": "Persona é\u2028😀 /x",
+            "contexts": [],
+            "policy": {
+                "system": "5m",
+                "conversation": "on",
+                "key": "auto"
+            },
+            "toolNames": [
+                "a/b",
+                "é"
+            ],
+            "hostMarks": [],
+            "position": "conversation",
+            "newUserTurn": true
+        },
+        "layout": {
+            "cache": {
+                "system": "5m",
+                "conversation": "on",
+                "key": "auto"
+            },
+            "contextPosition": "conversation",
+            "systemBlocks": [
+                {
+                    "text": "Persona é\u2028😀 /x",
+                    "stable": true,
+                    "cacheTtl": null
+                }
+            ],
+            "contextMessages": [],
+            "conversationMark": false,
+            "promptCacheKey": "phk1_c5c86a1c0b7307e41aabc63d6da6c4b2",
+            "prefixDigest": "d2eacc7dbfc901ef3a4b38bea5fed9955e310431562f9a3861cbdf9de5c8a0da",
+            "dropped": []
+        }
+    },
+    "gemini-off": {
+        "input": {
+            "provider": "gemini",
+            "model": "gemini-2.5-pro",
+            "base": "P",
+            "contexts": [
+                {
+                    "text": "v",
+                    "stable": false
+                }
+            ],
+            "policy": {
+                "system": "5m",
+                "conversation": "off",
+                "key": "auto"
+            },
+            "toolNames": [],
+            "hostMarks": [],
+            "position": "conversation",
+            "newUserTurn": true
+        },
+        "layout": {
+            "cache": {
+                "system": "5m",
+                "conversation": "off",
+                "key": "auto"
+            },
+            "contextPosition": "system_block",
+            "systemBlocks": [
+                {
+                    "text": "P",
+                    "stable": true,
+                    "cacheTtl": null
+                },
+                {
+                    "text": "v",
+                    "stable": false,
+                    "cacheTtl": null
+                }
+            ],
+            "contextMessages": [],
+            "conversationMark": false,
+            "promptCacheKey": null,
+            "prefixDigest": "29dcef8f36c684a6288178515126fcd13fb1d02eda487c22436f49ab22ce70b9",
+            "dropped": []
+        }
+    },
+    "provider-case-kelvin": {
+        "input": {
+            "provider": "KANTHROPIC",
+            "model": "claude-sonnet-5-5",
+            "base": "Persona",
+            "contexts": [
+                {
+                    "text": " ",
+                    "stable": false
+                },
+                {
+                    "text": " \t\n\r\u0000\u000b",
+                    "stable": false
+                },
+                {
+                    "text": "OpenAI ctx",
+                    "stable": false
+                }
+            ],
+            "policy": {
+                "system": "5m",
+                "conversation": "on",
+                "key": "auto"
+            },
+            "toolNames": [
+                "b",
+                "a"
+            ],
+            "hostMarks": [],
+            "position": "conversation",
+            "newUserTurn": true
+        },
+        "layout": {
+            "cache": {
+                "system": "5m",
+                "conversation": "on",
+                "key": "auto"
+            },
+            "contextPosition": "system_block",
+            "systemBlocks": [
+                {
+                    "text": "Persona",
+                    "stable": true,
+                    "cacheTtl": null
+                },
+                {
+                    "text": " \n\nOpenAI ctx",
+                    "stable": false,
+                    "cacheTtl": null
+                }
+            ],
+            "contextMessages": [],
+            "conversationMark": false,
+            "promptCacheKey": null,
+            "prefixDigest": "ecbf36886e4094fa6935789641e750e2e04e7e865595c927fa09d9ea286d6d83",
+            "dropped": []
+        }
+    },
+    "provider-case-openai": {
+        "input": {
+            "provider": "OpenAI",
+            "model": "claude-sonnet-5-5",
+            "base": "Persona",
+            "contexts": [
+                {
+                    "text": " ",
+                    "stable": false
+                },
+                {
+                    "text": " \t\n\r\u0000\u000b",
+                    "stable": false
+                },
+                {
+                    "text": "OpenAI ctx",
+                    "stable": false
+                }
+            ],
+            "policy": {
+                "system": "5m",
+                "conversation": "on",
+                "key": "auto"
+            },
+            "toolNames": [
+                "b",
+                "a"
+            ],
+            "hostMarks": [],
+            "position": "conversation",
+            "newUserTurn": true
+        },
+        "layout": {
+            "cache": {
+                "system": "5m",
+                "conversation": "on",
+                "key": "auto"
+            },
+            "contextPosition": "conversation",
+            "systemBlocks": [
+                {
+                    "text": "Persona",
+                    "stable": true,
+                    "cacheTtl": null
+                }
+            ],
+            "contextMessages": [
+                {
+                    "role": "system",
+                    "content": " \n\nOpenAI ctx"
+                }
+            ],
+            "conversationMark": false,
+            "promptCacheKey": "phk1_c63cc0ffd0431d4b60d65b11ad0f0eec",
+            "prefixDigest": "d61ac704934180334eda01ee7a32e2e856a4d22e49da83906e6a558569e5eeb2",
+            "dropped": []
+        }
+    }
+}
