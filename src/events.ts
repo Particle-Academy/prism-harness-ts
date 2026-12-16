@@ -28,6 +28,7 @@ export type HarnessEvent =
   | RunFailed
   | RunReaped
   | RunSuspect
+  | RunIndexOverflowed
   | RunCancelled
   | RunStepped
   | ToolAutoAllowed
@@ -182,6 +183,21 @@ export interface RunReaped extends HarnessAgentTag {
  */
 export interface RunSuspect extends Omit<RunReaped, 'type'> {
   type: 'run.suspect';
+}
+
+/**
+ * The run reaper's index was full (G-391.5): `dropped` running runs were pushed
+ * out of it since the last sweep that said so, and the reaper will never look
+ * at them. Emitted once per sweep that finds any, so the cap is never silent.
+ * `max` is the index's cap (5000). Not a run's event: no run lineage.
+ * `sessionKey` is the index's own record key (`prism-harness:runs:running`),
+ * so every event in the union still carries a `sessionKey`.
+ */
+export interface RunIndexOverflowed {
+  type: 'run.index_overflowed';
+  sessionKey: string;
+  dropped: number;
+  max: number;
 }
 
 /**

@@ -6,6 +6,8 @@ import {
   ModeRegistry,
   PrismHarness,
   ProcRunProbe,
+  RUN_INDEX_KEY,
+  RUN_INDEX_MAX,
   RunIndex,
   RunReaper,
   Session,
@@ -79,7 +81,7 @@ class Rig {
     const tools = new ToolRegistry()
       .register({ name: 'search', handle: async () => { this.ran.search += 1; const hook = this.during; this.during = null; if (hook !== null) await hook(); return 'Found it'; } })
       .register({ name: 'weather', handle: async () => { this.ran.weather += 1; return 'Sunny'; } });
-    this.events.listen((event) => { if (['run.reaped', 'run.suspect', 'run.cancelled', 'run.finished', 'run.failed'].includes(event.type)) this.seen.push(event); });
+    this.events.listen((event) => { if (['run.reaped', 'run.suspect', 'run.cancelled', 'run.finished', 'run.failed', 'run.index_overflowed'].includes(event.type)) this.seen.push(event); });
     this.runtime = new AgentRuntime({
       modes, tools, events: this.events,
       client: async () => { this.requests += 1; return this.queue.shift() ?? { text: 'Done.', finishReason: 'stop' }; },
@@ -325,6 +327,60 @@ describe('G-391.5 the run reaper', () => {
     r.queue.push({ text: 'Sunny it is.', finishReason: 'stop' });
     await r.runtime.send(r.session(), '');
     expect(r.ran.weather).toBe(1);
+  });
+
+  it('reaps a named agent’s run through the same fence and the same rules', async () => {
+    const r = new Rig();
+    const agentSession = (): Session => r.harness.forAgent('scout').for({ type: 'User', id: 1 }).session('chat') as unknown as Session;
+    const runId = `run_${'b'.repeat(24)}`;
+    await agentSession().beginRun(runId, 'chat', 'openai', 'gpt-4o', undefined, undefined, false, 300);
+
+    expect(verdicts(await r.reaper(LATE, registryOf('live')).sweep())).toEqual(['suspect:host_live']);
+    expect(verdicts(await r.reaper(LATE, registryOf('expired')).sweep())).toEqual(['reaped:host_expired']);
+    const run = (await agentSession().run())!;
+    expect([run.status, run.failure]).toEqual(['failed', 'reaped']);
+    expect(r.types()).toEqual(['run.suspect', 'run.reaped']);
+    expect(r.seen[1]).toMatchObject({ harnessAgent: 'scout' });
+  });
+
+  it('reaps a run on a session built over its own stores, with a reaper over those stores, and the default reaper never drops it', async () => {
+    const r = new Rig();
+    const durable = new Store('durable'), ephemeral = new Store('volatile');
+    const theirs = new PrismHarness({
+      drivers: { ephemeral: () => ephemeral, durable: () => durable }, stores: { ephemeral: 'ephemeral', durable: 'durable' }, runtime: r.runtime,
+      runs: { installationId: 'inst-a', now: () => T0, process: { host: 'host-a', pid: 4242, processStartedAt: WORKER_START } },
+    });
+    const session = (): Session => theirs.for({ type: 'User', id: 1 }).session('chat') as unknown as Session;
+    await session().beginRun(`run_${'c'.repeat(24)}`, 'chat', 'openai', 'gpt-4o', undefined, undefined, false, 300);
+
+    expect(verdicts(await r.reaper(LATE, registryOf('expired')).sweep())).toEqual([]);
+    const reaper = new RunReaper({ ephemeral, durable, installationId: 'inst-a', now: () => LATE, probe: probeOf({}), registry: registryOf('expired'), host: 'host-b', skewMargin: 30, events: r.events });
+    expect(verdicts(await reaper.sweep())).toEqual(['reaped:host_expired']);
+    expect((await session().run())!.status).toBe('failed');
+  });
+
+  it('never overflows the run index silently: a sweep announces once how many runs were dropped unreaped', async () => {
+    const r = new Rig();
+    const full: JsonObject = {};
+    for (let i = 0; i < RUN_INDEX_MAX; i += 1) full[`filler:${i}`] = { run: `run_filler_${i}`, thread: null, agent: null };
+    await r.durable.put(RUN_INDEX_KEY, full);
+    // One more run crosses the cap: the oldest entry is dropped, and counted.
+    const runId = await r.crashed();
+    const reaper = r.reaper(LATE, registryOf('expired'));
+
+    await reaper.sweep({ dryRun: true });
+    expect(r.seen).toEqual([]);
+
+    const decisions = await reaper.sweep();
+    expect(r.seen.filter((event) => event.type === 'run.index_overflowed')).toEqual([{ type: 'run.index_overflowed', sessionKey: RUN_INDEX_KEY, dropped: 1, max: RUN_INDEX_MAX }]);
+    // The newest run is the one kept, and it is still reaped.
+    expect(verdicts(decisions)).toContain('reaped:host_expired');
+    expect((await r.session().run())!).toMatchObject({ id: runId, status: 'failed' });
+
+    // Announced once: the next sweep has nothing new to say.
+    r.seen.length = 0;
+    await reaper.sweep();
+    expect(r.seen.filter((event) => event.type === 'run.index_overflowed')).toEqual([]);
   });
 
   it('ends a dead run whose cancel was requested as cancelled, never as failed', async () => {

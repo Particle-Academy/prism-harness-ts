@@ -21,6 +21,8 @@ import { pausedApprovalIds, stepRequests } from './thread-rows.js';
 
 export const RUN_INDEX_KEY = 'prism-harness:runs:running';
 export const RUN_INDEX_MAX = 5000;
+/** `{count}`: entries the cap dropped since a sweep last announced them. */
+export const RUN_INDEX_DROPPED_KEY = 'prism-harness:runs:running:dropped';
 export const REAPER_HEARTBEAT_KEY = 'prism-harness:runs:reaper-heartbeat';
 const LEASE_ID = /^[0-9a-f]{32}$/;
 const START_IDENTITY = /^linux:([0-9a-f-]{36}):(pid:\[[0-9]{1,20}\]):([0-9]{1,20})$/;
@@ -238,21 +240,55 @@ export interface RunIndexEntry {
 /** The sessions with a `running` run: candidates for the reaper, never evidence. */
 export const RunIndex = {
   async add(store: SessionStore, sessionKey: string, runId: string, agent: string | null): Promise<void> {
-    await changeIndex(store, (index) => {
+    await changeIndex(store, async (index) => {
       delete index[sessionKey];
       index[sessionKey] = { run: runId, thread: null, agent };
       const keys = Object.keys(index);
-      for (const key of keys.slice(0, Math.max(0, keys.length - RUN_INDEX_MAX))) delete index[key];
+      const dropped = keys.length - RUN_INDEX_MAX;
+      if (dropped > 0) {
+        // Under the index lock, so no drop is ever lost to a race. Never silent:
+        // the next sweep announces the count (`run.index_overflowed`).
+        await store.put(RUN_INDEX_DROPPED_KEY, { count: (await RunIndex.dropped(store)) + dropped });
+        for (const key of keys.slice(0, dropped)) delete index[key];
+      }
       return index;
     });
   },
 
   async remove(store: SessionStore, sessionKey: string, runId: string): Promise<void> {
+    await RunIndex.removeMany(store, { [sessionKey]: runId });
+  },
+
+  /** Drop each entry while it still names its run: one write for the lot. */
+  async removeMany(store: SessionStore, runs: Record<string, string>): Promise<void> {
+    if (Object.keys(runs).length === 0) return;
     await changeIndex(store, (index) => {
-      const entry = index[sessionKey];
-      if (isJsonObject(entry) && entry.run === runId) delete index[sessionKey];
+      for (const [sessionKey, runId] of Object.entries(runs)) {
+        const entry = index[sessionKey];
+        if (isJsonObject(entry) && entry.run === runId) delete index[sessionKey];
+      }
       return index;
     });
+  },
+
+  /** How many entries the cap has dropped since they were last taken. */
+  async dropped(store: SessionStore): Promise<number> {
+    const count = (await store.get(RUN_INDEX_DROPPED_KEY))?.count;
+    return typeof count === 'number' && Number.isSafeInteger(count) && count > 0 ? count : 0;
+  },
+
+  /** Take (read and reset) the dropped count, under the index lock. 0 when it cannot be read. */
+  async takeDropped(store: SessionStore): Promise<number> {
+    try {
+      return await store.withLock(RUN_INDEX_KEY, async () => {
+        const count = await RunIndex.dropped(store);
+        if (count > 0) await store.put(RUN_INDEX_DROPPED_KEY, { count: 0 });
+        return count;
+      }, 10, 5);
+    } catch (error) {
+      console.error('prism-harness: the run index overflow count could not be read.', error instanceof Error ? error.name : 'Error');
+      return 0;
+    }
   },
 
   async all(store: SessionStore): Promise<Record<string, RunIndexEntry>> {
@@ -270,11 +306,11 @@ export const RunIndex = {
   },
 };
 
-async function changeIndex(store: SessionStore, change: (index: JsonObject) => JsonObject): Promise<void> {
+async function changeIndex(store: SessionStore, change: (index: JsonObject) => JsonObject | Promise<JsonObject>): Promise<void> {
   try {
     await store.withLock(RUN_INDEX_KEY, async () => {
       const index = { ...((await store.get(RUN_INDEX_KEY)) ?? {}) };
-      await store.put(RUN_INDEX_KEY, change(index));
+      await store.put(RUN_INDEX_KEY, await change(index));
     }, 10, 5);
   } catch (error) {
     // A candidate list, never the run's own state: failing to keep it never
@@ -364,15 +400,25 @@ export class RunReaper {
     if (!this.enabled()) return [];
     const dryRun = options.dryRun === true;
     const decisions: ReapDecision[] = [];
+    const gone: Record<string, string> = {};
     for (const [sessionKey, entry] of Object.entries(await RunIndex.all(this.#o.durable))) {
       try {
-        decisions.push(await this.#consider(sessionKey, entry, dryRun));
+        const decision = await this.#consider(sessionKey, entry, dryRun);
+        decisions.push(decision);
+        if (decision.verdict === 'gone') gone[sessionKey] = entry.run;
       } catch (error) {
         // One session's store error never stops the sweep.
         console.error('prism-harness: the run reaper could not read a session.', error instanceof Error ? error.name : 'Error');
       }
     }
-    if (!dryRun) await this.#o.durable.put(REAPER_HEARTBEAT_KEY, { at: this.#o.now() });
+    if (!dryRun) {
+      // The runs that ended on their own leave the index in one write.
+      await RunIndex.removeMany(this.#o.durable, gone);
+      // Never silent: runs the cap dropped are never reaped, so say how many, once.
+      const dropped = await RunIndex.takeDropped(this.#o.durable);
+      if (dropped > 0) this.#o.events?.emit({ type: 'run.index_overflowed', sessionKey: RUN_INDEX_KEY, dropped, max: RUN_INDEX_MAX });
+      await this.#o.durable.put(REAPER_HEARTBEAT_KEY, { at: this.#o.now() });
+    }
     return decisions;
   }
 
@@ -385,7 +431,7 @@ export class RunReaper {
     const [verdict, reason] = await decide(run, runId, this.#o.installationId, this.#o.host, this.#o.now(), this.#o.skewMargin,
       parked, this.#o.probe, this.#o.registry);
     if (verdict === 'gone') {
-      if (!dryRun) await RunIndex.remove(this.#o.durable, sessionKey, runId);
+      // Removed from the index by the sweep, in one write with the rest.
       return { sessionKey, runId, verdict: 'gone', reason: null };
     }
     if (verdict === 'suspect') {
