@@ -1,0 +1,1516 @@
+{
+    "suite": "harness-media-bound",
+    "schema_version": 1,
+    "corpus_version": "0.1.0",
+    "generated_by": "sandbox/g387/g391-1-corpus/generate.php against prism-harness (PHP, the reference). Every expected value is execution output.",
+    "pins_note": "The reservation a capped call makes for document, audio and video input, and the refusal code when no bound is justified. Under-reservation is the vulnerability: a language that reserves less than another for the same part lets an attachment push spend past the cap. A part with no justified upper bound is refused in every language.",
+    "contract": {
+        "function": "php MediaInputBound::compute / ts mediaInputBound / py media_input_bound",
+        "inspector": "per part: {pages?, seconds?} units, null (unknown), \"throws\", or a non-units value",
+        "counter": "per part: the host count, \"throws\", or an unusable value; consulted only under countPolicy \"provider\"",
+        "refusals": [
+            "budget_input_unbounded",
+            "media_unsupported"
+        ],
+        "max_tokens": 9007199254740991
+    },
+    "cases": [
+        {
+            "id": "mb-0001",
+            "title": "a PDF by file id at the provider page cap",
+            "provider": "anthropic",
+            "baseTokens": 500,
+            "price": {
+                "documentPageTokenBound": 4568,
+                "maxDocumentPagesPerRequest": 100
+            },
+            "parts": [
+                {
+                    "kind": "document",
+                    "transport": "file_id",
+                    "bytes": null
+                }
+            ],
+            "expected": {
+                "inputTokens": 457300,
+                "mediaTokens": 456800,
+                "mediaUsd": 0.0,
+                "parts": [
+                    {
+                        "kind": "document",
+                        "source": "provider_cap",
+                        "units": 100,
+                        "tokens": 456800,
+                        "usd": 0.0
+                    }
+                ],
+                "diagnostics": []
+            }
+        },
+        {
+            "id": "mb-0002",
+            "title": "a PDF by url at the provider page cap",
+            "provider": "anthropic",
+            "baseTokens": 500,
+            "price": {
+                "documentPageTokenBound": 4568,
+                "maxDocumentPagesPerRequest": 100
+            },
+            "parts": [
+                {
+                    "kind": "document",
+                    "transport": "url",
+                    "bytes": null
+                }
+            ],
+            "expected": {
+                "inputTokens": 457300,
+                "mediaTokens": 456800,
+                "mediaUsd": 0.0,
+                "parts": [
+                    {
+                        "kind": "document",
+                        "source": "provider_cap",
+                        "units": 100,
+                        "tokens": 456800,
+                        "usd": 0.0
+                    }
+                ],
+                "diagnostics": []
+            }
+        },
+        {
+            "id": "mb-0003",
+            "title": "an inline PDF: its bytes never bound its pages",
+            "provider": "anthropic",
+            "baseTokens": 500,
+            "price": {
+                "documentPageTokenBound": 4568,
+                "maxDocumentPagesPerRequest": 100,
+                "audioMinBytesPerSecond": 500
+            },
+            "parts": [
+                {
+                    "kind": "document",
+                    "transport": "inline",
+                    "bytes": 120
+                }
+            ],
+            "expected": {
+                "inputTokens": 457300,
+                "mediaTokens": 456800,
+                "mediaUsd": 0.0,
+                "parts": [
+                    {
+                        "kind": "document",
+                        "source": "provider_cap",
+                        "units": 100,
+                        "tokens": 456800,
+                        "usd": 0.0
+                    }
+                ],
+                "diagnostics": []
+            }
+        },
+        {
+            "id": "mb-0004",
+            "title": "the inspector is below the cap: the inspector wins",
+            "provider": "anthropic",
+            "baseTokens": 500,
+            "price": {
+                "documentPageTokenBound": 4568,
+                "maxDocumentPagesPerRequest": 100
+            },
+            "parts": [
+                {
+                    "kind": "document",
+                    "transport": "file_id",
+                    "bytes": null
+                }
+            ],
+            "inspector": [
+                {
+                    "pages": 3
+                }
+            ],
+            "expected": {
+                "inputTokens": 14204,
+                "mediaTokens": 13704,
+                "mediaUsd": 0.0,
+                "parts": [
+                    {
+                        "kind": "document",
+                        "source": "inspector",
+                        "units": 3,
+                        "tokens": 13704,
+                        "usd": 0.0
+                    }
+                ],
+                "diagnostics": []
+            }
+        },
+        {
+            "id": "mb-0005",
+            "title": "the inspector claims more than the cap: the cap wins",
+            "provider": "anthropic",
+            "baseTokens": 500,
+            "price": {
+                "documentPageTokenBound": 4568,
+                "maxDocumentPagesPerRequest": 100
+            },
+            "parts": [
+                {
+                    "kind": "document",
+                    "transport": "file_id",
+                    "bytes": null
+                }
+            ],
+            "inspector": [
+                {
+                    "pages": 600
+                }
+            ],
+            "expected": {
+                "inputTokens": 457300,
+                "mediaTokens": 456800,
+                "mediaUsd": 0.0,
+                "parts": [
+                    {
+                        "kind": "document",
+                        "source": "provider_cap",
+                        "units": 100,
+                        "tokens": 456800,
+                        "usd": 0.0
+                    }
+                ],
+                "diagnostics": []
+            }
+        },
+        {
+            "id": "mb-0006",
+            "title": "a fractional page count is rounded up",
+            "provider": "anthropic",
+            "baseTokens": 0,
+            "price": {
+                "documentPageTokenBound": 4568
+            },
+            "parts": [
+                {
+                    "kind": "document",
+                    "transport": "file_id",
+                    "bytes": null
+                }
+            ],
+            "inspector": [
+                {
+                    "pages": 2.01
+                }
+            ],
+            "expected": {
+                "inputTokens": 13704,
+                "mediaTokens": 13704,
+                "mediaUsd": 0.0,
+                "parts": [
+                    {
+                        "kind": "document",
+                        "source": "inspector",
+                        "units": 3,
+                        "tokens": 13704,
+                        "usd": 0.0
+                    }
+                ],
+                "diagnostics": []
+            }
+        },
+        {
+            "id": "mb-0007",
+            "title": "an inspector that throws is ignored and the cap stands",
+            "provider": "anthropic",
+            "baseTokens": 500,
+            "price": {
+                "documentPageTokenBound": 4568,
+                "maxDocumentPagesPerRequest": 100
+            },
+            "parts": [
+                {
+                    "kind": "document",
+                    "transport": "file_id",
+                    "bytes": null
+                }
+            ],
+            "inspector": [
+                "throws"
+            ],
+            "expected": {
+                "inputTokens": 457300,
+                "mediaTokens": 456800,
+                "mediaUsd": 0.0,
+                "parts": [
+                    {
+                        "kind": "document",
+                        "source": "provider_cap",
+                        "units": 100,
+                        "tokens": 456800,
+                        "usd": 0.0
+                    }
+                ],
+                "diagnostics": [
+                    "media_inspector_failed"
+                ]
+            }
+        },
+        {
+            "id": "mb-0008",
+            "title": "an inspector reporting zero pages is ignored",
+            "provider": "anthropic",
+            "baseTokens": 500,
+            "price": {
+                "documentPageTokenBound": 4568,
+                "maxDocumentPagesPerRequest": 100
+            },
+            "parts": [
+                {
+                    "kind": "document",
+                    "transport": "file_id",
+                    "bytes": null
+                }
+            ],
+            "inspector": [
+                {
+                    "pages": 0
+                }
+            ],
+            "expected": {
+                "inputTokens": 457300,
+                "mediaTokens": 456800,
+                "mediaUsd": 0.0,
+                "parts": [
+                    {
+                        "kind": "document",
+                        "source": "provider_cap",
+                        "units": 100,
+                        "tokens": 456800,
+                        "usd": 0.0
+                    }
+                ],
+                "diagnostics": [
+                    "media_inspector_failed"
+                ]
+            }
+        },
+        {
+            "id": "mb-0009",
+            "title": "an inspector reporting negative pages is ignored",
+            "provider": "anthropic",
+            "baseTokens": 500,
+            "price": {
+                "documentPageTokenBound": 4568,
+                "maxDocumentPagesPerRequest": 100
+            },
+            "parts": [
+                {
+                    "kind": "document",
+                    "transport": "file_id",
+                    "bytes": null
+                }
+            ],
+            "inspector": [
+                {
+                    "pages": -5
+                }
+            ],
+            "expected": {
+                "inputTokens": 457300,
+                "mediaTokens": 456800,
+                "mediaUsd": 0.0,
+                "parts": [
+                    {
+                        "kind": "document",
+                        "source": "provider_cap",
+                        "units": 100,
+                        "tokens": 456800,
+                        "usd": 0.0
+                    }
+                ],
+                "diagnostics": [
+                    "media_inspector_failed"
+                ]
+            }
+        },
+        {
+            "id": "mb-0010",
+            "title": "an inspector returning something that is not units is ignored",
+            "provider": "anthropic",
+            "baseTokens": 500,
+            "price": {
+                "documentPageTokenBound": 4568,
+                "maxDocumentPagesPerRequest": 100
+            },
+            "parts": [
+                {
+                    "kind": "document",
+                    "transport": "file_id",
+                    "bytes": null
+                }
+            ],
+            "inspector": [
+                "garbage"
+            ],
+            "expected": {
+                "inputTokens": 457300,
+                "mediaTokens": 456800,
+                "mediaUsd": 0.0,
+                "parts": [
+                    {
+                        "kind": "document",
+                        "source": "provider_cap",
+                        "units": 100,
+                        "tokens": 456800,
+                        "usd": 0.0
+                    }
+                ],
+                "diagnostics": [
+                    "media_inspector_failed"
+                ]
+            }
+        },
+        {
+            "id": "mb-0011",
+            "title": "an inspector reporting seconds for a document says nothing about pages",
+            "provider": "anthropic",
+            "baseTokens": 500,
+            "price": {
+                "documentPageTokenBound": 4568,
+                "maxDocumentPagesPerRequest": 100
+            },
+            "parts": [
+                {
+                    "kind": "document",
+                    "transport": "file_id",
+                    "bytes": null
+                }
+            ],
+            "inspector": [
+                {
+                    "seconds": 1
+                }
+            ],
+            "expected": {
+                "inputTokens": 457300,
+                "mediaTokens": 456800,
+                "mediaUsd": 0.0,
+                "parts": [
+                    {
+                        "kind": "document",
+                        "source": "provider_cap",
+                        "units": 100,
+                        "tokens": 456800,
+                        "usd": 0.0
+                    }
+                ],
+                "diagnostics": []
+            }
+        },
+        {
+            "id": "mb-0012",
+            "title": "a huge inspector count with no cap saturates rather than overflowing",
+            "provider": "anthropic",
+            "baseTokens": 500,
+            "price": {
+                "documentPageTokenBound": 4568
+            },
+            "parts": [
+                {
+                    "kind": "document",
+                    "transport": "file_id",
+                    "bytes": null
+                }
+            ],
+            "inspector": [
+                {
+                    "pages": 1.0e+300
+                }
+            ],
+            "expected": {
+                "inputTokens": 9007199254740991,
+                "mediaTokens": 9007199254740991,
+                "mediaUsd": 0.0,
+                "parts": [
+                    {
+                        "kind": "document",
+                        "source": "inspector",
+                        "units": 9007199254740991,
+                        "tokens": 9007199254740991,
+                        "usd": 0.0
+                    }
+                ],
+                "diagnostics": []
+            }
+        },
+        {
+            "id": "mb-0013",
+            "title": "a huge inspector count is capped by the context window",
+            "provider": "anthropic",
+            "baseTokens": 500,
+            "price": {
+                "documentPageTokenBound": 4568,
+                "contextWindowTokens": 200000
+            },
+            "parts": [
+                {
+                    "kind": "document",
+                    "transport": "file_id",
+                    "bytes": null
+                }
+            ],
+            "inspector": [
+                {
+                    "pages": 1.0e+300
+                }
+            ],
+            "expected": {
+                "inputTokens": 200000,
+                "mediaTokens": 9007199254740991,
+                "mediaUsd": 0.0,
+                "parts": [
+                    {
+                        "kind": "document",
+                        "source": "inspector",
+                        "units": 9007199254740991,
+                        "tokens": 9007199254740991,
+                        "usd": 0.0
+                    }
+                ],
+                "diagnostics": [
+                    "input_window_bound"
+                ]
+            }
+        },
+        {
+            "id": "mb-0014",
+            "title": "no structural bound and no window: refused",
+            "provider": "anthropic",
+            "baseTokens": 500,
+            "price": [],
+            "parts": [
+                {
+                    "kind": "document",
+                    "transport": "file_id",
+                    "bytes": null
+                }
+            ],
+            "expected": {
+                "refused": "budget_input_unbounded"
+            }
+        },
+        {
+            "id": "mb-0015",
+            "title": "a page cap but no per-page token price: refused without a window",
+            "provider": "anthropic",
+            "baseTokens": 500,
+            "price": {
+                "maxDocumentPagesPerRequest": 100
+            },
+            "parts": [
+                {
+                    "kind": "document",
+                    "transport": "file_id",
+                    "bytes": null
+                }
+            ],
+            "expected": {
+                "refused": "budget_input_unbounded"
+            }
+        },
+        {
+            "id": "mb-0016",
+            "title": "no structural bound: the context window reserves the whole window",
+            "provider": "anthropic",
+            "baseTokens": 500,
+            "price": {
+                "contextWindowTokens": 200000
+            },
+            "parts": [
+                {
+                    "kind": "document",
+                    "transport": "file_id",
+                    "bytes": null
+                }
+            ],
+            "expected": {
+                "inputTokens": 200000,
+                "mediaTokens": 200000,
+                "mediaUsd": 0.0,
+                "parts": [
+                    {
+                        "kind": "document",
+                        "source": "context_window",
+                        "units": null,
+                        "tokens": 200000,
+                        "usd": 0.0
+                    }
+                ],
+                "diagnostics": [
+                    "input_window_bound"
+                ]
+            }
+        },
+        {
+            "id": "mb-0017",
+            "title": "a window never bounds a request with server tools",
+            "provider": "anthropic",
+            "baseTokens": 500,
+            "serverTools": true,
+            "price": {
+                "contextWindowTokens": 200000
+            },
+            "parts": [
+                {
+                    "kind": "document",
+                    "transport": "file_id",
+                    "bytes": null
+                }
+            ],
+            "expected": {
+                "refused": "budget_input_unbounded"
+            }
+        },
+        {
+            "id": "mb-0018",
+            "title": "server tools: a structural bound still holds, the window does not cap it",
+            "provider": "anthropic",
+            "baseTokens": 500,
+            "serverTools": true,
+            "price": {
+                "documentPageTokenBound": 4568,
+                "maxDocumentPagesPerRequest": 600,
+                "contextWindowTokens": 200000
+            },
+            "parts": [
+                {
+                    "kind": "document",
+                    "transport": "file_id",
+                    "bytes": null
+                }
+            ],
+            "expected": {
+                "inputTokens": 2741300,
+                "mediaTokens": 2740800,
+                "mediaUsd": 0.0,
+                "parts": [
+                    {
+                        "kind": "document",
+                        "source": "provider_cap",
+                        "units": 600,
+                        "tokens": 2740800,
+                        "usd": 0.0
+                    }
+                ],
+                "diagnostics": []
+            }
+        },
+        {
+            "id": "mb-0019",
+            "title": "two capped PDFs over the window: the call reserves the window",
+            "provider": "anthropic",
+            "baseTokens": 500,
+            "price": {
+                "documentPageTokenBound": 4568,
+                "maxDocumentPagesPerRequest": 100,
+                "contextWindowTokens": 200000
+            },
+            "parts": [
+                {
+                    "kind": "document",
+                    "transport": "file_id",
+                    "bytes": null
+                },
+                {
+                    "kind": "document",
+                    "transport": "url",
+                    "bytes": null
+                }
+            ],
+            "expected": {
+                "inputTokens": 200000,
+                "mediaTokens": 913600,
+                "mediaUsd": 0.0,
+                "parts": [
+                    {
+                        "kind": "document",
+                        "source": "provider_cap",
+                        "units": 100,
+                        "tokens": 456800,
+                        "usd": 0.0
+                    },
+                    {
+                        "kind": "document",
+                        "source": "provider_cap",
+                        "units": 100,
+                        "tokens": 456800,
+                        "usd": 0.0
+                    }
+                ],
+                "diagnostics": [
+                    "input_window_bound"
+                ]
+            }
+        },
+        {
+            "id": "mb-0020",
+            "title": "a text document is bounded by its bytes",
+            "provider": "anthropic",
+            "baseTokens": 10,
+            "price": [],
+            "parts": [
+                {
+                    "kind": "document",
+                    "transport": "text",
+                    "bytes": 4096
+                }
+            ],
+            "expected": {
+                "inputTokens": 4106,
+                "mediaTokens": 4096,
+                "mediaUsd": 0.0,
+                "parts": [
+                    {
+                        "kind": "document",
+                        "source": "bytes",
+                        "units": null,
+                        "tokens": 4096,
+                        "usd": 0.0
+                    }
+                ],
+                "diagnostics": []
+            }
+        },
+        {
+            "id": "mb-0021",
+            "title": "Anthropic audio is media_unsupported, not a budget problem",
+            "provider": "anthropic",
+            "baseTokens": 10,
+            "price": {
+                "audioSecondTokenBound": 32,
+                "maxAudioSecondsPerRequest": 600
+            },
+            "parts": [
+                {
+                    "kind": "audio",
+                    "transport": "inline",
+                    "bytes": 30000
+                }
+            ],
+            "expected": {
+                "refused": "media_unsupported"
+            }
+        },
+        {
+            "id": "mb-0022",
+            "title": "Anthropic video is media_unsupported",
+            "provider": "Anthropic",
+            "baseTokens": 10,
+            "price": {
+                "videoSecondTokenBound": 300,
+                "contextWindowTokens": 200000
+            },
+            "parts": [
+                {
+                    "kind": "video",
+                    "transport": "file_id",
+                    "bytes": null
+                }
+            ],
+            "expected": {
+                "refused": "media_unsupported"
+            }
+        },
+        {
+            "id": "mb-0023",
+            "title": "an unknown media kind is refused",
+            "provider": "openai",
+            "baseTokens": 10,
+            "price": {
+                "contextWindowTokens": 200000
+            },
+            "parts": [
+                {
+                    "kind": "hologram",
+                    "transport": "inline",
+                    "bytes": 10
+                }
+            ],
+            "expected": {
+                "refused": "budget_input_unbounded"
+            }
+        },
+        {
+            "id": "mb-0024",
+            "title": "low-bitrate audio: the bytes bound at the host's minimum rate",
+            "provider": "gemini",
+            "baseTokens": 10,
+            "price": {
+                "audioSecondTokenBound": 32,
+                "audioMinBytesPerSecond": 500,
+                "maxAudioSecondsPerRequest": 34200
+            },
+            "parts": [
+                {
+                    "kind": "audio",
+                    "transport": "inline",
+                    "bytes": 30001
+                }
+            ],
+            "expected": {
+                "inputTokens": 1962,
+                "mediaTokens": 1952,
+                "mediaUsd": 0.0,
+                "parts": [
+                    {
+                        "kind": "audio",
+                        "source": "bytes",
+                        "units": 61,
+                        "tokens": 1952,
+                        "usd": 0.0
+                    }
+                ],
+                "diagnostics": []
+            }
+        },
+        {
+            "id": "mb-0025",
+            "title": "audio bytes with no host byte rate give no bound: the cap stands",
+            "provider": "gemini",
+            "baseTokens": 10,
+            "price": {
+                "audioSecondTokenBound": 32,
+                "maxAudioSecondsPerRequest": 34200
+            },
+            "parts": [
+                {
+                    "kind": "audio",
+                    "transport": "inline",
+                    "bytes": 30001
+                }
+            ],
+            "expected": {
+                "inputTokens": 1094410,
+                "mediaTokens": 1094400,
+                "mediaUsd": 0.0,
+                "parts": [
+                    {
+                        "kind": "audio",
+                        "source": "provider_cap",
+                        "units": 34200,
+                        "tokens": 1094400,
+                        "usd": 0.0
+                    }
+                ],
+                "diagnostics": []
+            }
+        },
+        {
+            "id": "mb-0026",
+            "title": "zero-byte inline audio still reserves one second",
+            "provider": "gemini",
+            "baseTokens": 10,
+            "price": {
+                "audioSecondTokenBound": 32,
+                "audioMinBytesPerSecond": 500
+            },
+            "parts": [
+                {
+                    "kind": "audio",
+                    "transport": "inline",
+                    "bytes": 0
+                }
+            ],
+            "expected": {
+                "inputTokens": 42,
+                "mediaTokens": 32,
+                "mediaUsd": 0.0,
+                "parts": [
+                    {
+                        "kind": "audio",
+                        "source": "bytes",
+                        "units": 1,
+                        "tokens": 32,
+                        "usd": 0.0
+                    }
+                ],
+                "diagnostics": []
+            }
+        },
+        {
+            "id": "mb-0027",
+            "title": "audio by file id has no bytes to bound it",
+            "provider": "gemini",
+            "baseTokens": 10,
+            "price": {
+                "audioSecondTokenBound": 32,
+                "audioMinBytesPerSecond": 500
+            },
+            "parts": [
+                {
+                    "kind": "audio",
+                    "transport": "file_id",
+                    "bytes": null
+                }
+            ],
+            "expected": {
+                "refused": "budget_input_unbounded"
+            }
+        },
+        {
+            "id": "mb-0028",
+            "title": "the smallest of inspector, bytes and cap wins",
+            "provider": "gemini",
+            "baseTokens": 10,
+            "price": {
+                "audioSecondTokenBound": 32,
+                "audioMinBytesPerSecond": 500,
+                "maxAudioSecondsPerRequest": 34200
+            },
+            "parts": [
+                {
+                    "kind": "audio",
+                    "transport": "inline",
+                    "bytes": 30001
+                }
+            ],
+            "inspector": [
+                {
+                    "seconds": 59.5
+                }
+            ],
+            "expected": {
+                "inputTokens": 1930,
+                "mediaTokens": 1920,
+                "mediaUsd": 0.0,
+                "parts": [
+                    {
+                        "kind": "audio",
+                        "source": "inspector",
+                        "units": 60,
+                        "tokens": 1920,
+                        "usd": 0.0
+                    }
+                ],
+                "diagnostics": []
+            }
+        },
+        {
+            "id": "mb-0029",
+            "title": "per-minute audio USD rounds every started minute up",
+            "provider": "mistral",
+            "baseTokens": 10,
+            "price": {
+                "audioSecondTokenBound": 25,
+                "audioInputPerMinuteUsd": 0.001,
+                "maxAudioSecondsPerRequest": 1800
+            },
+            "parts": [
+                {
+                    "kind": "audio",
+                    "transport": "file_id",
+                    "bytes": null
+                }
+            ],
+            "inspector": [
+                {
+                    "seconds": 61
+                }
+            ],
+            "expected": {
+                "inputTokens": 1535,
+                "mediaTokens": 1525,
+                "mediaUsd": 0.002,
+                "parts": [
+                    {
+                        "kind": "audio",
+                        "source": "inspector",
+                        "units": 61,
+                        "tokens": 1525,
+                        "usd": 0.002
+                    }
+                ],
+                "diagnostics": []
+            }
+        },
+        {
+            "id": "mb-0030",
+            "title": "per-page document USD at the page cap",
+            "provider": "mistral",
+            "baseTokens": 10,
+            "price": {
+                "documentPageTokenBound": 1000,
+                "documentPerPageUsd": 0.001,
+                "maxDocumentPagesPerRequest": 1000
+            },
+            "parts": [
+                {
+                    "kind": "document",
+                    "transport": "file_id",
+                    "bytes": null
+                }
+            ],
+            "expected": {
+                "inputTokens": 1000010,
+                "mediaTokens": 1000000,
+                "mediaUsd": 1.0,
+                "parts": [
+                    {
+                        "kind": "document",
+                        "source": "provider_cap",
+                        "units": 1000,
+                        "tokens": 1000000,
+                        "usd": 1.0
+                    }
+                ],
+                "diagnostics": []
+            }
+        },
+        {
+            "id": "mb-0031",
+            "title": "per-page USD with only a window: pages are unknown, refused",
+            "provider": "mistral",
+            "baseTokens": 10,
+            "price": {
+                "documentPerPageUsd": 0.001,
+                "contextWindowTokens": 128000
+            },
+            "parts": [
+                {
+                    "kind": "document",
+                    "transport": "file_id",
+                    "bytes": null
+                }
+            ],
+            "expected": {
+                "refused": "budget_input_unbounded"
+            }
+        },
+        {
+            "id": "mb-0032",
+            "title": "video with only a window",
+            "provider": "gemini",
+            "baseTokens": 10,
+            "price": {
+                "videoSecondTokenBound": 300,
+                "contextWindowTokens": 1048576
+            },
+            "parts": [
+                {
+                    "kind": "video",
+                    "transport": "url",
+                    "bytes": null
+                }
+            ],
+            "expected": {
+                "inputTokens": 1048576,
+                "mediaTokens": 1048576,
+                "mediaUsd": 0.0,
+                "parts": [
+                    {
+                        "kind": "video",
+                        "source": "context_window",
+                        "units": null,
+                        "tokens": 1048576,
+                        "usd": 0.0
+                    }
+                ],
+                "diagnostics": [
+                    "input_window_bound"
+                ]
+            }
+        },
+        {
+            "id": "mb-0033",
+            "title": "a host count lowers a safe bound, with the 25% default margin",
+            "provider": "anthropic",
+            "baseTokens": 500,
+            "price": {
+                "documentPageTokenBound": 4568,
+                "maxDocumentPagesPerRequest": 100,
+                "countPolicy": "provider"
+            },
+            "parts": [
+                {
+                    "kind": "document",
+                    "transport": "file_id",
+                    "bytes": null
+                }
+            ],
+            "counter": [
+                1000
+            ],
+            "expected": {
+                "inputTokens": 1750,
+                "mediaTokens": 1250,
+                "mediaUsd": 0.0,
+                "parts": [
+                    {
+                        "kind": "document",
+                        "source": "counted",
+                        "units": 100,
+                        "tokens": 1250,
+                        "usd": 0.0
+                    }
+                ],
+                "diagnostics": []
+            }
+        },
+        {
+            "id": "mb-0034",
+            "title": "a host count never raises a bound",
+            "provider": "anthropic",
+            "baseTokens": 500,
+            "price": {
+                "documentPageTokenBound": 4568,
+                "maxDocumentPagesPerRequest": 100,
+                "countPolicy": "provider",
+                "countMargin": 0.1
+            },
+            "parts": [
+                {
+                    "kind": "document",
+                    "transport": "file_id",
+                    "bytes": null
+                }
+            ],
+            "counter": [
+                10000000
+            ],
+            "expected": {
+                "inputTokens": 457300,
+                "mediaTokens": 456800,
+                "mediaUsd": 0.0,
+                "parts": [
+                    {
+                        "kind": "document",
+                        "source": "provider_cap",
+                        "units": 100,
+                        "tokens": 456800,
+                        "usd": 0.0
+                    }
+                ],
+                "diagnostics": []
+            }
+        },
+        {
+            "id": "mb-0035",
+            "title": "a count alone is not a bound: no structural source and no window is still refused",
+            "provider": "anthropic",
+            "baseTokens": 500,
+            "price": {
+                "countPolicy": "provider"
+            },
+            "parts": [
+                {
+                    "kind": "document",
+                    "transport": "file_id",
+                    "bytes": null
+                }
+            ],
+            "counter": [
+                1000
+            ],
+            "expected": {
+                "refused": "budget_input_unbounded"
+            }
+        },
+        {
+            "id": "mb-0036",
+            "title": "a count lowers the window",
+            "provider": "anthropic",
+            "baseTokens": 500,
+            "price": {
+                "countPolicy": "provider",
+                "contextWindowTokens": 200000,
+                "countMargin": 0.1
+            },
+            "parts": [
+                {
+                    "kind": "document",
+                    "transport": "file_id",
+                    "bytes": null
+                }
+            ],
+            "counter": [
+                9999
+            ],
+            "expected": {
+                "inputTokens": 11499,
+                "mediaTokens": 10999,
+                "mediaUsd": 0.0,
+                "parts": [
+                    {
+                        "kind": "document",
+                        "source": "counted",
+                        "units": null,
+                        "tokens": 10999,
+                        "usd": 0.0
+                    }
+                ],
+                "diagnostics": []
+            }
+        },
+        {
+            "id": "mb-0037",
+            "title": "a failing counter falls back and never refuses",
+            "provider": "anthropic",
+            "baseTokens": 500,
+            "price": {
+                "documentPageTokenBound": 4568,
+                "maxDocumentPagesPerRequest": 100,
+                "countPolicy": "provider"
+            },
+            "parts": [
+                {
+                    "kind": "document",
+                    "transport": "file_id",
+                    "bytes": null
+                },
+                {
+                    "kind": "document",
+                    "transport": "file_id",
+                    "bytes": null
+                },
+                {
+                    "kind": "document",
+                    "transport": "file_id",
+                    "bytes": null
+                },
+                {
+                    "kind": "document",
+                    "transport": "file_id",
+                    "bytes": null
+                }
+            ],
+            "counter": [
+                "throws",
+                null,
+                -1,
+                1.5
+            ],
+            "expected": {
+                "inputTokens": 1827700,
+                "mediaTokens": 1827200,
+                "mediaUsd": 0.0,
+                "parts": [
+                    {
+                        "kind": "document",
+                        "source": "provider_cap",
+                        "units": 100,
+                        "tokens": 456800,
+                        "usd": 0.0
+                    },
+                    {
+                        "kind": "document",
+                        "source": "provider_cap",
+                        "units": 100,
+                        "tokens": 456800,
+                        "usd": 0.0
+                    },
+                    {
+                        "kind": "document",
+                        "source": "provider_cap",
+                        "units": 100,
+                        "tokens": 456800,
+                        "usd": 0.0
+                    },
+                    {
+                        "kind": "document",
+                        "source": "provider_cap",
+                        "units": 100,
+                        "tokens": 456800,
+                        "usd": 0.0
+                    }
+                ],
+                "diagnostics": [
+                    "input_counter_failed"
+                ]
+            }
+        },
+        {
+            "id": "mb-0038",
+            "title": "the structural policy never asks the counter",
+            "provider": "anthropic",
+            "baseTokens": 500,
+            "price": {
+                "documentPageTokenBound": 4568,
+                "maxDocumentPagesPerRequest": 100
+            },
+            "parts": [
+                {
+                    "kind": "document",
+                    "transport": "file_id",
+                    "bytes": null
+                }
+            ],
+            "counter": [
+                1
+            ],
+            "expected": {
+                "inputTokens": 457300,
+                "mediaTokens": 456800,
+                "mediaUsd": 0.0,
+                "parts": [
+                    {
+                        "kind": "document",
+                        "source": "provider_cap",
+                        "units": 100,
+                        "tokens": 456800,
+                        "usd": 0.0
+                    }
+                ],
+                "diagnostics": []
+            }
+        },
+        {
+            "id": "mb-0039",
+            "title": "server tools: a count is not applied",
+            "provider": "anthropic",
+            "baseTokens": 500,
+            "serverTools": true,
+            "price": {
+                "documentPageTokenBound": 4568,
+                "maxDocumentPagesPerRequest": 100,
+                "countPolicy": "provider"
+            },
+            "parts": [
+                {
+                    "kind": "document",
+                    "transport": "file_id",
+                    "bytes": null
+                }
+            ],
+            "counter": [
+                1000
+            ],
+            "expected": {
+                "inputTokens": 457300,
+                "mediaTokens": 456800,
+                "mediaUsd": 0.0,
+                "parts": [
+                    {
+                        "kind": "document",
+                        "source": "provider_cap",
+                        "units": 100,
+                        "tokens": 456800,
+                        "usd": 0.0
+                    }
+                ],
+                "diagnostics": []
+            }
+        },
+        {
+            "id": "mb-0040",
+            "title": "a text-only call is capped by the window too",
+            "provider": "anthropic",
+            "baseTokens": 250000,
+            "price": {
+                "contextWindowTokens": 200000
+            },
+            "parts": [],
+            "expected": {
+                "inputTokens": 200000,
+                "mediaTokens": 0,
+                "mediaUsd": 0.0,
+                "parts": [],
+                "diagnostics": [
+                    "input_window_bound"
+                ]
+            }
+        },
+        {
+            "id": "mb-0041",
+            "title": "a text-only call with no media keys passes its base through",
+            "provider": "anthropic",
+            "baseTokens": 250000,
+            "price": [],
+            "parts": [],
+            "expected": {
+                "inputTokens": 250000,
+                "mediaTokens": 0,
+                "mediaUsd": 0.0,
+                "parts": [],
+                "diagnostics": []
+            }
+        },
+        {
+            "id": "mb-0042",
+            "title": "a zero window is refused, not ignored",
+            "provider": "anthropic",
+            "baseTokens": 10,
+            "price": {
+                "contextWindowTokens": 0
+            },
+            "parts": [],
+            "expected": {
+                "refused": "budget_input_unbounded"
+            }
+        },
+        {
+            "id": "mb-0043",
+            "title": "a negative per-page bound is refused",
+            "provider": "anthropic",
+            "baseTokens": 10,
+            "price": {
+                "documentPageTokenBound": -4568,
+                "maxDocumentPagesPerRequest": 100
+            },
+            "parts": [
+                {
+                    "kind": "document",
+                    "transport": "file_id",
+                    "bytes": null
+                }
+            ],
+            "expected": {
+                "refused": "budget_input_unbounded"
+            }
+        },
+        {
+            "id": "mb-0044",
+            "title": "a fractional page cap is refused",
+            "provider": "anthropic",
+            "baseTokens": 10,
+            "price": {
+                "documentPageTokenBound": 4568,
+                "maxDocumentPagesPerRequest": 1.5
+            },
+            "parts": [
+                {
+                    "kind": "document",
+                    "transport": "file_id",
+                    "bytes": null
+                }
+            ],
+            "expected": {
+                "refused": "budget_input_unbounded"
+            }
+        },
+        {
+            "id": "mb-0045",
+            "title": "a string window is refused",
+            "provider": "anthropic",
+            "baseTokens": 10,
+            "price": {
+                "contextWindowTokens": "200000"
+            },
+            "parts": [],
+            "expected": {
+                "refused": "budget_input_unbounded"
+            }
+        },
+        {
+            "id": "mb-0046",
+            "title": "a boolean byte rate is refused",
+            "provider": "gemini",
+            "baseTokens": 10,
+            "price": {
+                "audioMinBytesPerSecond": true
+            },
+            "parts": [],
+            "expected": {
+                "refused": "budget_input_unbounded"
+            }
+        },
+        {
+            "id": "mb-0047",
+            "title": "an unknown count policy is refused",
+            "provider": "anthropic",
+            "baseTokens": 10,
+            "price": {
+                "countPolicy": "guess"
+            },
+            "parts": [],
+            "expected": {
+                "refused": "budget_input_unbounded"
+            }
+        },
+        {
+            "id": "mb-0048",
+            "title": "a negative count margin is refused",
+            "provider": "anthropic",
+            "baseTokens": 10,
+            "price": {
+                "countMargin": -0.5
+            },
+            "parts": [],
+            "expected": {
+                "refused": "budget_input_unbounded"
+            }
+        },
+        {
+            "id": "mb-0049",
+            "title": "a negative per-page USD is refused",
+            "provider": "mistral",
+            "baseTokens": 10,
+            "price": {
+                "documentPerPageUsd": -0.001
+            },
+            "parts": [],
+            "expected": {
+                "refused": "budget_input_unbounded"
+            }
+        },
+        {
+            "id": "mb-0050",
+            "title": "a window beyond 2^53 - 1 is refused",
+            "provider": "anthropic",
+            "baseTokens": 10,
+            "price": {
+                "contextWindowTokens": 9007199254740992
+            },
+            "parts": [],
+            "expected": {
+                "refused": "budget_input_unbounded"
+            }
+        },
+        {
+            "id": "mb-0051",
+            "title": "a huge per-page bound times a huge cap saturates",
+            "provider": "anthropic",
+            "baseTokens": 9007199254740000,
+            "price": {
+                "documentPageTokenBound": 9007199254740991,
+                "maxDocumentPagesPerRequest": 9007199254740991
+            },
+            "parts": [
+                {
+                    "kind": "document",
+                    "transport": "file_id",
+                    "bytes": null
+                }
+            ],
+            "expected": {
+                "inputTokens": 9007199254740991,
+                "mediaTokens": 9007199254740991,
+                "mediaUsd": 0.0,
+                "parts": [
+                    {
+                        "kind": "document",
+                        "source": "provider_cap",
+                        "units": 9007199254740991,
+                        "tokens": 9007199254740991,
+                        "usd": 0.0
+                    }
+                ],
+                "diagnostics": []
+            }
+        },
+        {
+            "id": "mb-0052",
+            "title": "a negative base is refused",
+            "provider": "anthropic",
+            "baseTokens": -1,
+            "price": [],
+            "parts": [],
+            "expected": {
+                "refused": "budget_input_unbounded"
+            }
+        }
+    ]
+}
