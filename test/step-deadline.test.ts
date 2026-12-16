@@ -514,3 +514,30 @@ describe('G-430 review round 3', () => {
     expect((timedCycle as HarnessError).code).toBe('step_deadline_exceeded');
   });
 });
+
+describe('G-430 review round 4: nothing a client builds steers the classification', () => {
+  it('leaves a late failure whose prototype trap throws as the client\'s own', async () => {
+    const hostile = new Proxy(new AuthFailure('401'), {
+      getPrototypeOf() { throw new Error('hostile trap'); },
+    });
+    const failure = await runtime(onAbort((_resolve, reject) => { reject(hostile); }))
+      .send((await aSession()).withStepDeadline(0.05), 'go', undefined, RunContext.root('proxy', new RunBudget(10, null, 3600)))
+      .catch((error: unknown) => error);
+
+    expect(failure).toBe(hostile);
+  });
+
+  it('puts no label on the run row for a step deadline error the client forged', async () => {
+    const forged = HarnessError.stepDeadlineExceeded(30, null, null, 'FORGED<label>');
+    const session = await aSession();
+    const failure = await runtime(async () => { throw forged; })
+      .send(session, 'go')
+      .catch((error: unknown) => error);
+
+    expect(failure).toBe(forged);
+    const run = await session.run();
+    expect(run?.status).toBe('failed');
+    expect(run !== null && Object.hasOwn(run, 'deadline_failure')).toBe(false);
+    expect(JSON.stringify(run)).not.toContain('FORGED');
+  });
+});

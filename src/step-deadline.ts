@@ -92,6 +92,17 @@ export function isDeadlineFailure(failure: unknown, reason: unknown): boolean {
  * itself (text, tool calls) is dropped here, so it cannot travel on as the
  * cause of the error the run ends with.
  */
+const LATE_ANSWERS = new WeakSet<object>();
+
+/**
+ * Whether `failure` is a LateStepAnswer this module built: by identity, so a
+ * Proxy or a forged object (whose prototype trap could throw or lie to
+ * `instanceof`) is never one.
+ */
+export function isLateStepAnswer(failure: unknown): failure is LateStepAnswer {
+  return typeof failure === 'object' && failure !== null && LATE_ANSWERS.has(failure);
+}
+
 export class LateStepAnswer extends Error {
   readonly costUsd: number | null;
 
@@ -105,5 +116,6 @@ export class LateStepAnswer extends Error {
       cost = null;
     }
     this.costUsd = typeof cost === 'number' && Number.isFinite(cost) ? cost : null;
+    LATE_ANSWERS.add(this);
   }
 }

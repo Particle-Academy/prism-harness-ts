@@ -66,7 +66,25 @@ import type { HarnessTool, ToolAuthorizer, ToolRegistry } from './tools.js';
 import { settleWithRefusalScope } from './refusals.js';
 import { RunStepTagger, StepChannel, type RunStep, type ToolCallOutcome } from './steps.js';
 import { planApprovalGate } from './plans/tools.js';
-import { LateStepAnswer, isDeadlineFailure, partialTextOf, stepDeadlineFor, stepDeadlineSeconds, type StepDeadline } from './step-deadline.js';
+import { LateStepAnswer, isDeadlineFailure, isLateStepAnswer, partialTextOf, stepDeadlineFor, stepDeadlineSeconds, type StepDeadline } from './step-deadline.js';
+
+/**
+ * The step deadline errors this runtime threw itself, by identity, with the
+ * label each records on the run row (G-430). An error a client built (a forged
+ * `step_deadline_exceeded`, say) is never in it, so the row never takes a
+ * label from anywhere but the runtime.
+ */
+const DEADLINE_LABELS = new WeakMap<object, string>();
+
+function branded(error: HarnessError, label: string): HarnessError {
+  DEADLINE_LABELS.set(error, label);
+
+  return error;
+}
+
+function deadlineLabelOf(error: unknown): string | null {
+  return typeof error === 'object' && error !== null ? DEADLINE_LABELS.get(error) ?? null : null;
+}
 
 /** The client's answer, or the abort reason once `signal` aborts; a late answer is dropped. */
 function abortableStep<T>(work: T | PromiseLike<T>, signal: AbortSignal): Promise<T> {
@@ -1367,7 +1385,7 @@ export class AgentRuntime {
       const failure = documentCode(error) ?? runFailure(error);
 
       try {
-        await session.failRun(runId, failure, error instanceof HarnessError && error.code === 'step_deadline_exceeded' ? error.deadlineFailure : null);
+        await session.failRun(runId, failure, deadlineLabelOf(error));
       } catch {
         // The event is still emitted and the error still reaches the caller.
       }
@@ -1425,7 +1443,7 @@ export class AgentRuntime {
       // Only a failure that SAYS it was the deadline is relabelled: a 401 that
       // happened to arrive late is still the client's own failure.
       if (!controller.signal.aborted) throw failure;
-      if (failure instanceof LateStepAnswer) {
+      if (isLateStepAnswer(failure)) {
         // Answered inside the grace, after the deadline: refused, and charged
         // what it reports (unmetered when it reports nothing).
         const cost = failure.costUsd;
@@ -1507,7 +1525,7 @@ export class AgentRuntime {
           // fails closed on it, as PHP settles a failed call).
           run.ledger.recordSteps(1);
           run.ledger.recordCost(stopped.costUsd, session.agent);
-          if (deadline.bound === 'step') throw HarnessError.stepDeadlineExceeded(deadline.seconds, stopped.partialText, stopped.passed, stopped.stoppedBy);
+          if (deadline.bound === 'step') throw branded(HarnessError.stepDeadlineExceeded(deadline.seconds, stopped.partialText, stopped.passed, stopped.stoppedBy), stopped.stoppedBy);
           // The run's own time ran out: exactly the between-steps time stop.
           // Decided here, never re-derived from the ledger's clock: a timer can
           // fire a millisecond before Date.now() agrees, and a step just counted
