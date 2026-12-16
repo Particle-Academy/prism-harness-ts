@@ -2263,7 +2263,6 @@ export class AgentRuntime {
     /** G-391.3: continuations taken, and whether the run ended empty. */
     blank: { continued: number; empty: boolean } = { continued: 0, empty: false },
   ): Promise<AgentResponse> {
-    const reported = RunOutcome.ofRun(finishReason, blank.empty);
     await session.completeRun(runId, finishReason, called);
     // Released BEFORE the event, as on the failure path (round 13): settling
     // never throws (each settle reports its own failure by class name).
@@ -2273,6 +2272,7 @@ export class AgentRuntime {
       // The hold stays and only over-charges until it expires.
     }
     const stop = stoppedBecause === null || !budgetStop ? null : run.ledger.stopCode(run.budget);
+    const reported = RunOutcome.ofRun(finishReason, blank.empty, stop);
     this.#events?.emit({
       type: 'run.finished',
       runId,

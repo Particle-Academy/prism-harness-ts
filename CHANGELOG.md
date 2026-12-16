@@ -8,7 +8,9 @@
   12-codepoint set, no tool call, no document) is blank. The run sends the
   mode's `continuation_text` (default `Please continue.`) and asks again, up to
   `blank_continuations` times (0 to 3, default 1), each through every pre-step
-  gate. A cancel, the limit or the step budget ends it `empty`.
+  gate. The limit or the step budget ends it `empty`; a cancel, checked
+  first, ends it cancelled (`outcome` and `stopReason` `cancelled`, never
+  `max_steps`).
 - An empty run's `finishReason` (response, `run.finished`, run row) reads
   `empty`, never `stop`. Responses and `run.finished` carry `outcome`,
   `stopReason`, `providerStopReason` and `blankContinuations`; responses also

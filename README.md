@@ -629,12 +629,13 @@ Every response and `run.finished` also carry the following. `run.continued` (`re
 
 | field | values |
 |---|---|
-| `outcome` | `completed`, `empty`, `awaiting_approval`, `max_steps`, `max_tokens`, `refusal`, `failed` |
-| `stopReason` | `end_turn`, `max_tokens`, `max_turn_requests`, `refusal`; null when there is none |
+| `outcome` | `completed`, `empty`, `awaiting_approval`, `cancelled`, `max_steps`, `max_tokens`, `refusal`, `failed` |
+| `stopReason` | `end_turn`, `max_tokens`, `max_turn_requests`, `refusal`, `cancelled`; null when there is none |
 | `providerStopReason` | the provider's own stop reason; always null here, because `LlmResponse` carries no raw response |
 | `blankContinuations` | continuations the run took |
 
-A run stopped by its step budget (`budget_exhausted`) reads `max_steps` /
+A cancelled run (`budget_exhausted` with stop code `cancelled`) reads `cancelled` /
+`cancelled`. A run stopped by its step, time or cost budget reads `max_steps` /
 `max_turn_requests`; a run parked on approval reads `awaiting_approval` / `end_turn`.
 
 With `stepEvents` on, the `run.stepped` event for a blank step's `step_finish` has

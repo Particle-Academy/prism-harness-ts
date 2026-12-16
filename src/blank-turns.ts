@@ -135,6 +135,8 @@ export const RunOutcome = {
   COMPLETED: 'completed',
   EMPTY: 'empty',
   AWAITING_APPROVAL: 'awaiting_approval',
+  /** A run its host or a person cancelled: never `max_steps`, a budget nobody spent. */
+  CANCELLED: 'cancelled',
   MAX_STEPS: 'max_steps',
   MAX_TOKENS: 'max_tokens',
   REFUSAL: 'refusal',
@@ -213,17 +215,19 @@ export const RunOutcome = {
   },
 
   /**
-   * The outcome of a run this port ends by its own finish string: a step
-   * budget stop (`budget_exhausted`) is `max_steps`; a turn parked on a
+   * The outcome of a run this port ends by its own finish string: a
+   * `budget_exhausted` stop whose code is `cancelled` is `cancelled` (it wins
+   * over an empty end); any other budget stop is `max_steps`; a turn parked on a
    * person (`awaiting_approval`) is awaiting approval; a turn whose step was
    * replaced or parked elsewhere (DECISION 8) stopped with calls left, as the
    * reference reports it. Any other string is the model's finish.
    *
    * @internal Used by the runtime.
    */
-  ofRun(finishReason: string, empty: boolean): { outcome: string; stopReason: string | null; isError: boolean } {
+  ofRun(finishReason: string, empty: boolean, stopCode: string | null = null): { outcome: string; stopReason: string | null; isError: boolean } {
     switch (finishReason) {
       case 'budget_exhausted':
+        if (stopCode === RunOutcome.CANCELLED) return { outcome: RunOutcome.CANCELLED, stopReason: RunOutcome.CANCELLED, isError: false };
         return { outcome: RunOutcome.MAX_STEPS, stopReason: 'max_turn_requests', isError: false };
       case 'awaiting_approval':
         return { outcome: RunOutcome.AWAITING_APPROVAL, stopReason: 'end_turn', isError: false };
