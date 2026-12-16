@@ -229,13 +229,13 @@ export class HarnessError extends Error {
     return new HarnessError('run_not_permitted', reason);
   }
 
-  /** A newer step on the run's session waits on approval: the run takes no further model step (G-387 round 16). */
   /** One model step ran past its own deadline (G-430); the client's failure is the cause. */
   static stepDeadlineExceeded(seconds: number, partialText: string | null, cause: unknown): HarnessError {
     const shown = String(Number(seconds.toFixed(3)));
     return new HarnessError('step_deadline_exceeded', `A model step did not finish within its ${shown}-second step deadline.`, { cause, partialText });
   }
 
+  /** A newer step on the run's session waits on approval: the run takes no further model step (G-387 round 16). */
   static parkedElsewhere(): HarnessError {
     return new HarnessError('parked_elsewhere', 'This run may not take another model step (parked_elsewhere): a newer step on its session is waiting on approval.');
   }

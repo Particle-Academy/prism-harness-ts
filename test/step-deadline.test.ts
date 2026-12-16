@@ -19,6 +19,7 @@ import {
   type RuntimeConfig,
   type Session,
 } from '../src/index.js';
+import { stopCodeOf } from '../src/runtime.js';
 
 /*
  * G-430: a per-step deadline, from the caller, else the run's remaining
@@ -188,17 +189,45 @@ describe('G-430 when the deadline passes', () => {
     const bus = new HarnessEvents();
     bus.listen((event) => events.push(event));
     const session = (await aSession()).withStepDeadline(840);
+    const seen: LlmRequest[] = [];
+    const run = RunContext.root('time-root', new RunBudget(10, null, 2));
 
-    const response = await runtime(streamingUntilAborted('The answer so far'), {}, undefined, bus)
-      .send(session, 'go', undefined, RunContext.root('time-root', new RunBudget(10, null, 0.5)));
+    const response = await runtime(recording(seen, streamingUntilAborted('The answer so far')), {}, undefined, bus)
+      .send(session, 'go', undefined, run);
 
+    // The step was actually sent, cut to the run's remaining time.
+    expect(seen).toHaveLength(1);
+    expect(seen[0]!.stepDeadline).toBeLessThan(840);
     expect(response.finishReason).toBe('budget_exhausted');
     expect(response.stoppedBecause).toMatch(/^time budget exhausted \(/);
+    expect(stopCodeOf(response)).toBe('time');
     expect(response.partialText).toBe('The answer so far');
+    // Ran until stopped: counted, and charged as unmetered so a cost cap fails closed.
+    expect(run.ledger.steps).toBe(1);
+    expect(run.ledger.unmeteredRuns).toBe(1);
     expect(events.filter((event) => event.type === 'run.finished')).toHaveLength(1);
     expect(events.some((event) => event.type === 'run.failed')).toBe(false);
     // Never recorded as an answer that would replay as finished.
     expect((await session.thread().messages()).some((m) => m.message.type === 'assistant')).toBe(false);
+  });
+
+  it('names the time stop, not the step cap, when the run-bound step was the last one allowed', async () => {
+    const response = await runtime(streamingUntilAborted('so far'))
+      .send((await aSession()).withStepDeadline(840), 'go', undefined, RunContext.root('last', new RunBudget(1, null, 1)));
+
+    expect(response.finishReason).toBe('budget_exhausted');
+    expect(response.stoppedBecause).toMatch(/^time budget exhausted \(/);
+    expect(stopCodeOf(response)).toBe('time');
+  });
+
+  it('keeps the time stop and the partial text through sendStructured()', async () => {
+    const response = await runtime(streamingUntilAborted('{"half":'))
+      .sendStructured((await aSession()).withStepDeadline(840), 'go', { type: 'object' }, undefined, RunContext.root('shaped', new RunBudget(10, null, 1)));
+
+    expect(response.finishReason).toBe('budget_exhausted');
+    expect(response.structured).toBeNull();
+    expect(stopCodeOf(response)).toBe('time');
+    expect(response.partialText).toBe('{"half":');
   });
 
   it('matches the between-steps time check: the same finish reason, stop and event', async () => {
@@ -212,15 +241,19 @@ describe('G-430 when the deadline passes', () => {
     expect(seen).toHaveLength(0);
     expect(response.finishReason).toBe('budget_exhausted');
     expect(response.stoppedBecause).toMatch(/^time budget exhausted \(/);
+    expect(stopCodeOf(response)).toBe('time');
     expect(Object.hasOwn(response, 'partialText')).toBe(false);
     expect(events.filter((event) => event.type === 'run.finished')).toHaveLength(1);
   });
 
   it('ends a step whose OWN deadline ran out with step_deadline_exceeded and the partial text', async () => {
     const session = (await aSession()).withStepDeadline(0.05);
+    const run = RunContext.root('own-root', new RunBudget(10, null, 3600));
     const failure = await runtime(streamingUntilAborted('partial text'))
-      .send(session, 'go', undefined, RunContext.root('own-root', new RunBudget(10, null, 3600)))
+      .send(session, 'go', undefined, run)
       .catch((error: unknown) => error);
+
+    expect(run.ledger.unmeteredRuns).toBe(1);
 
     expect(failure).toBeInstanceOf(HarnessError);
     expect((failure as HarnessError).code).toBe('step_deadline_exceeded');

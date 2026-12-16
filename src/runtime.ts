@@ -1486,14 +1486,18 @@ export class AgentRuntime {
       } else {
         const stopped = await this.#withinDeadline(request, deadline);
         if ('passed' in stopped) {
-          // The request was sent; its cost is unknown, as on any failed step.
+          // The request was sent and ran until it was stopped: it is counted,
+          // and its cost is unknown, so it is charged as unmetered (a cost cap
+          // fails closed on it, as PHP settles a failed call).
           run.ledger.recordSteps(1);
+          run.ledger.recordCost(null, session.agent);
           if (deadline.bound === 'step') throw HarnessError.stepDeadlineExceeded(deadline.seconds, stopped.partialText, stopped.passed);
-          // The run's own time ran out: exactly the between-steps stop.
-          const budgetStop = run.ledger.exhaustion(run.budget)
-            ?? `time budget exhausted (${Math.trunc(run.ledger.elapsedSeconds())}s of ${run.budget.maxSeconds}s used)`;
-          const ended = await this.#finish(session, runId, called, 'budget_exhausted', text, run, budgetStop);
-          return stopped.partialText === null ? ended : { ...ended, partialText: stopped.partialText };
+          // The run's own time ran out: exactly the between-steps time stop.
+          // Decided here, never re-derived from the ledger's clock: a timer can
+          // fire a millisecond before Date.now() agrees, and a step just counted
+          // could make the ledger report the step cap instead.
+          const budgetStop = `time budget exhausted (${Math.trunc(run.ledger.elapsedSeconds())}s of ${run.budget.maxSeconds}s used)`;
+          return this.#finish(session, runId, called, 'budget_exhausted', text, run, budgetStop, 'time', stopped.partialText);
         }
         response = stopped.response;
       }
@@ -2223,8 +2227,14 @@ export class AgentRuntime {
     text: string,
     run: RunContext,
     stoppedBecause: string | null,
-    /** False when `stoppedBecause` is not a budget stop (DECISION 8: replaced / parked_elsewhere). */
-    budgetStop = true,
+    /**
+     * False when `stoppedBecause` is not a budget stop (DECISION 8: replaced /
+     * parked_elsewhere). A stop code when the caller already knows which stop
+     * it is (G-430: a run-bound step deadline is always 'time').
+     */
+    budgetStop: boolean | RunStop = true,
+    /** The text a step stopped by the run's time had delivered (G-430). */
+    partialText: string | null = null,
   ): Promise<AgentResponse> {
     await session.completeRun(runId, finishReason, called);
     // Released BEFORE the event, as on the failure path (round 13): settling
@@ -2234,7 +2244,9 @@ export class AgentRuntime {
     } catch {
       // The hold stays and only over-charges until it expires.
     }
-    const stop = stoppedBecause === null || !budgetStop ? null : run.ledger.stopCode(run.budget);
+    const stop = stoppedBecause === null || budgetStop === false
+      ? null
+      : (typeof budgetStop === 'string' ? budgetStop : run.ledger.stopCode(run.budget));
     this.#events?.emit({
       type: 'run.finished',
       runId,
@@ -2255,6 +2267,7 @@ export class AgentRuntime {
       finishReason,
       pendingApprovals: [],
       stoppedBecause,
+      ...(partialText === null || partialText === '' ? {} : { partialText }),
     };
     if (stop !== null) STOPS.set(response, stop);
 
