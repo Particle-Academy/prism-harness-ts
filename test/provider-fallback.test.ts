@@ -532,6 +532,15 @@ describe('G-391.6 B: sequential provider fallback', () => {
     expect(r.waits).toEqual([250]);
   });
 
+  it('caps the wait between attempts at 5000 ms (READY R8)', async () => {
+    const r = new Rig(withChain([{ provider: 'openai', model: 'gpt-a' }]), { fallback_backoff_ms: 600_000 });
+    r.wire.reply('claude-a', overloaded()).reply('gpt-a', text('ok'));
+
+    await r.runtime.send(r.session(), 'go');
+
+    expect(r.waits).toEqual([5000]);
+  });
+
   it('never falls back after the run was cancelled during the attempt', async () => {
     const r = new Rig(withChain([{ provider: 'openai', model: 'gpt-a' }]));
     const run = RunContext.root('h', new RunBudget(8));

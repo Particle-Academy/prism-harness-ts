@@ -590,16 +590,23 @@ describe('G-391.6 A: tools that outlast their turn', () => {
     expect(r.requests).toHaveLength(1);
     expect((await r.session().run())).toMatchObject({ id: response.runId, status: 'cancelled' });
     expect((await tasks.find('plan-1'))!.state()).toBe('claimed');
+    // The record keeps hashes only (READY R2), and lists nothing pending.
+    expect(await r.session().pendingTools()).toEqual([]);
+    const tombstone = (await r.session().pendingToolRecord())!;
+    expect(tombstone).toEqual({ run_id: response.runId, held: [], cancelled: true, calls: [expect.any(Object), expect.any(Object)] });
+    for (const call of tombstone.calls as JsonObject[]) expect(Object.keys(call).sort()).toEqual(['hash', 'id', 'status']);
     // A late completion changes nothing, and is told so.
     expect(await r.session().completeTool(r.capabilities[0]!, 'late')).toBe('already_done');
     expect(await r.session().expirePendingTools()).toBe(0);
     expect(await r.storedResults('call_a')).toEqual([CANCELLED_TEXT]);
     expect(r.requests).toHaveLength(1);
-    // The session is free: a new turn proceeds.
-    expect((await r.runtime.send(r.session(), 'next')).text).toBe('never');
     expect(await r.session().completeTool(r.capabilities[1]!, 'late')).toBe('already_done');
     // Nothing to cancel twice.
     expect(await r.session().cancelPendingTools()).toBe(false);
+    // The session is free: a new turn proceeds, and drops the record (READY R2).
+    expect((await r.runtime.send(r.session(), 'next')).text).toBe('never');
+    expect(await r.session().pendingToolRecord()).toBeNull();
+    expect(await r.session().completeTool(r.capabilities[1]!, 'late')).toBe('unknown');
     // A later tool may go pending again; the cancelled run's capabilities are then unknown.
     r.queue.push(r.calls(['write_doc', 'call_c']));
     expect((await r.runtime.send(r.session(), 'write again')).finishReason).toBe('awaiting_tool');
