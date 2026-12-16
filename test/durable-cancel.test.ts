@@ -1008,6 +1008,10 @@ describe('durable cross-process cancel (G-285)', () => {
     expect(field(r.events[0], 'state')).toBe('parked');
     expect(field(r.events[1], 'runId')).toBe(runId);
     expect(await approvalStatus(r.web(), pending.id)).toBe('cancelled');
+    // R5: it reads cancelled, and says why, like any settled parked run.
+    const settled = (await r.web().run())!;
+    expect(settled.status).toBe('cancelled');
+    expect(settled.failure).toBe('cancelled');
     expect(await cancel(r.web(), runId)).toBe('not-running');
     expect(r.names()).toEqual(['run.cancel_requested', 'run.cancelled']);
     const requests = r.requests.length;
