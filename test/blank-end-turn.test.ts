@@ -183,7 +183,7 @@ describe('a blank end_turn is continued, bounded, and never read as success', ()
   it.each([1, 3])('ends EMPTY when every attempt is blank, after exactly 1 + max requests (max %i)', async (limit) => {
     const { session } = await rig();
     const script = queue(Array.from({ length: limit + 2 }, () => BLANK));
-    const { runtime, seen } = world(script, modes({ blank_continuations: limit }));
+    const { runtime, seen } = world(script, modes({ blank_continuations: limit as number }));
 
     const response = await runtime.send(session, 'Hello?');
 
@@ -243,7 +243,7 @@ describe('a blank end_turn is continued, bounded, and never read as success', ()
   it.each([4, -1, '1', 1.5, true, Number.NaN])('refuses a mode blank_continuations of %s before any request', async (limit) => {
     const { session } = await rig();
     const script = queue([text()]);
-    const { runtime } = world(script, modes({ blank_continuations: limit }));
+    const { runtime } = world(script, modes({ blank_continuations: limit as number }));
 
     const refused = await runtime.send(session, 'Hello?').catch((error: unknown) => error);
 
@@ -274,7 +274,7 @@ describe('a blank end_turn is continued, bounded, and never read as success', ()
   it.each(['', ' \t\n', '​﻿ ', 42])('refuses a continuation text with nothing visible in it (%j)', async (value) => {
     const { session } = await rig();
     const script = queue([text()]);
-    const { runtime } = world(script, modes({ continuation_text: value }));
+    const { runtime } = world(script, modes({ continuation_text: value as string }));
 
     const refused = await runtime.send(session, 'Hello?').catch((error: unknown) => error);
 

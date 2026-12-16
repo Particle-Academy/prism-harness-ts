@@ -66,6 +66,7 @@ import type { HarnessTool, ToolAuthorizer, ToolRegistry } from './tools.js';
 import { settleWithRefusalScope } from './refusals.js';
 import { RunStepTagger, StepChannel, type RunStep, type ToolCallOutcome } from './steps.js';
 import { planApprovalGate } from './plans/tools.js';
+import { BlankTurns, RunOutcome } from './blank-turns.js';
 
 /**
  * What the runtime needs from a model, and NOTHING MORE.
@@ -157,6 +158,36 @@ export interface AgentResponse {
   pendingApprovals: readonly PendingApproval[];
   /** Set when the run stopped because the tree ran out of budget, or was cancelled. */
   stoppedBecause: string | null;
+  /**
+   * What the host must do with the run (G-391.3): `completed`, `empty`,
+   * `awaiting_approval`, `max_steps`, `max_tokens`, `refusal` or `failed`.
+   * A host MUST read this (or `empty`): an empty run's text is empty and it
+   * is not success.
+   */
+  outcome: string;
+  /** Normalised provider truth: `end_turn`, `max_tokens`, `max_turn_requests`, `refusal`; null when there is none. */
+  stopReason: string | null;
+  /**
+   * The provider's own stop reason, a short token, or null. Always null from
+   * this runtime: the LlmClient contract carries no raw provider response.
+   */
+  providerStopReason: string | null;
+  /** Blank end_turn continuations the run took (G-391.3). */
+  blankContinuations: number;
+  /**
+   * The run ended EMPTY (G-391.3): its last step was a blank end_turn and the
+   * bounded continuations did not recover it. `finishReason` then reads
+   * `empty`, never `stop`.
+   */
+  empty: boolean;
+  /** True only for a run whose model step failed; an empty run is not an error. */
+  isError: boolean;
+}
+
+/** A run's blank end_turn settings (G-391.3), decided once before it begins. */
+interface BlankSettings {
+  limit: number;
+  text: string;
 }
 
 /**
@@ -971,6 +1002,10 @@ export class AgentRuntime {
     // child only once the start has committed (G-387 round 7).
     const start = context != null && RunTrees.contextKind(context) === 'runner' ? RunStarts.startOf(context) : null;
     const mode = this.#modes.forAgent(session.agent).resolve(start?.mode ?? await session.mode());
+    // G-391.3: the mode's blank end_turn limit, lowered (never raised) by
+    // what the session asked for. A run asking for more is refused here,
+    // before a run exists and before any request.
+    const blank: BlankSettings = { limit: BlankTurns.limitFor(mode.blankContinuations, await session.blankContinuations()), text: mode.continuationText };
     // A turnId/actor-only context is METADATA: the run takes exactly the path
     // and budget it would take with no context at all.
     const execution = executionContext(context);
@@ -1287,7 +1322,7 @@ export class AgentRuntime {
           }
         }
 
-        return this.#loop(session, mode, turn, runId, provider, model, offered, called, systemPrompt, schema, steps, stored.length);
+        return this.#loop(session, mode, turn, runId, provider, model, offered, called, systemPrompt, blank, schema, steps, stored.length);
       });
     } catch (error) {
       // THE MODEL'S OWN WORDS DO NOT BELONG IN A RUN ROW OR AN EVENT. A schema
@@ -1362,6 +1397,7 @@ export class AgentRuntime {
     offered: readonly HarnessTool[],
     called: string[],
     systemPrompt: string,
+    blank: BlankSettings,
     schema?: Readonly<JsonObject>,
     steps?: RunStepTagger,
     history = Number.POSITIVE_INFINITY,
@@ -1369,6 +1405,8 @@ export class AgentRuntime {
     const thread = session.thread();
     let text = '';
     let finishReason = 'stop';
+    // Blank end_turn continuations this run has taken (G-391.3).
+    let continued = 0;
 
     for (;;) {
       // BEFORE the step, never after. Checking afterwards means the step that
@@ -1376,7 +1414,7 @@ export class AgentRuntime {
       const exhausted = run.ledger.exhaustion(run.budget);
 
       if (exhausted !== null) {
-        return await this.#finish(session, runId, called, 'budget_exhausted', text, run, exhausted);
+        return await this.#finish(session, runId, called, 'budget_exhausted', text, run, exhausted, true, { continued, empty: false });
       }
 
       // A named agent's ceiling, on the same root ledger: refused before the
@@ -1471,6 +1509,12 @@ export class AgentRuntime {
         : (response.additionalContent as JsonObject | undefined);
 
       const row: JsonObject = assistantRow(response.text, toolCalls, metadata, requests);
+      // G-391.3: a step that ended cleanly with nothing in it. Kept, and
+      // flagged beside the message for audit, in the runtime's own write:
+      // thread.ts honours the mark only on a row the runtime wrote.
+      const blankStep = failedFinish === null && BlankTurns.isBlank(finishReason, response.text, toolCalls, response.additionalContent,
+        schema === undefined ? undefined : (response.structured ?? null));
+      if (blankStep) row[BlankTurns.ROW_BLANK] = true;
       if (requests.length > 0) {
         row.harness_tool_names = offered.map(tool => tool.name);
         // The steps this run has used, its children's included, which its
@@ -1526,14 +1570,37 @@ export class AgentRuntime {
       }
 
       if (toolCalls.length === 0) {
-        steps?.stepFinish(response.text);
+        steps?.stepFinish(response.text, blankStep);
+        if (blankStep) {
+          // Cancel FIRST (G-285): a cancel wins over a continuation, and the
+          // run's end reads it as it does for any last step. Then the bound,
+          // then the step budget: every continuation is a real step.
+          if (!(await this.#cancelWaiting(run)) && continued < blank.limit && run.ledger.steps < run.budget.maxSteps) {
+            continued += 1;
+            this.#announceContinued(session, runId, run, continued, blank.limit);
+            // The text is the mode's constant, never anything from the turn.
+            await recordingInRun(runId, () => thread.record([{
+              type: 'user',
+              content: blank.text,
+              [BlankTurns.ROW_ORIGIN]: 'harness',
+              [BlankTurns.ROW_REASON]: BlankTurns.REASON,
+            }], runId));
+            // The next step passes every pre-step gate (cancel, steps, time, cost).
+            continue;
+          }
+          // EMPTY: never a clean stop, and for a structured turn no document
+          // and no schema check on the blank text.
+          const finished = await this.#finish(session, runId, called, RunOutcome.legacyFinish(finishReason, true), text, run, null, true, { continued, empty: true });
+
+          return schema === undefined ? finished : { ...finished, structured: null } as StructuredAgentResponse;
+        }
         if (schema !== undefined) {
           // Recorded first, then checked: the exchange happened either way, and
           // a failure here fails the run through the caller's catch.
           this.#assertDocument(schema, response);
         }
 
-        const finished = await this.#finish(session, runId, called, finishReason, text, run, null);
+        const finished = await this.#finish(session, runId, called, finishReason, text, run, null, true, { continued, empty: false });
 
         if (schema === undefined) return finished;
 
@@ -1662,7 +1729,7 @@ export class AgentRuntime {
         // the turn stays awaiting approval (listing what is still undecided).
         if (pausedStepIndex(after) !== stepIndex) {
           const stopped = pending.length > 0 ? 'parked_elsewhere' : 'replaced';
-          return await this.#finish(session, runId, called, stopped, text, run, stopped, false);
+          return await this.#finish(session, runId, called, stopped, text, run, stopped, false, { continued, empty: false });
         }
         const own = new Set(pending);
         waiting = requests.filter((request) => own.has(request.approval_id));
@@ -1681,6 +1748,10 @@ export class AgentRuntime {
           steps: run.ledger.steps,
           toolCalls: called,
           finishReason: 'awaiting_approval',
+          ...RunOutcome.ofRun('awaiting_approval', false),
+          providerStopReason: null,
+          blankContinuations: continued,
+          empty: false,
           pendingApprovals: gated.flatMap((call, index) => (waiting.includes(requests[index]!) ? [{
             id: requests[index]!.approval_id,
             toolCallId: call.id,
@@ -2123,6 +2194,43 @@ export class AgentRuntime {
     }
   }
 
+  /**
+   * Whether a cancel is waiting for this run, read before a blank end_turn
+   * continuation (G-391.3). On this base that is the run tree's ledger;
+   * G-285's durable cancel adds `await run.ledger.cancelRequested()` here.
+   */
+  async #cancelWaiting(run: RunContext): Promise<boolean> {
+    return run.ledger.cancelled;
+  }
+
+  /**
+   * `run.continued` (G-391.3), before the continuation is sent. No text of any
+   * kind. Observation only: whatever a host's own HarnessEvents throws is
+   * reported by class name and the run carries on.
+   */
+  #announceContinued(session: Session, runId: string, run: RunContext, attempt: number, max: number): void {
+    try {
+      this.#events?.emit({
+        type: 'run.continued',
+        runId,
+        sessionKey: session.key(),
+        reason: BlankTurns.REASON,
+        attempt,
+        max,
+        parentRunId: run.parentRunId,
+        rootRunId: run.rootRunId,
+        at: new Date().toISOString(),
+        ...(session.agent === null ? {} : { harnessAgent: session.agent }),
+      });
+    } catch (failure) {
+      try {
+        process.emitWarning(`A prism-harness event listener threw while handling [run.continued]: ${failureName(failure)}.`);
+      } catch {
+        // A host's warning handler that throws is the host's; the run goes on.
+      }
+    }
+  }
+
   async #finish(
     session: Session,
     runId: string,
@@ -2133,7 +2241,10 @@ export class AgentRuntime {
     stoppedBecause: string | null,
     /** False when `stoppedBecause` is not a budget stop (DECISION 8: replaced / parked_elsewhere). */
     budgetStop = true,
+    /** G-391.3: continuations taken, and whether the run ended empty. */
+    blank: { continued: number; empty: boolean } = { continued: 0, empty: false },
   ): Promise<AgentResponse> {
+    const reported = RunOutcome.ofRun(finishReason, blank.empty);
     await session.completeRun(runId, finishReason, called);
     // Released BEFORE the event, as on the failure path (round 13): settling
     // never throws (each settle reports its own failure by class name).
@@ -2152,6 +2263,11 @@ export class AgentRuntime {
       steps: run.ledger.steps,
       costUsd: run.ledger.unmeteredRuns > 0 ? null : run.ledger.costUsd,
       at: new Date().toISOString(),
+      outcome: reported.outcome,
+      stopReason: reported.stopReason,
+      // The LlmClient contract carries no raw provider response to read it from.
+      providerStopReason: null,
+      blankContinuations: blank.continued,
       ...(session.agent === null ? {} : { harnessAgent: session.agent }),
     });
 
@@ -2163,6 +2279,12 @@ export class AgentRuntime {
       finishReason,
       pendingApprovals: [],
       stoppedBecause,
+      outcome: reported.outcome,
+      stopReason: reported.stopReason,
+      providerStopReason: null,
+      blankContinuations: blank.continued,
+      empty: blank.empty,
+      isError: reported.isError,
     };
     if (stop !== null) STOPS.set(response, stop);
 
