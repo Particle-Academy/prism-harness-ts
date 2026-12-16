@@ -564,8 +564,13 @@ block. The run used to complete as `stop` with an empty answer. Now that step is
 
 - **It asks again, a bounded number of times.** The harness sends a continuation and
   takes a new step through every normal gate: steps, time, cost and cancel. A cancel
-  always wins. The continuation is `continuation_text` (default `Please continue.`), a
-  constant from config, never built from the turn.
+  is read first and always wins: no continuation is sent, and the run ends as a
+  cancelled run does (`finishReason` `budget_exhausted`, `stoppedBecause`
+  `cancelled`), not as `empty`. The continuation is `continuation_text` (default
+  `Please continue.`), a constant from config, never built from the turn. It is
+  written only while the blank turn is still the thread's last row: when anything
+  else was recorded in between, nothing is written and the run's normal gates decide
+  (a step parked there stops the run with `parked_elsewhere`; it is never denied).
 - **It ends `empty` when the continuations do not recover it.**
   - `response.empty` is true, `response.outcome` is `empty`, `response.stopReason` is
     `end_turn` and `response.isError` is false.
@@ -578,6 +583,15 @@ block. The run used to complete as `stop` with an empty answer. Now that step is
   `harness_origin: 'harness'` and `harness_reason: 'blank_end_turn'`, written by the
   runtime, so it is never mistaken for the person's words. Only the runtime's own write
   can set these keys: on a row recorded through `thread().record()` they read as absent.
+- **It sends the blank turn as `(no reply)`.** In what your client receives, a blank
+  turn the runtime recorded is one assistant message with the content `(no reply)`
+  (`BlankTurns.PLACEHOLDER`) and nothing else: no tool calls, no additional content,
+  no thinking. So the continuation never follows tool results directly. The same
+  holds when the conversation is replayed later, including the blank last turn of an
+  empty run, so live and replayed requests carry the same messages. The thread keeps
+  the turn as it was (empty, flagged); the placeholder is never stored. The row marks
+  are never sent to the client, and a row another writer recorded is sent as its own
+  content whatever keys it carries.
 
 ```ts
 const modes = new ModeRegistry({

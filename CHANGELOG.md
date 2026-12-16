@@ -22,6 +22,17 @@
   is refused before the run begins. `BlankTurns` and `RunOutcome` are exported.
 - A structured turn that stays blank ends `empty` with `structured: null`, no
   schema check.
+- What the client receives: a blank turn the runtime recorded is sent as one
+  assistant message `(no reply)` (`BlankTurns.PLACEHOLDER`) with no tool calls,
+  additional content or thinking, live and on replay alike (the blank last turn
+  of an empty run included). Storage is unchanged; the placeholder is never
+  stored. The blank-turn row marks are never sent to the client.
+- A cancel during the blank step is read before the limit and the step budget:
+  no continuation, and the run ends as a cancelled step does today
+  (`budget_exhausted`, `stoppedBecause: 'cancelled'`), not `empty`.
+- The continuation is written only while the blank row is still the thread's
+  last row; a step another writer parked in between is never superseded (the
+  run stops with `parked_elsewhere`).
 
 ### Fixed: every request a provider is sent answers every call, in its own step (G-387 round 17)
 
