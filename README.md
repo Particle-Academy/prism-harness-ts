@@ -494,7 +494,9 @@ session.withStepDeadline(null); // back to the mode's or the app's
   steps: `finishReason` `budget_exhausted`, `stoppedBecause` `time budget exhausted (...)`. A
   client that streams may reject on abort with an error carrying `partialText`; that text is on
   the error (`error.partialText`) or the response (`response.partialText`), is never recorded in
-  the thread, and is model output to treat as untrusted data.
+  the thread, and is model output to treat as untrusted data. A step stopped by its deadline
+  ran and spent tokens: it counts as a step and is charged as unmetered, so a cost cap fails
+  closed on it.
 
 ## Structured turns
 

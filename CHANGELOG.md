@@ -15,7 +15,10 @@
 - A step's own deadline ends the run with `step_deadline_exceeded`. A step cut
   to the run's remaining time ends it as a spent time budget does between steps
   (`budget_exhausted`). Text a streaming client reports on abort
-  (`partialText`) is on the error or response, never in the thread.
+  (`partialText`) is on the error or response, never in the thread. Such a
+  run's stop code is always `time`.
+- A step stopped by its deadline is counted and charged as unmetered, so a
+  `maxCostUsd` or spend ceiling fails closed on it.
 
 ### Fixed: every request a provider is sent answers every call, in its own step (G-387 round 17)
 
