@@ -415,7 +415,10 @@ only for the calls of the step whose rows it sits in, matched by exact
 arguments, then id and tool name, then id: one stored after a later step
 answers that later step's call (or nothing), never an earlier step's, so a
 result whose stored arguments happen to equal an earlier same-id call's
-cannot make an approved call run again. A start that completed is never undone by its own cleanup: a store
+cannot make an approved call run again. Stored arguments are compared as
+what they encode: a string holding a JSON object is that object, and an empty
+string is no arguments (`{}`), so a call stored as `""` and its copy stored as
+`{}` are one call; an empty string is sent as `{}`. A start that completed is never undone by its own cleanup: a store
 read that fails after its task row only ends its own view. A decision a person recorded that a resume
 could still act on refuses the start, as an approval waiting on a person
 does, so a re-delegation never ends a call a person decided. While its
@@ -646,7 +649,10 @@ its own. A call it had started reads "Tool call was interrupted, it may have
 run". Set `lock_ttl` above your longest tool call.
 
 A resume (an empty prompt) while another run on the session still holds its
-lease is refused with `run_live`, and nothing is written; resume again once
+lease is refused with a `HarnessError` coded `run_live` ("This run may not
+resume (run_live): another run on its session is still live."), and nothing is
+written; this is the TypeScript port's name for the refusal of a concurrent
+resume. Resume again once
 that run has ended. A new message during a live run is not refused. Writes you
 make yourself through `thread().record()` are never refused. The lease is
 timed by the runtime's `clock` option (whole Unix seconds; the system clock by

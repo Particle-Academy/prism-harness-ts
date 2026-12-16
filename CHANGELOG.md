@@ -26,7 +26,8 @@
   arguments; then id and tool; then id), the same for the readers and for
   what a provider is sent; a result paired by id alone is sent under its
   call's ids and tool name. Stored string arguments that encode an object are
-  keyed and sent as that object.
+  keyed and sent as that object; an empty arguments string is `{}`, so a host
+  copy stored as `""` of an open call is no call.
 - A turn reports `parked_elsewhere` (not `replaced`) while a newer step has
   any unresolved approval, decided or not, and takes no further model step
   over a newer step with an open call. Each call of a batch is re-checked
