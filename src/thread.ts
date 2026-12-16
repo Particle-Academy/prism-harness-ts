@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { JsonObject, JsonValue } from './json.js';
 import { isJsonObject } from './json.js';
-import { ANSWERS_STEP_KEY, CALL_BINDING_KEY, ENDED_BY_START_KEY, NOT_RUN_KEY, REPLACED_STEP_KEY, STARTED_KEY, SUPERSEDED_KEY, markedOwners, pausedStepIndex, supersededRow, supersedes, withBoundRequests } from './thread-rows.js';
+import { ANSWERS_STEP_KEY, CALL_BINDING_KEY, ENDED_BY_START_KEY, NOT_RUN_KEY, REPLACED_STEP_KEY, STARTED_KEY, SUPERSEDED_KEY, markedOwners, pausedStepIndex, supersededRow, supersedes, withBoundRequests, withoutCopiedCalls } from './thread-rows.js';
 import { HarnessError } from './errors.js';
 
 /**
@@ -72,7 +72,8 @@ const ROW_MARKS: readonly string[] = [ANSWERS_STEP_KEY, STARTED_KEY, ENDED_BY_ST
  * @internal
  */
 export function readerRows(entries: readonly { message: JsonObject; harness?: boolean }[]): JsonObject[] {
-  return entries.map((entry) => readerRow(entry.message, entry.harness === true));
+  // G-418 (round 18): an exact host copy of a call is no call, for every reader.
+  return withoutCopiedCalls(entries.map((entry) => readerRow(entry.message, entry.harness === true)));
 }
 
 function readerRow(message: JsonObject, harness: boolean): JsonObject {
