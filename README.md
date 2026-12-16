@@ -719,9 +719,12 @@ await session.completeTool(capability, reportText); // 'ok' | 'unknown' | 'expir
   run that is no longer awaiting its tool. A resume that fails is reported by
   class name only and swallowed; the completion stands.
 - **Cancel.** `session.cancelPendingTools()` settles every pending call with
-  `Not run: the run was cancelled before this tool completed.`, records the
+  `Tool call was interrupted, it may have run` (each had started), records the
   step, returns held tasks and ends the run `cancelled`; it never resumes, and
-  a later completion reads `already_done` until the session's next request.
+  a later completion reads `already_done` until the session's next request. It
+  also works on a run that failed after its step was held (the run stays
+  `failed`). A pending tool whose run is already cancelled never starts: it
+  reads `Not run: the run was cancelled.`
 - **Deadlines.** A completion past its deadline settles the call as expired
   (`Error: the tool did not complete before its deadline.`), and so does
   `session.expirePendingTools()` for every overdue call. Run it on a schedule.
