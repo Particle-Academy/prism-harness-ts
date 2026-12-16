@@ -1,0 +1,438 @@
+import { createHash, randomBytes } from 'node:crypto';
+import { readFileSync, readlinkSync } from 'node:fs';
+import { hostname } from 'node:os';
+import { HarnessError } from './errors.js';
+import type { HarnessEvents } from './events.js';
+import { isJsonObject, type JsonObject, type JsonValue } from './json.js';
+import type { SessionStore } from './stores/session-store.js';
+import type { Clock } from './store-task-source.js';
+import { Thread } from './thread.js';
+import { pausedApprovalIds, stepRequests } from './thread-rows.js';
+
+/**
+ * The run reaper (G-391.5), the reference's shape (sandbox g391-5-READY):
+ * a run records its owner when it begins; `RunReaper.sweep()` ends a
+ * `running` run only when it is this installation's, not parked on a person,
+ * past its lease by more than the skew margin, has a POSITIVE death signal,
+ * and its session lock can be taken without waiting. Anything else whose
+ * lease has ended is `suspect`: reported, never ended. It settles records
+ * only: nothing here signals or kills a process.
+ */
+
+export const RUN_INDEX_KEY = 'prism-harness:runs:running';
+export const RUN_INDEX_MAX = 5000;
+export const REAPER_HEARTBEAT_KEY = 'prism-harness:runs:reaper-heartbeat';
+const LEASE_ID = /^[0-9a-f]{32}$/;
+const START_IDENTITY = /^linux:([0-9a-f-]{36}):(pid:\[[0-9]{1,20}\]):([0-9]{1,20})$/;
+
+export const systemSeconds: Clock = () => Math.floor(Date.now() / 1000);
+
+/** Who owns a running run, and until when. `leaseUntil` is the worker's clock: a hint, read with the skew margin. */
+export interface RunOwner {
+  installation_id: string | null;
+  host: string;
+  pid: number;
+  process_started_at: string | null;
+  worker_id: string | null;
+  lease_id: string;
+  lease_until: number;
+}
+
+/** The owner a run record holds; null when it holds none, or one this runtime could not have written. */
+export function runOwnerFrom(owner: JsonValue | undefined): RunOwner | null {
+  if (!isJsonObject(owner)) return null;
+  const { installation_id, host, pid, process_started_at, worker_id, lease_id, lease_until } = owner;
+  if ((installation_id !== null && installation_id !== undefined && typeof installation_id !== 'string')
+    || typeof host !== 'string' || host === ''
+    || typeof pid !== 'number' || !Number.isSafeInteger(pid) || pid < 0
+    || (process_started_at !== null && process_started_at !== undefined && typeof process_started_at !== 'string')
+    || (worker_id !== null && worker_id !== undefined && typeof worker_id !== 'string')
+    || typeof lease_id !== 'string' || !LEASE_ID.test(lease_id)
+    || typeof lease_until !== 'number' || !Number.isSafeInteger(lease_until)) return null;
+
+  return {
+    installation_id: installation_id ?? null, host, pid, process_started_at: process_started_at ?? null,
+    worker_id: worker_id ?? null, lease_id, lease_until,
+  };
+}
+
+/** This process, as a run's owner records it. */
+export interface ProcessIdentity {
+  host: string;
+  pid: number;
+  processStartedAt: string | null;
+}
+
+export function hostName(): string {
+  const name = hostname();
+  return name !== '' ? name : 'unknown-host';
+}
+
+export function currentProcess(): ProcessIdentity {
+  return { host: hostName(), pid: process.pid, processStartedAt: startIdentity(process.pid) };
+}
+
+function readTrimmed(path: string): string | null {
+  try { return readFileSync(path, 'utf8').trim(); } catch { return null; }
+}
+
+/** Field 22 of /proc/<pid>/stat (start ticks since boot); null when the process is not visible. */
+export function startTicks(pid: number): string | null {
+  const stat = readTrimmed(`/proc/${pid}/stat`);
+  if (stat === null) return null;
+  // The command name may hold spaces and parentheses: fields follow its LAST ')'.
+  const close = stat.lastIndexOf(')');
+  if (close < 0) return null;
+  const ticks = stat.slice(close + 1).trim().split(/ +/)[19];
+  return ticks !== undefined && /^[0-9]{1,20}$/.test(ticks) ? ticks : null;
+}
+
+/** `linux:<boot_id>:pid:[<ns>]:<start ticks>` for process `pid`, as this process sees it; null off Linux. */
+export function startIdentity(pid: number): string | null {
+  if (process.platform !== 'linux' || pid <= 0) return null;
+  const boot = readTrimmed('/proc/sys/kernel/random/boot_id');
+  let namespace: string | null = null;
+  try { namespace = readlinkSync('/proc/self/ns/pid'); } catch { namespace = null; }
+  const ticks = startTicks(pid);
+  if (boot === null || !/^[0-9a-f-]{36}$/.test(boot.toLowerCase()) || namespace === null || !/^pid:\[[0-9]+\]$/.test(namespace) || ticks === null) return null;
+  return `linux:${boot.toLowerCase()}:${namespace}:${ticks}`;
+}
+
+/** Builds the owner a beginning run records. */
+export class RunOwners {
+  readonly #now: Clock;
+  readonly #installationId: string | null;
+  readonly #workerId: string | null;
+  readonly #process: ProcessIdentity | null;
+
+  constructor(options: { now?: Clock; installationId?: string | null; workerId?: string | null; process?: ProcessIdentity } = {}) {
+    this.#now = options.now ?? systemSeconds;
+    this.#installationId = blankToNull(options.installationId);
+    this.#workerId = blankToNull(options.workerId);
+    this.#process = options.process ?? null;
+  }
+
+  enabled(): boolean { return this.#installationId !== null; }
+
+  installationId(): string | null { return this.#installationId; }
+
+  owner(leaseSeconds: number): RunOwner {
+    const process = this.#process ?? currentProcess();
+    return {
+      installation_id: this.#installationId,
+      host: process.host,
+      pid: process.pid,
+      process_started_at: process.processStartedAt,
+      worker_id: this.#workerId,
+      lease_id: randomBytes(16).toString('hex'),
+      lease_until: this.#now() + Math.max(1, leaseSeconds),
+    };
+  }
+}
+
+function blankToNull(value: string | null | undefined): string | null {
+  return typeof value === 'string' && value.trim() !== '' ? value : null;
+}
+
+/** Is a run's owning process still there? Only ever LOOKS. `unknown` never reaps. */
+export interface RunProbe {
+  status(owner: RunOwner): 'alive' | 'gone' | 'unknown';
+}
+
+/** The default probe: /proc on Linux, `unknown` anywhere else. Both reads are injectable for tests. */
+export class ProcRunProbe implements RunProbe {
+  constructor(
+    private readonly ticksOf: (pid: number) => string | null = startTicks,
+    private readonly identity: () => string | null = () => startIdentity(process.pid),
+  ) {}
+
+  status(owner: RunOwner): 'alive' | 'gone' | 'unknown' {
+    const recorded = owner.process_started_at;
+    const mine = this.identity();
+    if (recorded === null || mine === null) return 'unknown';
+    const theirs = START_IDENTITY.exec(recorded);
+    const ours = START_IDENTITY.exec(mine);
+    if (theirs === null || ours === null) return 'unknown';
+    // Another PID namespace (another container): its pids mean nothing here.
+    if (theirs[2] !== ours[2]) return 'unknown';
+    // The machine has rebooted since: every process of that boot is gone.
+    if (theirs[1] !== ours[1]) return 'gone';
+    // No such pid, or the pid now names a process that started at another time.
+    return this.ticksOf(owner.pid) === theirs[3] ? 'alive' : 'gone';
+  }
+}
+
+/** Whether another host, or the worker itself, is known to be gone. Only `expired` and `gone` reap. */
+export interface WorkerRegistry {
+  beat(installationId: string, host: string): Promise<void>;
+  verdict(owner: RunOwner): Promise<'live' | 'expired' | 'gone' | 'unknown'>;
+}
+
+/** The default registry, in the durable store: the store expires `:live` by its own clock. */
+export class StoreWorkerRegistry implements WorkerRegistry {
+  constructor(private readonly store: SessionStore, private readonly ttlSeconds = 90) {}
+
+  static key(installationId: string, host: string): string {
+    return `prism-harness:hosts:${createHash('sha256').update(`${installationId}\0${host}`, 'utf8').digest('hex')}`;
+  }
+
+  async beat(installationId: string, host: string): Promise<void> {
+    const key = StoreWorkerRegistry.key(installationId, host);
+    await this.store.put(`${key}:live`, { beat: true }, Math.max(1, this.ttlSeconds));
+    if ((await this.store.get(`${key}:seen`)) === null) await this.store.put(`${key}:seen`, { seen: true });
+  }
+
+  async verdict(owner: RunOwner): Promise<'live' | 'expired' | 'gone' | 'unknown'> {
+    if (owner.installation_id === null) return 'unknown';
+    const key = StoreWorkerRegistry.key(owner.installation_id, owner.host);
+    if ((await this.store.get(`${key}:live`)) !== null) return 'live';
+    return (await this.store.get(`${key}:seen`)) !== null ? 'expired' : 'unknown';
+  }
+}
+
+export interface RunIndexEntry {
+  run: string;
+  thread: number | null;
+  agent: string | null;
+}
+
+/** The sessions with a `running` run: candidates for the reaper, never evidence. */
+export const RunIndex = {
+  async add(store: SessionStore, sessionKey: string, runId: string, agent: string | null): Promise<void> {
+    await changeIndex(store, (index) => {
+      delete index[sessionKey];
+      index[sessionKey] = { run: runId, thread: null, agent };
+      const keys = Object.keys(index);
+      for (const key of keys.slice(0, Math.max(0, keys.length - RUN_INDEX_MAX))) delete index[key];
+      return index;
+    });
+  },
+
+  async remove(store: SessionStore, sessionKey: string, runId: string): Promise<void> {
+    await changeIndex(store, (index) => {
+      const entry = index[sessionKey];
+      if (isJsonObject(entry) && entry.run === runId) delete index[sessionKey];
+      return index;
+    });
+  },
+
+  async all(store: SessionStore): Promise<Record<string, RunIndexEntry>> {
+    const index = (await store.get(RUN_INDEX_KEY)) ?? {};
+    const entries: Record<string, RunIndexEntry> = {};
+    for (const [sessionKey, entry] of Object.entries(index)) {
+      if (!isJsonObject(entry) || typeof entry.run !== 'string') continue;
+      entries[sessionKey] = {
+        run: entry.run,
+        thread: typeof entry.thread === 'number' && Number.isSafeInteger(entry.thread) ? entry.thread : null,
+        agent: typeof entry.agent === 'string' ? entry.agent : null,
+      };
+    }
+    return entries;
+  },
+};
+
+async function changeIndex(store: SessionStore, change: (index: JsonObject) => JsonObject): Promise<void> {
+  try {
+    await store.withLock(RUN_INDEX_KEY, async () => {
+      const index = { ...((await store.get(RUN_INDEX_KEY)) ?? {}) };
+      await store.put(RUN_INDEX_KEY, change(index));
+    }, 10, 5);
+  } catch (error) {
+    // A candidate list, never the run's own state: failing to keep it never
+    // fails the run. A run missing from it is simply not reaped.
+    console.error('prism-harness: the run index could not be updated.', error instanceof Error ? error.name : 'Error');
+  }
+}
+
+export type ReapVerdict = 'reaped' | 'reapable' | 'suspect' | 'live' | 'held' | 'parked' | 'not_ours' | 'gone';
+
+export interface ReapDecision {
+  sessionKey: string;
+  runId: string;
+  verdict: ReapVerdict;
+  reason: string | null;
+}
+
+type Decided = ['gone' | 'not_ours' | 'parked' | 'live', null] | ['dead' | 'suspect', string];
+
+/** Rules a-e of the reference's decision, in its order. Pure but for the probe and registry. */
+export async function decide(
+  run: JsonObject | null, runId: string, installationId: string | null, localHost: string, now: number, skewMargin: number,
+  parked: boolean, probe: RunProbe, registry: WorkerRegistry,
+): Promise<Decided> {
+  if (run === null || run.id !== runId || run.status !== 'running') return ['gone', null];
+  const owner = runOwnerFrom(run.owner);
+  if (owner === null || installationId === null || owner.installation_id === null || owner.installation_id !== installationId) return ['not_ours', null];
+  if (parked) return ['parked', null];
+  if (now <= owner.lease_until + Math.max(0, skewMargin)) return ['live', null];
+  if (owner.host === localHost) {
+    const status = probe.status(owner);
+    return status === 'gone' ? ['dead', 'process_gone'] : ['suspect', status === 'alive' ? 'process_alive' : 'process_unknown'];
+  }
+  const verdict = await registry.verdict(owner);
+  if (verdict === 'expired') return ['dead', 'host_expired'];
+  if (verdict === 'gone') return ['dead', 'worker_gone'];
+  return ['suspect', verdict === 'live' ? 'host_live' : 'host_unknown'];
+}
+
+export interface RunReaperOptions {
+  ephemeral: SessionStore;
+  durable: SessionStore;
+  installationId: string | null;
+  now?: Clock;
+  probe?: RunProbe;
+  registry?: WorkerRegistry;
+  host?: string;
+  skewMargin?: number;
+  ttlSeconds?: number | null;
+  events?: HarnessEvents;
+}
+
+/**
+ * Ends `running` runs whose worker is provably dead. See the module comment
+ * for the rules. The fence: the session lock taken without waiting (on the
+ * ephemeral store, and on the durable one too when it is another store,
+ * since an indexed session may lock there), then the cancel lock, then a
+ * re-read of the run under them, then the write, then a new token in
+ * `<sessionKey>:lease`, which is the lease a locked turn proves it holds.
+ */
+export class RunReaper {
+  readonly #o: Required<Omit<RunReaperOptions, 'events' | 'ttlSeconds'>> & Pick<RunReaperOptions, 'events'> & { ttlSeconds: number | null };
+
+  constructor(options: RunReaperOptions) {
+    this.#o = {
+      ...options,
+      now: options.now ?? systemSeconds,
+      probe: options.probe ?? new ProcRunProbe(),
+      registry: options.registry ?? new StoreWorkerRegistry(options.durable),
+      host: options.host ?? hostName(),
+      skewMargin: options.skewMargin ?? 30,
+      ttlSeconds: options.ttlSeconds ?? null,
+    };
+  }
+
+  enabled(): boolean { return this.#o.installationId !== null; }
+
+  now(): number { return this.#o.now(); }
+
+  async heartbeat(): Promise<{ at: number } | null> {
+    const beat = await this.#o.durable.get(REAPER_HEARTBEAT_KEY);
+    return beat !== null && typeof beat.at === 'number' && Number.isSafeInteger(beat.at) ? { at: beat.at } : null;
+  }
+
+  /** Look at every indexed running run once. With `dryRun`, act on nothing. */
+  async sweep(options: { dryRun?: boolean } = {}): Promise<ReapDecision[]> {
+    if (!this.enabled()) return [];
+    const dryRun = options.dryRun === true;
+    const decisions: ReapDecision[] = [];
+    for (const [sessionKey, entry] of Object.entries(await RunIndex.all(this.#o.durable))) {
+      try {
+        decisions.push(await this.#consider(sessionKey, entry, dryRun));
+      } catch (error) {
+        // One session's store error never stops the sweep.
+        console.error('prism-harness: the run reaper could not read a session.', error instanceof Error ? error.name : 'Error');
+      }
+    }
+    if (!dryRun) await this.#o.durable.put(REAPER_HEARTBEAT_KEY, { at: this.#o.now() });
+    return decisions;
+  }
+
+  async #consider(sessionKey: string, entry: RunIndexEntry, dryRun: boolean): Promise<ReapDecision> {
+    const runId = entry.run;
+    const run = await this.#storedRun(sessionKey);
+    const owner = runOwnerFrom(run?.owner);
+    const parked = owner !== null && this.#o.installationId !== null && owner.installation_id === this.#o.installationId
+      && run?.id === runId && run.status === 'running' && await this.#parkedOn(sessionKey, runId);
+    const [verdict, reason] = await decide(run, runId, this.#o.installationId, this.#o.host, this.#o.now(), this.#o.skewMargin,
+      parked, this.#o.probe, this.#o.registry);
+    if (verdict === 'gone') {
+      if (!dryRun) await RunIndex.remove(this.#o.durable, sessionKey, runId);
+      return { sessionKey, runId, verdict: 'gone', reason: null };
+    }
+    if (verdict === 'suspect') {
+      if (!dryRun) this.#emit('run.suspect', sessionKey, runId, run, entry.agent, reason);
+      return { sessionKey, runId, verdict: 'suspect', reason };
+    }
+    if (verdict !== 'dead') return { sessionKey, runId, verdict, reason: null };
+    if (owner === null) return { sessionKey, runId, verdict: 'not_ours', reason: null };
+    if (dryRun) return { sessionKey, runId, verdict: 'reapable', reason };
+    return await this.#reap(sessionKey, runId, owner, reason, entry.agent);
+  }
+
+  async #reap(sessionKey: string, runId: string, owner: RunOwner, reason: string, agent: string | null): Promise<ReapDecision> {
+    const { ephemeral, durable } = this.#o;
+    let ended: 'failed' | 'cancelled' | 'gone' = 'gone';
+    let finished: JsonObject | null = null;
+    const underLocks = async (): Promise<void> => {
+      await ephemeral.withLock(`${sessionKey}:cancel-lock`, async () => {
+        const state = (await ephemeral.get(`${sessionKey}:ephemeral`)) ?? {};
+        const run = isJsonObject(state.run) ? state.run : null;
+        const current = runOwnerFrom(run?.owner);
+        if (run === null || run.id !== runId || run.status !== 'running' || current === null || current.lease_id !== owner.lease_id) return;
+        const cancelled = await this.#cancelRequested(sessionKey, runId);
+        const at = new Date(this.#o.now() * 1000).toISOString().replace('.000Z', '+00:00');
+        finished = {
+          ...run,
+          status: cancelled ? 'cancelled' : 'failed',
+          failure: cancelled ? 'cancelled' : 'reaped',
+          ...(cancelled ? { ended_as: 'reaped' } : {}),
+          reaped: { reason, at },
+          finished_at: at,
+        };
+        await ephemeral.put(`${sessionKey}:ephemeral`, { ...state, run: finished }, this.#o.ttlSeconds);
+        // Bump the fence (the round-18 lease key) in every store the session may lock in.
+        const token = randomBytes(16).toString('hex');
+        await ephemeral.put(`${sessionKey}:lease`, { token });
+        if (durable !== ephemeral) await durable.put(`${sessionKey}:lease`, { token });
+        ended = cancelled ? 'cancelled' : 'failed';
+      }, 10, 10);
+    };
+    try {
+      // Never waits: a lease still held is the run's (or a resume's).
+      await ephemeral.withLock(sessionKey, async () => {
+        if (durable !== ephemeral) await durable.withLock(sessionKey, underLocks, 30, 0);
+        else await underLocks();
+      }, 30, 0);
+    } catch (error) {
+      if (error instanceof HarnessError && error.code === 'session_locked') return { sessionKey, runId, verdict: 'held', reason };
+      throw error;
+    }
+    await RunIndex.remove(durable, sessionKey, runId);
+    if (ended === 'gone' || finished === null) return { sessionKey, runId, verdict: 'gone', reason: null };
+    this.#emit(ended === 'cancelled' ? 'run.cancelled' : 'run.reaped', sessionKey, runId, finished, agent, reason);
+    return { sessionKey, runId, verdict: 'reaped', reason };
+  }
+
+  #emit(type: 'run.reaped' | 'run.suspect' | 'run.cancelled', sessionKey: string, runId: string, run: JsonObject | null, agent: string | null, reason: string): void {
+    const tag = (key: string): string | null => (run !== null && typeof run[key] === 'string' ? run[key] as string : null);
+    const base = { sessionKey, runId, parentRunId: tag('parent_run_id'), rootRunId: tag('root_run_id'), turnId: tag('turn_id'), ...(agent !== null ? { harnessAgent: agent } : {}) };
+    this.#o.events?.emit(type === 'run.cancelled' ? { type, ...base } : { type, ...base, reason });
+  }
+
+  async #storedRun(sessionKey: string): Promise<JsonObject | null> {
+    const state = await this.#o.ephemeral.get(`${sessionKey}:ephemeral`);
+    return state !== null && isJsonObject(state.run) ? state.run : null;
+  }
+
+  /** Whether the session's thread is parked on an undecided approval this run asked for (the session's own reader). */
+  async #parkedOn(sessionKey: string, runId: string): Promise<boolean> {
+    const entries = await new Thread(this.#o.durable, `${sessionKey}:thread`).messages();
+    for (const approvalId of pausedApprovalIds(entries.map((entry) => entry.message))) {
+      const issued = entries.find((entry) => stepRequests(entry.message).some((request) => request.approval_id === approvalId));
+      if (issued?.runId === runId) return true;
+    }
+    return false;
+  }
+
+  /** The G-285 cancel flag as the reference reads it: the session's own, or the run's tree. */
+  async #cancelRequested(sessionKey: string, runId: string): Promise<boolean> {
+    const { durable } = this.#o;
+    const flags = await durable.get(`${sessionKey}:cancel`);
+    if (flags !== null && isJsonObject(flags.runs) && Object.hasOwn(flags.runs, runId)) return true;
+    const trees = await durable.get(`${sessionKey}:run-trees`);
+    const entry = trees !== null && isJsonObject(trees.runs) ? trees.runs[runId] : undefined;
+    const tree = isJsonObject(entry) ? entry.tree : undefined;
+    return isJsonObject(tree) && typeof tree.session === 'string' && typeof tree.run === 'string'
+      && (await durable.get(`${tree.session}:run-tree:${tree.run}:cancelled`)) !== null;
+  }
+}

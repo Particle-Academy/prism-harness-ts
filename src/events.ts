@@ -26,6 +26,9 @@ export type HarnessEvent =
   | RunResumed
   | RunFinished
   | RunFailed
+  | RunReaped
+  | RunSuspect
+  | RunCancelled
   | RunStepped
   | ToolAutoAllowed
   | ToolApprovalAsked
@@ -154,6 +157,44 @@ export interface RunFinished extends HarnessAgentTag {
   steps: number;
   costUsd: number | null;
   at: string;
+}
+
+/**
+ * The run reaper ended a `running` run whose worker is provably dead
+ * (G-391.5). Terminal, INSTEAD of `run.failed`: the record reads status
+ * `failed`, failure `reaped`. `reason`: `process_gone`, `host_expired` or
+ * `worker_gone`.
+ */
+export interface RunReaped extends HarnessAgentTag {
+  type: 'run.reaped';
+  sessionKey: string;
+  runId: string;
+  parentRunId: string | null;
+  rootRunId: string | null;
+  turnId: string | null;
+  reason: string;
+}
+
+/**
+ * A `running` run's lease has ended with NO positive death signal (G-391.5):
+ * reported, never ended. `reason`: `process_alive`, `process_unknown`,
+ * `host_live` or `host_unknown`.
+ */
+export interface RunSuspect extends Omit<RunReaped, 'type'> {
+  type: 'run.suspect';
+}
+
+/**
+ * A run ended cancelled (G-285's shape). The reaper emits it, instead of
+ * `run.reaped`, for a dead run whose cancel had been requested.
+ */
+export interface RunCancelled extends HarnessAgentTag {
+  type: 'run.cancelled';
+  sessionKey: string;
+  runId: string;
+  parentRunId: string | null;
+  rootRunId: string | null;
+  turnId: string | null;
 }
 
 export interface RunFailed extends HarnessAgentTag {

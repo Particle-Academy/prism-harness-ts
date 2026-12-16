@@ -1058,7 +1058,7 @@ export class AgentRuntime {
       if (steps !== undefined && stepping?.watchPlan === true) unwatchPlan = await this.#watchPlan(session, steps);
       // A runner start wrote the child's mode with its records (b).
       // A runner start's run is provisional until its task row (round 9).
-      await session.beginRun(runId, mode.name, provider, model, membership.tree, membership.depth, started !== null);
+      await session.beginRun(runId, mode.name, provider, model, membership.tree, membership.depth, started !== null, this.#setting(session, 'lock_ttl') ?? RESOLUTION_LOCK_SECONDS);
     } catch (error) {
       // The run never began: a runner start is undone (its child records,
       // mode and holds), and it fails as before.
@@ -1318,9 +1318,12 @@ export class AgentRuntime {
         }
       }
       const failure = documentCode(error) ?? runFailure(error);
+      // A run that lost its session (the reaper ended it, G-391.5) writes no
+      // end and announces none: its end is the one already written.
+      const lost = error instanceof HarnessError && error.code === 'session_lock_lost';
 
       try {
-        await session.failRun(runId, failure);
+        if (!lost) await session.failRun(runId, failure);
       } catch {
         // The event is still emitted and the error still reaches the caller.
       }
@@ -1331,15 +1334,17 @@ export class AgentRuntime {
       } catch {
         // Each settle reports its own failure; the event is still emitted.
       }
-      this.#events?.emit({
-        type: 'run.failed',
-        runId,
-        sessionKey: session.key(),
-        failure,
-        steps: run.ledger.steps,
-        at: new Date().toISOString(),
-        ...tag,
-      });
+      if (!lost) {
+        this.#events?.emit({
+          type: 'run.failed',
+          runId,
+          sessionKey: session.key(),
+          failure,
+          steps: run.ledger.steps,
+          at: new Date().toISOString(),
+          ...tag,
+        });
+      }
 
       throw error;
     } finally {

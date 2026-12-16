@@ -9,6 +9,7 @@ import type { StoreTaskSourceOptions } from './store-task-source.js';
 import { HarnessError } from './errors.js';
 import { Thread, forgetThreadSnapshot } from './thread.js';
 import { pausedApprovalIds, stepRequests, storedBinding } from './thread-rows.js';
+import { RunIndex, RunOwners } from './runs.js';
 import type { ModelBinding } from './subagents.js';
 import type { AgentRuntime } from './runtime.js';
 import { PlansDisabled } from './plans/refusal.js';
@@ -65,6 +66,8 @@ export interface SessionOptions {
   plans?: Plans;
   /** The runtime a plan's driver runs its turns on (`plan().advance()`). */
   runtime?: AgentRuntime;
+  /** Who owns the runs this session begins (G-391.5). Default: no installation id, so nothing is indexed. */
+  runOwners?: RunOwners;
 }
 
 /**
@@ -101,6 +104,7 @@ export class Session {
 
   readonly #plans: Plans | null;
   readonly #runtime: AgentRuntime | null;
+  readonly #runOwners: RunOwners;
 
   #cachedState: JsonObject | null = null;
   #resolutionOnly = false;
@@ -132,6 +136,7 @@ export class Session {
     this.#ttlSeconds = options.ttlSeconds ?? null;
     this.#plans = options.plans ?? null;
     this.#runtime = options.runtime ?? null;
+    this.#runOwners = options.runOwners ?? new RunOwners();
     for (const key of strictIdentity ? ['address', 'actor', 'participant', 'scope'] : ['address', 'actor']) Object.defineProperty(this, key, { writable: false, configurable: false });
   }
 
@@ -876,23 +881,30 @@ export class Session {
    *   (RunTrees.membership): a tree of this runtime, `host` or `none` (G-381)
    * @param depth the depth it runs at, from the same decision
    */
-  async beginRun(id: string, mode: string, provider: string, model: string, tree?: { session: string; run: string } | 'host' | 'none', depth?: number, provisional = false): Promise<this> {
+  async beginRun(id: string, mode: string, provider: string, model: string, tree?: { session: string; run: string } | 'host' | 'none', depth?: number, provisional = false, leaseSeconds = 300): Promise<this> {
     // A runner start's run (G-387 round 9) is provisional until its task
     // row: it keeps the run the session had, which run() reads until then.
     const prior = provisional ? await this.run() : null;
     if (tree !== undefined) await this.#rememberRunTree(id, typeof tree === 'object' ? { session: tree.session, run: tree.run } : tree, depth ?? 0, provisional);
 
-    return this.#write('run', {
+    // Who owns the run, and until when (G-391.5): read by the run reaper.
+    const owner = this.#runOwners.owner(leaseSeconds);
+    await this.#write('run', {
       ...(provisional ? { provisional: id, prior: prior === null ? null : { ...prior } } : {}),
       id,
       status: 'running',
       mode,
+      owner: { ...owner },
       provider,
       model,
       started_at: new Date().toISOString(),
       ...(tree === undefined ? {} : { tree: typeof tree === 'object' ? { session: tree.session, run: tree.run } : tree }),
       ...(depth === undefined ? {} : { depth }),
     });
+    // A candidate for the reaper, only on an installation that reaps.
+    if (this.#runOwners.enabled()) await RunIndex.add(this.#rawDurable, this.key(), id, this.agent);
+
+    return this;
   }
 
   /**
@@ -1022,6 +1034,9 @@ export class Session {
   }
 
   async #finishRun(id: string, status: 'completed' | 'failed', extra: JsonObject): Promise<this> {
+    // Read the stored run, not this object's cached copy (G-391.5): the run
+    // reaper writes from another process, and a run it ended must be seen.
+    this.#cachedState = null;
     const current = await this.run();
 
     // A run that is not the one in flight does not overwrite it. A late worker
@@ -1036,6 +1051,10 @@ export class Session {
       if (isJsonObject(raw) && raw.id === id && Object.hasOwn(raw, 'provisional')) return this;
     }
 
+    // A run the reaper ended (G-391.5) is never overwritten: a worker that
+    // wakes after it was reaped no longer owns its run.
+    if (current !== null && isJsonObject(current.reaped)) throw HarnessError.sessionLockLost();
+
     await this.#write('run', {
       ...(current ?? { id }),
       id,
@@ -1043,6 +1062,7 @@ export class Session {
       finished_at: new Date().toISOString(),
       ...extra,
     });
+    if (this.#runOwners.enabled()) await RunIndex.remove(this.#rawDurable, this.key(), id);
 
     // G-360: when the run is over, the plan reads the thread it left: the
     // approvals the run staged, and the ones a new message ended.

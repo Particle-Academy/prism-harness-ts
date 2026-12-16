@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### Added: a reaper for runs whose worker died (G-391.5)
+
+- Every run records its owner when it begins (`run.owner`: installation id,
+  host, pid, process start identity, lease id, lease end).
+- `PrismHarness({ runs: { installationId } })`, `harness.runReaper().sweep()`
+  and `harness.beatWorkers()`. A `running` run is ended only when it is this
+  installation's, not parked, past its lease by more than the skew margin, has
+  a positive death signal, and its session lock is free; it then reads
+  `failed` / `reaped` with `run.reaped` (or `cancelled` with `run.cancelled`
+  when a cancel was requested). Otherwise it is `suspect` (`run.suspect`) and
+  never ended. Off until an installation id is set.
+- A run the reaper ended is never overwritten: a worker that wakes after it
+  throws `session_lock_lost`, and writes no failure and emits no `run.failed`.
+
 ### Fixed: every request a provider is sent answers every call, in its own step (G-387 round 17)
 
 - The replay places each step's results directly after that step, past any

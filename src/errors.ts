@@ -10,6 +10,12 @@
 export type HarnessErrorCode =
   /** A lock on a session key could not be acquired before the wait expired. */
   | 'session_locked'
+  /**
+   * The run no longer owns its session (G-387 round 18 / G-391.5): its lease
+   * lapsed and another worker, or the run reaper, took the session. The write
+   * that found it stored nothing.
+   */
+  | 'session_lock_lost'
   /** A store that reports itself volatile was configured for durable state. */
   | 'unsafe_state_configuration'
   /** A store slot names a driver nothing is registered under. */
@@ -117,7 +123,7 @@ export type HarnessErrorCode =
  * refusal codes are added where they are defined (failures.ts).
  */
 export const HARNESS_ERROR_CODES = [
-  'session_locked', 'unsafe_state_configuration', 'unknown_store_driver', 'tool_not_available', 'run_not_permitted', 'parked_elsewhere',
+  'session_locked', 'session_lock_lost', 'unsafe_state_configuration', 'unknown_store_driver', 'tool_not_available', 'run_not_permitted', 'parked_elsewhere',
   'child_binding_missing', 'plan_budget_exhausted', 'model_step_failed', 'unmappable_content', 'no_agent_runtime',
   'mode_not_configured', 'mode_malformed', 'unsafe_authorization_configuration', 'call_not_authorized',
   'tool_policy_refused', 'skill_path_refused', 'approval_not_pending', 'duplicate_task_id', 'task_identifier_blank',
@@ -168,6 +174,11 @@ export class HarnessError extends Error {
     this.finishReason = options.finishReason;
     this.document = options.document;
     this.problems = options.problems ?? [];
+  }
+
+  /** The reference's text, exactly. */
+  static sessionLockLost(): HarnessError {
+    return new HarnessError('session_lock_lost', 'session_lock_lost: the harness run no longer owns the session lock.');
   }
 
   static sessionLocked(_key: string, waitSeconds: number): HarnessError {
