@@ -63,7 +63,7 @@ function record(row: MediaCase): unknown {
 describe('harness-media-bound corpus', () => {
   it('is the media-bound suite and has rows', () => {
     expect(corpus.suite).toBe('harness-media-bound');
-    expect(corpus.cases.length).toBe(52);
+    expect(corpus.cases.length).toBe(56);
   });
 
   for (const row of corpus.cases) {

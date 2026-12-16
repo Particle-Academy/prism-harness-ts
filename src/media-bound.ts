@@ -206,8 +206,9 @@ function positiveUnits(value: unknown): number | null {
   return units >= MAX_TOKENS ? MAX_TOKENS : units;
 }
 
+/** A count for a request holding a part is never zero: zero is a broken counter, not a free part. */
 function count(value: unknown): number | null {
-  return isInteger(value) && value >= 0 && value <= MAX_TOKENS ? value : null;
+  return isInteger(value) && value >= 1 && value <= MAX_TOKENS ? value : null;
 }
 
 /**

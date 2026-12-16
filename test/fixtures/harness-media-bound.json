@@ -1511,6 +1511,114 @@
             "expected": {
                 "refused": "budget_input_unbounded"
             }
+        },
+        {
+            "id": "mb-0053",
+            "title": "an integral float window is a window",
+            "provider": "anthropic",
+            "baseTokens": 250000,
+            "price": {
+                "contextWindowTokens": 200000.0
+            },
+            "parts": [],
+            "expected": {
+                "inputTokens": 200000,
+                "mediaTokens": 0,
+                "mediaUsd": 0.0,
+                "parts": [],
+                "diagnostics": [
+                    "input_window_bound"
+                ]
+            }
+        },
+        {
+            "id": "mb-0054",
+            "title": "a float window of exactly 2^53 is refused",
+            "provider": "anthropic",
+            "baseTokens": 10,
+            "price": {
+                "contextWindowTokens": 9007199254740992.0
+            },
+            "parts": [],
+            "expected": {
+                "refused": "budget_input_unbounded"
+            }
+        },
+        {
+            "id": "mb-0055",
+            "title": "a host count of exactly 2^53 is unusable and falls back",
+            "provider": "anthropic",
+            "baseTokens": 500,
+            "price": {
+                "documentPageTokenBound": 4568,
+                "maxDocumentPagesPerRequest": 100,
+                "countPolicy": "provider"
+            },
+            "parts": [
+                {
+                    "kind": "document",
+                    "transport": "file_id",
+                    "bytes": null
+                }
+            ],
+            "counter": [
+                9007199254740992.0
+            ],
+            "expected": {
+                "inputTokens": 457300,
+                "mediaTokens": 456800,
+                "mediaUsd": 0.0,
+                "parts": [
+                    {
+                        "kind": "document",
+                        "source": "provider_cap",
+                        "units": 100,
+                        "tokens": 456800,
+                        "usd": 0.0
+                    }
+                ],
+                "diagnostics": [
+                    "input_counter_failed"
+                ]
+            }
+        },
+        {
+            "id": "mb-0056",
+            "title": "a host count of zero is a broken counter and falls back",
+            "provider": "anthropic",
+            "baseTokens": 500,
+            "price": {
+                "documentPageTokenBound": 4568,
+                "maxDocumentPagesPerRequest": 100,
+                "countPolicy": "provider"
+            },
+            "parts": [
+                {
+                    "kind": "document",
+                    "transport": "file_id",
+                    "bytes": null
+                }
+            ],
+            "counter": [
+                0
+            ],
+            "expected": {
+                "inputTokens": 457300,
+                "mediaTokens": 456800,
+                "mediaUsd": 0.0,
+                "parts": [
+                    {
+                        "kind": "document",
+                        "source": "provider_cap",
+                        "units": 100,
+                        "tokens": 456800,
+                        "usd": 0.0
+                    }
+                ],
+                "diagnostics": [
+                    "input_counter_failed"
+                ]
+            }
         }
     ]
 }
