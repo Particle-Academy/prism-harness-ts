@@ -66,6 +66,7 @@ import type { HarnessTool, ToolAuthorizer, ToolRegistry } from './tools.js';
 import { settleWithRefusalScope } from './refusals.js';
 import { RunStepTagger, StepChannel, type RunStep, type ToolCallOutcome } from './steps.js';
 import { planApprovalGate } from './plans/tools.js';
+import { toolDescriptors, type LlmToolDescriptor } from './tool-descriptors.js';
 
 /**
  * What the runtime needs from a model, and NOTHING MORE.
@@ -84,7 +85,13 @@ export interface LlmRequest {
   systemPrompt: string;
   /** The conversation so far, serialized — oldest first. */
   messages: readonly JsonObject[];
-  tools: readonly HarnessTool[];
+  /**
+   * What each offered tool IS, for the client to describe to its provider:
+   * frozen data, never the tool. A client describes tools and never runs them;
+   * it returns the calls the model asked for, and the harness runs each one
+   * after its gates and approvals.
+   */
+  tools: readonly LlmToolDescriptor[];
   provider: string;
   model: string;
   /**
@@ -1398,7 +1405,7 @@ export class AgentRuntime {
       const response = await this.#client({
         systemPrompt,
         messages: replayView(sent),
-        tools: offered,
+        tools: toolDescriptors(offered),
         provider,
         model,
         providerOptions: mode.providerOptions,

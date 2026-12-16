@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+### Changed (breaking for client implementers): clients receive tool descriptors, not tools
+
+- `LlmRequest.tools` is now `readonly LlmToolDescriptor[]`: frozen plain data
+  holding `name`, `description` (or `null`) and `parameters` (the tool's JSON
+  Schema, or `null` when it declares none). It no longer carries the
+  `HarnessTool` objects, their `handle()`, or anything that leads back to them
+  or to the registry.
+- The harness is the only place an offered tool runs, after its gates and
+  approvals. A client describes tools to its provider and returns the calls the
+  model asked for; it never runs them.
+- `parameters` is read from the tool's `parametersAsSchema()` when it has one,
+  else from a `parameters` JSON object, and is a deep, frozen copy.
+- Migration: a client that read `tool.handle`, or any other field of the tool
+  object, reads the descriptor instead. A client built on an SDK that executes
+  tool calls itself (for example `prism-ts` with `withMaxSteps()` above 1) must
+  hand the SDK tools with no handler, or a single step, and return the calls.
+  `LlmToolDescriptor` is exported.
+
 ### Fixed: every request a provider is sent answers every call, in its own step (G-387 round 17)
 
 - The replay places each step's results directly after that step, past any

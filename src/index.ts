@@ -122,6 +122,7 @@ export type {
   StructuredAgentResponse,
 } from './runtime.js';
 export { schemaName, schemaProblems } from './structured.js';
+export type { LlmToolDescriptor } from './tool-descriptors.js';
 
 export {
   DEFAULT_LEASE_SECONDS,
