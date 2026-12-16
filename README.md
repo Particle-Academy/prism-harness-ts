@@ -596,7 +596,10 @@ const runtime = new AgentRuntime({ client, modes, tools, config: {
   a budget-exhausted retry rethrows the original failure.
 - **Sticky.** Once a binding answers, the run stays on it.
 - **Own content stays with its provider.** `providerOptions` go only to the
-  mode's own provider; a step whose replay carries provider file ids is
+  mode's own provider. A step another binding answered (its
+  `harness_answered_by` mark names another binding) reaches whoever answers
+  next without that binding's reasoning, provider state or result ids, with
+  or without a chain. A step whose replay carries provider file ids is
   skipped on a different provider (`run.fallback_skipped`, `non_portable_content`).
 - **Events.** `run.fell_back` (`from`, `to`, `reason`, `primaryMayStillBill`,
   `cacheLost: true`) for each hop, and `run.fallback_skipped` for a binding
@@ -606,6 +609,10 @@ const runtime = new AgentRuntime({ client, modes, tools, config: {
   when a chain exists.
 - `RunContext.withFallback(bindings)` narrows a run's chain to a subset of the
   mode's list; it can never add a binding.
+- **Limit windows** are kept per `account` and per provider base URL: pass
+  `providerBaseUrl: (provider) => url` to `AgentRuntime` when your client
+  sends one provider name to more than one endpoint. A window read empty with
+  no reset time holds for 60 seconds, then reads unknown again.
 
 ## Approvals
 
@@ -701,15 +708,24 @@ await session.completeTool(capability, reportText); // 'ok' | 'unknown' | 'expir
   `already_done`; once every call is settled the record is gone, and the
   capability is `unknown`.
 - **Once every call is settled** the results are written in the step's order and
-  the turn resumes as an empty-prompt `send()`, with that path's usual events. A
-  child run is not resumed (its parent decides), nor a run that is no longer
-  awaiting its tool. A resume that fails is reported by class name only and
-  swallowed; the completion stands.
+  the turn resumes as an empty-prompt turn, with that path's usual events,
+  under the context the held run had: the same tool offer (narrowed and
+  authorized again), the same step, cost and time caps with what it had
+  already spent counted against them, the same actor, turn id and fallback
+  narrowing. A run whose context cannot be stored whole (a structured turn, a
+  subagent child, a run under a model binding, a run tree or a plan's shared
+  budget) is settled and not resumed: send the empty prompt yourself. Nor is a
+  run that is no longer awaiting its tool. A resume that fails is reported by
+  class name only and swallowed; the completion stands.
+- **Cancel.** `session.cancelPendingTools()` settles every pending call with
+  `Not run: the run was cancelled before this tool completed.`, records the
+  step, returns held tasks and ends the run `cancelled`; it never resumes, and
+  a later completion reads `already_done`.
 - **Deadlines.** A completion past its deadline settles the call as expired
   (`Error: the tool did not complete before its deadline.`), and so does
   `session.expirePendingTools()` for every overdue call. Run it on a schedule.
-- **While a call is pending** a new message, a decision or a stream is refused
-  `awaiting_tool` before anything is written. Once every deadline has passed, a
+- **While a call is pending** a new message, a decision, a stream or
+  `thread().clear()` is refused `awaiting_tool` before anything is written. Once every deadline has passed, a
   new message settles them as expired and proceeds.
 - **Refused, never started:** a deadline outside 1..86400 seconds or not an
   integer, a malformed handle, a pending tool outside a harness model step, and a
@@ -718,8 +734,9 @@ await session.completeTool(capability, reportText); // 'ok' | 'unknown' | 'expir
 - `completeTool` and `expirePendingTools` take the session lock without
   waiting; one that meets the run's own step holding it gets `session_locked`
   and is sent again.
-- **Tasks.** A task claimed by a run whose call goes pending is `held` until the
-  call settles: `claim` skips it, lease expiry ignores it, and `release` and
+- **Tasks.** A task the run's own turn claimed is `held` while its call is
+  pending, until the latest of its calls' deadlines (a claim anyone else made
+  is left alone): `claim` skips it, lease expiry ignores it, and `release` and
   `extendLease` are refused. A hold past its deadline reads as the claim it was,
   with a lease from the hold's end.
 - `session.pendingTools()` lists the calls (`toolCallId`, `toolName`, `status`,

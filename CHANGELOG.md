@@ -11,8 +11,14 @@
 - The capability is single-use and only its sha256 is stored; a forged,
   guessed or other session's capability is `unknown`. While a call is pending,
   new turns and decisions are refused `awaiting_tool`.
-- Task state `held`: a task whose run is waiting on a tool is never reclaimed
-  while its hold lasts.
+- Task state `held`: a task the waiting run's own turn claimed is never
+  reclaimed while its hold lasts (until the latest pending deadline).
+- A resumed turn keeps the held run's tool offer, caps (with what it already
+  spent), actor, turn id and fallback narrowing; a run whose context cannot be
+  stored whole is settled and left for the host to resume.
+- `session.cancelPendingTools()` settles pending calls as not run, ends the
+  run `cancelled` and never resumes. `thread().clear()` is refused while a
+  call is pending.
 
 ### Added: sequential provider fallback (G-391.6 B)
 
@@ -21,6 +27,10 @@
   refusal, a deadline or a timeout never falls back.
 - Config `step_retries`, `fallback_backoff_ms` and `pricing`. Every binding in
   a chain must be priced, or the run is refused `budget_unpriced`.
+- Another binding's own content (reasoning, provider state, result ids) is
+  stripped from history for whoever answers next, with or without a chain.
+- Limit windows are kept per account and provider base URL
+  (`providerBaseUrl`); an empty window with no reset holds 60 seconds.
 - Events `run.fell_back` and `run.fallback_skipped`; `ProviderUnavailable`,
   `FallbackBinding`, `LimitWindows` and `RunContext.withFallback()` exported.
 
