@@ -37,7 +37,8 @@ const NOT_HERE = 'Not run: this tool can go pending only inside a harness model 
 const BAD_DEADLINE = "Not run: a pending tool's deadline must be between 1 and 86400 seconds.";
 const BAD_HANDLE = "Not run: a pending tool's handle is malformed.";
 const NOT_STARTED = 'Not run: the tool could not start.';
-const CANCELLED_TEXT = 'Not run: the run was cancelled before this tool completed.';
+// The standard interrupted text: every held call has started, so it may have run (READY R2, round 3).
+const CANCELLED_TEXT = 'Tool call was interrupted, it may have run';
 
 /** A store that keeps every payload ever written, for the leak test. */
 class Store extends MemorySessionStore {
@@ -65,13 +66,14 @@ class Rig {
   starts = 0;
   clock = 1_800_000_000;
   writer: WriterOptions = {};
+  stop: (() => void) | null = null;
   readonly runtime: AgentRuntime;
   readonly harness: PrismHarness;
 
   constructor(mode: ModeConfig = {}, stepEvents = false) {
     const events = new HarnessEvents();
     events.listen((event) => { this.events.push(event); });
-    const modes = new ModeRegistry({ default: 'chat', modes: { chat: { system_prompt: 'Work.', tools: ['write_doc', 'tick', 'grab'], ...mode } } });
+    const modes = new ModeRegistry({ default: 'chat', modes: { chat: { system_prompt: 'Work.', tools: ['write_doc', 'tick', 'grab', 'stopper'], ...mode } } });
     const tools = new ToolRegistry()
       .register({
         name: 'write_doc',
@@ -87,6 +89,8 @@ class Rig {
         }),
       })
       .register({ name: 'tick', handle: () => 'ticked' })
+      // Cancels the run from inside its step, as a host's stop would.
+      .register({ name: 'stopper', handle: () => { this.stop?.(); return 'stopped'; } })
       // Claims a task INSIDE the run, as an agent's own tool would.
       .register({ name: 'grab', handle: async () => (await this.session().tasks({ now: () => this.clock }).claim('w-1', 300))?.id() ?? 'nothing' });
     this.runtime = new AgentRuntime({
@@ -617,6 +621,24 @@ describe('G-391.6 A: tools that outlast their turn', () => {
     r.queue.push({ text: 'written', finishReason: 'stop' });
     expect(await r.session().completeTool(r.capabilities[2]!, 'third')).toBe('ok');
     expect(await r.storedResults('call_c')).toEqual(['third']);
+  });
+
+  it('a call the cancel reaches before its tool runs never starts: the cancel refusal, nothing pending, the run stops cancelled', async () => {
+    const r = new Rig();
+    const context = new RunContext(RunLedger.start('host-root'), new RunBudget(8));
+    r.stop = () => { context.ledger.cancel('host stop'); };
+    r.queue.push(r.calls(['stopper', 'call_s'], ['write_doc', 'call_w']), { text: 'never', finishReason: 'stop' });
+
+    const response = await r.runtime.send(r.session(), 'go', undefined, context);
+
+    expect(r.starts).toBe(0);
+    const result = (await r.storedResults('call_w'))[0]!;
+    expect(result.startsWith('Not run: the run was cancelled')).toBe(true);
+    expect(await r.session().pendingToolRecord()).toBeNull();
+    expect(await r.session().pendingTools()).toEqual([]);
+    expect(response.finishReason).not.toBe('awaiting_tool');
+    expect(response.stoppedBecause).toBe('cancelled');
+    expect(r.requests).toHaveLength(1);
   });
 
   it('F8: the conversation cannot be cleared while a call is pending', async () => {
