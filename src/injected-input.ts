@@ -1,0 +1,105 @@
+/**
+ * The rules a person's injected message is held to (G-391.4), spelled once
+ * and identically in every port.
+ *
+ * An injected message is CONTENT, never control: plain text, size-capped,
+ * delivered as the person's words and nothing else. It carries no trust the
+ * harness grants its own rows, no attachments, no provider options and no
+ * cache hints, so it cannot change what a request asks of the provider
+ * beyond adding the person's text.
+ */
+
+/** A user message a person may inject: exactly one text part, nothing else. */
+export interface InjectableMessage {
+  type: 'user';
+  content: string;
+  additional_content?: readonly [];
+  additional_attributes?: Readonly<Record<string, never>>;
+}
+
+/** The host's `injection` settings (G-391.4); the same keys in every port. */
+export interface InjectionConfig {
+  /** Undelivered messages a session's inbox holds. Default 5, hard maximum 20. */
+  max_pending?: number;
+  /** One message's size in UTF-8 bytes. Default 16384, hard maximum 65536. */
+  max_bytes?: number;
+  /** `next_turn` (default) or `continue`: anything but exactly `continue` is `next_turn`. */
+  on_turn_end?: string;
+}
+
+/** A surrogate standing alone: a UTF-16 string with no UTF-8 encoding. */
+const LONE_SURROGATE = /\p{Cs}/u;
+
+const MESSAGE_KEYS = new Set(['type', 'content', 'additional_content', 'additional_attributes']);
+
+export const InjectedInput = {
+  /** Default and hard maximum of undelivered messages a session's inbox holds. */
+  DEFAULT_MAX_PENDING: 5,
+  HARD_MAX_PENDING: 20,
+  /** Default and hard maximum size of one message, in UTF-8 bytes. */
+  DEFAULT_MAX_BYTES: 16384,
+  HARD_MAX_BYTES: 65536,
+  /** `next_turn` (default): what the turn did not deliver opens the next turn. `continue`: the run takes one more step for it. */
+  ON_TURN_END: ['next_turn', 'continue'] as const,
+  /**
+   * The codepoints a message may not consist of alone: ASCII whitespace,
+   * NBSP, the zero-width space/joiners, word joiner and BOM. An explicit
+   * set, never the language's own trim() (the G-36 lesson): U+3000 is text.
+   */
+  BLANK_CODEPOINTS: Object.freeze([0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x20, 0xA0, 0x200B, 0x200C, 0x200D, 0x2060, 0xFEFF]) as readonly number[],
+  /** The durable payload key on an injected row, beside the message itself. */
+  ROW_KEY: 'injected' as const,
+
+  /**
+   * The text of `message`, or null when it is not a message a person may
+   * inject: anything beyond one text part, attributes, provider options or a
+   * cache hint; ill-formed (a lone surrogate, which has no UTF-8 encoding);
+   * blank; over the byte cap.
+   */
+  textOf(message: unknown, maxBytes: number): string | null {
+    let text: string;
+    if (typeof message === 'string') {
+      text = message;
+    } else {
+      if (typeof message !== 'object' || message === null || Array.isArray(message)) return null;
+      const record = message as Record<string, unknown>;
+      if (Object.keys(record).some((key) => !MESSAGE_KEYS.has(key)) || record.type !== 'user' || typeof record.content !== 'string') return null;
+      const parts = record.additional_content;
+      if (parts !== undefined && !(Array.isArray(parts) && parts.length === 0)) return null;
+      const attributes = record.additional_attributes;
+      if (attributes !== undefined && (typeof attributes !== 'object' || attributes === null || Array.isArray(attributes) || Object.keys(attributes).length > 0)) return null;
+      text = record.content;
+    }
+    if (text === '' || LONE_SURROGATE.test(text) || Buffer.byteLength(text, 'utf8') > maxBytes || InjectedInput.isBlank(text)) return null;
+
+    return text;
+  },
+
+  /** Whether `text` holds nothing but BLANK_CODEPOINTS. */
+  isBlank(text: string): boolean {
+    for (const char of text) {
+      if (!InjectedInput.BLANK_CODEPOINTS.includes(char.codePointAt(0)!)) return false;
+    }
+
+    return true;
+  },
+
+  maxPending(config: InjectionConfig | undefined): number {
+    return bounded(config?.max_pending, InjectedInput.DEFAULT_MAX_PENDING, InjectedInput.HARD_MAX_PENDING);
+  },
+
+  maxBytes(config: InjectionConfig | undefined): number {
+    return bounded(config?.max_bytes, InjectedInput.DEFAULT_MAX_BYTES, InjectedInput.HARD_MAX_BYTES);
+  },
+
+  /** `continue` only when configured exactly so; anything else is the default. */
+  continuesOnTurnEnd(config: InjectionConfig | undefined): boolean {
+    return config?.on_turn_end === 'continue';
+  },
+};
+
+function bounded(value: unknown, fallback: number, hard: number): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) return fallback;
+
+  return Math.min(value, hard);
+}

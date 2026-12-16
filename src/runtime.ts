@@ -66,6 +66,8 @@ import type { HarnessTool, ToolAuthorizer, ToolRegistry } from './tools.js';
 import { settleWithRefusalScope } from './refusals.js';
 import { RunStepTagger, StepChannel, type RunStep, type ToolCallOutcome } from './steps.js';
 import { planApprovalGate } from './plans/tools.js';
+import { inRunTool, type SkillRegistry } from './skills.js';
+import { ToolOffer } from './tool-offer.js';
 
 /**
  * What the runtime needs from a model, and NOTHING MORE.
@@ -214,6 +216,14 @@ export interface AgentRuntimeOptions {
    * `ToolPolicy.none()`: everything that needs approval asks.
    */
   toolPolicy?: ToolPolicy;
+  /**
+   * Where the modes' skills are read from (G-391.4). With it, a mode that
+   * names skills gets each skill's SKILL.md in its system prompt and a
+   * `skill_read` tool for the files they reference, offered through the same
+   * pipeline as every other tool; the tools a skill declares are held back
+   * until the run reads it. Without it, skills are not wired (as before).
+   */
+  skills?: SkillRegistry;
 }
 
 /** One human decision on a pending approval. `approvalId` is `PendingApproval.id`. */
@@ -319,6 +329,7 @@ export class AgentRuntime {
   readonly #agents: Record<string, RuntimeConfig>;
   readonly #narrowRequestedTools: boolean;
   readonly #stepEvents: boolean;
+  readonly #skills?: SkillRegistry;
   #toolPolicy: ToolPolicy;
 
   constructor(options: AgentRuntimeOptions) {
@@ -334,6 +345,7 @@ export class AgentRuntime {
     this.#tools = options.tools;
     this.#authorizer = options.authorizer;
     this.#events = options.events;
+    this.#skills = options.skills;
     this.#config = { ...options.config };
     this.#agents = Object.fromEntries(Object.entries(options.agents ?? {}).map(([agent, config]) => {
       validateAgent(agent); validateRuntimeConfig(config); return [agent, { ...config }];
@@ -624,9 +636,15 @@ export class AgentRuntime {
   async #offer(session: Session, mode: AgentMode, requested?: readonly string[], planTools: readonly HarnessTool[] = []): Promise<{ tools: HarnessTool[]; descriptors: EffectiveTool[] }> {
     return session.resolveReadOnly(mode.name, async view => {
       const names = session.agent !== null || this.#narrowRequestedTools ? narrowedTools(mode.tools, requested) : (requested ?? mode.tools);
-      const detailed = await this.#tools.resolveDetailed(names, view);
+      // G-391.4: the mode's skill reader, offered like any other tool.
+      const reader = this.#reader(view.agent, mode, names);
+      const detailed = await this.#tools.resolveDetailed(reader === null ? names : names.filter((name) => name !== 'skill_read'), view);
       const tools = new Map([...detailed].map(([name, entry]) => [name, entry.tool]));
       const owners = new Map<string, { owner: string; source: string }>([...detailed.values()].map(entry => [entry.tool.name, { owner: entry.owner, source: entry.source }]));
+      if (reader !== null) {
+        tools.set(reader.name, reader);
+        owners.set(reader.name, { owner: 'harness', source: 'builtin' });
+      }
       // G-360: the plan tools, built for the live session; never during inspection.
       for (const tool of planTools) {
         tools.set(tool.name, tool);
@@ -640,6 +658,53 @@ export class AgentRuntime {
       const descriptors = offered.map(tool => ({ name: tool.name, owner: owners.get(tool.name)!.owner, source: owners.get(tool.name)!.source }));
       return { tools: offered, descriptors };
     });
+  }
+
+  /** By mode skill, the tools its SKILL.md declares (G-391.4); none without a skill registry. */
+  #declared(mode: AgentMode): Map<string, string[]> {
+    const declared = new Map<string, string[]>();
+    if (this.#skills === undefined) return declared;
+    for (const skill of mode.skills) declared.set(skill, this.#skills.declaredTools(skill));
+
+    return declared;
+  }
+
+  /**
+   * Bring the tools of the skills this run read since the last boundary into
+   * its offer (G-391.4), one `tools.activated` per skill. Returns what the
+   * next request offers.
+   */
+  #activate(session: Session, runId: string, run: RunContext, toolOffer: ToolOffer, offered: readonly HarnessTool[]): readonly HarnessTool[] {
+    const activated = toolOffer.apply();
+    if (activated.size === 0) return offered;
+    for (const [skill, names] of activated) {
+      this.#events?.emit({
+        type: 'tools.activated',
+        sessionKey: session.key(),
+        runId,
+        skill,
+        names,
+        parentRunId: run.parentRunId,
+        rootRunId: run.rootRunId,
+        ...(session.agent === null ? {} : { harnessAgent: session.agent }),
+      });
+    }
+
+    return toolOffer.current();
+  }
+
+  /**
+   * The `skill_read` tool this offer carries, or null (G-391.4), as the
+   * reference wires it: a session with no agent gets it whenever its mode
+   * names skills; a named agent's mode must list `skill_read` among its tools,
+   * and the caller's narrowing applies. Either way it reads only the mode's
+   * own skills.
+   */
+  #reader(agent: string | null, mode: AgentMode, names: readonly string[]): HarnessTool | null {
+    if (this.#skills === undefined) return null;
+    if (agent === null ? mode.skills.length === 0 : !(mode.tools.includes('skill_read') && names.includes('skill_read'))) return null;
+
+    return this.#skills.readerTool(mode.skills);
   }
 
   /**
@@ -1112,15 +1177,20 @@ export class AgentRuntime {
       // reconciled as if nothing were pending before it is rendered.
       const plans = session.planService();
       const planContext = plans === null ? '' : await plans.context(session, prompt);
-      const systemPrompt = planContext.trim() === '' ? mode.systemPrompt
-        : (mode.systemPrompt === '' ? planContext : `${mode.systemPrompt}\n\n${planContext}`);
+      // G-391.4: each of the mode's skills, as the reference loads them.
+      const modePrompt = this.#skills === undefined ? mode.systemPrompt : this.#skills.augmentPrompt(mode.systemPrompt, mode.skills);
+      const systemPrompt = planContext.trim() === '' ? modePrompt
+        : (modePrompt === '' ? planContext : `${modePrompt}\n\n${planContext}`);
       // The plan tools, when the host and this mode turned plans on. They gate
       // themselves, so the mode's approval list and the host policy never
       // wrap them; the authorizer still filters them like any other tool.
       const planTools = plans === null ? [] : await plans.tools(session, mode.name);
       let offered: HarnessTool[];
       if (session.agent === null && !this.#narrowRequestedTools) {
-        const resolved = await this.#tools.resolve(toolNames ?? mode.tools, session);
+        const names = toolNames ?? mode.tools;
+        const reader = this.#reader(session.agent, mode, names);
+        const resolved = await this.#tools.resolve(reader === null ? names : names.filter((name) => name !== 'skill_read'), session);
+        if (reader !== null) resolved.set(reader.name, reader);
         for (const tool of planTools) resolved.set(tool.name, tool);
         offered = this.#authorizer ? await this.#authorizer.allowed(session, resolved) : [...resolved.values()];
       } else offered = (await this.#offer(session, mode, toolNames, planTools)).tools;
@@ -1209,11 +1279,20 @@ export class AgentRuntime {
       }
       // A new message supersedes the paused step (below): its approved scope
       // does not narrow the new turn's tools.
-      if (scope !== null && !(started === null && prompt !== '')) {
+      const scoped = scope !== null && !(started === null && prompt !== '');
+      // The reader this run's own pipeline put in the offer (G-391.4): a
+      // session with no agent gets it from its mode's skills, not its tools.
+      const ownReader = session.agent === null && this.#reader(null, mode, []) !== null;
+      if (scoped) {
         if (scope.legacy) console.warn('Pending approval has no valid stored tool scope; offering the requested tools only.');
         offered = offered.filter(tool => scope.names.includes(tool.name)
-          && (mode.tools.includes('*') || mode.tools.includes(tool.name) || planApprovalGate(tool) !== null));
+          && (mode.tools.includes('*') || mode.tools.includes(tool.name) || planApprovalGate(tool) !== null
+            || (ownReader && tool.name === 'skill_read')));
       }
+      // G-391.4: the tools the mode's skills declare are held back from the
+      // resolved offer until a skill_read of the skill succeeds in this run.
+      const toolOffer = new ToolOffer();
+      offered = toolOffer.settle(offered, this.#declared(mode), scoped);
       const called: string[] = [];
 
       // The tools this turn calls run inside it: a subagent tool reads the
@@ -1248,7 +1327,7 @@ export class AgentRuntime {
         // A thread an older harness wrote may hold an earlier step it left
         // superseded and unanswered: answered once, first (0.11.x shape).
         if (started === null) await this.#answerReplacedSteps(session, mode, runId, stepping?.locked === true);
-        if (started === null && prompt === '' && !turn.ledger.cancelled && !outOfTime) offered = await this.#resolveApprovals(session, mode, offered, runId, called, scope?.legacy === true, steps, stepping?.locked === true);
+        if (started === null && prompt === '' && !turn.ledger.cancelled && !outOfTime) offered = await this.#resolveApprovals(session, mode, offered, runId, called, scope?.legacy === true, steps, stepping?.locked === true, toolOffer);
 
         if (prompt !== '') {
           // With attachments, the shape prism-ts's UserMessage.toObject() writes:
@@ -1287,7 +1366,7 @@ export class AgentRuntime {
           }
         }
 
-        return this.#loop(session, mode, turn, runId, provider, model, offered, called, systemPrompt, schema, steps, stored.length);
+        return this.#loop(session, mode, turn, runId, provider, model, offered, called, systemPrompt, schema, steps, stored.length, toolOffer);
       });
     } catch (error) {
       // THE MODEL'S OWN WORDS DO NOT BELONG IN A RUN ROW OR AN EVENT. A schema
@@ -1359,14 +1438,18 @@ export class AgentRuntime {
     runId: string,
     provider: string,
     model: string,
-    offered: readonly HarnessTool[],
+    initialOffer: readonly HarnessTool[],
     called: string[],
     systemPrompt: string,
     schema?: Readonly<JsonObject>,
     steps?: RunStepTagger,
     history = Number.POSITIVE_INFINITY,
+    toolOffer?: ToolOffer,
   ): Promise<AgentResponse> {
     const thread = session.thread();
+    // What the next request offers: the run's resolved offer, less the tools
+    // its mode's skills hold back until read (G-391.4).
+    let offered: readonly HarnessTool[] = initialOffer;
     let text = '';
     let finishReason = 'stop';
 
@@ -1393,6 +1476,11 @@ export class AgentRuntime {
       const sent = await thread.readerRows();
       const pausedAt = pausedStepIndex(sent);
       if (pausedAt !== null && pausedAt >= history && isToolStep(sent[pausedAt]) && pendingApprovalIds(sent).length > 0) throw HarnessError.parkedElsewhere();
+
+      // THE STEP BOUNDARY (G-391.4): after the step's tool results, right
+      // before the request. A skill this run read brings its held-back tools
+      // in; nothing outside the run's resolved offer can.
+      if (toolOffer !== undefined) offered = this.#activate(session, runId, run, toolOffer, offered);
 
       steps?.stepStart();
       const response = await this.#client({
@@ -1621,7 +1709,7 @@ export class AgentRuntime {
           this.#toolDecision('tool_auto_allowed', session, runId, call, tool, 'policy');
         }
         called.push(call.name);
-        const invoked = await this.#invoke(offered, call);
+        const invoked = await this.#invoke(offered, call, toolOffer);
         steps?.toolResult(call.id, invoked.entry.result, invoked.outcome);
         results.push({ entry: invoked.entry, at, started: true });
       }
@@ -1749,6 +1837,7 @@ export class AgentRuntime {
     legacyDiagnosticEmitted: boolean,
     steps?: RunStepTagger,
     alreadyLocked = false,
+    toolOffer?: ToolOffer,
   ): Promise<HarnessTool[]> {
     // A read without the lock first: nearly every send() has nothing to resolve
     // and should not wait on the session lock to find that out.
@@ -1775,6 +1864,9 @@ export class AgentRuntime {
       // come from the same locked snapshot, and bound the continuation too.
       if (work.scope?.legacy && !legacyDiagnosticEmitted) console.warn('Pending approval has no valid stored tool scope; offering the requested tools only.');
       const bounded = offered.filter(tool => work.scope?.names.includes(tool.name) === true);
+      // The run's offer is bounded the same way (G-391.4): no tool a skill
+      // activates later can be one this scope left out.
+      toolOffer?.restrict((name) => work.scope?.names.includes(name) === true);
 
       // WRITE-AHEAD (G-387 round 15, option (i)): each approved call gets its
       // STARTED row, under the private in-run token, before it runs, and
@@ -1844,7 +1936,7 @@ export class AgentRuntime {
           }
           this.#toolDecision('tool_approved', live, runId, input, declared, 'person');
           called.push(call.name);
-          const invoked = await this.#runApproved(bounded, input);
+          const invoked = await this.#runApproved(bounded, input, toolOffer);
           steps?.toolResult(call.id, invoked.entry.result, invoked.outcome);
           resolved.push({ entry: invoked.entry, at, started: true });
         } else {
@@ -2048,7 +2140,7 @@ export class AgentRuntime {
    * send(), and the session could never move on. The approval stands, but the
    * call does not run.
    */
-  async #runApproved(offered: readonly HarnessTool[], call: LlmToolCall): Promise<Invoked> {
+  async #runApproved(offered: readonly HarnessTool[], call: LlmToolCall, toolOffer?: ToolOffer): Promise<Invoked> {
     if (!offered.some((tool) => tool.name === call.name)) {
       return {
         entry: toolResultEntry(call, `Not run: ${call.name} is not available to this run.`),
@@ -2057,7 +2149,7 @@ export class AgentRuntime {
     }
 
     try {
-      return await this.#invoke(offered, call);
+      return await this.#invoke(offered, call, toolOffer);
     } catch (error) {
       if (error instanceof HarnessError && error.code === 'call_not_authorized') {
         return { entry: toolResultEntry(call, `Not run: this call to ${call.name} is not authorized.`), outcome: REFUSED_CALL };
@@ -2067,7 +2159,7 @@ export class AgentRuntime {
     }
   }
 
-  async #invoke(offered: readonly HarnessTool[], call: LlmToolCall): Promise<Invoked> {
+  async #invoke(offered: readonly HarnessTool[], call: LlmToolCall, toolOffer?: ToolOffer): Promise<Invoked> {
     const tool = offered.find((candidate) => candidate.name === call.name);
 
     if (tool === undefined) {
@@ -2080,7 +2172,9 @@ export class AgentRuntime {
     // Each call gets its own refusal cell: a gate inside the tool (a subagent
     // the tree would not run, a refused task completion) says so there, and
     // nothing another call, run or session does can reach it.
-    const settled = await settleWithRefusalScope(async () => await tool.handle(call.arguments));
+    // While it runs, a successful skill_read inside it is this run's (G-391.4).
+    const skillRead = toolOffer === undefined ? null : (skill: string): void => { toolOffer.read(skill); };
+    const settled = await settleWithRefusalScope(async () => await inRunTool(skillRead, async () => await tool.handle(call.arguments)));
 
     if (settled.ok) {
       const result = settled.value;

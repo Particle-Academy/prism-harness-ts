@@ -33,7 +33,8 @@ export type HarnessEvent =
   | ToolDenied
   | ToolApprovalExpired
   | PlanUpdated
-  | PlanBudgetExhausted;
+  | PlanBudgetExhausted
+  | ToolsActivated;
 
 /**
  * One decision about a call to a tool that needs approval (G-326).
@@ -208,6 +209,25 @@ export interface PlanBudgetExhausted extends HarnessAgentTag {
   steps: number;
   costUsd: number;
   at: string;
+}
+
+/**
+ * A skill the run read brought tools into its offer mid-turn (G-391.4).
+ *
+ * Only ever tools the run was authorised to offer when it started: the
+ * skill's declared tools that went through the same resolution, approval
+ * gating and authorisation as the rest of the offer, and were held back
+ * until the skill was read. Emitted when the next provider request offers
+ * them. Names only, in declared order.
+ */
+export interface ToolsActivated extends HarnessAgentTag {
+  type: 'tools.activated';
+  sessionKey: string;
+  runId: string;
+  skill: string;
+  names: readonly string[];
+  parentRunId: string | null;
+  rootRunId: string;
 }
 
 export type HarnessListener = (event: HarnessEvent) => void;

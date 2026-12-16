@@ -61,6 +61,7 @@ export type {
   ToolDenied,
   PlanBudgetExhausted,
   PlanUpdated,
+  ToolsActivated,
 } from './events.js';
 
 export {
@@ -153,6 +154,7 @@ export { agentCompletionTool } from './task-tools.js';
 export type { CompletionToolOptions } from './task-tools.js';
 
 export { SkillRegistry } from './skills.js';
+export { InjectedInput, type InjectableMessage, type InjectionConfig } from './injected-input.js';
 
 export { SubagentRunner } from './subagent-runner.js';
 export type { SubagentOutcome, SubagentResult } from './subagent-runner.js';

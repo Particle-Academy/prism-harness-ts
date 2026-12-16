@@ -175,7 +175,7 @@ describe('G-391.4 B: skills bring authorised tools mid-turn', () => {
   });
 
   it('activates nothing on a failed read, or a read of a skill outside the mode', async () => {
-    const w = world({ tools: ['search', 'weather', 'booking'], skills: ['research'] });
+    const w = world({ skills: ['research'] });
     w.calls(['skill_read', { skill: 'research', path: '../travel/NOTES.md' }], ['skill_read', { skill: 'research', path: 'MISSING.md' }]);
     w.calls(['skill_read', { skill: 'travel', path: 'NOTES.md' }]);
     w.text('Done.');
