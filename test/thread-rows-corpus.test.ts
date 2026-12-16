@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { assistantRow, threadView, toolResultRow, type JsonObject } from '../src/index.js';
-import { answeringStep, endedByStart, endedByStartRow, newResults, pairStepApprovals, pendingApprovalIds, replayView, standingDecisions, startedRow, stepAnswers, withBoundRequests } from '../src/thread-rows.js';
+import { answeringStep, endedByStart, endedByStartRow, newResults, pairStepApprovals, pendingApprovalIds, requestView, standingDecisions, startedRow, stepAnswers, withBoundRequests } from '../src/thread-rows.js';
 import { readerRows } from '../src/thread.js';
 
 /**
@@ -52,7 +52,10 @@ function rowsFor(testCase: RowsCase): JsonObject[] | boolean[] {
   // Round 15: the rows as stored, placed (started rows dropped, a marked row
   // moved to its own step, interrupted / replaced results given, standing
   // decisions, void requests) and then folded: what the runtime sends.
-  if (testCase.place !== undefined) return replayView(asStored(testCase.place));
+  // Round 18: what the runtime SENDS (requestView: the placed rows with each
+  // host row's provider content reduced to its own, G-415, and no provider
+  // item id sent twice, G-418), the reference's ThreadView placement.
+  if (testCase.place !== undefined) return requestView(asStored(testCase.place));
 
   if (testCase.read === 'approval_states') {
     // Which approvals a runner start ended (G-387 round 13), by the harness's
@@ -155,7 +158,8 @@ describe('harness-thread-rows corpus', () => {
   }
 
   it('is the whole suite, not a subset someone trimmed to green', () => {
-    expect(corpus.cases).toHaveLength(41);
+    // 0.8.0 (round 18): thr-0042..thr-0053 added, thr-0020 changed (G-418).
+    expect(corpus.cases).toHaveLength(53);
   });
 
   it.each(corpus.cases.map((testCase) => [testCase.id, testCase] as const))('%s stores and replays the rows the corpus records for this port', (_id, testCase) => {
