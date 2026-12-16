@@ -359,3 +359,65 @@ describe('A14: a decision, or a concurrent resume, in the window while the turn\
     everyCallAnswered(r);
   });
 });
+
+describe('A2 (PHP shape, F3): a denied or unanswered tool of a step with no trusted offer', () => {
+  for (const echo of ['denied', 'unanswered'] as const) {
+    it(`${echo}: is offered for its resolution, answered as decided, and the continuation's call to it parks and never runs`, async () => {
+      const r = new Rig();
+      await r.session().thread().record([{ type: 'user', content: 'Go' }, {
+        type: 'assistant', content: '', additional_content: {},
+        tool_calls: [{ id: 'h1', name: 'free', arguments: { n: 1 } }, { id: 'h2', name: 'echo', arguments: { n: 2 } }],
+        tool_approval_requests: [{ approval_id: 'apr_1', tool_call_id: 'h1', arguments_format: 1 }, { approval_id: 'apr_2', tool_call_id: 'h2', arguments_format: 1 }],
+      }]);
+      await recordApproval(r.session(), 'apr_2', true);
+      if (echo === 'denied') await recordApproval(r.session(), 'apr_1', false);
+      r.queue.push(r.calls([['free', { n: 3 }, 'f3']]));
+      const resumed = await r.runtime.send(r.session(), '');
+
+      expect(r.echoed).toEqual([2]);
+      expect(r.freed).toEqual([]);
+      expect(r.requests[0]!.tools.map((tool) => tool.name).sort()).toEqual(['echo', 'free']);
+      const h1 = (await r.rows()).flatMap((row) => (row.type === 'tool_result' ? row.tool_results as JsonObject[] : [])).filter((entry) => entry.tool_call_id === 'h1');
+      expect(h1.map((entry) => String(entry.result))).toEqual([echo === 'denied' ? 'User denied tool execution' : 'No approval response provided']);
+      expect(resumed.finishReason).toBe('awaiting_approval');
+      expect(resumed.pendingApprovals.map((approval) => approval.toolCallId)).toEqual(['f3']);
+      everyCallAnswered(r);
+    });
+  }
+});
+
+describe('A9 (decided): the first stored result of a host step\'s ungated call stands; a host records its own result before any resume', () => {
+  const sentFor = (request: LlmRequest, id: string): string | undefined => (request.messages as JsonObject[])
+    .flatMap((row) => (row.type === 'tool_result' ? row.tool_results as JsonObject[] : []))
+    .find((entry) => entry.tool_call_id === id)?.result as string | undefined;
+
+  it('a host result recorded BEFORE the resume is the call\'s outcome and is sent', async () => {
+    const r = new Rig();
+    await r.session().thread().record([{ type: 'user', content: 'Go' },
+      { type: 'assistant', content: '', additional_content: {}, tool_calls: [{ id: 'u1', name: 'free', arguments: { n: 1 } }, { id: 'c2', name: 'echo', arguments: { n: 2 } }],
+        tool_approval_requests: [{ approval_id: 'apr_h', tool_call_id: 'c2', arguments_format: 1 }] },
+      { type: 'tool_result', tool_results: [{ tool_call_id: 'u1', tool_name: 'free', args: { n: 1 }, result: 'free:1 (host)' }] }]);
+    await recordApproval(r.session(), 'apr_h', true);
+    await r.runtime.send(r.session(), '');
+
+    expect(r.freed).toEqual([]);
+    expect(sentFor(r.requests.at(-1)!, 'u1')).toBe('free:1 (host)');
+    everyCallAnswered(r);
+  });
+
+  it('a host result recorded AFTER the resume answered the call interrupted is not sent: the first stored result stands', async () => {
+    const r = new Rig();
+    await r.session().thread().record([{ type: 'user', content: 'Go' },
+      { type: 'assistant', content: '', additional_content: {}, tool_calls: [{ id: 'u1', name: 'free', arguments: { n: 1 } }, { id: 'c2', name: 'echo', arguments: { n: 2 } }],
+        tool_approval_requests: [{ approval_id: 'apr_h', tool_call_id: 'c2', arguments_format: 1 }] }]);
+    await recordApproval(r.session(), 'apr_h', true);
+    await r.runtime.send(r.session(), '');
+    expect(sentFor(r.requests.at(-1)!, 'u1')).toBe('Tool call was interrupted, it may have run');
+
+    await r.session().thread().record([{ type: 'tool_result', tool_results: [{ tool_call_id: 'u1', tool_name: 'free', args: { n: 1 }, result: 'free:1 (host)' }] }]);
+    await r.runtime.send(r.session(), 'Again.');
+    expect(r.freed).toEqual([]);
+    expect(sentFor(r.requests.at(-1)!, 'u1')).toBe('Tool call was interrupted, it may have run');
+    everyCallAnswered(r);
+  });
+});

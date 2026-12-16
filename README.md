@@ -381,7 +381,10 @@ request a provider is sent answers every call in that step's own result
 run; each call is answered once, and each result is sent with its call's
 ids (a stored result that answers no call of its step is not sent). A
 resume answers a paused step's calls that need nobody and still have no
-outcome (a host's own step) as interrupted. A step with no stored tool list
+outcome (a host's own step) as interrupted, and that answer is the call's one
+outcome: the first stored result stands. If your application runs such a call
+itself, record its result before any resume; one recorded afterwards is not
+sent to the model. A step with no stored tool list
 the runtime wrote is offered the tools of the calls its approval requests
 were issued for, approved or not; a call still runs only on its own
 approval. A call whose start a denial refused reads "Not run: this call was
