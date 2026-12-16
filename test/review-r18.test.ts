@@ -7,6 +7,7 @@ import {
   ToolRegistry,
   recordApproval,
   type JsonObject,
+  type JsonValue,
   type LlmRequest,
   type LlmResponse,
   type Session,
@@ -269,6 +270,33 @@ describe('G-418 fourth edition: a host repeat is a copy only when its row shows 
     r.queue.push({ text: 'ok', finishReason: 'stop' });
     await r.agent.send(r.session, 'next');
     expect(r.ran).toEqual([]);
+  });
+});
+
+describe('G-418 copy key: arguments stored as strings (coordinator ruling on callKey)', () => {
+  const stringStep = (args: string, approval: string): JsonObject => ({
+    type: 'assistant', content: '',
+    tool_calls: [{ id: 'w', name: 'weather', arguments: args, result_id: null, reasoning_id: null, reasoning_summary: null }],
+    additional_content: {}, tool_approval_requests: [{ approval_id: approval, tool_call_id: 'w', arguments_format: ARGUMENTS_AS_SENT }],
+  });
+  const callsOf = async (r: Rig): Promise<JsonValue[]> => (await r.session.thread().readerRows()).filter((row) => row.type === 'assistant').map((row) => row.tool_calls as JsonValue);
+
+  it('a Rome call and a Paris call stored as JSON strings are two calls: the later host step is kept', async () => {
+    const r = rig({ tools: ['weather'], gated: ['weather'] });
+    await r.session.thread().record([{ type: 'user', content: 'go' }, stringStep('{"city":"Rome"}', 'apr_r'), stringStep('{"city":"Paris"}', 'apr_p')]);
+    expect((await callsOf(r)).map((calls) => (calls as JsonObject[]).length)).toEqual([1, 1]);
+  });
+
+  it('a Rome call and a Paris call stored as strings that are NOT JSON are two calls (never both keyed as {})', async () => {
+    const r = rig({ tools: ['weather'], gated: ['weather'] });
+    await r.session.thread().record([{ type: 'user', content: 'go' }, stringStep('city=Rome', 'apr_r'), stringStep('city=Paris', 'apr_p')]);
+    expect((await callsOf(r)).map((calls) => (calls as JsonObject[]).length)).toEqual([1, 1]);
+  });
+
+  it('the same unreadable string under the same id, the earlier call still open, is a copy', async () => {
+    const r = rig({ tools: ['weather'], gated: ['weather'] });
+    await r.session.thread().record([{ type: 'user', content: 'go' }, stringStep('city=Rome', 'apr_r'), stringStep('city=Rome', 'apr_r2')]);
+    expect((await callsOf(r)).map((calls) => (calls as JsonObject[]).length)).toEqual([1, 0]);
   });
 });
 
