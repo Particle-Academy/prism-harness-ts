@@ -336,6 +336,9 @@ describe('a blank end_turn is continued, bounded, and never read as success', ()
     expect(response.stoppedBecause).toBe('cancelled');
     expect(stopCodeOf(response)).toBe('cancelled');
     expect(ofType(seen, 'run.finished')[0]).toMatchObject({ finishReason: 'budget_exhausted', blankContinuations: 0 });
+    // A cancel is reported as one: never max_steps, a budget nobody spent.
+    expect([response.outcome, response.stopReason]).toEqual(['cancelled', 'cancelled']);
+    expect(ofType(seen, 'run.finished')[0]).toMatchObject({ outcome: 'cancelled', stopReason: 'cancelled' });
   });
 
   // A person's durable cancel (G-285: session.cancel(runId), from another
@@ -584,6 +587,30 @@ describe('outcome reporting', () => {
     }
     expect(RunOutcome.legacyFinish('stop', true)).toBe('empty');
     expect(RunOutcome.legacyFinish('stop', false)).toBe('stop');
+  });
+
+  it('reports a host cancel between steps as cancelled, never max_steps', async () => {
+    const { session } = await rig();
+    const context = RunContext.root('host-cancel', new RunBudget(8));
+    const script = queue([TOOL, text()], (index) => { if (index === 1) context.ledger.cancel(); });
+    const { runtime, seen } = world(script);
+
+    const response = await runtime.send(session, 'Weather?', undefined, context);
+
+    expect(script.requests).toHaveLength(1);
+    expect(response.finishReason).toBe('budget_exhausted');
+    expect(stopCodeOf(response)).toBe('cancelled');
+    expect([response.outcome, response.stopReason]).toEqual(['cancelled', 'cancelled']);
+    expect(ofType(seen, 'run.finished')[0]).toMatchObject({ outcome: 'cancelled', stopReason: 'cancelled' });
+  });
+
+  it('spells the cancelled outcome once, and reads only a cancel as cancelled', () => {
+    expect(RunOutcome.CANCELLED).toBe('cancelled');
+    for (const code of ['steps', 'time', 'cost', 'cost_unenforceable', null]) {
+      expect(RunOutcome.ofRun('budget_exhausted', false, code)).toMatchObject({ outcome: 'max_steps', stopReason: 'max_turn_requests' });
+    }
+    expect(RunOutcome.ofRun('budget_exhausted', false, 'cancelled')).toEqual({ outcome: 'cancelled', stopReason: 'cancelled', isError: false });
+    expect(RunOutcome.ofRun('budget_exhausted', true, 'cancelled')).toEqual({ outcome: 'cancelled', stopReason: 'cancelled', isError: false });
   });
 
   it('reports a run that stopped on its step budget as max_steps, and a parked run as awaiting approval', async () => {
