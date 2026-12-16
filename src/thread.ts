@@ -202,12 +202,20 @@ export class Thread {
     const token = recording.getStore();
     const inRun = token !== undefined && !token.used && token.runId === runId ? runId : null;
     if (token !== undefined) token.used = true;
+    // FENCED BY THE RUN LEASE (G-414, round 18 A1): a run's own write first
+    // proves, inside the thread lock and before it reads or writes a row,
+    // that the run still holds the session lease it took. When it does not
+    // (a call outlived lock_ttl and another worker took the session, or the
+    // run reaper ended the run), nothing of the write is stored: the fence
+    // throws session_lock_lost. A host's write is never fenced.
+    const fence = inRun !== null ? runFences.get(inRun) : undefined;
     const forced = inRun !== null && options.supersede === true;
     const build = inRun !== null ? options.build : undefined;
     const guard = options.guard;
 
     if (supportsAppendLog(store)) {
       return store.withLock(this.key, async () => {
+        await fence?.();
         const length = (await store.logLength(this.key)) ?? (await this.#migrate(store));
         // A supersede needs the stored rows only while a paused step has an
         // open call. Whether one has is kept beside the log (its position,
@@ -234,6 +242,7 @@ export class Thread {
     }
 
     return store.withLock(this.key, async () => {
+      await fence?.();
       const stored = (await store.get(this.key)) ?? {};
       const existing = Array.isArray(stored.messages) ? stored.messages.filter(isJsonObject) : [];
       const rows = this.#view(existing);
@@ -416,6 +425,19 @@ const recording = new AsyncLocalStorage<{ runId: string; used: boolean }>();
  */
 export function recordingInRun<T>(runId: string, record: () => T): T {
   return recording.run({ runId, used: false }, record);
+}
+
+/** Each live run's lease fence (G-414): throws session_lock_lost when the run no longer holds its lease. */
+const runFences = new Map<string, () => Promise<void>>();
+
+/**
+ * Fence every row `runId` writes as its own (recordingInRun) with `fence`,
+ * until the returned function is called. @internal Called by the runtime for
+ * each turn, with the run lease it took.
+ */
+export function fenceRun(runId: string, fence: () => Promise<void>): () => void {
+  runFences.set(runId, fence);
+  return () => { if (runFences.get(runId) === fence) runFences.delete(runId); };
 }
 
 /** A row to append, and whether the thread itself wrote it (a replaced denial). */

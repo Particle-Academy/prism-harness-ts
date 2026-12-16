@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { randomBytes } from 'node:crypto';
 import { ParticipantRef, SessionAddress } from './address.js';
 import { indexedStore, storeLockRank, StoreAddressIndex } from './address-index.js';
 import type { JsonObject, JsonValue } from './json.js';
@@ -957,6 +958,81 @@ export class Session {
     );
   }
 
+  // -- run lease (G-414, G-387 round 18 A1 and A10) ---------------------------
+
+  /**
+   * Take this session's run lease for `runId`, until `now + seconds` (whole
+   * Unix seconds on the runtime's clock). @internal
+   *
+   * The record is `<sessionKey>:lease` in the store the session locks in:
+   * `{ token, until, runs: { <runId>: <until> } }`. `token` (32 lowercase hex)
+   * is the FENCE: a run proves it still holds the lease by finding the token it
+   * took (holdsRunLease). The run reaper (G-391.5) bumps it to `{ token }`, so
+   * a reaped run's next own write is refused.
+   *
+   * While any other run's entry is unexpired the lease is LIVE: a new message
+   * joins it (the same token, its own entry), and a resume (`resume`) is
+   * refused with run_live, writing nothing. Once every entry has lapsed (or
+   * after a reaper's bump) the next run takes a NEW token, so every run still
+   * holding the old one finds its writes refused.
+   */
+  async takeRunLease(runId: string, seconds: number, now: number, resume: boolean): Promise<string> {
+    return this.#withLease(async (record) => {
+      const live = record === null ? {} : liveRuns(record.runs, now, runId);
+      if (resume && Object.keys(live).length > 0) throw HarnessError.runLive();
+      const token = record !== null && Object.keys(live).length > 0 ? record.token : randomBytes(16).toString('hex');
+      return { record: leaseRecord(token, { ...live, [runId]: now + seconds }), value: token };
+    });
+  }
+
+  /**
+   * Renew `runId`'s entry to `now + seconds`, or throw session_lock_lost
+   * (writing nothing) when the lease is no longer the one it took. @internal
+   */
+  async renewRunLease(runId: string, token: string, seconds: number, now: number): Promise<void> {
+    await this.#withLease(async (record) => {
+      if (record === null || record.token !== token) throw HarnessError.sessionLockLost();
+      return { record: leaseRecord(token, { ...liveRuns(record.runs, now, runId), [runId]: now + seconds }), value: undefined };
+    });
+  }
+
+  /**
+   * Whether the lease is still the one `token` names: the fence every row the
+   * runtime writes as a run's own passes, inside the thread write. A lapsed
+   * lease nobody has taken since is still held. @internal
+   */
+  async holdsRunLease(token: string): Promise<boolean> {
+    return parseLease(await this.#lockStore.get(this.#leaseKey()))?.token === token;
+  }
+
+  /** End `runId`'s entry when the turn ends, if the lease is still the one it took. @internal */
+  async releaseRunLease(runId: string, token: string): Promise<void> {
+    await this.#withLease(async (record) => {
+      if (record === null || record.token !== token || !Object.hasOwn(record.runs, runId)) return { record: null, value: undefined };
+      const { [runId]: _ended, ...rest } = record.runs;
+      return { record: Object.keys(rest).length === 0 ? 'forget' : leaseRecord(token, rest), value: undefined };
+    });
+  }
+
+  #leaseKey(): string {
+    return `${this.key()}:lease`;
+  }
+
+  /**
+   * Read, decide and write the lease record under its own short lock, never
+   * the session lock: a resume holds that one across its turn, and renewing
+   * from inside it would wait on itself.
+   */
+  async #withLease<T>(decide: (record: Lease | null) => Promise<{ record: JsonObject | 'forget' | null; value: T }>): Promise<T> {
+    const key = this.#leaseKey();
+    return this.#lockStore.withLock(`${key}-lock`, async () => {
+      const { record, value } = await decide(parseLease(await this.#lockStore.get(key)));
+      if (record === 'forget') await this.#lockStore.forget(key);
+      else if (record !== null) await this.#lockStore.put(key, record);
+      return value;
+    }, 10, 5);
+  }
+
   // -- internals -------------------------------------------------------------
 
   #ephemeralKey(): string {
@@ -1182,4 +1258,25 @@ const turnScopes = new AsyncLocalStorage<{ start: string | null }>();
  */
 export function inOwnTurnScope<T>(body: () => T): T {
   return turnScopes.run({ start: null }, body);
+}
+
+/** A run lease record as stored (Session.takeRunLease). A reaper's bump has a token and no runs. */
+interface Lease { token: string; runs: Record<string, number> }
+
+function parseLease(value: JsonObject | null): Lease | null {
+  if (value === null || typeof value.token !== 'string') return null;
+  const runs: Record<string, number> = {};
+  if (isJsonObject(value.runs)) {
+    for (const [id, until] of Object.entries(value.runs)) if (typeof until === 'number' && Number.isFinite(until)) runs[id] = until;
+  }
+  return { token: value.token, runs };
+}
+
+/** Every entry but `except`'s that is still unexpired at `now`. */
+function liveRuns(runs: Record<string, number>, now: number, except: string): Record<string, number> {
+  return Object.fromEntries(Object.entries(runs).filter(([id, until]) => id !== except && until > now));
+}
+
+function leaseRecord(token: string, runs: Record<string, number>): JsonObject {
+  return { token, until: Math.max(...Object.values(runs)), runs };
 }

@@ -2,7 +2,8 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { validateAgent } from './address.js';
 import type { JsonObject, JsonValue } from './json.js';
-import { recordingInRun, withThreadSnapshots } from './thread.js';
+import { fenceRun, recordingInRun, withThreadSnapshots } from './thread.js';
+import type { Clock } from './store-task-source.js';
 import type { Thread, ThreadMessage } from './thread.js';
 import {
   assistantRow,
@@ -227,7 +228,16 @@ export interface AgentRuntimeOptions {
    * `ToolPolicy.none()`: everything that needs approval asks.
    */
   toolPolicy?: ToolPolicy;
+  /**
+   * Whole Unix seconds, for the run lease (G-387 round 18): a turn's lease
+   * lasts `lock_ttl` seconds from when it was taken or last renewed (before
+   * every model step and every tool call). Defaults to the system clock.
+   */
+  clock?: Clock;
 }
+
+/** The system clock in whole Unix seconds (the run lease's default clock). */
+export const systemSeconds: Clock = () => Math.floor(Date.now() / 1000);
 
 /** One human decision on a pending approval. `approvalId` is `PendingApproval.id`. */
 export interface ApprovalDecision {
@@ -333,6 +343,9 @@ export class AgentRuntime {
   readonly #narrowRequestedTools: boolean;
   readonly #stepEvents: boolean;
   #toolPolicy: ToolPolicy;
+  readonly #clock: Clock;
+  /** Each live turn's lease renewal, by run id (G-387 round 18). */
+  readonly #leases = new Map<string, () => Promise<void>>();
 
   constructor(options: AgentRuntimeOptions) {
     if (options.stepEvents !== undefined && typeof options.stepEvents !== 'boolean') throw new TypeError('stepEvents must be a boolean');
@@ -343,6 +356,7 @@ export class AgentRuntime {
     if (options.narrowRequestedTools === true && options.allowLegacyToolListWidening === true) throw new TypeError('narrowRequestedTools: true conflicts with allowLegacyToolListWidening: true.');
     this.#narrowRequestedTools = options.allowLegacyToolListWidening !== true;
     this.#client = options.client;
+    this.#clock = options.clock ?? systemSeconds;
     this.#modes = options.modes;
     this.#tools = options.tools;
     this.#authorizer = options.authorizer;
@@ -1070,9 +1084,33 @@ export class AgentRuntime {
 
     steps?.bind(session.key(), runId, run.parentRunId, run.rootRunId, session.agent);
     let unwatchPlan: () => void = () => {};
+    // The run lease (G-414, G-387 round 18 A1/A10), taken before the run
+    // begins: a resume while another run on this session still holds an
+    // unexpired lease is refused here (run_live), having written nothing.
+    // Every row the run writes as its own is fenced by it (fenceRun), and it
+    // is renewed before every model step and every tool call.
+    let lease: string | null = null;
+    let unfence: () => void = () => {};
+    const endLease = async (): Promise<void> => {
+      unfence();
+      this.#leases.delete(runId);
+      const held = lease;
+      lease = null;
+      if (held !== null) {
+        try {
+          await session.releaseRunLease(runId, held);
+        } catch {
+          // Housekeeping: an entry left behind lapses on its own.
+        }
+      }
+    };
     try {
       // Inside this try (round 13): a start that committed (b) and fails
       // here, before its run began, ends its own view and is undone too.
+      const taken = await session.takeRunLease(runId, holdTtl, this.#clock(), prompt === '' && started === null);
+      lease = taken;
+      unfence = fenceRun(runId, async () => { if (!(await session.holdsRunLease(taken))) throw HarnessError.sessionLockLost(); });
+      this.#leases.set(runId, async () => { await session.renewRunLease(runId, taken, holdTtl, this.#clock()); });
       if (steps !== undefined && stepping?.watchPlan === true) unwatchPlan = await this.#watchPlan(session, steps);
       // A runner start wrote the child's mode with its records (b).
       // A runner start's run is provisional until its task row (round 9).
@@ -1081,6 +1119,7 @@ export class AgentRuntime {
       // The run never began: a runner start is undone (its child records,
       // mode and holds), and it fails as before.
       unwatchPlan();
+      await endLease();
       session.endChildStartView(runId);
       await started?.undo();
       throw error;
@@ -1336,9 +1375,19 @@ export class AgentRuntime {
         }
       }
       const failure = documentCode(error) ?? runFailure(error);
+      // A run that lost its session lease (G-414; or the run reaper ended it,
+      // G-391.5) writes no end and announces none: no ordinary failure
+      // cleanup, as the reference's SessionLockLost::afterRejectedWrite.
+      // Read guarded, like every other read of the error here (round 9).
+      let lost = false;
+      try {
+        lost = error instanceof HarnessError && error.code === 'session_lock_lost';
+      } catch {
+        // An error whose code cannot be read is not the harness's lost lease.
+      }
 
       try {
-        await session.failRun(runId, failure);
+        if (!lost) await session.failRun(runId, failure);
       } catch {
         // The event is still emitted and the error still reaches the caller.
       }
@@ -1349,18 +1398,21 @@ export class AgentRuntime {
       } catch {
         // Each settle reports its own failure; the event is still emitted.
       }
-      this.#events?.emit({
-        type: 'run.failed',
-        runId,
-        sessionKey: session.key(),
-        failure,
-        steps: run.ledger.steps,
-        at: new Date().toISOString(),
-        ...tag,
-      });
+      if (!lost) {
+        this.#events?.emit({
+          type: 'run.failed',
+          runId,
+          sessionKey: session.key(),
+          failure,
+          steps: run.ledger.steps,
+          at: new Date().toISOString(),
+          ...tag,
+        });
+      }
 
       throw error;
     } finally {
+      await endLease();
       session.endChildStartView(runId);
       unwatchPlan();
       this.#childRefs.delete(runId);
@@ -1421,6 +1473,9 @@ export class AgentRuntime {
       for (let at = sent.length - 1; at >= history; at -= 1) if (isToolStep(sent[at])) { newest = at; break; }
       if (newest !== -1 && answeredCalls(sent, newest).some((answered) => answered === false)) throw HarnessError.parkedElsewhere();
 
+      // Renewed before every model step (round 18): a run that lost its
+      // lease takes no further step.
+      await this.#leases.get(runId)?.();
       steps?.stepStart();
       const response = await this.#client({
         systemPrompt,
@@ -2117,6 +2172,11 @@ export class AgentRuntime {
         offered.map((candidate) => candidate.name),
       );
     }
+
+    // Renewed before every tool call (round 18): a run that lost its lease
+    // runs no further tool.
+    const active = activeTurns.getStore();
+    if (active !== undefined) await this.#leases.get(active.runId)?.();
 
     // Each call gets its own refusal cell: a gate inside the tool (a subagent
     // the tree would not run, a refused task completion) says so there, and

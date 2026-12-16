@@ -116,7 +116,7 @@ function answerIn(request: LlmRequest, id: string): string | undefined {
 afterEach(() => { vi.useRealTimers(); });
 
 describe('G-414: a call still running elsewhere keeps one outcome', () => {
-  it('an approved call: B resumes after the lease expired; A\'s result is the one stored outcome, it ran once, every request answers every call', async () => {
+  it('an approved call: B resumes after the lease expired; A stores nothing more (session_lock_lost), the call ran once, its started row is its one outcome, every request answers every call', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     const w = workers(true);
     const parked = await w.a.agent.send(w.a.session, 'go');
@@ -141,7 +141,7 @@ describe('G-414: a call still running elsewhere keeps one outcome', () => {
     expect([...w.a.requests, ...w.b.requests].flatMap(unanswered)).toEqual([]);
   });
 
-  it('an ungated call: B sends a new message while it runs; A\'s result is the one stored outcome, and every request answers every call', async () => {
+  it('an ungated call: B sends a new message after the lease expired; A stores nothing more (session_lock_lost), and every request answers every call', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     const w = workers(false);
     let bRequest: LlmRequest | undefined;

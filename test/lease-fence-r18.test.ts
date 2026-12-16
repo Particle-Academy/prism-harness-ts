@@ -38,13 +38,33 @@ class Store extends MemorySessionStore {
   override durability(): Durability { return this.kind; }
 }
 
+/** A host lock store whose locks EXPIRE after ttlSeconds on the test clock, as the interface allows. */
+class ExpiringLocks extends Store {
+  #held = new Map<string, { until: number; token: number }>();
+  #next = 0;
+  constructor(private readonly clock: { now: number }) { super('volatile'); }
+  override async withLock<T>(key: string, callback: () => T | Promise<T>, ttlSeconds = 10): Promise<T> {
+    const current = this.#held.get(key);
+    if (current !== undefined && current.until > this.clock.now) {
+      throw Object.assign(new Error('The session is locked (test driver).'), { code: 'session_locked' });
+    }
+    const token = ++this.#next;
+    this.#held.set(key, { until: this.clock.now + ttlSeconds, token });
+    try {
+      return await callback();
+    } finally {
+      if (this.#held.get(key)?.token === token) this.#held.delete(key);
+    }
+  }
+}
+
 interface Worker { runtime: AgentRuntime; session: () => Session; requests: LlmRequest[]; queue: LlmResponse[] }
 
 /** Two workers (two runtimes, two Session objects) on one session, sharing the stores and one clock. */
 function rig(gated: boolean) {
-  const ephemeral = new Store('volatile');
-  const durable = new Store('durable');
   const clock = { now: 1_800_000_000 };
+  const ephemeral = new ExpiringLocks(clock);
+  const durable = new Store('durable');
   const runs: string[] = [];
   const during: Record<string, (() => Promise<void>) | null> = { slow: null, quick: null };
   const hooks: { onRequest: (() => void) | null } = { onRequest: null };
@@ -251,20 +271,19 @@ describe('A10: a resume while another run on the session holds an unexpired leas
   });
 
   it('after the live run\'s lease lapses on the clock, the resume proceeds as before', async () => {
-    const w = rig(true);
-    w.a.queue.push({ text: '', finishReason: 'tool_calls', toolCalls: [{ id: 'c1', name: 'slow', arguments: { n: 1 } }] });
-    const parked = await w.a.runtime.send(w.a.session(), 'go');
-    await recordApproval(w.a.session(), parked.pendingApprovals[0]!.id, true);
-    // A resumes; while its approved call runs past the TTL with no renewal, B resumes: the lease has lapsed.
+    // An ordinary turn holds no session lock: only its run lease keeps a resume out.
+    const w = rig(false);
+    w.a.queue.push({ text: '', finishReason: 'tool_calls', toolCalls: [{ id: 'A1', name: 'slow', arguments: { n: 1 } }] });
     let bOutcome = '';
     w.during(async () => {
       bOutcome = await code(w.b.runtime.send(w.b.session(), ''));
       w.clock.now += TTL + 1;
       bOutcome += `,${await code(w.b.runtime.send(w.b.session(), ''))}`;
     });
-    expect(await code(w.a.runtime.send(w.a.session(), ''))).toBe('session_lock_lost');
+    expect(await code(w.a.runtime.send(w.a.session(), 'go'))).toBe('session_lock_lost');
     expect(bOutcome).toBe('run_live,ok');
     expect(w.runs).toEqual(['A:1']);
+    expect(await stored(w.a.session(), 'A1')).toEqual([]);
   });
 
   it('a new message during a live run is not refused: it joins the live lease and both runs keep it', async () => {

@@ -25,6 +25,19 @@ export type HarnessErrorCode =
    */
   | 'parked_elsewhere'
   /**
+   * The run no longer holds its session lease (G-414, G-387 round 18 A1): a
+   * call outlived `lock_ttl` and another worker took the session, or the run
+   * reaper ended the run. Nothing of the write that found it was stored. The
+   * same code and text in the PHP reference.
+   */
+  | 'session_lock_lost'
+  /**
+   * A resume was refused because another run on the session still holds an
+   * unexpired run lease (G-387 round 18 A10). Nothing was written; resume
+   * again once that run has ended or its lease has lapsed.
+   */
+  | 'run_live'
+  /**
    * A subagent child session has no saved provider and model binding, so it
    * may not run outside the subagent runner. The same code in the PHP reference.
    */
@@ -117,7 +130,7 @@ export type HarnessErrorCode =
  * refusal codes are added where they are defined (failures.ts).
  */
 export const HARNESS_ERROR_CODES = [
-  'session_locked', 'unsafe_state_configuration', 'unknown_store_driver', 'tool_not_available', 'run_not_permitted', 'parked_elsewhere',
+  'session_locked', 'session_lock_lost', 'run_live', 'unsafe_state_configuration', 'unknown_store_driver', 'tool_not_available', 'run_not_permitted', 'parked_elsewhere',
   'child_binding_missing', 'plan_budget_exhausted', 'model_step_failed', 'unmappable_content', 'no_agent_runtime',
   'mode_not_configured', 'mode_malformed', 'unsafe_authorization_configuration', 'call_not_authorized',
   'tool_policy_refused', 'skill_path_refused', 'approval_not_pending', 'duplicate_task_id', 'task_identifier_blank',
@@ -218,6 +231,16 @@ export class HarnessError extends Error {
   }
 
   /** A newer step on the run's session waits on approval: the run takes no further model step (G-387 round 16). */
+  /** The reference's text, exactly. */
+  static sessionLockLost(): HarnessError {
+    return new HarnessError('session_lock_lost', 'session_lock_lost: the harness run no longer owns the session lock.');
+  }
+
+  /** Names no session, run or thread key: a tool can put an error's text in front of the model. */
+  static runLive(): HarnessError {
+    return new HarnessError('run_live', 'This run may not resume (run_live): another run on its session is still live.');
+  }
+
   static parkedElsewhere(): HarnessError {
     return new HarnessError('parked_elsewhere', 'This run may not take another model step (parked_elsewhere): a newer step on its session is waiting on approval.');
   }

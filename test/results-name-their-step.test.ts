@@ -177,8 +177,12 @@ describe('an approved call that outlives the lock TTL', () => {
         await one.session.thread().record([hostStep([['c1', 3, 'apr_later']])]);
         stolen = await worker.send(other.session, '').then(() => 'resumed', (error: unknown) => (error as { code?: string }).code);
       };
-      // main (0.12, round 16 nested park): parked_elsewhere, as above.
-      await expect(agent.send(one.session, '')).rejects.toMatchObject({ code: 'parked_elsewhere' });
+      // Round 18 (A1, G-414): the call outlived its run lease and the other
+      // worker's resume began a turn (it then failed session_locked at the
+      // resolution, writing nothing), so this run no longer holds the lease:
+      // its result write is refused, session_lock_lost. (Before round 18:
+      // parked_elsewhere, its result appended after the host's step.)
+      await expect(agent.send(one.session, '')).rejects.toMatchObject({ code: 'session_lock_lost' });
     } finally {
       vi.useRealTimers();
     }
@@ -187,7 +191,8 @@ describe('an approved call that outlives the lock TTL', () => {
 
     expect(stolen).toBe('session_locked');
     expect(ran).toEqual([1]);
-    expect([...new Set(await results(one.session, 1))]).toEqual(['ran:1']);
+    // Its one outcome is its started row, read and sent as interrupted: no result is stored for it.
+    expect([...new Set(await results(one.session, 1))]).toEqual([]);
     expect([...new Set(await results(one.session, 3))]).toEqual(['not this']);
   });
 });
