@@ -10,6 +10,7 @@ import {
   ProviderUnavailable,
   RunBudget,
   RunContext,
+  RunLedger,
   Session,
   ToolRegistry,
   classifyAvailability,
@@ -92,18 +93,21 @@ class Rig {
   readonly runtime: AgentRuntime;
   readonly harness: PrismHarness;
   readonly durable = new Store('durable');
+  /** What the tick tool throws after it has run, when set. */
+  tickError: Error | null = null;
 
-  constructor(mode: ModeConfig, config: RuntimeConfig = {}) {
+  constructor(mode: ModeConfig, config: RuntimeConfig = {}, baseUrl?: (provider: string) => string | null) {
     const events = new HarnessEvents();
     events.listen((event) => { this.events.push(event); });
     this.windows = new LimitWindows(() => this.clock);
     const modes = new ModeRegistry({ default: 'chat', modes: { chat: { system_prompt: 'Work.', tools: ['tick'], ...mode } } });
-    const tools = new ToolRegistry().register({ name: 'tick', handle: () => { this.ran += 1; return 'ticked'; } });
+    const tools = new ToolRegistry().register({ name: 'tick', handle: () => { this.ran += 1; if (this.tickError !== null) throw this.tickError; return 'ticked'; } });
     this.runtime = new AgentRuntime({
       modes, tools, events, client: this.wire.client,
       config: { pricing: PRICING, ...config },
       limitWindows: this.windows,
       fallbackTimer: { wait: async (ms: number) => { this.waits.push(ms); } },
+      ...(baseUrl === undefined ? {} : { providerBaseUrl: baseUrl }),
     });
     const durable = this.durable, ephemeral = new Store('volatile');
     this.harness = new PrismHarness({ drivers: { ephemeral: () => ephemeral, durable: () => durable }, stores: { ephemeral: 'ephemeral', durable: 'durable' }, runtime: this.runtime });
@@ -408,8 +412,10 @@ describe('G-391.6 B: sequential provider fallback', () => {
     // The fallback binding never sees it, but keeps the call, its ids and its result.
     for (const own of ['ENC-OWN-gpt-a', 'SIG-OWN-gpt-a', 'rs_OWN_gpt-a', 'SUMMARY-OWN-gpt-a']) expect(r.wire.body(2)).not.toContain(own);
     expect(r.wire.body(2)).toContain('call_1');
-    expect(r.wire.body(2)).toContain('fc_1');
     expect(r.wire.body(2)).toContain('ticked');
+    // F7: a provider's result id is its own content too.
+    expect(r.wire.body(2)).not.toContain('fc_1');
+    expect(r.wire.body(1)).toContain('fc_1');
     // The stored step is the original, its own content intact, recorded once.
     const stored = await r.assistantRows();
     expect(JSON.stringify(stored)).toContain('ENC-OWN-gpt-a');
@@ -569,5 +575,81 @@ describe('G-391.6 B: sequential provider fallback', () => {
     r.wire.reply('claude-a', overloaded()).reply('gpt-a', last);
     await expect(r.runtime.send(r.session(), 'go')).rejects.toBeInstanceOf(ProviderUnavailable);
     expect(r.wire.models()).toEqual(['claude-a', 'gpt-a']);
+  });
+  // -- the round-1 review of the reference (F4, F6, F7, F10) ----------------
+
+  it('F4: a tool that ran and then threw a connection error is never a fallback trigger', async () => {
+    const r = new Rig(withChain([{ provider: 'openai', model: 'gpt-a' }]));
+    r.tickError = Object.assign(new Error('socket reset'), { code: 'ECONNRESET', status: 503 });
+    r.wire.reply('claude-a', tick('call_1')).reply('claude-a', text('after the tool'));
+
+    const response = await r.runtime.send(r.session(), 'go');
+
+    expect(response.text).toBe('after the tool');
+    expect(r.wire.models()).toEqual(['claude-a', 'claude-a']);
+    expect(r.ran).toBe(1);
+    expect(r.of('run.fell_back')).toHaveLength(0);
+  });
+
+  it('F6/F7: history another binding answered is stripped for the next binding even when the run has no fallback plan', async () => {
+    const r = new Rig({ provider: 'openai', model: 'gpt-a', fallback: [{ provider: 'openai', model: 'gpt-b' }] } as ModeConfig);
+    r.wire.reply('gpt-a', new ProviderUnavailable('server_error', { status: 500 }))
+      .reply('gpt-b', {
+        text: '', finishReason: 'tool_calls', costUsd: 0.01,
+        toolCalls: [{ id: 'call_1', name: 'tick', arguments: {}, resultId: 'fc_B', reasoningId: 'rs_OWN_gpt-b', reasoningSummary: ['SUMMARY-OWN-gpt-b'] }],
+        additionalContent: { reasoning: 'ENC-OWN-gpt-b' },
+      })
+      .reply('gpt-b', text('first done'))
+      .reply('gpt-a', text('second done'));
+    await r.runtime.send(r.session(), 'go');
+
+    // Fallback off for this turn: no plan at all, answered by the mode's own binding.
+    const off = new RunContext(RunLedger.start('host-root'), new RunBudget(8)).withFallback([]);
+    expect((await r.runtime.send(r.session(), 'again', undefined, off)).text).toBe('second done');
+
+    const last = r.wire.sent.length - 1;
+    expect(r.wire.sent[last]!.request.model).toBe('gpt-a');
+    for (const own of ['ENC-OWN-gpt-b', 'rs_OWN_gpt-b', 'SUMMARY-OWN-gpt-b', 'fc_B']) expect(r.wire.body(last)).not.toContain(own);
+    expect(r.wire.body(last)).toContain('call_1');
+    expect(r.wire.body(last)).toContain('ticked');
+  });
+
+  it('F6: a stored mark naming another binding strips a plain mode\'s history too', async () => {
+    const r = new Rig({ provider: 'openai', model: 'gpt-a' } as ModeConfig);
+    await r.session().thread().record([{ type: 'user', content: 'hi' }, {
+      type: 'assistant', content: 'earlier', tool_calls: [],
+      additional_content: { reasoning: 'ENC-OWN-other', harness_answered_by: { provider: 'anthropic', model: 'claude-a', account: null } },
+    }]);
+    r.wire.reply('gpt-a', text('now'));
+
+    await r.runtime.send(r.session(), 'go');
+
+    expect(r.wire.body(0)).not.toContain('ENC-OWN-other');
+    expect(r.wire.body(0)).toContain('earlier');
+  });
+
+  it('F10: an empty window that names no reset holds for the default retry time, then reads unknown', () => {
+    let now = 1_000;
+    const windows = new LimitWindows(() => now);
+    const binding = new FallbackBinding('openai', 'gpt-a');
+    windows.observe(binding, [{ name: 'tokens', limit: 10, remaining: 0, resetsAt: null }]);
+    expect(windows.state(binding)).toBe('exhausted');
+    now += LimitWindows.DEFAULT_RETRY_SECONDS - 1;
+    expect(windows.state(binding)).toBe('exhausted');
+    now += 1;
+    expect(windows.state(binding)).toBe('unknown');
+  });
+
+  it('F10: windows are kept per account AND per provider base URL', async () => {
+    const r = new Rig({ provider: 'openai', model: 'gpt-a', fallback: [{ provider: 'anthropic', model: 'claude-a' }] } as ModeConfig, {},
+      (provider) => (provider === 'openai' ? 'https://tenant-a.example/v1' : null));
+    r.wire.reply('gpt-a', new ProviderUnavailable('rate_limited', { status: 429, retryAfter: 120 })).reply('claude-a', text('ok'));
+
+    await r.runtime.send(r.session(), 'go');
+
+    const gptA = new FallbackBinding('openai', 'gpt-a');
+    expect(r.windows.state(gptA, 'https://tenant-a.example/v1')).toBe('exhausted');
+    expect(r.windows.state(gptA, 'https://tenant-b.example/v1')).toBe('unknown');
+    expect(r.windows.state(gptA)).toBe('unknown');
   });
 });

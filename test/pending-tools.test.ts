@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { inspect } from 'node:util';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   AgentRuntime,
@@ -6,6 +7,9 @@ import {
   MemorySessionStore,
   ModeRegistry,
   PrismHarness,
+  RunBudget,
+  RunContext,
+  RunLedger,
   Session,
   ToolRegistry,
   pendingTool,
@@ -33,6 +37,7 @@ const NOT_HERE = 'Not run: this tool can go pending only inside a harness model 
 const BAD_DEADLINE = "Not run: a pending tool's deadline must be between 1 and 86400 seconds.";
 const BAD_HANDLE = "Not run: a pending tool's handle is malformed.";
 const NOT_STARTED = 'Not run: the tool could not start.';
+const CANCELLED_TEXT = 'Not run: the run was cancelled before this tool completed.';
 
 /** A store that keeps every payload ever written, for the leak test. */
 class Store extends MemorySessionStore {
@@ -45,7 +50,7 @@ class Store extends MemorySessionStore {
   }
 }
 
-interface WriterOptions { deadlineSeconds?: unknown; handle?: unknown; fail?: boolean }
+interface WriterOptions { deadlineSeconds?: unknown; handle?: unknown; fail?: boolean; deadlines?: number[] }
 
 class Rig {
   readonly requests: LlmRequest[] = [];
@@ -63,7 +68,7 @@ class Rig {
   constructor(mode: ModeConfig = {}, stepEvents = false) {
     const events = new HarnessEvents();
     events.listen((event) => { this.events.push(event); });
-    const modes = new ModeRegistry({ default: 'chat', modes: { chat: { system_prompt: 'Work.', tools: ['write_doc', 'tick'], ...mode } } });
+    const modes = new ModeRegistry({ default: 'chat', modes: { chat: { system_prompt: 'Work.', tools: ['write_doc', 'tick', 'grab'], ...mode } } });
     const tools = new ToolRegistry()
       .register({
         name: 'write_doc',
@@ -73,11 +78,14 @@ class Rig {
             if (this.writer.fail === true) throw new Error(`could not reach the writer with ${capability}`);
             this.capabilities.push(capability);
           },
-          ...(this.writer.deadlineSeconds === undefined ? { deadlineSeconds: 900 } : { deadlineSeconds: this.writer.deadlineSeconds as number }),
+          ...(this.writer.deadlines !== undefined && this.writer.deadlines.length > 0 ? { deadlineSeconds: this.writer.deadlines.shift()! }
+            : this.writer.deadlineSeconds === undefined ? { deadlineSeconds: 900 } : { deadlineSeconds: this.writer.deadlineSeconds as number }),
           ...(this.writer.handle === undefined ? { handle: 'job-1' } : { handle: this.writer.handle as string }),
         }),
       })
-      .register({ name: 'tick', handle: () => 'ticked' });
+      .register({ name: 'tick', handle: () => 'ticked' })
+      // Claims a task INSIDE the run, as an agent's own tool would.
+      .register({ name: 'grab', handle: async () => (await this.session().tasks({ now: () => this.clock }).claim('w-1', 300))?.id() ?? 'nothing' });
     this.runtime = new AgentRuntime({
       modes, tools, events, stepEvents,
       now: () => this.clock,
@@ -416,10 +424,10 @@ describe('G-391.6 A: tools that outlast their turn', () => {
     const tasks = r.session().tasks({ now: () => r.clock });
     await tasks.add('Write the report', 'plan-1');
     await tasks.add('Something else', 'plan-2');
-    const claimed = (await tasks.claim('w-1', 300))!;
-    r.queue.push(r.calls(['write_doc', 'call_w']), { text: 'done', finishReason: 'stop' });
+    r.queue.push(r.calls(['grab', 'call_g'], ['write_doc', 'call_w']), { text: 'done', finishReason: 'stop' });
 
     await r.runtime.send(r.session(), 'go');
+    const claimed = (await tasks.find('plan-1'))!;
 
     const held = (await tasks.find('plan-1'))!;
     expect(held.state()).toBe('held');
@@ -449,8 +457,7 @@ describe('G-391.6 A: tools that outlast their turn', () => {
     const r = new Rig();
     const tasks = r.session().tasks({ now: () => r.clock });
     await tasks.add('Write', 'plan-1');
-    await tasks.claim('w-1', 300);
-    r.queue.push(r.calls(['write_doc', 'call_w']));
+    r.queue.push(r.calls(['grab', 'call_g'], ['write_doc', 'call_w']));
     await r.runtime.send(r.session(), 'go');
     const until = r.clock + 900;
 
@@ -461,6 +468,152 @@ describe('G-391.6 A: tools that outlast their turn', () => {
     expect(task.claimedUntil()).toBe(until + 300);
     r.clock = until + 300;
     expect((await tasks.find('plan-1'))!.state()).toBe('todo');
+  });
+
+  // -- the round-1 review of the reference (F1..F11) ------------------------
+
+  it('F1: a resume offers only the tools the turn was narrowed to', async () => {
+    const r = new Rig();
+    r.queue.push(r.calls(['write_doc', 'call_w']), { text: 'Done.', finishReason: 'stop' });
+    const context = new RunContext(RunLedger.start('host-root'), new RunBudget(5, 1));
+
+    await r.runtime.send(r.session(), 'go', ['write_doc'], context);
+    expect(r.requests[0]!.tools.map((tool) => tool.name)).toEqual(['write_doc']);
+    expect(await r.session().completeTool(r.capabilities[0]!, 'written')).toBe('ok');
+
+    expect(r.requests).toHaveLength(2);
+    expect(r.requests[1]!.tools.map((tool) => tool.name)).toEqual(['write_doc']);
+  });
+
+  it('F1: a resume spends against the turn\'s original step cap, not a fresh one', async () => {
+    const r = new Rig();
+    r.queue.push(r.calls(['write_doc', 'call_w']), { text: 'Over budget.', finishReason: 'stop' });
+    const context = new RunContext(RunLedger.start('host-root'), new RunBudget(1, null));
+
+    await r.runtime.send(r.session(), 'go', undefined, context);
+    expect(await r.session().completeTool(r.capabilities[0]!, 'written')).toBe('ok');
+
+    // The one step the cap allowed was spent before the tool went pending.
+    expect(r.requests).toHaveLength(1);
+    expect(await r.storedResults('call_w')).toEqual(['written']);
+  });
+
+  it('F1: with no context, a resume continues the mode\'s step budget from what the turn used', async () => {
+    const r = new Rig({ max_steps: 1 });
+    r.queue.push(r.calls(['write_doc', 'call_w']), { text: 'Over budget.', finishReason: 'stop' });
+
+    await r.runtime.send(r.session(), 'go');
+    expect(await r.session().completeTool(r.capabilities[0]!, 'written')).toBe('ok');
+
+    expect(r.requests).toHaveLength(1);
+  });
+
+  it('F1: a turn whose context cannot be carried (a structured turn) settles and leaves the resume to the host', async () => {
+    const r = new Rig();
+    r.queue.push(r.calls(['write_doc', 'call_w']), { text: '{"ok":true}', finishReason: 'stop', structured: { ok: true } });
+    const schema = { name: 'doc', type: 'object', properties: { ok: { type: 'boolean' } }, required: ['ok'] };
+
+    await r.runtime.sendStructured(r.session(), 'go', schema);
+    expect(await r.session().completeTool(r.capabilities[0]!, 'written')).toBe('ok');
+
+    expect(r.requests).toHaveLength(1);
+    expect(await r.storedResults('call_w')).toEqual(['written']);
+    // The host resumes it, as a structured turn.
+    expect((await r.runtime.sendStructured(r.session(), '', schema)).structured).toEqual({ ok: true });
+  });
+
+  it('F2: the capability is in no error, stack or inspect output, even when start throws with it in scope', async () => {
+    const r = new Rig();
+    let raw = '';
+    const thrown: unknown[] = [];
+    const tools = new ToolRegistry().register({
+      name: 'write_doc',
+      handle: () => pendingTool({ start: (capability: string) => { raw = capability; const error = new Error(`writer down for ${capability}`); thrown.push(error); throw error; }, deadlineSeconds: 900 }),
+    });
+    const runtime = new AgentRuntime({
+      modes: new ModeRegistry({ default: 'chat', modes: { chat: { system_prompt: 'Work.', tools: ['write_doc'] } } }), tools, now: () => r.clock,
+      client: async (request) => { r.requests.push(request); return r.queue.shift() ?? { text: 'Done.', finishReason: 'stop' }; },
+    });
+    const warned: string[] = [];
+    vi.spyOn(process, 'emitWarning').mockImplementation((warning: string | Error) => { warned.push(String(warning)); });
+    for (const method of ['log', 'info', 'warn', 'error', 'debug'] as const) vi.spyOn(console, method).mockImplementation((...args: unknown[]) => { warned.push(inspect(args)); });
+    r.queue.push(r.calls(['write_doc', 'call_w']));
+    const session = r.session();
+
+    const response = await runtime.send(session, 'go');
+
+    expect(raw).toMatch(/^phc_[0-9a-f]{64}$/);
+    const bare = raw.slice(4);
+    const surfaces = [
+      inspect(response, { depth: 10 }), inspect(runtime, { depth: 6, showHidden: true }), inspect(session, { depth: 6, showHidden: true }),
+      inspect(tools, { depth: 6, showHidden: true }), inspect(await session.pendingTools()), JSON.stringify(r.requests), ...warned,
+    ];
+    for (const surface of surfaces) {
+      expect(surface).not.toContain(bare);
+    }
+    // The tool's own error is the tool's: it never reaches the response, the thread or the model.
+    expect(thrown).toHaveLength(1);
+    expect(JSON.stringify(await session.thread().messages())).not.toContain(bare);
+  });
+
+  it('F2: a PendingTool shows no start function or capability when inspected', () => {
+    const pending = pendingTool({ start: () => undefined, deadlineSeconds: 60, handle: 'job-1' });
+    expect(inspect(pending, { showHidden: true, depth: 5 })).not.toMatch(/start|phc_/);
+  });
+
+  it('F3: cancelling an awaiting_tool run settles every pending call cancelled, records the step, returns held tasks and never resumes', async () => {
+    const r = new Rig();
+    const tasks = r.session().tasks({ now: () => r.clock });
+    await tasks.add('Write', 'plan-1');
+    r.queue.push(r.calls(['grab', 'call_g'], ['write_doc', 'call_a'], ['write_doc', 'call_b']), { text: 'never', finishReason: 'stop' });
+    const response = await r.runtime.send(r.session(), 'go');
+    expect((await tasks.find('plan-1'))!.state()).toBe('held');
+
+    expect(await r.session().cancelPendingTools()).toBe(true);
+
+    expect(await r.storedResults('call_a')).toEqual([CANCELLED_TEXT]);
+    expect(await r.storedResults('call_b')).toEqual([CANCELLED_TEXT]);
+    expect(r.requests).toHaveLength(1);
+    expect((await r.session().run())).toMatchObject({ id: response.runId, status: 'cancelled' });
+    expect((await tasks.find('plan-1'))!.state()).toBe('claimed');
+    // A late completion changes nothing, and is told so.
+    expect(await r.session().completeTool(r.capabilities[0]!, 'late')).toBe('already_done');
+    expect(await r.session().expirePendingTools()).toBe(0);
+    expect(await r.storedResults('call_a')).toEqual([CANCELLED_TEXT]);
+    expect(r.requests).toHaveLength(1);
+    // The session is free: a new turn proceeds.
+    expect((await r.runtime.send(r.session(), 'next')).text).toBe('never');
+    expect(await r.session().completeTool(r.capabilities[1]!, 'late')).toBe('already_done');
+    // Nothing to cancel twice.
+    expect(await r.session().cancelPendingTools()).toBe(false);
+  });
+
+  it('F8: the conversation cannot be cleared while a call is pending', async () => {
+    const r = new Rig();
+    r.queue.push(r.calls(['write_doc', 'call_w']));
+    await r.runtime.send(r.session(), 'go');
+
+    expect(await code(r.session().thread().clear())).toBe('awaiting_tool');
+    expect((await r.session().thread().messages()).length).toBeGreaterThan(0);
+  });
+
+  it('F11: only claims made in the run are held, until the latest deadline of its pending calls', async () => {
+    const r = new Rig();
+    r.writer.deadlines = [900, 1800];
+    const tasks = r.session().tasks({ now: () => r.clock });
+    await tasks.add('Theirs', 'plan-0');
+    await tasks.add('Mine', 'plan-1');
+    await tasks.claim('w-0', 3000);
+    r.queue.push(r.calls(['grab', 'call_g'], ['write_doc', 'call_a'], ['write_doc', 'call_b']));
+
+    const response = await r.runtime.send(r.session(), 'go');
+
+    // Earliest deadline on the event and the response.
+    expect(r.of('run.awaiting_tool')[0]!.deadlineAt).toBe(r.clock + 900);
+    expect((await tasks.find('plan-0'))!.state()).toBe('claimed');
+    const mine = (await tasks.find('plan-1'))!;
+    expect(mine.state()).toBe('held');
+    expect(mine.toRecord()).toMatchObject({ held_run: response.runId, held_until: r.clock + 1800 });
   });
 
   it('LEAK TEST: the raw capability appears in no event, step, log, store value, thread row or response', async () => {
