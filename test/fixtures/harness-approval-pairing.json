@@ -2496,7 +2496,26 @@
             "stopped_because": null
           }
         },
-        "ts": null,
+        "ts": {
+          "approvals": 1,
+          "free": 0,
+          "ran": [
+            1
+          ],
+          "decided": [
+            true
+          ],
+          "outcomes": [
+            "ok"
+          ],
+          "refusals": [],
+          "turn": {
+            "awaiting_approval": true,
+            "pending": 0,
+            "decided_awaiting_resume": true,
+            "stopped_because": null
+          }
+        },
         "py": null
       },
       "agrees": false
@@ -2554,7 +2573,24 @@
             "stopped_because": null
           }
         },
-        "ts": null,
+        "ts": {
+          "approvals": 1,
+          "free": 0,
+          "ran": [],
+          "decided": [
+            false
+          ],
+          "outcomes": [
+            "User denied tool execution"
+          ],
+          "refusals": [],
+          "turn": {
+            "awaiting_approval": true,
+            "pending": 0,
+            "decided_awaiting_resume": true,
+            "stopped_because": null
+          }
+        },
         "py": null
       },
       "agrees": false

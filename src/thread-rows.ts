@@ -448,10 +448,11 @@ export function withoutCopiedCalls(rows: readonly JsonObject[], replaced: readon
  * arguments at all are {}; any other scalar, or a string that does not
  * decode, is keyed by a marker and its raw value, never as {} (two calls
  * whose arguments are unreadable strings are different calls unless the
- * strings are equal).
+ * strings are equal). An empty string is no arguments, so {} (fifth edition,
+ * thr-0056): a call stored as "" and its copy stored as {} are one call.
  */
 function argumentsKey(value: JsonValue | undefined): string {
-  if (value === undefined || value === null) return '{}';
+  if (value === undefined || value === null || value === '') return '{}';
   let decoded: JsonValue | undefined = value;
   if (typeof value === 'string') {
     try { decoded = JSON.parse(value) as JsonValue; } catch { decoded = undefined; }
