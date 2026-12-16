@@ -569,7 +569,7 @@ const modes = new ModeRegistry({ modes: { chat: {
 const runtime = new AgentRuntime({ client, modes, tools, config: {
   pricing: { anthropic: { 'claude-a': price }, openai: { 'gpt-b': price }, mistral: { 'm-c': price } },
   step_retries: 2,          // a step makes at most 1 + step_retries calls
-  fallback_backoff_ms: 0,   // the wait before each next attempt
+  fallback_backoff_ms: 0,   // the wait before each next attempt, at most 5000
 } });
 ```
 
@@ -721,7 +721,7 @@ await session.completeTool(capability, reportText); // 'ok' | 'unknown' | 'expir
 - **Cancel.** `session.cancelPendingTools()` settles every pending call with
   `Not run: the run was cancelled before this tool completed.`, records the
   step, returns held tasks and ends the run `cancelled`; it never resumes, and
-  a later completion reads `already_done`.
+  a later completion reads `already_done` until the session's next request.
 - **Deadlines.** A completion past its deadline settles the call as expired
   (`Error: the tool did not complete before its deadline.`), and so does
   `session.expirePendingTools()` for every overdue call. Run it on a schedule.

@@ -17,7 +17,7 @@
   spent), actor, turn id and fallback narrowing; a run whose context cannot be
   stored whole is settled and left for the host to resume.
 - `session.cancelPendingTools()` settles pending calls as not run, ends the
-  run `cancelled` and never resumes. `thread().clear()` is refused while a
+  run `cancelled` and never resumes. `fallback_backoff_ms` is capped at 5000. `thread().clear()` is refused while a
   call is pending.
 
 ### Added: sequential provider fallback (G-391.6 B)
