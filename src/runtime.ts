@@ -1424,13 +1424,9 @@ export class AgentRuntime {
       // A run that lost its session lease (G-414; or the run reaper ended it,
       // G-391.5) writes no end and announces none: no ordinary failure
       // cleanup, as the reference's SessionLockLost::afterRejectedWrite.
-      // Read guarded, like every other read of the error here (round 9).
-      let lost = false;
-      try {
-        lost = error instanceof HarnessError && error.code === 'session_lock_lost';
-      } catch {
-        // An error whose code cannot be read is not the harness's lost lease.
-      }
+      // By identity, never by code: only the harness's own lease loss skips
+      // the cleanup; a host's error with that code fails the run as any other.
+      const lost = HarnessError.isLeaseLost(error);
 
       try {
         if (!lost) await session.failRun(runId, failure);

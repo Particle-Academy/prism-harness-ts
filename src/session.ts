@@ -977,12 +977,15 @@ export class Session {
    * holding the old one finds its writes refused.
    */
   async takeRunLease(runId: string, seconds: number, now: number, resume: boolean): Promise<string> {
-    return this.#withLease(async (record) => {
+    // Under the THREAD lock too: a run's own write checks its fence inside
+    // that lock, so a takeover (a new token) waits for a write already past
+    // its fence, and the lease never changes hands in the middle of one.
+    return this.#threadOf().withWriteLock(() => this.#withLease(async (record) => {
       const live = record === null ? {} : liveRuns(record.runs, now, runId);
       if (resume && Object.keys(live).length > 0) throw HarnessError.runLive();
       const token = record !== null && Object.keys(live).length > 0 ? record.token : randomBytes(16).toString('hex');
       return { record: leaseRecord(token, { ...live, [runId]: now + seconds }), value: token };
-    });
+    }));
   }
 
   /**

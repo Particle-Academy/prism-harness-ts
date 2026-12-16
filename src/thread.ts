@@ -261,6 +261,15 @@ export class Thread {
     });
   }
 
+  /**
+   * Run `callback` holding this thread's write lock, the lock every record()
+   * holds: the run lease is taken over under it (Session.takeRunLease), so a
+   * takeover and a run's fenced write are one order. @internal
+   */
+  async withWriteLock<T>(callback: () => Promise<T>): Promise<T> {
+    return this.store.withLock(this.key, callback);
+  }
+
   /** Stored entries as the readers take them (readerRows). */
   #view(entries: readonly JsonObject[]): JsonObject[] {
     return readerRows(entries.map((entry) => ({ message: this.#toMessage(entry).message, harness: entry.harness === true })));

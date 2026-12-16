@@ -43,10 +43,14 @@ class ExpiringLocks extends Store {
   #held = new Map<string, { until: number; token: number }>();
   #next = 0;
   constructor(private readonly clock: { now: number }) { super('volatile'); }
-  override async withLock<T>(key: string, callback: () => T | Promise<T>, ttlSeconds = 10): Promise<T> {
-    const current = this.#held.get(key);
-    if (current !== undefined && current.until > this.clock.now) {
-      throw Object.assign(new Error('The session is locked (test driver).'), { code: 'session_locked' });
+  override async withLock<T>(key: string, callback: () => T | Promise<T>, ttlSeconds = 10, waitSeconds = 5): Promise<T> {
+    // Waits up to waitSeconds of REAL time for a holder to finish (the clock only expires locks).
+    const deadline = Date.now() + waitSeconds * 1000;
+    for (;;) {
+      const current = this.#held.get(key);
+      if (current === undefined || current.until <= this.clock.now) break;
+      if (Date.now() >= deadline) throw Object.assign(new Error('The session is locked (test driver).'), { code: 'session_locked' });
+      await new Promise((resolve) => setTimeout(resolve, 5));
     }
     const token = ++this.#next;
     this.#held.set(key, { until: this.clock.now + ttlSeconds, token });

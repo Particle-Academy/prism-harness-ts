@@ -155,6 +155,9 @@ export interface HarnessErrorOptions {
   problems?: readonly string[];
 }
 
+/** The lease-loss errors the harness itself raised (HarnessError.isLeaseLost). */
+const LEASE_LOST = new WeakSet<object>();
+
 export class HarnessError extends Error {
   readonly code: HarnessErrorCode;
   readonly finishReason?: 'error' | 'unknown';
@@ -230,10 +233,21 @@ export class HarnessError extends Error {
     return new HarnessError('run_not_permitted', reason);
   }
 
-  /** A newer step on the run's session waits on approval: the run takes no further model step (G-387 round 16). */
   /** The reference's text, exactly. */
   static sessionLockLost(): HarnessError {
-    return new HarnessError('session_lock_lost', 'session_lock_lost: the harness run no longer owns the session lock.');
+    const error = new HarnessError('session_lock_lost', 'session_lock_lost: the harness run no longer owns the session lock.');
+    LEASE_LOST.add(error);
+    return error;
+  }
+
+  /**
+   * Whether `error` is the harness's OWN lease loss (sessionLockLost()), the
+   * one failure that skips failure cleanup. A HarnessError a host, a store or
+   * a listener builds with the same code is not: it fails the run as any
+   * failure does. @internal
+   */
+  static isLeaseLost(error: unknown): boolean {
+    return typeof error === 'object' && error !== null && LEASE_LOST.has(error);
   }
 
   /** Names no session, run or thread key: a tool can put an error's text in front of the model. */
@@ -241,6 +255,7 @@ export class HarnessError extends Error {
     return new HarnessError('run_live', 'This run may not resume (run_live): another run on its session is still live.');
   }
 
+  /** A newer step on the run's session waits on approval: the run takes no further model step (G-387 round 16). */
   static parkedElsewhere(): HarnessError {
     return new HarnessError('parked_elsewhere', 'This run may not take another model step (parked_elsewhere): a newer step on its session is waiting on approval.');
   }
