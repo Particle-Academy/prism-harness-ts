@@ -283,6 +283,120 @@ function replayView$(rows: readonly JsonObject[], synthesise = true): JsonObject
 }
 
 /**
+ * The model steps the turn at the transcript tail has taken so far (G-409,
+ * carried from 0.11.x #95), since the turn's last user row, whether the turn
+ * is paused, finished or ran out of steps: each assistant row the runtime
+ * recorded (one per model step) and each tool-call step another writer
+ * recorded. An assistant text row a host recorded is not a model step. An
+ * empty send continues that turn, so it starts from this count.
+ *
+ * @internal
+ */
+export function turnSteps(rows: readonly JsonObject[]): number {
+  let steps = 0;
+  for (let index = rows.length - 1; index >= 0; index -= 1) {
+    const row = rows[index]!;
+    if (row.type === 'user') break;
+    if (row.type === 'assistant' && (row.harness === true || isToolStep(row))) steps += 1;
+  }
+  return steps;
+}
+
+/**
+ * What the runtime SENDS a provider (G-415, carried from 0.11.x #103, #105,
+ * #106 and #107): replayView(), with each assistant row a host recorded (not
+ * the runtime: `harness` is not true on its reader row) stripped of provider
+ * content that is not its own (withoutHostToolItems). Rows the runtime wrote
+ * are sent byte for byte as stored; the stored rows never change.
+ *
+ * @internal
+ */
+function requestView$(rows: readonly JsonObject[]): JsonObject[] {
+  return threadView(placedRows(rows).map((row) => (row.harness === true || row.type !== 'assistant' ? row : withoutHostToolItems(row))));
+}
+
+/**
+ * `row` as the model is sent it (G-415). A client built on prism-ts replays an
+ * assistant message's provider-native content as given: OpenAI Responses
+ * `additional_content.output_items` and Anthropic
+ * `additional_content.content_blocks` (from a 'fallback' block on, every
+ * block). Content a host copied from another step could send a tool call with
+ * no result, replace the row's own text, or send a reasoning item twice.
+ *
+ * So an assistant row a host recorded keeps its provider content ONLY when it
+ * is that row's own: its tool items are the row's tool calls exactly (id and
+ * name, as a multiset; calls by the one step rule, stepCalls()), its text is
+ * the row's content, read as prism-ts reads it, its content_blocks hold no
+ * 'fallback' block (prism-ts sends a different set of blocks from one on),
+ * and it carries no reasoning (OpenAI reasoning items; Anthropic thinking,
+ * thinking_signature, thinking_blocks, or thinking and redacted_thinking
+ * blocks), which cannot be checked. Otherwise all of those keys are dropped
+ * and the client maps the row from `content` and `tool_calls`. A host row's
+ * tool calls are always sent without a reasoning id or summary, for the same
+ * reason. Every other key is kept.
+ */
+function withoutHostToolItems(row: JsonObject): JsonObject {
+  return withoutCallReasoning(withoutForeignContent(row));
+}
+
+/** A host row's tool calls without a reasoning id or summary (G-415); entries that are not objects are left as they are. */
+function withoutCallReasoning(row: JsonObject): JsonObject {
+  if (!Array.isArray(row.tool_calls)) return row;
+  const carries = (call: JsonValue): boolean => isObject(call)
+    && ((call.reasoning_id !== undefined && call.reasoning_id !== null) || (call.reasoning_summary !== undefined && call.reasoning_summary !== null));
+  if (!row.tool_calls.some(carries)) return row;
+  return { ...row, tool_calls: row.tool_calls.map((call) => (carries(call) ? { ...(call as JsonObject), reasoning_id: null, reasoning_summary: null } : call)) };
+}
+
+/** A host row without provider content that is not its own (see withoutHostToolItems). */
+function withoutForeignContent(row: JsonObject): JsonObject {
+  if (!isObject(row.additional_content)) return row;
+  const additional = row.additional_content;
+  const own = callPrints(stepCalls(row).map((call) => [text(call.id), text(call.name)]));
+  const content = typeof row.content === 'string' ? row.content : '';
+  const outputItems = additional.output_items;
+  const contentBlocks = additional.content_blocks;
+  const openaiOwn = !Array.isArray(outputItems) || (
+    !outputItems.some((item) => isObject(item) && item.type === 'function_call_output')
+    && callPrints(outputItems.filter(isObject).filter((item) => item.type === 'function_call').map((item) => [text(item.id), text(item.name)])) === own
+    && openaiText(outputItems) === content);
+  // A fallback block changes which blocks prism-ts sends (from the last one
+  // on, every block; before it, no tool_use), so blocks that hold one are
+  // never judged the host's own content to send.
+  const anthropicOwn = !Array.isArray(contentBlocks) || (
+    !contentBlocks.some((block) => isObject(block) && block.type === 'fallback')
+    && callPrints(contentBlocks.filter(isObject).filter((block) => block.type === 'tool_use').map((block) => [text(block.id), text(block.name)])) === own
+    && contentBlocks.filter(isObject).filter((block) => block.type === 'text').map((block) => (typeof block.text === 'string' ? block.text : '')).join('') === content);
+  // Reasoning cannot be checked against the row: a host row carrying any is
+  // never sent with its provider content.
+  const reasoning = REASONING_KEYS.some((key) => additional[key] !== undefined && additional[key] !== null)
+    || (Array.isArray(outputItems) && outputItems.some((item) => isObject(item) && item.type === 'reasoning'))
+    || (Array.isArray(contentBlocks) && contentBlocks.some((block) => isObject(block) && (block.type === 'thinking' || block.type === 'redacted_thinking')));
+  if (openaiOwn && anthropicOwn && !reasoning) return row;
+  const kept: JsonObject = { ...additional };
+  for (const key of PROVIDER_CONTENT_KEYS) delete kept[key];
+  return { ...row, additional_content: kept };
+}
+
+/** Anthropic's reasoning keys on an assistant row's additional_content. */
+const REASONING_KEYS = ['thinking', 'thinking_signature', 'thinking_blocks'] as const;
+
+/** What a prism client replays from an assistant row as given: left out together (G-415). */
+const PROVIDER_CONTENT_KEYS = ['output_items', 'content_blocks', ...REASONING_KEYS] as const;
+
+/** A multiset of (id, name) pairs, as one comparable string. */
+function callPrints(pairs: [string, string][]): string {
+  return pairs.map(([id, name]) => `${id.length}:${id}${name.length}:${name}`).sort().join('|');
+}
+
+/** An OpenAI reply's text as prism-ts reads it: the first content part of the last output item. */
+function openaiText(items: readonly JsonValue[]): string {
+  const last = items.filter(isObject).at(-1);
+  const first = Array.isArray(last?.content) ? last.content[0] : undefined;
+  return isObject(first) && typeof first.text === 'string' ? first.text : '';
+}
+
+/**
  * The stored rows as the replay places them (round 15, the reference's
  * Thread::placedRows): in the order replayOrder() gives; every decision
  * entry rewritten to the decision that STANDS for its approval
@@ -1846,6 +1960,7 @@ function nullableText(value: JsonValue | undefined): string | null {
 
 // Every exported reader runs as one reader call (reading(), round 17).
 export const replayView = ((...args: Parameters<typeof replayView$>) => reading(() => (replayView$ as (...a: unknown[]) => unknown)(...args))) as typeof replayView$;
+export const requestView = ((...args: Parameters<typeof requestView$>) => reading(() => (requestView$ as (...a: unknown[]) => unknown)(...args))) as typeof requestView$;
 export const placedRows = ((...args: Parameters<typeof placedRows$>) => reading(() => (placedRows$ as (...a: unknown[]) => unknown)(...args))) as typeof placedRows$;
 export const askedBefore = ((...args: Parameters<typeof askedBefore$>) => reading(() => (askedBefore$ as (...a: unknown[]) => unknown)(...args))) as typeof askedBefore$;
 export const ownRequests = ((...args: Parameters<typeof ownRequests$>) => reading(() => (ownRequests$ as (...a: unknown[]) => unknown)(...args))) as typeof ownRequests$;

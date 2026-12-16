@@ -9,6 +9,8 @@ import {
   approvalToolScope, approvalRunSteps, pausedRunState, turnDecisions,
   threadView,
   replayView,
+  requestView,
+  turnSteps,
   toolResultEntry,
   toolResultRow,
   type ApprovalDecisionEntry,
@@ -433,7 +435,7 @@ export class AgentRuntime {
    *   steps its own rows show. A malformed row count fails closed, as does
    *   a missing one on a child.
    */
-  async #allowanceFacts(session: Session, runId: string, mode: AgentMode, kind: RunContextKind, execution: RunContext | undefined, resumed: ReturnType<typeof pausedRunState>, rows: readonly JsonObject[], linked: boolean, holdTtl: number): Promise<{ facts: AllowanceFacts; claimed: boolean; readSteps: number | null }> {
+  async #allowanceFacts(session: Session, runId: string, mode: AgentMode, kind: RunContextKind, execution: RunContext | undefined, resumed: ReturnType<typeof pausedRunState>, rows: readonly JsonObject[], linked: boolean, holdTtl: number, continues = false): Promise<{ facts: AllowanceFacts; claimed: boolean; readSteps: number | null }> {
     const max: unknown = execution?.budget.maxSteps;
     // The context's steps as `contextLeft` is read from them: the run is
     // narrowed from THIS count, so a step spent on the context after the
@@ -461,7 +463,12 @@ export class AgentRuntime {
     // also writes the row count: an absent one there is not a legacy row.
     const rowClosed = resumed !== null && (resumed.stepsUsed === 'invalid' || (resumed.stepsUsed === null && facts.savedCeiling !== null));
     const rowUsed = resumed === null || rowClosed ? 0 : Math.max(resumed.stepsUsed === 'invalid' ? 0 : resumed.stepsUsed ?? 0, approvalRunSteps(rows) ?? 0);
-    if (facts.savedCeiling === null) return { facts: rowClosed ? closed(facts) : { ...facts, used: rowUsed }, claimed: false, readSteps };
+    // G-409 (carried from 0.11.x #95): an empty send with no run context
+    // CONTINUES the turn at the transcript tail, paused or not, so it starts
+    // from the model steps that turn has taken (turnSteps(), capped at the
+    // ceiling): no number of empty sends takes a turn past its step budget.
+    const turnUsed = continues ? Math.min(turnSteps(rows), RunBudgets.allowance({ ...facts, used: 0 }).ceiling) : 0;
+    if (facts.savedCeiling === null) return { facts: rowClosed ? closed(facts) : { ...facts, used: Math.max(rowUsed, turnUsed) }, claimed: false, readSteps };
 
     let claimedFacts: AllowanceFacts = closed(facts);
     await session.claimChildSteps(runId, Math.floor(Date.now() / 1000), holdTtl, (count) => {
@@ -1151,7 +1158,7 @@ export class AgentRuntime {
       const linked = session.scope.includes('::sub::') || (await session.childBinding()) !== null
         || (await session.childRefs()) !== null || tail?.tree != null;
       const { facts, claimed, readSteps } = started !== null ? { facts: started.facts, claimed: false, readSteps: started.readSteps }
-        : await this.#allowanceFacts(session, runId, mode, contextKind, execution, prompt === '' ? tail : null, stored, linked, holdTtl);
+        : await this.#allowanceFacts(session, runId, mode, contextKind, execution, prompt === '' ? tail : null, stored, linked, holdTtl, prompt === '' && execution == null);
       // A turn with no run context continues the count on its own ledger.
       if (execution == null) run.ledger.recordSteps(facts.used);
       const startSteps = run.ledger.steps;
@@ -1397,7 +1404,8 @@ export class AgentRuntime {
       steps?.stepStart();
       const response = await this.#client({
         systemPrompt,
-        messages: replayView(sent),
+        // G-415: a host row is sent without provider content not its own.
+        messages: requestView(sent),
         tools: offered,
         provider,
         model,
