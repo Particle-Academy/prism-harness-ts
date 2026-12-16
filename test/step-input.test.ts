@@ -240,6 +240,23 @@ describe('G-391.4 A: a person\'s message at the next step', () => {
     expect(response.injectionsCarried).toBe(1);
   });
 
+  it('never takes the continue step for a run cancelled during its last step', async () => {
+    const w = world({ injection: { on_turn_end: 'continue' } });
+    w.hooks.onRequest = async (index) => {
+      if (index === 0) {
+        const id = await w.runId();
+        expect(await w.web().inject(id, 'Late words.')).toBe('queued');
+        expect(await w.web().cancel(id)).toBe('ok');
+      }
+    };
+    w.text('First.');
+    w.text('Never asked for.');
+
+    await expect(w.turn('send')).rejects.toThrow();
+    expect(w.requests).toHaveLength(1);
+    expect(await w.web().pendingInjections()).toHaveLength(1);
+  });
+
   it('does not continue under the default next_turn, nor under anything but exactly continue', async () => {
     for (const injection of [undefined, { on_turn_end: 'Continue' }, { on_turn_end: ' continue' }]) {
       const w = world(injection === undefined ? {} : { injection });

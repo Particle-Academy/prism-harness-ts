@@ -1782,8 +1782,9 @@ export class AgentRuntime {
 
       // G-391.4 `continue`: a finished turn takes ONE more step for input
       // that arrived after its last boundary, through every gate.
+      // The cancel is read FIRST (G-285): a cancelled run never takes the continue step.
       if (toolCalls.length === 0 && schema === undefined && !continued && finishReason === 'stop'
-        && run.ledger.exhaustion(run.budget) === null && await this.#moreInput(session)) {
+        && !(await run.ledger.cancelRequested()) && run.ledger.exhaustion(run.budget) === null && await this.#moreInput(session)) {
         continued = true;
         steps?.stepFinish(response.text);
         continue;
