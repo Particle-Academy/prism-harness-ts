@@ -568,7 +568,10 @@ new ModeRegistry({
 ```
 
 A step that calls one stops with `finishReason: 'awaiting_approval'`. The calls
-that need nobody have already run. Record a decision for every pending approval,
+that need nobody have already run. A parked turn lists only the approvals still
+pending when it returns; when none is (a row replaced its step meanwhile), it is
+not awaiting approval: `finishReason` and `stoppedBecause` are `replaced`, or
+`parked_elsewhere` when another step's approvals are pending. Record a decision for every pending approval,
 then resume with an empty prompt:
 
 ```ts

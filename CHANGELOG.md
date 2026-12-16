@@ -23,9 +23,14 @@
   row written meanwhile replaced keeps that one outcome and never runs. When its
   `started` row cannot be stored, nothing of the batch runs, and each call reads
   "not run".
+- Of two results for one call, the first stands in what a provider is sent,
+  the one every outcome reader counts; a later one is left out.
 - A run whose tool parked a newer step, or whose step was replaced while its
-  calls ran, never reports an approval that is no longer pending: it fails
-  `parked_elsewhere` for a newer step, as a resume does.
+  calls ran, never reports an approval that is no longer pending. When none of
+  its approvals is still pending when it returns, it is not awaiting approval:
+  its `finishReason` and `stoppedBecause` are `replaced` (nothing waits) or
+  `parked_elsewhere` (another step's approvals are pending), with no pending
+  approvals.
 - A resume answers a paused step's calls that need nobody and have no outcome
   (a host's own step) as interrupted, so the next request answers them.
 - The readers' one-pass index lives for one reader call, so a caller's rows
