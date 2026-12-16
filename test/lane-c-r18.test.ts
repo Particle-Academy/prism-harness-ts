@@ -173,3 +173,32 @@ describe('A19: the ungated batch re-checks "still open" before EACH call', () =>
     everyCallAnswered(r);
   });
 });
+
+describe('A20: decidedAwaitingResume, the decided-but-not-resumed state (the reference\'s shape)', () => {
+  it('every approval of the turn\'s own step decided while the turn ran: awaiting_approval, NO pending approvals, decidedAwaitingResume true; the resume runs the call once', async () => {
+    const r = new Rig();
+    r.queue.push(r.calls([['free', { n: 1 }, 'u1'], ['echo', { n: 2 }, 'c2']]));
+    r.during.free = async () => {
+      for (const id of pendingApprovalIds(await r.rows())) await recordApproval(r.session(), id, true);
+    };
+    const turn = await r.runtime.send(r.session(), 'Go');
+
+    expect(turn.finishReason).toBe('awaiting_approval');
+    expect(turn.pendingApprovals).toEqual([]);
+    expect(turn.decidedAwaitingResume).toBe(true);
+    r.queue.length = 0;
+    r.queue.push({ text: 'Done.', finishReason: 'stop' });
+    const resumed = await r.runtime.send(r.session(), '');
+    expect(r.echoed).toEqual([2]);
+    expect(resumed.decidedAwaitingResume).toBe(false);
+  });
+
+  it('a turn parked with approvals still undecided: decidedAwaitingResume false', async () => {
+    const r = new Rig();
+    r.queue.push(r.calls([['echo', { n: 2 }, 'c2']]));
+    const turn = await r.runtime.send(r.session(), 'Go');
+    expect(turn.finishReason).toBe('awaiting_approval');
+    expect(turn.pendingApprovals).toHaveLength(1);
+    expect(turn.decidedAwaitingResume).toBe(false);
+  });
+});
