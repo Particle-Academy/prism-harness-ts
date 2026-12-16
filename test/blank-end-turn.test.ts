@@ -21,6 +21,7 @@ import {
   type RunStep,
   type Session,
 } from '../src/index.js';
+import { stopCodeOf } from '../src/runtime.js';
 
 // G-391.3: a blank end_turn. A provider can end a step cleanly with nothing in
 // it (no text a person can see, no tool call), most often straight after tool
@@ -309,19 +310,56 @@ describe('a blank end_turn is continued, bounded, and never read as success', ()
     expect(ofType(seen, 'run.continued')).toHaveLength(0);
   });
 
-  it('lets a cancel that lands during the blank step win: no continuation is taken or sent', async () => {
+  // Cancel is read FIRST, before the bound and the step budget, as G-391.4's
+  // continue step reads it. On this base the cancel is the run tree ledger's
+  // (a host's RunContext); the run ends as a cancelled ledger ends any step
+  // today: budget_exhausted, stoppedBecause and stop code `cancelled`.
+  it.each(['send', 'streamSteps'])('lets a cancel that lands during the blank step win: no continuation, and the end reads as the cancel (%s)', async (path) => {
     const { session } = await rig();
     const context = RunContext.root('host-run', new RunBudget(8));
     const script = queue([BLANK, text()], (index) => { if (index === 1) context.ledger.cancel(); });
     const { runtime, seen } = world(script);
 
-    const response = await runtime.send(session, 'Hello?', undefined, context);
+    const response = path === 'send'
+      ? await runtime.send(session, 'Hello?', undefined, context)
+      : (await drain(runtime.streamSteps(session, 'Hello?', undefined, context))).response;
 
     expect(script.requests).toHaveLength(1);
     expect(ofType(seen, 'run.continued')).toHaveLength(0);
-    expect((await rows(session)).filter((row) => row[BlankTurns.ROW_ORIGIN] === 'harness')).toHaveLength(0);
+    const stored = await rows(session);
+    expect(stored.filter((row) => row[BlankTurns.ROW_ORIGIN] === 'harness')).toHaveLength(0);
+    // The blank turn is still kept and flagged.
+    expect(stored.filter((row) => row[BlankTurns.ROW_BLANK] === true)).toHaveLength(1);
     expect(response.blankContinuations).toBe(0);
-    expect(response.outcome).not.toBe('completed');
+    expect(response.empty).toBe(false);
+    expect(response.finishReason).toBe('budget_exhausted');
+    expect(response.stoppedBecause).toBe('cancelled');
+    expect(stopCodeOf(response)).toBe('cancelled');
+    expect(ofType(seen, 'run.finished')[0]).toMatchObject({ finishReason: 'budget_exhausted', blankContinuations: 0 });
+  });
+
+  // A person's durable cancel (G-285: session.cancel(runId), from another
+  // session object) is not on this base. Once prism-harness-ts#111 merges,
+  // the run's end reads it as run_cancelled with run.cancelled, and this test
+  // is unskipped.
+  it.skip('ends run_cancelled when a person cancels from another session during the blank step (SKIPPED: needs G-285 durable cancel, prism-harness-ts#111)', async () => {
+    const { session, harness } = await rig();
+    const script = queue([BLANK, text()], (index) => {
+      if (index === 1) {
+        void (async () => {
+          const web = await sessionOf(harness);
+          const run = await web.run();
+          await (web as unknown as { cancel(runId: string): Promise<string> }).cancel(run!.id);
+        })();
+      }
+    });
+    const { runtime, seen } = world(script);
+
+    const refused = await runtime.send(session, 'Hello?').catch((error: unknown) => error);
+
+    expect((refused as HarnessError).code).toBe('run_cancelled');
+    expect(script.requests).toHaveLength(1);
+    expect(ofType(seen, 'run.continued')).toHaveLength(0);
   });
 
   it.each([
