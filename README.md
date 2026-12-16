@@ -571,10 +571,12 @@ A step that calls one stops with `finishReason: 'awaiting_approval'`. The calls
 that need nobody have already run. A parked turn lists only the approvals still
 pending when it returns. When a row replaced its step meanwhile, it is not
 awaiting approval: `finishReason` and `stoppedBecause` are `replaced`, or
-`parked_elsewhere` when another step's approvals are pending. When its step is
-still paused but every approval was decided before it returned, it stays
-`awaiting_approval` with no pending approvals: send an empty prompt to act on
-the decisions. Record a decision for every pending approval,
+`parked_elsewhere` when another step still waits (an approval of it is
+undecided, or decided and not yet acted on). When its step is still paused but
+every approval was decided before it returned, it stays `awaiting_approval`
+with no pending approvals and `decidedAwaitingResume: true`: send an empty
+prompt to act on the decisions, and do not wait for approvals to appear (a
+stream shows none). Record a decision for every pending approval,
 then resume with an empty prompt:
 
 ```ts
@@ -583,6 +585,7 @@ import { recordApproval } from '@particle-academy/prism-harness';
 const response = await runtime.send(session, 'Clean up the failed run');
 
 if (response.finishReason === 'awaiting_approval') {
+  // Empty when response.decidedAwaitingResume: everything is already decided.
   for (const pending of response.pendingApprovals) {
     await recordApproval(session, pending.id, true); // or false, 'not on production'
   }

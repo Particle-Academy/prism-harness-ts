@@ -160,6 +160,16 @@ export interface AgentResponse {
   pendingApprovals: readonly PendingApproval[];
   /** Set when the run stopped because the tree ran out of budget, or was cancelled. */
   stoppedBecause: string | null;
+  /**
+   * True when the step this turn parked on is still the paused step but
+   * every approval it asked for was decided before the turn returned
+   * (decision 8 as amended; round 18, A20; the reference's
+   * decidedAwaitingResume): nothing is left to decide, and a resume (a send
+   * with an empty prompt) acts on the decisions. `finishReason` is then
+   * `awaiting_approval` with an EMPTY `pendingApprovals`: resume, and do not
+   * wait for approvals to appear. False otherwise.
+   */
+  decidedAwaitingResume: boolean;
 }
 
 /**
@@ -1717,6 +1727,8 @@ export class AgentRuntime {
             arguments: call.arguments,
           }] : [])),
           stoppedBecause: null,
+          // Still paused (checked above), nothing undecided: decided, waiting for a resume.
+          decidedAwaitingResume: waiting.length === 0,
         };
       }
     }
@@ -2192,6 +2204,7 @@ export class AgentRuntime {
       finishReason,
       pendingApprovals: [],
       stoppedBecause,
+      decidedAwaitingResume: false,
     };
     if (stop !== null) STOPS.set(response, stop);
 
