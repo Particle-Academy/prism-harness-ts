@@ -231,12 +231,17 @@ export function threadView(rows: readonly JsonObject[]): JsonObject[] {
   // answered (round 17): each call once.
   let step: AssistantRow | null = null;
   let sent = new Set<number>();
+  // Which of the step's calls an earlier result row of the segment answered
+  // (round 18, A3: the readers' assignment, assignRow()).
+  let answered: boolean[] = [];
   // Each decision as it STANDS (round 16, item 10; the reference's fold): a
   // decision recorded after its call's outcome is never shown.
   const standing = standingDecisions(rows);
   const flush = (): void => {
     if (run.length === 0) return;
-    const merged = answering(unreplayed(run.reduce((earlier, later) => fold(earlier, later)), replayed, decided), step, sent);
+    const merged = step === null
+      ? unreplayed(run.reduce((earlier, later) => fold(earlier, later)), replayed, decided)
+      : answeringRows(run, step, answered, sent, decided);
     if (merged !== null) view.push(merged);
     run = [];
   };
@@ -263,6 +268,7 @@ export function threadView(rows: readonly JsonObject[]): JsonObject[] {
       decided = new Set();
       step = normalised as AssistantRow;
       sent = new Set();
+      answered = step.tool_calls.map(() => false);
     }
     view.push(normalised);
   }
@@ -503,7 +509,7 @@ function replayOrder(rows: readonly JsonObject[], synthesise = true): readonly J
     if (!isToolStep(row)) continue;
     // Directly after the step: its results, then what is synthesised for
     // its calls with none; every other row follows, in stored order.
-    out.push(...firstResults(owned.get(index) ?? []));
+    out.push(...(owned.get(index) ?? []));
     const extra = synthesised.get(index);
     if (extra !== undefined) out.push(extra);
   }
@@ -512,73 +518,48 @@ function replayOrder(rows: readonly JsonObject[], synthesise = true): readonly J
 }
 
 /**
- * One step's result rows, as the placement merge sends them (DECISION 7,
- * round 17): a later row leaves out every result an EARLIER row of the
- * step already held (the same key, call id + tool name + canonical
- * arguments, occurrence by occurrence), so the model is sent the FIRST
- * result, the one the outcome readers count, never a later same-key one
- * (a copy a host wrote after a row of another kind). A row left with no
- * results and no decisions is dropped; any other row keeps its keys.
+ * One run of consecutive result rows of a step's segment, as it is SENT
+ * (G-387 rounds 17 and 18): ONE row holding, for each call, the FIRST result
+ * that answers it, with THAT call's ids (its id and its result id, so a
+ * result stored without the provider's call id is never sent with a null
+ * one), and the decisions the segment has not shown yet.
+ *
+ * Which call a result answers is the READERS' assignment (round 18, A3;
+ * assignRow(), the reference's CallPairing::answered()), row by row in
+ * stored order, carried across the segment's rows: a result whose call an
+ * earlier row already answered (a later same-key result, decision 7), or
+ * that answers no call of its step (a result naming a call the step does
+ * not have), is never sent; it stays stored, and is no other step's outcome.
+ * A run that held results and is left with none, and no decision, is not
+ * sent; a run that held none is sent as folded.
  */
-function firstResults(rows: readonly JsonObject[]): JsonObject[] {
-  const held = new Map<string, number>();
-  const out: JsonObject[] = [];
-  for (const row of rows) {
-    if (!Array.isArray(row.tool_results)) { out.push(row); continue; }
-    const entries = list(row.tool_results);
-    const here = new Map<string, number>();
-    const kept = entries.filter((entry) => {
-      const key = foldKey(entry);
-      here.set(key, (here.get(key) ?? 0) + 1);
-      return here.get(key)! > (held.get(key) ?? 0);
-    });
-    for (const [key, count] of here) held.set(key, Math.max(held.get(key) ?? 0, count));
-    if (kept.length === entries.length) { out.push(row); continue; }
-    if (kept.length === 0 && list(row.tool_approval_responses).length === 0) continue;
-    out.push({ ...row, tool_results: kept });
-  }
-  return out;
-}
-
-/**
- * `row` with only the results that answer a call of `step` the segment has
- * not answered yet, each call once (G-387 round 17, the reference's
- * ToolResultRuns::answering): a result answers the first such call with its
- * id, tool name and arguments, then its id and tool name, then its id. A
- * result that answers no call of its step (a second result for a call, or
- * one naming a call the step does not have) is never sent: no provider
- * accepts an output for a call that is not directly before it; it stays
- * stored, and is no other step's outcome. A result that answers a call is
- * sent WITH THAT CALL'S IDS (its id and its result id), so a result stored
- * without the provider's call id is never sent with a null one. A row left
- * with no results and no decisions is not sent. Results before any step are
- * sent as they are.
- */
-function answering(row: ToolResultRow | null, step: AssistantRow | null, sent: Set<number>): ToolResultRow | null {
-  if (row === null || step === null || row.tool_results.length === 0) return row;
-  const calls = step.tool_calls;
-  const args = calls.map((call) => sortedJson(call.arguments));
-  const free = (test: (call: ToolCallRow, at: number) => boolean): number => calls.findIndex((call, at) => !sent.has(at) && test(call, at));
-  let changed = false;
+function answeringRows(run: readonly ToolResultRow[], step: AssistantRow, answered: boolean[], sent: Set<number>, decided: Set<string>): ToolResultRow | null {
+  const calls = step.tool_calls as unknown as JsonObject[];
+  const args = step.tool_calls.map((call) => sortedJson(call.arguments));
   const results: ToolResultEntry[] = [];
-  for (const entry of row.tool_results) {
-    const digest = sortedJson(entry.args);
-    let at = free((call, index) => call.id === entry.tool_call_id && call.name === entry.tool_name && args[index] === digest);
-    if (at === -1) at = free((call) => call.id === entry.tool_call_id && call.name === entry.tool_name);
-    if (at === -1) at = free((call) => call.id === entry.tool_call_id);
-    if (at === -1) { changed = true; continue; }
-    sent.add(at);
-    const call = calls[at]!;
-    if (entry.tool_call_id !== call.id || entry.tool_call_result_id !== call.result_id) {
-      results.push({ ...entry, tool_call_id: call.id, tool_call_result_id: call.result_id });
-      changed = true;
-    } else {
-      results.push(entry);
+  const decisions = new Map<string, ApprovalDecisionEntry>();
+  let held = false;
+  for (const row of run) {
+    if (row.tool_results.length > 0) held = true;
+    const positions = assignRow(calls, args, row.tool_results as unknown as JsonObject[], answered);
+    row.tool_results.forEach((entry, index) => {
+      const at = positions[index]!;
+      if (at === -1) return;
+      answered[at] = true;
+      if (sent.has(at)) return;
+      sent.add(at);
+      const call = step.tool_calls[at]!;
+      results.push(entry.tool_call_id === call.id && entry.tool_call_result_id === call.result_id ? entry : { ...entry, tool_call_id: call.id, tool_call_result_id: call.result_id });
+    });
+    for (const entry of row.tool_approval_responses) {
+      if (decided.has(entry.approval_id)) continue;
+      decisions.set(entry.approval_id, entry);
     }
   }
-  if (!changed) return row;
+  for (const id of decisions.keys()) decided.add(id);
+  if (held && results.length === 0 && decisions.size === 0) return null;
 
-  return results.length === 0 && row.tool_approval_responses.length === 0 ? null : toolResultRow(results, row.tool_approval_responses);
+  return toolResultRow(results, [...decisions.values()]);
 }
 
 /**
@@ -894,7 +875,7 @@ class StepAnswers {
   constructor(row: JsonObject) {
     this.calls = stepCalls(row);
     this.has = this.calls.map(() => null);
-    this.#args = this.calls.map((call) => JSON.stringify(usableArguments(call.arguments) ?? {}));
+    this.#args = this.calls.map((call) => sortedJson(usableArguments(call.arguments) ?? {}));
   }
 
   /** Apply one row the step owns; `honoured`: its mark named this step. */
@@ -908,25 +889,51 @@ class StepAnswers {
     }
     const entries = Array.isArray(row.tool_results) ? list(row.tool_results)
       : Object.hasOwn(row, 'tool_call_id') ? [{ tool_call_id: row.tool_call_id ?? null, tool_name: row.name ?? null }] : [];
-    // Every result answers the FIRST call with no outcome it matches (round
-    // 16, the reference's rule, thr-0026): a second row of the same result
-    // answers an identical second call. (An answer row writes only results
-    // its step does not hold yet, newResults(), so nothing the runtime writes
-    // is read twice.)
-    for (const entry of entries) {
-      const id = text(entry.tool_call_id);
-      // A started call is still open to ITS result (the real one, wherever it lands).
-      const open = (position: number): boolean => has[position] !== 'result' && text(calls[position]!.id) === id;
-      const first = (test: (call: JsonObject, position: number) => boolean): number => {
-        const unstarted = calls.findIndex((call, position) => has[position] === null && open(position) && test(call, position));
-        return unstarted !== -1 ? unstarted : calls.findIndex((call, position) => open(position) && test(call, position));
-      };
-      let found = first((call, position) => call.name === entry.tool_name && this.#args[position] === JSON.stringify(isObject(entry.args) ? entry.args : {}));
-      if (found === -1) found = first((call) => call.name === entry.tool_name);
-      if (found === -1) found = first(() => true);
-      if (found !== -1) has[found] = 'result';
+    // ONE ASSIGNMENT (round 18, A3; the reference's CallPairing::answered()):
+    // the same rule the replay sends by (assignRow()). A result that answers
+    // a call an earlier row already answered is a repeat: no new outcome.
+    const answered = has.map((answer) => answer === 'result');
+    for (const position of assignRow(calls, this.#args, entries, answered)) {
+      if (position !== -1) has[position] = 'result';
     }
   }
+}
+
+/**
+ * The call each result of ONE result row answers (G-387 round 18, A3: ONE
+ * assignment for the readers and for what is sent; the reference's
+ * CallPairing::answered() per-row rule). For each result, in row order: its
+ * own call first (id, tool name and arguments) among the calls no EARLIER
+ * row answered and this row has not taken; then the same among the calls
+ * this row has not taken (a call an earlier row answered: a repeated
+ * result); then id and tool name (open, then not taken in this row); then
+ * id (open, then not taken in this row). -1: no call of the step.
+ *
+ * `args`: each call's arguments as compared (JSON of its usable
+ * arguments); `answered`: which calls an earlier row answered.
+ *
+ * @internal
+ */
+export function assignRow(calls: readonly JsonObject[], args: readonly string[], entries: readonly JsonObject[], answered: readonly boolean[]): number[] {
+  const taken = new Set<number>();
+  return entries.map((entry) => {
+    const id = text(entry.tool_call_id);
+    const name = text(entry.tool_name);
+    const digest = sortedJson(isObject(entry.args) ? entry.args : {});
+    const free = (test: (call: JsonObject, position: number) => boolean, open: boolean): number => calls.findIndex((call, position) => !taken.has(position)
+      && (!open || !answered[position]) && text(call.id) === id && test(call, position));
+    const hasArgs = Object.hasOwn(entry, 'args');
+    const byArgs = (call: JsonObject, position: number): boolean => text(call.name) === name && args[position] === digest;
+    const byName = (call: JsonObject): boolean => text(call.name) === name;
+    let at = hasArgs ? free(byArgs, true) : -1;
+    if (at === -1 && hasArgs) at = free(byArgs, false);
+    if (at === -1) at = free(byName, true);
+    if (at === -1) at = free(byName, false);
+    if (at === -1) at = free(() => true, true);
+    if (at === -1) at = free(() => true, false);
+    if (at !== -1) taken.add(at);
+    return at;
+  });
 }
 
 /**
