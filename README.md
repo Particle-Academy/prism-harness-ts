@@ -580,6 +580,13 @@ const runtime = new AgentRuntime({ client, modes, tools, config: {
   window a binding draws on; it is never sent to your client and never picks
   credentials. Your client receives the binding as `request.provider` /
   `request.model` and resolves that provider's own key.
+- **A tool your client ran never falls back.** The harness runs tools itself
+  after your client returns, so an attempt normally dispatches nothing. A
+  client that calls an offered tool's `handle()` itself is counted (the tools
+  it receives count each call): an attempt that dispatched a tool and then
+  failed is never retried elsewhere, whatever it failed with, since the tool
+  may have raised that failure or done its work already. No core dispatch
+  hook is needed for this count.
 - **Only availability falls back.** A 429 (`rate_limited`), 529 (`overloaded`),
   any other 5xx (`server_error`) and a connection failure move to the next
   binding. A 4xx, a refusal (`code: 'response_refused'`), any `HarnessError`, a
@@ -724,7 +731,10 @@ await session.completeTool(capability, reportText); // 'ok' | 'unknown' | 'expir
   a later completion reads `already_done` until the session's next request. It
   also works on a run that failed after its step was held (the run stays
   `failed`). A pending tool whose run is already cancelled never starts: it
-  reads `Not run: the run was cancelled.`
+  reads `Not run: the run was cancelled.` Events: `run.cancel_requested`
+  (`state`: `awaiting_tool`, `ended_holding` for a run that had already ended
+  with its step held, or `running`), then `run.cancelled` once the calls are
+  settled.
 - **Deadlines.** A completion past its deadline settles the call as expired
   (`Error: the tool did not complete before its deadline.`), and so does
   `session.expirePendingTools()` for every overdue call. Run it on a schedule.
@@ -732,9 +742,10 @@ await session.completeTool(capability, reportText); // 'ok' | 'unknown' | 'expir
   `thread().clear()` is refused `awaiting_tool` before anything is written. Once every deadline has passed, a
   new message settles them as expired and proceeds.
 - **Refused, never started:** a deadline outside 1..86400 seconds or not an
-  integer, a malformed handle, a pending tool outside a harness model step, and a
-  `start` that throws (its text is never echoed). Each call reads a fixed
-  `Not run: ...` result.
+  integer, a malformed handle, and a pending tool outside a harness model step.
+  Each call reads a fixed `Not run: ...` result. A `start` that throws may
+  already have dispatched its job, so its call reads `Tool call was
+  interrupted, it may have run` (the error's text is never echoed).
 - `completeTool` and `expirePendingTools` take the session lock without
   waiting; one that meets the run's own step holding it gets `session_locked`
   and is sent again.

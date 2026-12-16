@@ -18,7 +18,10 @@
   stored whole is settled and left for the host to resume.
 - `session.cancelPendingTools()` settles pending calls as interrupted, ends
   the run `cancelled` (a failed run stays failed) and never resumes; a pending
-  tool under a cancelled run never starts. `fallback_backoff_ms` is capped at 5000. `thread().clear()` is refused while a
+  tool under a cancelled run never starts. Events `run.cancel_requested`
+  and `run.cancelled`. A `start` that throws reads as interrupted.
+- A failed attempt in which the model client dispatched an offered tool
+  itself never falls back. `fallback_backoff_ms` is capped at 5000. `thread().clear()` is refused while a
   call is pending.
 
 ### Added: sequential provider fallback (G-391.6 B)
