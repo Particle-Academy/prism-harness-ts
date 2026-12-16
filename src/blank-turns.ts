@@ -40,6 +40,14 @@ export const BlankTurns = {
    */
   INVISIBLE: Object.freeze([0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x20, 0xA0, 0x200B, 0x200C, 0x200D, 0x2060, 0xFEFF]) as readonly number[],
 
+  /**
+   * What a blank turn is SENT as (G-391.3, measured 2026-12-16): one
+   * assistant message holding this text and nothing else (no tool calls, no
+   * additional content, no thinking). Never stored, never configurable: the
+   * thread keeps the blank turn as it was, flagged `harness_blank`.
+   */
+  PLACEHOLDER: '(no reply)',
+
   /** Row keys, written only by the runtime (thread.ts ROW_MARKS). */
   ROW_BLANK: 'harness_blank',
   ROW_ORIGIN: 'harness_origin',

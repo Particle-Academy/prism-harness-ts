@@ -1,7 +1,11 @@
 import type { JsonObject, JsonValue } from './json.js';
+import { BlankTurns } from './blank-turns.js';
 import { createHash } from 'node:crypto';
 import { usableArguments } from './tool-arguments.js';
 import { canonicalJson } from './tool-policy.js';
+
+const BLANK_PLACEHOLDER = BlankTurns.PLACEHOLDER;
+const BLANK_MARKS: readonly string[] = [BlankTurns.ROW_BLANK, BlankTurns.ROW_ORIGIN, BlankTurns.ROW_REASON];
 
 /**
  * The rows a run writes to a thread, in the shape the PHP reference stores.
@@ -279,7 +283,31 @@ export function threadView(rows: readonly JsonObject[]): JsonObject[] {
  * @internal
  */
 function replayView$(rows: readonly JsonObject[], synthesise = true): JsonObject[] {
-  return threadView(placedRows(rows, synthesise));
+  return threadView(placedRows(rows, synthesise).map(projectBlank)).map(withoutBlankMarks);
+}
+
+/**
+ * G-391.3, the projection: a blank turn THE RUNTIME wrote (an assistant row
+ * flagged `harness_blank` in its own write: `harness: true` in the reader
+ * view) is sent as the fixed placeholder and nothing else, its thinking
+ * included. Live and replay build requests from the same rows, so both send
+ * the same bytes, and a blank last turn of an empty run is covered too. A
+ * row anyone else wrote reads without its marks (readerRows), so it is sent
+ * as its own content. Storage is unchanged.
+ */
+function projectBlank(row: JsonObject): JsonObject {
+  if (row.type !== 'assistant' || row.harness !== true || row.harness_blank !== true) return row;
+
+  return { ...assistantRow(BLANK_PLACEHOLDER, []), harness: true };
+}
+
+/** The blank-turn row marks are the runtime's own (G-391.3), never handed to a client. */
+function withoutBlankMarks(row: JsonObject): JsonObject {
+  if (!BLANK_MARKS.some((key) => Object.hasOwn(row, key))) return row;
+  const view: JsonObject = {};
+  for (const [key, value] of Object.entries(row)) if (!BLANK_MARKS.includes(key)) view[key] = value;
+
+  return view;
 }
 
 /**

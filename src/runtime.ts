@@ -1576,15 +1576,27 @@ export class AgentRuntime {
           // run's end reads it as it does for any last step. Then the bound,
           // then the step budget: every continuation is a real step.
           if (!(await this.#cancelWaiting(run)) && continued < blank.limit && run.ledger.steps < run.budget.maxSteps) {
-            continued += 1;
-            this.#announceContinued(session, runId, run, continued, blank.limit);
             // The text is the mode's constant, never anything from the turn.
-            await recordingInRun(runId, () => thread.record([{
+            const continuation: JsonObject = {
               type: 'user',
               content: blank.text,
               [BlankTurns.ROW_ORIGIN]: 'harness',
               [BlankTurns.ROW_REASON]: BlankTurns.REASON,
-            }], runId));
+            };
+            // Written only while the blank row is still the thread's LAST row,
+            // decided inside the thread lock. A row another writer recorded
+            // since (a host, a tool's own send, another run) is never followed
+            // by the harness's own user row, which would supersede a step it
+            // parked and deny its calls: nothing is written, and the gates at
+            // the top of the loop decide (a newer paused step stops the run).
+            const blankAt = recordedStep?.position;
+            const written = await recordingInRun(runId, () => thread.record([continuation], runId, {
+              build: (stored) => (blankAt !== undefined && stored.length === blankAt ? [continuation] : []),
+            }));
+            if (written.length > 0) {
+              continued += 1;
+              this.#announceContinued(session, runId, run, continued, blank.limit);
+            }
             // The next step passes every pre-step gate (cancel, steps, time, cost).
             continue;
           }
