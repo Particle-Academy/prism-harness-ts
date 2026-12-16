@@ -1034,6 +1034,23 @@ export class Session {
   }
 
   async #finishRun(id: string, status: 'completed' | 'failed', extra: JsonObject): Promise<this> {
+    // On an installation that reaps (G-391.5), the read and the write of the
+    // run's end happen under the session's cancel lock, the lock the reaper
+    // ends a run under: a reaper can never write between them, so a run is
+    // ended exactly once, by the worker or by the reaper, never both.
+    if (!this.#runOwners.enabled()) return this.#finishRunUnlocked(id, status, extra);
+    const ended = await this.#rawEphemeral.withLock(`${this.key()}:cancel-lock`, () => this.#endRun(id, status, extra), 10, 10);
+    if (ended) await this.#afterRunEnded(id);
+    return this;
+  }
+
+  async #finishRunUnlocked(id: string, status: 'completed' | 'failed', extra: JsonObject): Promise<this> {
+    if (await this.#endRun(id, status, extra)) await this.#afterRunEnded(id);
+    return this;
+  }
+
+  /** Write the run's end; false when it is not this run's to end. Throws session_lock_lost for a reaped run. */
+  async #endRun(id: string, status: 'completed' | 'failed', extra: JsonObject): Promise<boolean> {
     // Read the stored run, not this object's cached copy (G-391.5): the run
     // reaper writes from another process, and a run it ended must be seen.
     this.#cachedState = null;
@@ -1042,13 +1059,13 @@ export class Session {
     // A run that is not the one in flight does not overwrite it. A late worker
     // reporting on a superseded run would otherwise mark the live one finished.
     if (current !== null && current.id !== id) {
-      return this;
+      return false;
     }
     // Nor does a runner start that never recorded its task row (G-387
     // round 9): it stays absent, and the run before it stays current.
     if (current === null) {
       const raw = (await this.state()).run;
-      if (isJsonObject(raw) && raw.id === id && Object.hasOwn(raw, 'provisional')) return this;
+      if (isJsonObject(raw) && raw.id === id && Object.hasOwn(raw, 'provisional')) return false;
     }
 
     // A run the reaper ended (G-391.5) is never overwritten: a worker that
@@ -1062,13 +1079,16 @@ export class Session {
       finished_at: new Date().toISOString(),
       ...extra,
     });
+
+    return true;
+  }
+
+  async #afterRunEnded(id: string): Promise<void> {
     if (this.#runOwners.enabled()) await RunIndex.remove(this.#rawDurable, this.key(), id);
 
     // G-360: when the run is over, the plan reads the thread it left: the
     // approvals the run staged, and the ones a new message ended.
     await this.#plans?.afterTurn(this);
-
-    return this;
   }
 }
 

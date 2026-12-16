@@ -38,8 +38,20 @@ const LATE = T0 + 300 + 31;
 const WORKER_START = 'linux:6b0c1f3e-1111-4222-8333-944455556666:pid:[4026531836]:777';
 
 class Store extends MemorySessionStore {
+  /**
+   * Fired once, AFTER the next read of a key ending `:ephemeral` and before
+   * that read is returned: whatever the hook does lands between a reader's
+   * read and its write, so the reader holds a stale copy.
+   */
+  onRead: (() => Promise<void>) | null = null;
   constructor(private readonly kind: Durability) { super(); }
   override durability(): Durability { return this.kind; }
+  override async get(key: string): Promise<JsonObject | null> {
+    const value = await super.get(key);
+    const hook = key.endsWith(':ephemeral') ? this.onRead : null;
+    if (hook !== null) { this.onRead = null; await hook(); }
+    return value;
+  }
 }
 
 const registryOf = (verdict: 'live' | 'expired' | 'gone' | 'unknown'): WorkerRegistry => ({
@@ -241,6 +253,28 @@ describe('G-391.5 the run reaper', () => {
     expect(r.types()).toEqual(['run.reaped']);
     // The fence (round 18's lease key) has a new token.
     expect((await r.ephemeral.get(`${r.session().key()}:lease`))?.token).toMatch(/^[0-9a-f]{32}$/);
+  });
+
+  it('a worker ending its run while the reaper sweeps ends it exactly once: never a double end', async () => {
+    const r = new Rig();
+    const runId = await r.crashed();
+    const session = r.session();
+    let sweep: Promise<ReapDecision[]> | null = null;
+    // The reaper sweeps between the worker's read of its run and its write.
+    // Only microtask turns pass: a reaper that is not kept out finishes in them.
+    r.ephemeral.onRead = async () => {
+      sweep = r.reaper(LATE, registryOf('expired')).sweep();
+      for (let turn = 0; turn < 500; turn += 1) await Promise.resolve();
+    };
+    let outcome = 'completed';
+    try { await session.completeRun(runId, 'stop'); } catch (error) { outcome = code(error as { code?: string }); }
+    const decisions = await (sweep as unknown as Promise<ReapDecision[]>);
+
+    const run = (await r.session().run())!;
+    // One end, written once: the worker's, and the reaper finds nothing left to end.
+    expect({ outcome, status: run.status, reaped: run.reaped ?? null }).toEqual({ outcome: 'completed', status: 'completed', reaped: null });
+    expect(verdicts(decisions)).toEqual(['gone']);
+    expect(r.types()).toEqual([]);
   });
 
   it('races a resume safely: a resume holding the session is never reaped under it', async () => {
