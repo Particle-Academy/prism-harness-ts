@@ -26,11 +26,13 @@
 - Of two results for one call, the first stands in what a provider is sent,
   the one every outcome reader counts; a later one is left out.
 - A run whose tool parked a newer step, or whose step was replaced while its
-  calls ran, never reports an approval that is no longer pending. When none of
-  its approvals is still pending when it returns, it is not awaiting approval:
-  its `finishReason` and `stoppedBecause` are `replaced` (nothing waits) or
+  calls ran, never reports an approval that is no longer pending. When a row
+  replaced its step before it returned, it is not awaiting approval: its
+  `finishReason` and `stoppedBecause` are `replaced` (nothing waits) or
   `parked_elsewhere` (another step's approvals are pending), with no pending
-  approvals.
+  approvals. While its step is still paused it stays `awaiting_approval`,
+  listing only what is still undecided (possibly nothing: then an empty prompt
+  acts on the decisions).
 - A resume answers a paused step's calls that need nobody and have no outcome
   (a host's own step) as interrupted, so the next request answers them.
 - The readers' one-pass index lives for one reader call, so a caller's rows

@@ -1648,20 +1648,24 @@ export class AgentRuntime {
       // run20 F3a, Py run21 F2; DECISION 8, the reference's shape). A row
       // written since the step (a person's message, a host, a tool's own
       // send) may have replaced it: its approvals are then no longer pending
-      // and are never listed. When NONE of them is, the turn is not awaiting
-      // approval: it ends "replaced" (nothing waits) or "parked_elsewhere"
-      // (a newer step's approvals wait; that step is never replaced), with
-      // no pending approvals and no further model step.
+      // and are never listed. When its step is no longer the paused one, the
+      // turn is not awaiting approval: it ends "replaced" (nothing waits) or
+      // "parked_elsewhere" (a newer step's approvals wait; that step is never
+      // replaced), with no pending approvals and no further model step.
       let waiting = requests;
       if (requests.length > 0) {
         const after = await thread.settledReaderRows();
         const pending = pendingApprovalIds(after);
-        const own = new Set(pausedStepIndex(after) === stepIndex ? pending : []);
-        waiting = requests.filter((request) => own.has(request.approval_id));
-        if (waiting.length === 0) {
+        // Decided by its step, never by what is undecided (decision 8 as
+        // amended; round-17 review TS F1): a decision recorded meanwhile
+        // leaves the step paused, its call waiting for the next resume, so
+        // the turn stays awaiting approval (listing what is still undecided).
+        if (pausedStepIndex(after) !== stepIndex) {
           const stopped = pending.length > 0 ? 'parked_elsewhere' : 'replaced';
           return await this.#finish(session, runId, called, stopped, text, run, stopped, false);
         }
+        const own = new Set(pending);
+        waiting = requests.filter((request) => own.has(request.approval_id));
       }
 
       if (requests.length > 0) {
