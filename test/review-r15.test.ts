@@ -292,7 +292,10 @@ describe('item 1: a tool that writes to its OWN session while it runs', () => {
       const [id] = await r.parked();
       await recordApproval(r.session(), id!, true);
       r.duringEcho = async () => { r.during.push(await r.session().thread().record([row]).then(() => 'recorded', code)); };
-      await r.runtime.send(r.session(), '');
+      // Round 18 (Lane C A16): a step with an open call waits: the run takes
+      // no further model step (parked_elsewhere).
+      const resumed = await r.runtime.send(r.session(), '').then(() => 'ok', code);
+      expect(resumed).toBe(label === 'step' ? 'parked_elsewhere' : 'ok');
       expect(r.during).toEqual(['recorded']);
       expect(echoOutcomes(await r.rows(), 1)).toEqual(['ran:1']);
     });

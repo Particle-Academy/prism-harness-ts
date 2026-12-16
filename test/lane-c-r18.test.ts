@@ -130,6 +130,7 @@ describe('A16 / A18: a newer step with an OPEN call or a DECIDED approval stops 
     expect(outcome).toBe('parked_elsewhere');
     expect(r.requests).toHaveLength(1);
     expect(unresolvedApprovalIds(await r.rows())).toEqual(['apr_h7']);
+    r.queue.length = 0; // the step the stopped run never took
     r.queue.push({ text: 'Done.', finishReason: 'stop' });
     await r.runtime.send(r.session(), '');
     expect(r.echoed).toEqual([7]);

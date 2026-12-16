@@ -1397,9 +1397,18 @@ export class AgentRuntime {
       // This run takes no further model step: it never sends a request whose
       // last step has unanswered calls, and never writes a row after that
       // step, so it never replaces it. What it ran is already recorded.
+      //
+      // Round 18 (Lane C A16/A18): "waits" counts every UNRESOLVED approval
+      // (pending, or decided and not yet started: a person's approval is
+      // never voided as replaced), and any OPEN call of the newest step (a
+      // host step with an ungated call and no request): this run's next step
+      // would replace it.
       const sent = await thread.readerRows();
       const pausedAt = pausedStepIndex(sent);
-      if (pausedAt !== null && pausedAt >= history && isToolStep(sent[pausedAt]) && pendingApprovalIds(sent).length > 0) throw HarnessError.parkedElsewhere();
+      if (pausedAt !== null && pausedAt >= history && isToolStep(sent[pausedAt]) && unresolvedApprovalIds(sent).length > 0) throw HarnessError.parkedElsewhere();
+      let newest = -1;
+      for (let at = sent.length - 1; at >= history; at -= 1) if (isToolStep(sent[at])) { newest = at; break; }
+      if (newest !== -1 && answeredCalls(sent, newest).some((answered) => answered === false)) throw HarnessError.parkedElsewhere();
 
       steps?.stepStart();
       const response = await this.#client({
@@ -1515,7 +1524,11 @@ export class AgentRuntime {
           if (refs?.planLedger != null) row.harness_plan_ledger = { ...refs.planLedger };
         }
       }
-      const [recordedStep] = await recordingInRun(runId, () => thread.record([row], runId));
+      // The runtime's OWN step by identity (round 18, Lane C A16): record()
+      // may write a replaced denial BEFORE it (a step another writer
+      // recorded during the model request is superseded by this one), so the
+      // step is the last row appended, the one assistant row of the write.
+      const recordedStep = (await recordingInRun(runId, () => thread.record([row], runId))).filter((entry) => entry.message.type === 'assistant').at(-1);
       // Every result row the harness writes for this step names it (round
       // 15): a tool-call step another writer records while a call runs never
       // takes the call's result.
@@ -1668,8 +1681,10 @@ export class AgentRuntime {
         // amended; round-17 review TS F1): a decision recorded meanwhile
         // leaves the step paused, its call waiting for the next resume, so
         // the turn stays awaiting approval (listing what is still undecided).
+        // A newer step "waits" while ANY of its approvals is unresolved
+        // (round 18, Lane C A15: pending, or decided and not yet started).
         if (pausedStepIndex(after) !== stepIndex) {
-          const stopped = pending.length > 0 ? 'parked_elsewhere' : 'replaced';
+          const stopped = unresolvedApprovalIds(after).length > 0 ? 'parked_elsewhere' : 'replaced';
           return await this.#finish(session, runId, called, stopped, text, run, stopped, false);
         }
         const own = new Set(pending);

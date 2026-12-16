@@ -863,7 +863,7 @@ describe('G-387 round 13: the matrix, extended (item 6) and the mixed repeated r
 export const EXPECTED_R14: Record<string, Record<string, string>> = {
   user: { host_record: 'recorded', new_message: 'run_not_permitted', approval: ENDED, outcomes: 'ok', echoed: '1', superseded: 'no', decided: 'approved' },
   assistant_text: { host_record: 'recorded', new_message: 'run_not_permitted', approval: ENDED, outcomes: 'ok', echoed: '1', superseded: 'no', decided: 'approved' },
-  assistant_tool_step: { host_record: 'recorded', new_message: 'run_not_permitted', approval: ENDED, outcomes: 'ok', echoed: '1', superseded: 'no', decided: 'approved' },
+  assistant_tool_step: { host_record: 'recorded', resume: 'parked_elsewhere', new_message: 'run_not_permitted', approval: ENDED, outcomes: 'ok', echoed: '1', superseded: 'no', decided: 'approved' },
 };
 
 /**
@@ -932,7 +932,13 @@ describe('G-387 round 14: the matrix, extended with a concurrent supersede (G-40
         await until(() => queued.has('decision') || decisionDone);
       };
       r.text('Resumed.');
-      await r.runtime.send(r.child(), '');
+      // Round 18 (Lane C A16): a host STEP with an open call, written while
+      // the call runs, is a newer step that waits: the resume takes no
+      // further model step (parked_elsewhere), never replacing it.
+      await r.runtime.send(r.child(), '').catch((error: { code?: string }) => {
+        if (error.code !== 'parked_elsewhere') throw error;
+        got.resume = error.code;
+      });
       got.new_message = `${got.new_message}${await message!}`;
       got.approval = await decision!;
       vi.restoreAllMocks();
@@ -975,7 +981,8 @@ const acting = new AsyncLocalStorage<string>();
 export const EXPECTED_R15: Record<string, Record<string, string>> = {
   user: { write: 'recorded', outcomes: 'ok', echoed: '1', superseded: 'no', ended: 'no', decided: 'approved', pending: '' },
   assistant_text: { write: 'recorded', outcomes: 'ok', echoed: '1', superseded: 'no', ended: 'no', decided: 'approved', pending: '' },
-  assistant_tool_step: { write: 'recorded', outcomes: 'ok', echoed: '1', superseded: 'no', ended: 'no', decided: 'approved', pending: '' },
+  // Round 18 (Lane C A16): the host's step has an open call: it waits.
+  assistant_tool_step: { write: 'recorded', resume: 'parked_elsewhere', outcomes: 'ok', echoed: '1', superseded: 'no', ended: 'no', decided: 'approved', pending: '' },
   // Round 16 (item 3, a nested park): the host's step waits on ITS OWN
   // approval, so the resume takes no further model step: parked_elsewhere.
   host_step_request: { write: 'recorded', resume: 'parked_elsewhere', outcomes: 'ok', echoed: '1', superseded: 'no', ended: 'no', decided: 'approved', pending: '' },
@@ -1077,8 +1084,8 @@ export const EXPECTED_R16: Record<string, Record<string, string>> = {
   raw_deny_after: { write: 'recorded', outcomes: 'ok', echoed: '1', superseded: 'no', ended: 'no', decided: 'approved', pending: '' },
   forged_run_id: { write: 'recorded', outcomes: 'ok', echoed: '1', superseded: 'no', ended: 'no', decided: 'approved', pending: '' },
   forged_started_rid: { write: 'recorded', outcomes: 'ok', echoed: '1', superseded: 'no', ended: 'no', decided: 'approved', pending: '' },
-  forged_binding: { write: 'recorded', outcomes: 'ok', echoed: '1', superseded: 'no', ended: 'no', decided: 'approved', pending: '' },
-  mixed_copy: { write: 'recorded', outcomes: 'ok', echoed: '1', superseded: 'no', ended: 'no', decided: 'approved', pending: '' },
+  forged_binding: { write: 'recorded', resume: 'parked_elsewhere', outcomes: 'ok', echoed: '1', superseded: 'no', ended: 'no', decided: 'approved', pending: '' },
+  mixed_copy: { write: 'recorded', resume: 'parked_elsewhere', outcomes: 'ok', echoed: '1', superseded: 'no', ended: 'no', decided: 'approved', pending: '' },
 };
 
 describe('G-387 round 16: the matrix, raw denials, forged run ids, forged bindings and mixed copies while an approved call runs', () => {
@@ -1107,7 +1114,12 @@ describe('G-387 round 16: the matrix, raw denials, forged run ids, forged bindin
         if (kind !== 'raw_deny_after') got.write = await r.child().thread().record(rowsFor[kind]!, runId).then(() => 'recorded', code);
       };
       r.text('Resumed.');
-      await r.runtime.send(r.child(), '');
+      // Round 18 (Lane C A16): a host step with an open call waits: the
+      // resume takes no further model step.
+      await r.runtime.send(r.child(), '').catch((error: { code?: string }) => {
+        if (error.code !== 'parked_elsewhere') throw error;
+        got.resume = error.code;
+      });
       if (kind === 'raw_deny_after') got.write = await r.child().thread().record([deny], runId).then(() => 'recorded', code);
       for (let resume = 0; resume < 2; resume += 1) { r.text('Again.'); await r.runtime.send(r.child(), ''); }
 
