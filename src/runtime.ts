@@ -66,6 +66,7 @@ import type { HarnessTool, ToolAuthorizer, ToolRegistry } from './tools.js';
 import { settleWithRefusalScope } from './refusals.js';
 import { RunStepTagger, StepChannel, type RunStep, type ToolCallOutcome } from './steps.js';
 import { planApprovalGate } from './plans/tools.js';
+import { buildPromptLayout, contextIndex, hostMarksFromOptions, type PromptLayoutShape } from './prompt-cache.js';
 
 /**
  * What the runtime needs from a model, and NOTHING MORE.
@@ -93,6 +94,22 @@ export interface LlmRequest {
    * interpret them.
    */
   providerOptions: Readonly<JsonObject>;
+  /**
+   * How to lay the request out for the provider's prompt cache (G-391.2), the
+   * same JSON the PHP reference's `PromptLayout::toArray()` returns:
+   * `systemBlocks` (send these as the system prompt, block #1 marked with its
+   * `cacheTtl` where the provider takes marks), `contextMessages` (system
+   * messages to insert at `contextIndex`), `conversationMark` (Anthropic's
+   * top-level automatic `cache_control`), `promptCacheKey` (OpenAI/Mistral
+   * `prompt_cache_key`) and `dropped`.
+   *
+   * A client that reads `layout` sends `systemBlocks` INSTEAD of
+   * `systemPrompt`, and counts any cache mark of its own against Anthropic's
+   * four. A client that predates it reads `systemPrompt` and is unchanged.
+   */
+  layout: PromptLayoutShape;
+  /** Where `layout.contextMessages` go in `messages`: after the last user message. Null when there are none to insert there. */
+  contextIndex: number | null;
   /**
    * The JSON Schema a structured turn asks the answer to satisfy.
    *
@@ -1114,6 +1131,9 @@ export class AgentRuntime {
       const planContext = plans === null ? '' : await plans.context(session, prompt);
       const systemPrompt = planContext.trim() === '' ? mode.systemPrompt
         : (mode.systemPrompt === '' ? planContext : `${mode.systemPrompt}\n\n${planContext}`);
+      // G-391.2: refused before anything is recorded when the session asks
+      // for more caching than the mode allows.
+      const cachePolicy = mode.cache.narrowedBy(await session.cachePolicy());
       // The plan tools, when the host and this mode turned plans on. They gate
       // themselves, so the mode's approval list and the host policy never
       // wrap them; the authorizer still filters them like any other tool.
@@ -1287,7 +1307,14 @@ export class AgentRuntime {
           }
         }
 
-        return this.#loop(session, mode, turn, runId, provider, model, offered, called, systemPrompt, schema, steps, stored.length);
+        // G-391.2: laid out once per run, after the offer is final. The plan
+        // context is Volatile; the policy is the mode's, narrowed by the session.
+        const layout = buildPromptLayout(provider, model, mode.systemPrompt,
+          planContext === '' ? [] : [{ text: planContext, stable: false }],
+          cachePolicy, offered.map((tool) => tool.name),
+          hostMarksFromOptions(mode.providerOptions), mode.contextPosition, prompt !== '');
+
+        return this.#loop(session, mode, turn, runId, provider, model, offered, called, systemPrompt, layout, schema, steps, stored.length);
       });
     } catch (error) {
       // THE MODEL'S OWN WORDS DO NOT BELONG IN A RUN ROW OR AN EVENT. A schema
@@ -1362,6 +1389,7 @@ export class AgentRuntime {
     offered: readonly HarnessTool[],
     called: string[],
     systemPrompt: string,
+    layout: PromptLayoutShape,
     schema?: Readonly<JsonObject>,
     steps?: RunStepTagger,
     history = Number.POSITIVE_INFINITY,
@@ -1395,9 +1423,12 @@ export class AgentRuntime {
       if (pausedAt !== null && pausedAt >= history && isToolStep(sent[pausedAt]) && pendingApprovalIds(sent).length > 0) throw HarnessError.parkedElsewhere();
 
       steps?.stepStart();
+      const messages = replayView(sent);
       const response = await this.#client({
         systemPrompt,
-        messages: replayView(sent),
+        messages,
+        layout,
+        contextIndex: contextIndex(layout, messages),
         tools: offered,
         provider,
         model,

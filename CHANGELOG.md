@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### Added: prompt caching as intent (G-391.2)
+
+- `CachePolicy` and the mode keys `cache`, `sensitive` and `context_position`.
+  A malformed declaration is refused (`mode_malformed`); a session may narrow
+  the policy (`usingCache()`) and never widen it (`cache_policy_widened`).
+- Every request carries `layout` and `contextIndex`: system blocks with the
+  breakpoint for block #1, volatile context as system messages after the
+  newest user message (never user text), Anthropic's moving mark, an
+  OpenAI/Mistral `prompt_cache_key`, and the marks dropped to stay within four.
+  Byte for byte the PHP reference's layout (`prompt-cache-layout` corpus).
+- The prompt-cache key is built only from the mode's shared prefix, never from
+  a session, participant, tenant or Stable context.
+- `systemPrompt` is unchanged, so a client that does not read the layout behaves as
+  before.
+
 ### Fixed: every request a provider is sent answers every call, in its own step (G-387 round 17)
 
 - The replay places each step's results directly after that step, past any

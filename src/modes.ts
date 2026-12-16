@@ -5,6 +5,7 @@ import type { Subagent } from './subagents.js';
 import { isAgentId, subagentFromConfig } from './subagents.js';
 import { validateAgent } from './address.js';
 import { RegistrationCollision, registrationOwner } from './registration.js';
+import { CachePolicy } from './prompt-cache.js';
 
 export interface ModeConfig {
   system_prompt?: string;
@@ -23,6 +24,12 @@ export interface ModeConfig {
   agents?: readonly string[];
   /** Whether runs in this mode may keep an agent plan (G-360). Off unless true; anything but a boolean is refused. */
   plans?: boolean;
+  /** What runs in this mode may cache at the provider (G-391.2): system off|5m|1h, conversation off|on, key off|auto. */
+  cache?: Record<string, unknown>;
+  /** A sensitive mode defaults conversation caching to off (G-391.2). */
+  sensitive?: boolean;
+  /** Where Volatile context goes: `conversation` (default, after the history) or `system_prompt` (the pre-0.12 position). */
+  context_position?: 'conversation' | 'system_prompt';
 }
 
 export interface ModeRegistryConfig {
@@ -61,6 +68,12 @@ export class AgentMode {
     readonly agents: readonly string[] = [],
     /** Whether runs in this mode may keep an agent plan (G-360). Off unless set. */
     readonly plans: boolean = false,
+    /** What runs in this mode may cache (G-391.2). */
+    readonly cache: CachePolicy = CachePolicy.defaults(),
+    /** Where Volatile context goes (G-391.2). */
+    readonly contextPosition: 'conversation' | 'system_prompt' = 'conversation',
+    /** A sensitive mode defaults conversation caching to off (G-391.2). */
+    readonly sensitive: boolean = false,
   ) {}
 
   /**
@@ -191,6 +204,7 @@ export class ModeRegistry {
       mode.model ?? null,
       agents,
       plans,
+      ...cacheFor(wanted, mode),
     );
   }
 
@@ -277,4 +291,22 @@ function providerOptionsFor(name: string, declared: unknown): Readonly<JsonObjec
   }
 
   return declared;
+}
+
+/**
+ * G-391.2: `cache`, `context_position` and `sensitive`. Refused when
+ * malformed, never ignored: a typo must not leave a sensitive mode's
+ * conversation cached.
+ */
+function cacheFor(name: string, mode: ModeConfig): [CachePolicy, 'conversation' | 'system_prompt', boolean] {
+  const sensitive: unknown = mode.sensitive ?? false;
+  const position: unknown = mode.context_position ?? 'conversation';
+  const declared: unknown = mode.cache ?? {};
+  const malformed = (): HarnessError => new HarnessError('mode_malformed', `Harness mode [${name}] declares a malformed cache, context_position or sensitive setting.`);
+  if (typeof sensitive !== 'boolean' || (position !== 'conversation' && position !== 'system_prompt')) throw malformed();
+  try {
+    return [CachePolicy.fromConfig(declared, sensitive), position, sensitive];
+  } catch {
+    throw malformed();
+  }
 }

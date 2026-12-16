@@ -464,6 +464,50 @@ sent to the provider once. Return a call's provider ids as `resultId`,
 `reasoningId` and `reasoningSummary`, and provider state for the turn as
 `additionalContent`: they are recorded and come back in `messages`.
 
+## Prompt caching
+
+A mode declares what its runs may cache at the provider; the default is the
+system prompt for five minutes, the moving conversation mark on, and an
+automatic prompt-cache key:
+
+```ts
+modes: { chat: { system_prompt: '...', cache: { system: '1h', conversation: 'on', key: 'auto' } } }
+```
+
+- `cache.system` is `off`, `5m` or `1h`; `cache.conversation` is `off` or
+  `on`; `cache.key` is `off` or `auto`. An unknown key or value is refused
+  with `mode_malformed`, never ignored.
+- `sensitive: true` defaults `conversation` to `off`.
+- `context_position` is `conversation` (the default) or `system_prompt`, the
+  old behaviour, where volatile context is appended to the system prompt.
+- A session may NARROW its mode's policy (`await session.usingCache(CachePolicy.off())`), never widen it: a
+  wider one is refused with `cache_policy_widened` before anything is sent or
+  recorded.
+
+The harness has no provider dependency, so it does not write cache hints
+itself. It hands your model client the intended layout on `request.layout`,
+the same JSON the PHP reference's `PromptLayout::toArray()` returns:
+
+- `systemBlocks`: send these as the system prompt, in order, instead of
+  `systemPrompt`. Block #1 is the stable prefix; its `cacheTtl` (`5m`, `1h` or null)
+  is the breakpoint to set where the provider takes marks.
+- `contextMessages`: volatile context (the agent plan) as system messages, to
+  insert at `request.contextIndex`, right after the newest user message. Volatile
+  context is never sent as user text.
+- `conversationMark`: set Anthropic's top-level automatic `cache_control`.
+- `promptCacheKey`: send as OpenAI's or Mistral's `prompt_cache_key`. It is
+  derived only from what every user of the mode shares (provider, model, the
+  offered tool names in order, the mode prompt), never from a session,
+  participant, tenant, thread, Stable context or a secret, so it cannot link
+  one person's requests to another's.
+- `dropped`: harness marks given up to stay within Anthropic's four
+  breakpoints, or because a host mark's TTL order forbids them. A host's own
+  marks (`provider_options.cache_control`, `tool_result_cache_type`) count
+  first; the harness drops its own, never yours. Count any mark your client
+  adds against the same four.
+
+A client that predates the layout reads `systemPrompt` and is unchanged.
+
 ## Structured turns
 
 When the answer is a document rather than prose, hand the turn a schema:
