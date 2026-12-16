@@ -154,3 +154,21 @@ describe('A16 / A18: a newer step with an OPEN call or a DECIDED approval stops 
     everyCallAnswered(r);
   });
 });
+
+describe('A19: the ungated batch re-checks "still open" before EACH call', () => {
+  it('a result a host records for c3 while c1 runs is c3\'s one outcome: c3 never runs, and the model is sent that outcome alone', async () => {
+    const r = new Rig();
+    r.queue.push(r.calls([['free', { n: 1 }, 'u1'], ['free', { n: 3 }, 'u3']]));
+    r.during.free = async () => {
+      await r.session().thread().record([{ type: 'tool_result', tool_results: [{ tool_call_id: 'u3', tool_name: 'free', args: { n: 3 }, result: 'host answer', tool_call_result_id: null, artifacts: [] }], tool_approval_responses: [] }]);
+    };
+    r.queue.push({ text: 'Done.', finishReason: 'stop' });
+    await r.runtime.send(r.session(), 'Go');
+
+    expect(r.freed).toEqual([1]);
+    const sent = r.requests[1]!.messages as JsonObject[];
+    const results = sent.filter((row) => row.type === 'tool_result').flatMap((row) => (row.tool_results as JsonObject[]).map((entry) => [entry.tool_call_id, entry.result]));
+    expect(results).toEqual([['u1', 'free:1'], ['u3', 'host answer']]);
+    everyCallAnswered(r);
+  });
+});
