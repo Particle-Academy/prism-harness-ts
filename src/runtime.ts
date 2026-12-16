@@ -407,6 +407,8 @@ export class AgentRuntime {
   readonly #childRefs = new Map<string, { tree: RunTreeRef | null; planLedger: { session: string; plan: string } | null }>();
   /** Each running run's hold release (#turnIn), so #finish releases BEFORE run.finished (round 13). */
   readonly #releases = new Map<string, () => Promise<void>>();
+  /** The actor and turn id each live run was started with, metadata-only contexts included (stored for its resume, F1). */
+  readonly #runMetadata = new Map<string, { actor: string | null; turnId: string | null }>();
   readonly #client: LlmClient;
 
   readonly #modes: ModeRegistry;
@@ -1351,6 +1353,7 @@ export class AgentRuntime {
     // On success too (round 13): #finish releases before run.finished, so
     // no listener observes a hold of a run that has already ended.
     this.#releases.set(runId, releaseHolds);
+    this.#runMetadata.set(runId, { actor: run.actor ?? context?.actor ?? null, turnId: run.turnId ?? context?.turnId ?? null });
     try {
       // Inside the run's try (G-387 round 12): whatever this emit throws (a
       // host's own HarnessEvents may throw anything) fails the run, releases
@@ -1612,6 +1615,7 @@ export class AgentRuntime {
       unwatchPlan();
       this.#childRefs.delete(runId);
       this.#releases.delete(runId);
+      this.#runMetadata.delete(runId);
       await releaseHolds();
       if (steps !== undefined) await rememberSeq(session, runId, steps);
     }
@@ -2043,8 +2047,8 @@ export class AgentRuntime {
       cost_usd: ledger.costUsd,
       unmetered_runs: ledger.unmeteredRuns,
       started_at: Math.floor(Date.now() - ledger.elapsedSeconds() * 1000),
-      actor: run.actor,
-      turn_id: run.turnId,
+      actor: this.#runMetadata.get(runId)?.actor ?? run.actor,
+      turn_id: this.#runMetadata.get(runId)?.turnId ?? run.turnId,
       fallback: run.fallback === null ? null : run.fallback.map((binding) => binding.toJSON()),
       agent_spend: agent === null ? null : { cost_usd: ledger.agentCostUsd(agent), unmetered_runs: ledger.agentUnmeteredRuns(agent) },
     };
