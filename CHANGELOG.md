@@ -18,7 +18,13 @@
   (`partialText`) is on the error or response, never in the thread. Such a
   run's stop code is always `time`.
 - A step stopped by its deadline is counted and charged as unmetered, so a
-  `maxCostUsd` or spend ceiling fails closed on it.
+  `maxCostUsd` or spend ceiling fails closed on it; an answer that arrives just
+  after the abort is refused and charged the cost it reports.
+- Only a rejection that says it was the deadline (the abort reason, a
+  `TimeoutError` or `AbortError`, one along `cause`, or one carrying
+  `partialText`) is relabelled; a late 401 still fails the run. A relabelled
+  error's class is warned and written on the run row as `deadline_failure`,
+  never its message.
 
 ### Fixed: every request a provider is sent answers every call, in its own step (G-387 round 17)
 

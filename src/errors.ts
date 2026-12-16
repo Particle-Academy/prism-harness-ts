@@ -144,6 +144,8 @@ export interface HarnessErrorOptions {
   problems?: readonly string[];
   /** What a model step had delivered when it was stopped (G-430). */
   partialText?: string | null;
+  /** The class label of a client error a step deadline replaced (G-430). */
+  deadlineFailure?: string | null;
 }
 
 export class HarnessError extends Error {
@@ -168,6 +170,8 @@ export class HarnessError extends Error {
    * thread: the step never finished, so nothing of it replays as an answer.
    */
   readonly partialText: string | null;
+  /** The class label of a client error a step deadline replaced (G-430), never its message. */
+  readonly deadlineFailure: string | null;
 
   constructor(code: HarnessErrorCode, message: string, options: HarnessErrorOptions = {}) {
     super(message, options);
@@ -180,6 +184,7 @@ export class HarnessError extends Error {
     this.document = options.document;
     this.problems = options.problems ?? [];
     this.partialText = options.partialText === undefined || options.partialText === '' ? null : options.partialText;
+    this.deadlineFailure = options.deadlineFailure ?? null;
   }
 
   static sessionLocked(_key: string, waitSeconds: number): HarnessError {
@@ -230,9 +235,9 @@ export class HarnessError extends Error {
   }
 
   /** One model step ran past its own deadline (G-430); the client's failure is the cause. */
-  static stepDeadlineExceeded(seconds: number, partialText: string | null, cause: unknown): HarnessError {
+  static stepDeadlineExceeded(seconds: number, partialText: string | null, cause: unknown, deadlineFailure: string | null = null): HarnessError {
     const shown = String(Number(seconds.toFixed(3)));
-    return new HarnessError('step_deadline_exceeded', `A model step did not finish within its ${shown}-second step deadline.`, { cause, partialText });
+    return new HarnessError('step_deadline_exceeded', `A model step did not finish within its ${shown}-second step deadline.`, { cause, partialText, deadlineFailure });
   }
 
   /** A newer step on the run's session waits on approval: the run takes no further model step (G-387 round 16). */

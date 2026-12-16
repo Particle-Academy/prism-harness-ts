@@ -496,7 +496,14 @@ session.withStepDeadline(null); // back to the mode's or the app's
   the error (`error.partialText`) or the response (`response.partialText`), is never recorded in
   the thread, and is model output to treat as untrusted data. A step stopped by its deadline
   ran and spent tokens: it counts as a step and is charged as unmetered, so a cost cap fails
-  closed on it.
+  closed on it. An answer that arrives just after the abort is refused and charged the cost it
+  reports.
+- **Only a deadline is relabelled.** A rejection after the deadline is read as the deadline only
+  when it says so: the step's own abort reason, an error named `TimeoutError` or `AbortError`
+  (prism-ts's request timeout is one), one with such an error as its `cause`, or an error carrying
+  `partialText`. Anything else, a 401 included, fails the run as it always did. When an error is
+  relabelled, its class (never its message) goes to `console.warn` and onto the run row as
+  `deadline_failure`; a refused late answer is recorded as `late answer`.
 
 ## Structured turns
 

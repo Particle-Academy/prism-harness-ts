@@ -928,15 +928,17 @@ export class Session {
    * second time here, ungated, would quietly undo that decision for everyone
    * who installed both.
    */
-  async completeRun(id: string, finishReason: string, toolCalls: readonly string[] = []): Promise<this> {
+  async completeRun(id: string, finishReason: string, toolCalls: readonly string[] = [], deadlineFailure: string | null = null): Promise<this> {
     return this.#finishRun(id, 'completed', {
       finish_reason: finishReason,
       tool_calls: [...toolCalls],
+      // G-430: the CLASS label of a client error a step deadline replaced, never its message.
+      ...(deadlineFailure === null ? {} : { deadline_failure: deadlineFailure }),
     });
   }
 
-  async failRun(id: string, failure: string): Promise<this> {
-    return this.#finishRun(id, 'failed', { failure });
+  async failRun(id: string, failure: string, deadlineFailure: string | null = null): Promise<this> {
+    return this.#finishRun(id, 'failed', { failure, ...(deadlineFailure === null ? {} : { deadline_failure: deadlineFailure }) });
   }
 
   /**

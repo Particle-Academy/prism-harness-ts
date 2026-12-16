@@ -66,7 +66,7 @@ import type { HarnessTool, ToolAuthorizer, ToolRegistry } from './tools.js';
 import { settleWithRefusalScope } from './refusals.js';
 import { RunStepTagger, StepChannel, type RunStep, type ToolCallOutcome } from './steps.js';
 import { planApprovalGate } from './plans/tools.js';
-import { partialTextOf, stepDeadlineFor, stepDeadlineSeconds, type StepDeadline } from './step-deadline.js';
+import { LateStepAnswer, isDeadlineFailure, partialTextOf, stepDeadlineFor, stepDeadlineSeconds, type StepDeadline } from './step-deadline.js';
 
 /** The client's answer, or the abort reason once `signal` aborts; a late answer is dropped. */
 function abortableStep<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
@@ -78,7 +78,7 @@ function abortableStep<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
       setTimeout(() => { reject(signal.reason); }, 0);
     };
     work.then(
-      (value) => { signal.removeEventListener('abort', aborted); if (signal.aborted) reject(signal.reason); else resolve(value); },
+      (value) => { signal.removeEventListener('abort', aborted); if (signal.aborted) reject(new LateStepAnswer(value)); else resolve(value); },
       (error: unknown) => { signal.removeEventListener('abort', aborted); reject(error); },
     );
     if (signal.aborted) aborted();
@@ -1366,7 +1366,7 @@ export class AgentRuntime {
       const failure = documentCode(error) ?? runFailure(error);
 
       try {
-        await session.failRun(runId, failure);
+        await session.failRun(runId, failure, error instanceof HarnessError && error.code === 'step_deadline_exceeded' ? error.deadlineFailure : null);
       } catch {
         // The event is still emitted and the error still reaches the caller.
       }
@@ -1409,7 +1409,10 @@ export class AgentRuntime {
    * client that ignores both is still stopped. A client failure before the
    * deadline is rethrown as it was.
    */
-  async #withinDeadline(request: LlmRequest, deadline: StepDeadline): Promise<{ response: LlmResponse } | { passed: unknown; partialText: string | null }> {
+  async #withinDeadline(
+    request: LlmRequest,
+    deadline: StepDeadline,
+  ): Promise<{ response: LlmResponse } | { passed: unknown; partialText: string | null; stoppedBy: string; costUsd: number | null }> {
     const controller = new AbortController();
     const timer = setTimeout(() => {
       controller.abort(new DOMException('The model step passed its deadline.', 'TimeoutError'));
@@ -1418,8 +1421,21 @@ export class AgentRuntime {
       const call = this.#client({ ...request, stepDeadline: deadline.seconds, signal: controller.signal });
       return { response: await abortableStep(call, controller.signal) };
     } catch (failure) {
+      // Only a failure that SAYS it was the deadline is relabelled: a 401 that
+      // happened to arrive late is still the client's own failure.
       if (!controller.signal.aborted) throw failure;
-      return { passed: failure, partialText: partialTextOf(failure) };
+      if (failure instanceof LateStepAnswer) {
+        // Answered inside the grace, after the deadline: refused, and charged
+        // what it reports (unmetered when it reports nothing).
+        const late = failure.answer as LlmResponse;
+        const cost = typeof late.costUsd === 'number' ? late.costUsd : null;
+        console.warn(`A model step answered after its ${deadline.bound} deadline; the answer was refused.`);
+        return { passed: failure, partialText: null, stoppedBy: 'late answer', costUsd: cost };
+      }
+      if (!isDeadlineFailure(failure, controller.signal.reason)) throw failure;
+      const stoppedBy = failureName(failure);
+      console.warn(`A model step was stopped by its ${deadline.bound} deadline (${stoppedBy}).`);
+      return { passed: failure, partialText: partialTextOf(failure), stoppedBy, costUsd: null };
     } finally {
       clearTimeout(timer);
     }
@@ -1490,14 +1506,14 @@ export class AgentRuntime {
           // and its cost is unknown, so it is charged as unmetered (a cost cap
           // fails closed on it, as PHP settles a failed call).
           run.ledger.recordSteps(1);
-          run.ledger.recordCost(null, session.agent);
-          if (deadline.bound === 'step') throw HarnessError.stepDeadlineExceeded(deadline.seconds, stopped.partialText, stopped.passed);
+          run.ledger.recordCost(stopped.costUsd, session.agent);
+          if (deadline.bound === 'step') throw HarnessError.stepDeadlineExceeded(deadline.seconds, stopped.partialText, stopped.passed, stopped.stoppedBy);
           // The run's own time ran out: exactly the between-steps time stop.
           // Decided here, never re-derived from the ledger's clock: a timer can
           // fire a millisecond before Date.now() agrees, and a step just counted
           // could make the ledger report the step cap instead.
           const budgetStop = `time budget exhausted (${Math.trunc(run.ledger.elapsedSeconds())}s of ${run.budget.maxSeconds}s used)`;
-          return this.#finish(session, runId, called, 'budget_exhausted', text, run, budgetStop, 'time', stopped.partialText);
+          return this.#finish(session, runId, called, 'budget_exhausted', text, run, budgetStop, 'time', stopped.partialText, stopped.stoppedBy);
         }
         response = stopped.response;
       }
@@ -2235,8 +2251,10 @@ export class AgentRuntime {
     budgetStop: boolean | RunStop = true,
     /** The text a step stopped by the run's time had delivered (G-430). */
     partialText: string | null = null,
+    /** The class label of the client error that step deadline replaced (G-430). */
+    deadlineFailure: string | null = null,
   ): Promise<AgentResponse> {
-    await session.completeRun(runId, finishReason, called);
+    await session.completeRun(runId, finishReason, called, deadlineFailure);
     // Released BEFORE the event, as on the failure path (round 13): settling
     // never throws (each settle reports its own failure by class name).
     try {

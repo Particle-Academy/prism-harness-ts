@@ -12,6 +12,7 @@ import {
   PrismHarness,
   RunBudget,
   RunContext,
+  SubagentRunner,
   ToolRegistry,
   type HarnessEvent,
   type LlmRequest,
@@ -301,4 +302,159 @@ describe('G-430 which limit bound the step', () => {
     expect(short?.bound).toBe('run');
     expect(own).toEqual({ seconds: 30, bound: 'step' });
   });
+});
+
+/** A client that, when the deadline aborts it, settles with `settle`. */
+function onAbort(settle: (resolve: (r: LlmResponse) => void, reject: (e: unknown) => void) => void) {
+  return (request: LlmRequest): Promise<LlmResponse> => new Promise((resolve, reject) => {
+    request.signal?.addEventListener('abort', () => { settle(resolve, reject); });
+  });
+}
+
+class AuthFailure extends Error {}
+class ProviderTimeout extends Error {
+  override name = 'TimeoutError';
+}
+
+describe('G-430 only a deadline is relabelled', () => {
+  it.each([[840, 'run-bound', 2], [0.05, 'step-bound', 3600]] as const)(
+    'fails the run on a late failure that is not the deadline (%s %s)',
+    async (requested, _label, maxSeconds) => {
+      const events: HarnessEvent[] = [];
+      const bus = new HarnessEvents();
+      bus.listen((event) => events.push(event));
+      const session = (await aSession()).withStepDeadline(requested);
+
+      const failure = await runtime(onAbort((_resolve, reject) => { reject(new AuthFailure('401 invalid key')); }), {}, undefined, bus)
+        .send(session, 'go', undefined, RunContext.root('late-401', new RunBudget(10, null, maxSeconds)))
+        .catch((error: unknown) => error);
+
+      expect(failure).toBeInstanceOf(AuthFailure);
+      expect(events.some((event) => event.type === 'run.failed')).toBe(true);
+      expect(events.some((event) => event.type === 'run.finished')).toBe(false);
+      const run = await session.run();
+      expect(run?.status).toBe('failed');
+      expect(String(run?.failure)).toContain('AuthFailure');
+      expect(run !== null && Object.hasOwn(run, 'deadline_failure')).toBe(false);
+    },
+  );
+
+  it('recognises a TimeoutError, and one along the cause chain', async () => {
+    for (const error of [new ProviderTimeout('timed out'), new Error('wrapped', { cause: new DOMException('timed out', 'TimeoutError') })]) {
+      const failure = await runtime(onAbort((_resolve, reject) => { reject(error); }))
+        .send((await aSession()).withStepDeadline(0.05), 'go', undefined, RunContext.root('t', new RunBudget(10, null, 3600)))
+        .catch((caught: unknown) => caught);
+      expect((failure as HarnessError).code).toBe('step_deadline_exceeded');
+    }
+  });
+
+  it('records the replaced error\'s class on the run row and in a warning, never its message', async () => {
+    const secret = 'provider body with a key sk-123';
+    const warnings: string[] = [];
+    const original = console.warn;
+    console.warn = (...args: unknown[]) => { warnings.push(args.map(String).join(' ')); };
+    try {
+      const runBound = (await aSession()).withStepDeadline(840);
+      await runtime(onAbort((_resolve, reject) => { reject(new ProviderTimeout(secret)); }))
+        .send(runBound, 'go', undefined, RunContext.root('rb', new RunBudget(10, null, 1)));
+      const stepBound = (await aSession()).withStepDeadline(0.05);
+      await runtime(onAbort((_resolve, reject) => { reject(new ProviderTimeout(secret)); }))
+        .send(stepBound, 'go', undefined, RunContext.root('sb', new RunBudget(10, null, 3600)))
+        .catch(() => undefined);
+
+      for (const [session, status] of [[runBound, 'completed'], [stepBound, 'failed']] as const) {
+        const run = await session.run();
+        expect(run?.status).toBe(status);
+        expect(run?.deadline_failure).toBe('ProviderTimeout');
+        expect(JSON.stringify(run)).not.toContain(secret);
+      }
+      expect(warnings.join('\n')).toContain('ProviderTimeout');
+      expect(warnings.join('\n')).not.toContain(secret);
+    } finally {
+      console.warn = original;
+    }
+  });
+
+  it('refuses a value past a double\'s range as malformed, everywhere', async () => {
+    const huge = Number('1e400');
+    const session = await aSession();
+    expect(() => session.withStepDeadline(huge)).toThrow(RangeError);
+    expect(() => session.withStepDeadline(10n ** 400n as unknown as number)).toThrow(TypeError);
+    expect(() => runtime(hanging, {}, { step_deadline: huge })).toThrow(/step_deadline/);
+    const seen: LlmRequest[] = [];
+    const failure = await runtime(recording(seen), { step_deadline: 10n ** 400n }).send(await aSession(), 'go').catch((error: unknown) => error);
+    expect((failure as HarnessError).code).toBe('mode_malformed');
+    expect(seen).toHaveLength(0);
+  });
+});
+
+describe('G-430 a late answer\'s reported cost is charged (cross-language ruling)', () => {
+  it('charges the cost a late answer reports, and treats one with none as unmetered', async () => {
+    for (const [cost, metered] of [[0.25, true], [null, false]] as const) {
+      const run = RunContext.root('late', new RunBudget(10, 5, 3600));
+      const failure = await runtime(onAbort((resolve) => { resolve({ text: 'too late', finishReason: 'stop', costUsd: cost }); }))
+        .send((await aSession()).withStepDeadline(0.05), 'go', undefined, run)
+        .catch((error: unknown) => error);
+
+      expect((failure as HarnessError).code).toBe('step_deadline_exceeded');
+      expect((failure as HarnessError).deadlineFailure).toBe('late answer');
+      expect(run.ledger.unmeteredRuns).toBe(metered ? 0 : 1);
+      expect(run.ledger.costUsd).toBe(metered ? 0.25 : 0);
+    }
+  });
+});
+
+describe('G-430 end to end: a subagent child stopped by its deadline', () => {
+  it.each([[0.05, 'step-bound', 3600], [840, 'run-bound', 3]] as const)(
+    'never hands the parent its partial text, and the cost cap fails closed (%s %s)',
+    async (childDeadline, _label, maxSeconds) => {
+      const secret = 'PARTIAL-CHILD-TEXT';
+      const parentRequests: LlmRequest[] = [];
+      const childRequests: LlmRequest[] = [];
+      const client = async (request: LlmRequest): Promise<LlmResponse> => {
+        if (request.systemPrompt.startsWith('You research.')) {
+          childRequests.push(request);
+          return await streamingUntilAborted(secret)(request);
+        }
+        parentRequests.push(request);
+        return { text: '', finishReason: 'tool_calls', toolCalls: [{ id: `c${parentRequests.length}`, name: 'researcher', arguments: { task: 'dig' } }], costUsd: 0.01 };
+      };
+      const registry = new ModeRegistry({
+        default: 'parent',
+        modes: {
+          parent: { system_prompt: 'You delegate.', tools: ['researcher'], max_steps: 8, subagents: { researcher: { mode: 'child', max_steps: 2 } } },
+          child: { system_prompt: 'You research.', tools: [], max_steps: 2 },
+        },
+      });
+      const tools = new ToolRegistry();
+      const agentRuntime = new AgentRuntime({ client, modes: registry, tools, config: { step_deadline: childDeadline } });
+      const directory = await mkdtemp(join(tmpdir(), 'prism-harness-deadline-sub-'));
+      const harness = new PrismHarness({
+        drivers: { memory: () => new MemorySessionStore(), files: () => new FileSessionStore(directory) },
+        stores: { ephemeral: 'memory', durable: 'files' },
+        runtime: agentRuntime,
+      });
+      const parent = harness.for({ type: 'User', id: 1 }).session('support');
+      await parent.usingMode('parent');
+      await parent.usingProvider('anthropic');
+      await parent.usingModel('claude-sonnet-5-5');
+      // The run's own time (3 s) binds the child's 840 s ask; 0.05 s is the child's own.
+      const run = RunContext.root('tree', new RunBudget(8, 1, maxSeconds));
+      const subagent = registry.resolve('parent').subagents.researcher!;
+      tools.registerFactory('researcher', (session) => new SubagentRunner(harness, agentRuntime).tool(subagent, session, run, 'tree'));
+
+      const response = await agentRuntime.send(parent, 'go', undefined, run);
+
+      // The child really ran, and its one step was the one stopped.
+      expect(childRequests).toHaveLength(1);
+      const rows = await parent.thread().messages();
+      expect(rows.some((m) => m.message.type === 'tool_result')).toBe(true);
+      expect(JSON.stringify(rows.map((m) => m.message))).not.toContain(secret);
+      expect(JSON.stringify(parentRequests.map((r) => r.messages))).not.toContain(secret);
+      expect(run.ledger.unmeteredRuns).toBeGreaterThanOrEqual(1);
+      expect(response.finishReason).toBe('budget_exhausted');
+      expect(stopCodeOf(response)).toBe('cost_unenforceable');
+      expect(parentRequests).toHaveLength(1);
+    },
+  );
 });

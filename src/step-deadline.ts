@@ -48,7 +48,48 @@ export function stepDeadlineFor(requested: number | null, run: RunContext): Step
 /** The text a client that streams had received when its step was stopped, if its rejection says. */
 export function partialTextOf(failure: unknown): string | null {
   if (typeof failure !== 'object' || failure === null) return null;
-  const text: unknown = (failure as { partialText?: unknown }).partialText;
+  try {
+    const text: unknown = (failure as { partialText?: unknown }).partialText;
 
-  return typeof text === 'string' && text !== '' ? text : null;
+    return typeof text === 'string' && text !== '' ? text : null;
+  } catch {
+    return null;
+  }
+}
+
+/** How far along `cause` a deadline failure is looked for. */
+export const CAUSE_DEPTH = 8;
+
+/**
+ * Whether a client's rejection says the step was stopped by its deadline: the
+ * step's own abort reason, an error named `TimeoutError` or `AbortError`
+ * (prism-ts's request timeout and an aborted fetch are), or one carrying
+ * `partialText` (a streaming client giving up), itself or along its `cause`
+ * chain. Anything else (a 401, a refused request) is the client's own failure,
+ * whenever it came, and is never relabelled as the deadline.
+ */
+export function isDeadlineFailure(failure: unknown, reason: unknown): boolean {
+  let seen: unknown = failure;
+  for (let depth = 0; depth < CAUSE_DEPTH; depth++) {
+    if (typeof seen !== 'object' || seen === null) return false;
+    if (seen === reason) return true;
+    try {
+      const name: unknown = (seen as { name?: unknown }).name;
+      if (name === 'TimeoutError' || name === 'AbortError') return true;
+      if (typeof (seen as { partialText?: unknown }).partialText === 'string') return true;
+      seen = (seen as { cause?: unknown }).cause;
+    } catch {
+      return false;
+    }
+  }
+
+  return false;
+}
+
+/** What a client answered after its step's deadline had passed: refused, never returned. */
+export class LateStepAnswer<T> extends Error {
+  constructor(readonly answer: T) {
+    super('The model step answered after its deadline.');
+    this.name = 'LateStepAnswer';
+  }
 }
