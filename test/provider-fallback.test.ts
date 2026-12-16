@@ -129,6 +129,31 @@ class Rig {
   }
 }
 
+/**
+ * Each call on the request with the result that answers it, as the client
+ * receives them. With prism-ts these become the provider's wire: for OpenAI
+ * a call's `id` is the function_call item id and its `result_id` the
+ * `call_id`, and the result's `tool_call_result_id` is the
+ * function_call_output's `call_id` (maps/message-map.ts). A `call_id` that
+ * is null, or that matches nothing, is refused by the provider.
+ */
+function pairs(request: LlmRequest): { call: JsonObject; result: JsonObject | null }[] {
+  const out: { call: JsonObject; result: JsonObject | null }[] = [];
+  const results = request.messages.flatMap((row) => (row.type === 'tool_result' && Array.isArray(row.tool_results) ? row.tool_results as JsonObject[] : []));
+  for (const row of request.messages) {
+    if (row.type !== 'assistant' || !Array.isArray(row.tool_calls)) continue;
+    for (const call of row.tool_calls as JsonObject[]) {
+      const result = results.find((entry) => entry.tool_call_id === call.id) ?? null;
+      out.push({
+        call: { id: call.id ?? null, result_id: call.result_id ?? null },
+        result: result === null ? null : { tool_call_id: result.tool_call_id ?? null, tool_call_result_id: result.tool_call_result_id ?? null, result: result.result ?? null },
+      });
+    }
+  }
+
+  return out;
+}
+
 const primary = { provider: 'anthropic', model: 'claude-a' };
 const withChain = (fallback: unknown[], extra: ModeConfig = {}): ModeConfig => ({ ...primary, fallback, ...extra } as ModeConfig);
 const capped = (steps = 8): RunContext => RunContext.root('host_run', new RunBudget(steps, 1.0));
@@ -413,9 +438,8 @@ describe('G-391.6 B: sequential provider fallback', () => {
     for (const own of ['ENC-OWN-gpt-a', 'SIG-OWN-gpt-a', 'rs_OWN_gpt-a', 'SUMMARY-OWN-gpt-a']) expect(r.wire.body(2)).not.toContain(own);
     expect(r.wire.body(2)).toContain('call_1');
     expect(r.wire.body(2)).toContain('ticked');
-    // F7: a provider's result id is its own content too.
-    expect(r.wire.body(2)).not.toContain('fc_1');
-    expect(r.wire.body(1)).toContain('fc_1');
+    // The call's pairing ids are the call's, not the binding's: they travel.
+    expect(r.wire.body(2)).toContain('fc_1');
     // The stored step is the original, its own content intact, recorded once.
     const stored = await r.assistantRows();
     expect(JSON.stringify(stored)).toContain('ENC-OWN-gpt-a');
@@ -609,9 +633,8 @@ describe('G-391.6 B: sequential provider fallback', () => {
 
     const last = r.wire.sent.length - 1;
     expect(r.wire.sent[last]!.request.model).toBe('gpt-a');
-    for (const own of ['ENC-OWN-gpt-b', 'rs_OWN_gpt-b', 'SUMMARY-OWN-gpt-b', 'fc_B']) expect(r.wire.body(last)).not.toContain(own);
-    expect(r.wire.body(last)).toContain('call_1');
-    expect(r.wire.body(last)).toContain('ticked');
+    for (const own of ['ENC-OWN-gpt-b', 'rs_OWN_gpt-b', 'SUMMARY-OWN-gpt-b']) expect(r.wire.body(last)).not.toContain(own);
+    expect(pairs(r.wire.sent[last]!.request)).toEqual([{ call: { id: 'call_1', result_id: 'fc_B' }, result: { tool_call_id: 'call_1', tool_call_result_id: 'fc_B', result: 'ticked' } }]);
   });
 
   it('F6: a stored mark naming another binding strips a plain mode\'s history too', async () => {
@@ -651,5 +674,32 @@ describe('G-391.6 B: sequential provider fallback', () => {
     expect(r.windows.state(gptA, 'https://tenant-a.example/v1')).toBe('exhausted');
     expect(r.windows.state(gptA, 'https://tenant-b.example/v1')).toBe('unknown');
     expect(r.windows.state(gptA)).toBe('unknown');
+  });
+  it('F7 (corrected): a call recorded under one binding and replayed to another keeps its pairing ids, call and result alike, and nothing else of its binding', async () => {
+    const r = new Rig({ provider: 'openai', model: 'gpt-a', fallback: [{ provider: 'openai', model: 'gpt-b' }] } as ModeConfig);
+    // OpenAI's shapes: the item id `fc_…` as the call's id, its `call_…` as the result id.
+    r.wire.reply('gpt-a', {
+      text: '', finishReason: 'tool_calls', costUsd: 0.01,
+      toolCalls: [{ id: 'fc_A1', name: 'tick', arguments: {}, resultId: 'call_A1', reasoningId: 'rs_A_ONLY', reasoningSummary: ['A-ONLY-SUMMARY'] }],
+      additionalContent: { reasoning: 'A-ONLY-ENCRYPTED', thinking_signature: 'A-ONLY-SIGNATURE' },
+    })
+      .reply('gpt-a', new ProviderUnavailable('overloaded', { status: 529 }))
+      .reply('gpt-b', text('done'));
+
+    await r.runtime.send(r.session(), 'go');
+
+    expect(r.wire.models()).toEqual(['gpt-a', 'gpt-a', 'gpt-b']);
+    const expected = [{ call: { id: 'fc_A1', result_id: 'call_A1' }, result: { tool_call_id: 'fc_A1', tool_call_result_id: 'call_A1', result: 'ticked' } }];
+    // The binding that recorded it, and the one it is replayed to: the same pairing.
+    expect(pairs(r.wire.sent[1]!.request)).toEqual(expected);
+    expect(pairs(r.wire.sent[2]!.request)).toEqual(expected);
+    for (const { call, result } of pairs(r.wire.sent[2]!.request)) {
+      expect(call.result_id).not.toBeNull();
+      expect(result?.tool_call_result_id).toBe(call.result_id);
+    }
+    for (const own of ['rs_A_ONLY', 'A-ONLY-SUMMARY', 'A-ONLY-ENCRYPTED', 'A-ONLY-SIGNATURE']) {
+      expect(r.wire.body(1)).toContain(own);
+      expect(r.wire.body(2)).not.toContain(own);
+    }
   });
 });
