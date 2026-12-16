@@ -273,6 +273,31 @@ describe('G-418 fourth edition: a host repeat is a copy only when its row shows 
   });
 });
 
+describe('ruling 6 exact pass: ONE canonicaliser for arguments, readers and replay alike (coordinator ruling)', () => {
+  const call = (args: JsonValue, resultId: string): JsonObject => ({ id: 'w', name: 'weather', arguments: args, result_id: resultId, reasoning_id: null, reasoning_summary: null });
+  const entry = (args: JsonValue, text: string): JsonObject => ({ tool_call_id: 'w', tool_name: 'weather', args, result: text, tool_call_result_id: null, artifacts: [] });
+  const cases: [string, JsonObject[], JsonObject[]][] = [
+    ['A unreadable string, B {}; the row answers B ({}) first, then A (its string)', [call('city=Paris', 'res_a'), call({}, 'res_b')], [entry({}, 'rB'), entry('city=Paris', 'rA')]],
+    ['two raw-string calls (Rome, Paris); the row answers Paris first, then Rome', [call('city=Rome', 'res_a'), call('city=Paris', 'res_b')], [entry('city=Paris', 'rB'), entry('city=Rome', 'rA')]],
+  ];
+  for (const [label, calls, results] of cases) {
+    it(`${label}: each result answers the call with ITS arguments, never the other (unreadable arguments are never {})`, async () => {
+      const r = rig({ tools: ['weather'], gated: [] });
+      await r.session.thread().record([
+        { type: 'user', content: 'go' },
+        { type: 'assistant', content: '', tool_calls: calls, additional_content: {}, tool_approval_requests: [] },
+        { type: 'tool_result', tool_results: results, tool_approval_responses: [] },
+      ]);
+      r.queue.push({ text: 'ok', finishReason: 'stop' });
+      await r.agent.send(r.session, 'next');
+
+      expect(r.ran).toEqual([]);
+      const sent = (r.requests.at(-1)!.messages as JsonObject[]).find((row) => row.type === 'tool_result')!;
+      expect((sent.tool_results as JsonObject[]).map((e) => [e.result, e.tool_call_result_id])).toEqual([['rB', 'res_b'], ['rA', 'res_a']]);
+    });
+  }
+});
+
 describe('G-418 copy key: arguments stored as strings (coordinator ruling on callKey)', () => {
   const stringStep = (args: string, approval: string): JsonObject => ({
     type: 'assistant', content: '',
