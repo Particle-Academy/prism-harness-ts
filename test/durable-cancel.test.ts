@@ -912,32 +912,52 @@ describe('durable cross-process cancel (G-285)', () => {
   // Ruling 1 (2026-12-16): an empty-prompt turn continues the run before it,
   // so after a cancelled run it is cancelled too, with no provider call; a
   // new non-empty prompt is a new instruction and runs normally.
-  it('cancels an empty-prompt continuation of a cancelled run, and runs a new prompt normally', async () => {
+  // Ruling R1' (2026-12-16, PHP f8ab02b): ONE rule. An empty-prompt resume
+  // of any cancelled run, parked or stopped while running, is refused before
+  // it begins: no run, no row, no event, no provider call. A new message is
+  // a new turn, and runs.
+  it.each<Path>(['send', 'streamSteps', 'sendStructured'])('refuses an empty-prompt resume of a run cancelled while running, beginning nothing (%s)', async (path) => {
     const r = await Rig.make();
     r.during.search = async () => { await cancel(r.web(), await r.runId()); };
-    r.calls([['search', { query: 'tigers' }]]);
+    r.calls([['search', { query: 'tigers' }], ['weather', { city: 'Detroit' }]]);
     expect(code(await r.turn('send'))).toBe('run_cancelled');
     const cancelledRun = await r.runId();
     delete r.during.search;
+    const rows = await r.threadText();
+    const snapshot = await r.snapshot();
     r.events = [];
     const requests = r.requests.length;
 
-    r.text('A continuation of a cancelled run must never be asked for.');
-    expect(code(await r.turn('send', ''))).toBe('run_cancelled');
+    r.text('A resumed run must never be asked for.');
+    expect(code(await r.turn(path, ''))).toBe('run_cancelled');
     expect(r.requests).toHaveLength(requests);
-    const continued = (await r.web().run())!;
-    expect(continued.id).not.toBe(cancelledRun);
-    expect(continued.status).toBe('cancelled');
-    expect(r.names()).toEqual(['run.cancelled']);
-    expect(field(r.events[0], 'runId')).toBe(continued.id);
+    const run = (await r.web().run())!;
+    expect(run.id).toBe(cancelledRun);
+    expect(run.status).toBe('cancelled');
+    expect(run.failure).toBe('cancelled');
+    expect(await r.threadText()).toBe(rows);
+    expect(await r.snapshot()).toEqual(snapshot);
+    expect(r.names()).toEqual([]);
 
     r.queue.length = 0;
     r.events = [];
     r.text('A new instruction runs.');
-    expect(await r.turn('send', 'next')).toBeNull();
+    expect(await r.turn(path, 'Something else')).toBeNull();
     expect(r.requests).toHaveLength(requests + 1);
     expect((await r.web().run())?.status).toBe('completed');
-    expect(r.names()).toEqual(['run.finished']);
+  });
+
+  // Ruling R5 (2026-12-16, hrc-0012): a cancelled run says why it ended,
+  // a parked run a cancel settled included.
+  it('reads failure cancelled wherever a run reads cancelled, a settled parked run included', async () => {
+    const r = await Rig.make({ requiresApproval: ['weather'] });
+    r.calls([['search', { query: 'tigers' }], ['weather', { city: 'Detroit' }]]);
+    await r.runtime.send(r.worker(), 'go');
+    const runId = await r.runId();
+    expect(await cancel(r.web(), runId)).toBe('ok');
+    const run = (await r.web().run())!;
+    expect(run.status).toBe('cancelled');
+    expect(run.failure).toBe('cancelled');
   });
 
   // Ruling 2 (2026-12-16): one behaviour in every language. A turn that would
