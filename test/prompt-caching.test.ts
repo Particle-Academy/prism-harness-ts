@@ -13,6 +13,7 @@ import {
   type HostMark,
   type JsonObject,
   type LlmRequest,
+  type LlmResponse,
   type ModeConfig,
   type Durability,
   type Session,
@@ -32,14 +33,20 @@ interface Vector {
   input: {
     provider: string; model: string; base: string; contexts: Array<{ text: string; stable: boolean }>;
     policy: { system: 'off' | '5m' | '1h'; conversation: 'off' | 'on'; key: 'off' | 'auto' };
-    toolNames: string[]; hostMarks: HostMark[]; position: 'conversation' | 'system_prompt'; newUserTurn: boolean;
+    toolNames: string[]; hostMarks: HostMark[]; position: 'conversation' | 'system_prompt'; newUserTurn: boolean; sensitive?: boolean;
   };
-  layout: JsonObject;
+  layout?: JsonObject;
+  error?: string;
 }
 
 const corpus = JSON.parse(readFileSync(new URL('./fixtures/prompt-cache-layout.json', import.meta.url), 'utf8')) as Record<string, Vector>;
 
-function rig(mode: Partial<ModeConfig> & Record<string, unknown> = {}, provider = 'anthropic', model = 'claude-sonnet-5-5') {
+function rig(
+  mode: Partial<ModeConfig> & Record<string, unknown> = {},
+  provider = 'anthropic',
+  model = 'claude-sonnet-5-5',
+  reply: (request: LlmRequest, call: number) => LlmResponse = () => ({ text: 'Seen.', finishReason: 'stop' }),
+) {
   const requests: LlmRequest[] = [];
   const modes = new ModeRegistry({
     default: 'chat',
@@ -55,7 +62,7 @@ function rig(mode: Partial<ModeConfig> & Record<string, unknown> = {}, provider 
     client: async (request) => {
       requests.push(request);
 
-      return { text: 'Seen.', finishReason: 'stop' };
+      return reply(request, requests.length);
     },
   });
   const ephemeral = new MemorySessionStore();
@@ -71,10 +78,14 @@ describe('prompt caching (G-391.2)', () => {
     expect(Object.keys(corpus).length).toBeGreaterThan(0);
     for (const [name, vector] of Object.entries(corpus)) {
       const input = vector.input;
-      const layout = buildPromptLayout(input.provider, input.model, input.base, input.contexts,
+      const build = () => buildPromptLayout(input.provider, input.model, input.base, input.contexts,
         new CachePolicy(input.policy.system, input.policy.conversation, input.policy.key),
-        input.toolNames, input.hostMarks, input.position, input.newUserTurn);
-      expect(JSON.stringify(layout), name).toBe(JSON.stringify(vector.layout));
+        input.toolNames, input.hostMarks, input.position, input.newUserTurn, input.sensitive ?? false);
+      if (vector.error !== undefined) {
+        expect(build, name).toThrow(expect.objectContaining({ code: vector.error }));
+        continue;
+      }
+      expect(JSON.stringify(build()), name).toBe(JSON.stringify(vector.layout));
     }
   });
 
@@ -141,7 +152,7 @@ describe('prompt caching (G-391.2)', () => {
   });
 
   it('refuses a malformed cache declaration rather than caching anyway', async () => {
-    for (const mode of [{ cache: { system: '2h' } }, { cache: { conversaton: 'off' } }, { sensitive: 'false' }, { context_position: 'user' }, { cache: ['5m'] }]) {
+    for (const mode of [{ cache: { system: '2h' } }, { cache: { conversaton: 'off' } }, { sensitive: 'false' }, { context_position: 'user' }, { cache: ['5m'] }, { sensitive: true, cache: { conversation: 'on' } }]) {
       const { runtime, session } = rig(mode as Record<string, unknown>);
       await expect(runtime.send(session(), 'Hello')).rejects.toSatisfy((error: unknown) => error instanceof HarnessError && error.code === 'mode_malformed');
     }
@@ -179,5 +190,53 @@ describe('prompt caching (G-391.2)', () => {
     expect([four.systemBlocks[0]!.cacheTtl, four.conversationMark, four.dropped.map((d) => d.mark)]).toEqual([null, false, ['conversation', 'system']]);
     expect(order.systemBlocks[0]!.cacheTtl).toBeNull();
     expect(order.dropped).toEqual([{ mark: 'system', reason: 'ttl_order' }]);
+  });
+
+  it('hands every request its own layout: a client editing it never changes a later step', async () => {
+    const tool = { id: 'c1', name: 'lookup', arguments: {} };
+    const seen: string[] = [];
+    const { requests, runtime, session } = rig({}, 'anthropic', 'claude-sonnet-5-5', (request, call) => {
+      seen.push(JSON.stringify(request.layout));
+      // A careless client: rewrites the layout it was handed in place.
+      const layout = request.layout as unknown as { systemBlocks: Array<{ text: string; cacheTtl: string | null }>; dropped: unknown[]; conversationMark: boolean };
+      layout.systemBlocks[0]!.text = 'tampered';
+      layout.systemBlocks[0]!.cacheTtl = null;
+      layout.dropped.push({ mark: 'system', reason: 'tampered' });
+      layout.conversationMark = false;
+
+      return call === 1 ? { text: '', finishReason: 'tool_calls', toolCalls: [tool] } : { text: 'Done.', finishReason: 'stop' };
+    });
+
+    await runtime.send(session(), 'Hello');
+
+    expect(requests).toHaveLength(2);
+    // Both steps arrive laid out exactly as the reference lays out this run,
+    // the edits to step 1's copy nowhere in step 2's.
+    const reference = JSON.stringify(corpus['seam-two-step-anthropic']!.layout);
+    expect(seen).toEqual([reference, reference]);
+    expect(requests[0]!.layout).not.toBe(requests[1]!.layout);
+  });
+
+  it('never puts a sensitive mode\'s context before a cache mark, or into the key, even when declared Stable', () => {
+    const contexts = [{ text: 'Ada, diagnosis', stable: true }];
+    const anthropic = buildPromptLayout('anthropic', 'm', 'P', contexts, CachePolicy.defaults(true), [], [], 'conversation', true, true);
+    expect(anthropic.systemBlocks).toEqual([{ text: 'P', stable: true, cacheTtl: '5m' }, { text: 'Ada, diagnosis', stable: false, cacheTtl: null }]);
+    expect(anthropic.conversationMark).toBe(false);
+
+    const ada = buildPromptLayout('openai', 'gpt-4o', 'P', contexts, CachePolicy.defaults(true), ['t'], [], 'conversation', true, true);
+    const bob = buildPromptLayout('openai', 'gpt-4o', 'P', [{ text: 'Bob, diagnosis', stable: true }], CachePolicy.defaults(true), ['t'], [], 'conversation', true, true);
+    expect(ada.promptCacheKey).toBe(bob.promptCacheKey);
+    expect(ada.prefixDigest).toBe(bob.prefixDigest);
+    expect(ada.contextMessages).toEqual([{ role: 'system', content: 'Ada, diagnosis' }]);
+  });
+
+  it('refuses a sensitive run whose conversation would sit before a host cache mark, before anything is sent or recorded', async () => {
+    for (const options of [{ cache_control: { type: 'ephemeral' } }, { tool_result_cache_type: 'ephemeral' }]) {
+      const { requests, runtime, session } = rig({ sensitive: true, provider_options: options });
+      const refused = session();
+      await expect(runtime.send(refused, 'Hello')).rejects.toSatisfy((error: unknown) => error instanceof HarnessError && error.code === 'cache_policy_widened');
+      expect(requests).toHaveLength(0);
+      expect(await refused.thread().messages()).toHaveLength(0);
+    }
   });
 });

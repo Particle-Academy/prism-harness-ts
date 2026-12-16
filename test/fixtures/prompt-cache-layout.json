@@ -548,5 +548,479 @@
             "prefixDigest": "d61ac704934180334eda01ee7a32e2e856a4d22e49da83906e6a558569e5eeb2",
             "dropped": []
         }
+    },
+    "seam-two-step-anthropic": {
+        "input": {
+            "provider": "anthropic",
+            "model": "claude-sonnet-5-5",
+            "base": "You are the support persona.",
+            "contexts": [],
+            "policy": {
+                "system": "5m",
+                "conversation": "on",
+                "key": "auto"
+            },
+            "toolNames": [
+                "lookup",
+                "weather"
+            ],
+            "hostMarks": [],
+            "position": "conversation",
+            "newUserTurn": true,
+            "sensitive": false
+        },
+        "layout": {
+            "cache": {
+                "system": "5m",
+                "conversation": "on",
+                "key": "auto"
+            },
+            "contextPosition": "system_block",
+            "systemBlocks": [
+                {
+                    "text": "You are the support persona.",
+                    "stable": true,
+                    "cacheTtl": "5m"
+                }
+            ],
+            "contextMessages": [],
+            "conversationMark": true,
+            "promptCacheKey": null,
+            "prefixDigest": "e325d72cf45b9572c36efc5c528ef551bec4023dbd5ee32ee1e95158344b71f9",
+            "dropped": []
+        }
+    },
+    "stable-must-be-true": {
+        "input": {
+            "provider": "anthropic",
+            "model": "claude-sonnet-5-5",
+            "base": "You are the support persona.",
+            "contexts": [
+                {
+                    "text": "one",
+                    "stable": 1
+                },
+                {
+                    "text": "yes",
+                    "stable": "yes"
+                },
+                {
+                    "text": "real",
+                    "stable": true
+                }
+            ],
+            "policy": {
+                "system": "5m",
+                "conversation": "on",
+                "key": "auto"
+            },
+            "toolNames": [
+                "lookup",
+                "weather"
+            ],
+            "hostMarks": [],
+            "position": "conversation",
+            "newUserTurn": true,
+            "sensitive": false
+        },
+        "layout": {
+            "cache": {
+                "system": "5m",
+                "conversation": "on",
+                "key": "auto"
+            },
+            "contextPosition": "system_block",
+            "systemBlocks": [
+                {
+                    "text": "You are the support persona.\n\nreal",
+                    "stable": true,
+                    "cacheTtl": "5m"
+                },
+                {
+                    "text": "one\n\nyes",
+                    "stable": false,
+                    "cacheTtl": null
+                }
+            ],
+            "contextMessages": [],
+            "conversationMark": true,
+            "promptCacheKey": null,
+            "prefixDigest": "fc8f7cbc7494f1092564eea772d64399f95532bdba52d457d39eec925ae8a78a",
+            "dropped": []
+        }
+    },
+    "sensitive-anthropic-stable-forced-volatile": {
+        "input": {
+            "provider": "anthropic",
+            "model": "claude-sonnet-5-5",
+            "base": "You are the support persona.",
+            "contexts": [
+                {
+                    "text": "<handbook>shared</handbook>",
+                    "stable": true
+                },
+                {
+                    "text": "<memory>Ada, diagnosis</memory>",
+                    "stable": false
+                }
+            ],
+            "policy": {
+                "system": "5m",
+                "conversation": "off",
+                "key": "auto"
+            },
+            "toolNames": [
+                "lookup",
+                "weather"
+            ],
+            "hostMarks": [],
+            "position": "conversation",
+            "newUserTurn": true,
+            "sensitive": true
+        },
+        "layout": {
+            "cache": {
+                "system": "5m",
+                "conversation": "off",
+                "key": "auto"
+            },
+            "contextPosition": "system_block",
+            "systemBlocks": [
+                {
+                    "text": "You are the support persona.",
+                    "stable": true,
+                    "cacheTtl": "5m"
+                },
+                {
+                    "text": "<handbook>shared</handbook>\n\n<memory>Ada, diagnosis</memory>",
+                    "stable": false,
+                    "cacheTtl": null
+                }
+            ],
+            "contextMessages": [],
+            "conversationMark": false,
+            "promptCacheKey": null,
+            "prefixDigest": "e325d72cf45b9572c36efc5c528ef551bec4023dbd5ee32ee1e95158344b71f9",
+            "dropped": []
+        }
+    },
+    "sensitive-anthropic-conversation-clamped": {
+        "input": {
+            "provider": "anthropic",
+            "model": "claude-sonnet-5-5",
+            "base": "You are the support persona.",
+            "contexts": [
+                {
+                    "text": "<handbook>shared</handbook>",
+                    "stable": true
+                },
+                {
+                    "text": "<memory>Ada, diagnosis</memory>",
+                    "stable": false
+                }
+            ],
+            "policy": {
+                "system": "5m",
+                "conversation": "on",
+                "key": "auto"
+            },
+            "toolNames": [
+                "lookup",
+                "weather"
+            ],
+            "hostMarks": [],
+            "position": "conversation",
+            "newUserTurn": true,
+            "sensitive": true
+        },
+        "layout": {
+            "cache": {
+                "system": "5m",
+                "conversation": "off",
+                "key": "auto"
+            },
+            "contextPosition": "system_block",
+            "systemBlocks": [
+                {
+                    "text": "You are the support persona.",
+                    "stable": true,
+                    "cacheTtl": "5m"
+                },
+                {
+                    "text": "<handbook>shared</handbook>\n\n<memory>Ada, diagnosis</memory>",
+                    "stable": false,
+                    "cacheTtl": null
+                }
+            ],
+            "contextMessages": [],
+            "conversationMark": false,
+            "promptCacheKey": null,
+            "prefixDigest": "e325d72cf45b9572c36efc5c528ef551bec4023dbd5ee32ee1e95158344b71f9",
+            "dropped": []
+        }
+    },
+    "sensitive-anthropic-tools-mark-allowed": {
+        "input": {
+            "provider": "anthropic",
+            "model": "claude-sonnet-5-5",
+            "base": "You are the support persona.",
+            "contexts": [
+                {
+                    "text": "<handbook>shared</handbook>",
+                    "stable": true
+                },
+                {
+                    "text": "<memory>Ada, diagnosis</memory>",
+                    "stable": false
+                }
+            ],
+            "policy": {
+                "system": "5m",
+                "conversation": "on",
+                "key": "auto"
+            },
+            "toolNames": [
+                "lookup",
+                "weather"
+            ],
+            "hostMarks": [
+                {
+                    "at": "tools",
+                    "ttl": "5m"
+                }
+            ],
+            "position": "conversation",
+            "newUserTurn": true,
+            "sensitive": true
+        },
+        "layout": {
+            "cache": {
+                "system": "5m",
+                "conversation": "off",
+                "key": "auto"
+            },
+            "contextPosition": "system_block",
+            "systemBlocks": [
+                {
+                    "text": "You are the support persona.",
+                    "stable": true,
+                    "cacheTtl": "5m"
+                },
+                {
+                    "text": "<handbook>shared</handbook>\n\n<memory>Ada, diagnosis</memory>",
+                    "stable": false,
+                    "cacheTtl": null
+                }
+            ],
+            "contextMessages": [],
+            "conversationMark": false,
+            "promptCacheKey": null,
+            "prefixDigest": "e325d72cf45b9572c36efc5c528ef551bec4023dbd5ee32ee1e95158344b71f9",
+            "dropped": []
+        }
+    },
+    "sensitive-anthropic-host-automatic-refused": {
+        "input": {
+            "provider": "anthropic",
+            "model": "claude-sonnet-5-5",
+            "base": "You are the support persona.",
+            "contexts": [
+                {
+                    "text": "<handbook>shared</handbook>",
+                    "stable": true
+                },
+                {
+                    "text": "<memory>Ada, diagnosis</memory>",
+                    "stable": false
+                }
+            ],
+            "policy": {
+                "system": "5m",
+                "conversation": "on",
+                "key": "auto"
+            },
+            "toolNames": [
+                "lookup",
+                "weather"
+            ],
+            "hostMarks": [
+                {
+                    "at": "auto",
+                    "ttl": "5m"
+                }
+            ],
+            "position": "conversation",
+            "newUserTurn": true,
+            "sensitive": true
+        },
+        "error": "cache_policy_widened"
+    },
+    "sensitive-anthropic-host-messages-refused": {
+        "input": {
+            "provider": "anthropic",
+            "model": "claude-sonnet-5-5",
+            "base": "You are the support persona.",
+            "contexts": [
+                {
+                    "text": "<handbook>shared</handbook>",
+                    "stable": true
+                },
+                {
+                    "text": "<memory>Ada, diagnosis</memory>",
+                    "stable": false
+                }
+            ],
+            "policy": {
+                "system": "5m",
+                "conversation": "on",
+                "key": "auto"
+            },
+            "toolNames": [
+                "lookup",
+                "weather"
+            ],
+            "hostMarks": [
+                {
+                    "at": "messages",
+                    "ttl": "5m"
+                }
+            ],
+            "position": "conversation",
+            "newUserTurn": true,
+            "sensitive": true
+        },
+        "error": "cache_policy_widened"
+    },
+    "sensitive-openai-stable-forced-volatile": {
+        "input": {
+            "provider": "openai",
+            "model": "gpt-4o",
+            "base": "You are the support persona.",
+            "contexts": [
+                {
+                    "text": "<handbook>shared</handbook>",
+                    "stable": true
+                },
+                {
+                    "text": "<memory>Ada, diagnosis</memory>",
+                    "stable": false
+                }
+            ],
+            "policy": {
+                "system": "5m",
+                "conversation": "on",
+                "key": "auto"
+            },
+            "toolNames": [
+                "lookup",
+                "weather"
+            ],
+            "hostMarks": [],
+            "position": "conversation",
+            "newUserTurn": true,
+            "sensitive": true
+        },
+        "layout": {
+            "cache": {
+                "system": "5m",
+                "conversation": "off",
+                "key": "auto"
+            },
+            "contextPosition": "conversation",
+            "systemBlocks": [
+                {
+                    "text": "You are the support persona.",
+                    "stable": true,
+                    "cacheTtl": null
+                }
+            ],
+            "contextMessages": [
+                {
+                    "role": "system",
+                    "content": "<handbook>shared</handbook>\n\n<memory>Ada, diagnosis</memory>"
+                }
+            ],
+            "conversationMark": false,
+            "promptCacheKey": "phk1_f0042522db1a5c16ff43708325d271d9",
+            "prefixDigest": "e6595ffe3de66ea912478124568ef3c4596f890a12b32a058463cc5f446c1639",
+            "dropped": []
+        }
+    },
+    "sensitive-legacy-position": {
+        "input": {
+            "provider": "anthropic",
+            "model": "claude-sonnet-5-5",
+            "base": "You are the support persona.",
+            "contexts": [
+                {
+                    "text": "<handbook>shared</handbook>",
+                    "stable": true
+                },
+                {
+                    "text": "<memory>Ada, diagnosis</memory>",
+                    "stable": false
+                }
+            ],
+            "policy": {
+                "system": "5m",
+                "conversation": "on",
+                "key": "auto"
+            },
+            "toolNames": [
+                "lookup",
+                "weather"
+            ],
+            "hostMarks": [],
+            "position": "system_prompt",
+            "newUserTurn": true,
+            "sensitive": true
+        },
+        "layout": {
+            "cache": {
+                "system": "5m",
+                "conversation": "off",
+                "key": "auto"
+            },
+            "contextPosition": "system_prompt",
+            "systemBlocks": [
+                {
+                    "text": "You are the support persona.\n\n<handbook>shared</handbook>\n\n<memory>Ada, diagnosis</memory>",
+                    "stable": false,
+                    "cacheTtl": null
+                }
+            ],
+            "contextMessages": [],
+            "conversationMark": false,
+            "promptCacheKey": null,
+            "prefixDigest": "b4e50d8b713a84882557fc65754cfc4447b52c0fe0d80375346bd63da0454200",
+            "dropped": []
+        }
+    },
+    "sensitive-anthropic-no-context-host-mark-refused": {
+        "input": {
+            "provider": "anthropic",
+            "model": "claude-sonnet-5-5",
+            "base": "You are the support persona.",
+            "contexts": [],
+            "policy": {
+                "system": "5m",
+                "conversation": "off",
+                "key": "auto"
+            },
+            "toolNames": [
+                "lookup",
+                "weather"
+            ],
+            "hostMarks": [
+                {
+                    "at": "auto",
+                    "ttl": "5m"
+                }
+            ],
+            "position": "conversation",
+            "newUserTurn": true,
+            "sensitive": true
+        },
+        "error": "cache_policy_widened"
     }
 }
