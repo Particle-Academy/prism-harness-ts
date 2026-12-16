@@ -64,10 +64,20 @@ interface Worker { runtime: AgentRuntime; session: () => Session; requests: LlmR
 function rig(gated: boolean) {
   const clock = { now: 1_800_000_000 };
   const ephemeral = new ExpiringLocks(clock);
-  const durable = new Store('durable');
+  // A's write of its result row (inside the thread lock, past the fence) runs hooks.onWrite once.
+  const durable = new (class extends Store {
+    override async put(key: string, payload: JsonObject, ttl?: number | null): Promise<void> {
+      const hook = hooks.onWrite;
+      if (hook !== null && key.endsWith(':thread') && JSON.stringify(payload).includes('"quick"') && JSON.stringify(payload).includes('"tool_results":[{')) {
+        hooks.onWrite = null;
+        await hook();
+      }
+      return super.put(key, payload, ttl);
+    }
+  })('durable');
   const runs: string[] = [];
   const during: Record<string, (() => Promise<void>) | null> = { slow: null, quick: null };
-  const hooks: { onRequest: (() => void) | null } = { onRequest: null };
+  const hooks: { onRequest: (() => void) | null; onWrite: (() => Promise<void>) | null } = { onRequest: null, onWrite: null };
   const make = (name: string): Worker => {
     const requests: LlmRequest[] = [];
     const queue: LlmResponse[] = [];
@@ -303,5 +313,55 @@ describe('A10: a resume while another run on the session holds an unexpired leas
     w.a.queue.push({ text: '', finishReason: 'tool_calls', toolCalls: [{ id: 'c1', name: 'slow', arguments: { n: 1 } }] });
     await w.a.runtime.send(w.a.session(), 'go');
     expect(await code(w.b.runtime.send(w.b.session(), ''))).toBe('ok');
+  });
+});
+
+describe('the fence and a takeover are one order (security review)', () => {
+  it('a takeover waits for a run\'s own write already past its fence: the lease never changes hands in the middle of that write', async () => {
+    const w = rig(false);
+    const key = `${w.a.session().key()}:lease`;
+    let during = '';
+    // Inside A's result write (thread lock held, fence passed): the lease lapses and B starts a turn.
+    w.a.queue.push({ text: '', finishReason: 'tool_calls', toolCalls: [{ id: 'A1', name: 'quick', arguments: { n: 1 } }] });
+    w.b.queue.push({ text: 'B answer', finishReason: 'stop' });
+    let b: Promise<string> | null = null;
+    w.hooks.onWrite = async () => {
+      const before = (await w.ephemeral.get(key))?.token;
+      w.clock.now += TTL + 5;
+      b = code(w.b.runtime.send(w.b.session(), 'from B'));
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      during = (await w.ephemeral.get(key))?.token === before ? 'held' : 'taken';
+    };
+    const outcome = await code(w.a.runtime.send(w.a.session(), 'go'));
+    expect(during).toBe('held');
+    expect(await b).toBe('ok');
+    // A's result was written inside its lease; its next own write (the reply) finds the lease taken.
+    expect(await stored(w.a.session(), 'A1')).toEqual(['quick']);
+    expect(outcome).toBe('session_lock_lost');
+  });
+});
+
+describe('only the harness\'s own lease loss skips failure cleanup (security review)', () => {
+  it('a HarnessError coded session_lock_lost from a host listener fails the run as any failure: run state failed, run.failed emitted', async () => {
+    const events: string[] = [];
+    const ephemeral = new Store('volatile');
+    const durable = new Store('durable');
+    const runtime = new AgentRuntime({
+      config: { lock_ttl: TTL },
+      modes: new ModeRegistry({ default: 'm', modes: { m: { system_prompt: 'S.', tools: [], max_steps: 2 } } }),
+      tools: new ToolRegistry(),
+      events: { emit: (event: { type: string }) => {
+        events.push(event.type);
+        if (event.type === 'run.started') throw new HarnessError('session_lock_lost', 'session_lock_lost: the harness run no longer owns the session lock.');
+      } } as never,
+      client: async () => ({ text: 'x', finishReason: 'stop' }),
+    });
+    const session = new PrismHarness({ drivers: { e: () => ephemeral, d: () => durable }, stores: { ephemeral: 'e', durable: 'd' } })
+      .for({ type: 'User', id: 1 }).session('host-lost');
+    expect(await code(runtime.send(session, 'go'))).toBe('session_lock_lost');
+    expect(events).toContain('run.failed');
+    const fresh = new PrismHarness({ drivers: { e: () => ephemeral, d: () => durable }, stores: { ephemeral: 'e', durable: 'd' } })
+      .for({ type: 'User', id: 1 }).session('host-lost');
+    expect((await fresh.run())?.status).toBe('failed');
   });
 });
