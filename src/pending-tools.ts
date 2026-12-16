@@ -1,6 +1,7 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import type { JsonObject, JsonValue } from './json.js';
 import { isJsonObject } from './json.js';
+import { INTERRUPTED_RESULT } from './thread-rows.js';
 
 /**
  * G-391.6 A: a tool that outlasts its turn.
@@ -26,8 +27,14 @@ export const BAD_DEADLINE = "Not run: a pending tool's deadline must be between 
 export const BAD_HANDLE = "Not run: a pending tool's handle is malformed.";
 export const NOT_STARTED = 'Not run: the tool could not start.';
 export const EXPIRED_TEXT = 'Error: the tool did not complete before its deadline.';
-/** A pending call's result when its run was cancelled while it waited (F3). */
-export const CANCELLED_TEXT = 'Not run: the run was cancelled before this tool completed.';
+/**
+ * A pending call's result when its run was cancelled while it waited (F3):
+ * the standard interrupted text. Every held call has STARTED, so it may have
+ * run; it never reads "Not run".
+ */
+export const CANCELLED_TEXT = INTERRUPTED_RESULT;
+/** A call a cancel reached before its tool ran: it never starts (READY R2). */
+export const CANCEL_REFUSED = 'Not run: the run was cancelled.';
 
 export const MIN_PENDING_DEADLINE = 1;
 export const MAX_PENDING_DEADLINE = 86400;

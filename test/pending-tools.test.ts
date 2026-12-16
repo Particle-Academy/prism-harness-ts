@@ -626,7 +626,7 @@ describe('G-391.6 A: tools that outlast their turn', () => {
   it('a call the cancel reaches before its tool runs never starts: the cancel refusal, nothing pending, the run stops cancelled', async () => {
     const r = new Rig();
     const context = new RunContext(RunLedger.start('host-root'), new RunBudget(8));
-    r.stop = () => { context.ledger.cancel('host stop'); };
+    r.stop = () => { context.ledger.cancel(); };
     r.queue.push(r.calls(['stopper', 'call_s'], ['write_doc', 'call_w']), { text: 'never', finishReason: 'stop' });
 
     const response = await r.runtime.send(r.session(), 'go', undefined, context);

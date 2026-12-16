@@ -54,6 +54,7 @@ import {
 import {
   EXPIRED_TEXT,
   CANCELLED_TEXT,
+  CANCEL_REFUSED,
   NOT_HERE,
   NOT_STARTED,
   PENDING_TEXT,
@@ -324,6 +325,8 @@ interface InStep {
   session: Session;
   runId: string;
   parentRunId: string | null;
+  /** The run's ledger: a pending tool never starts once it is cancelled. */
+  ledger: RunLedger;
   opened: { nonce: string; call: LlmToolCall; deadlineAt: number; handle: string | null }[];
 }
 
@@ -1890,7 +1893,7 @@ export class AgentRuntime {
       // reads as a call with no outcome.
       const ungated = toolCalls.filter((candidate) => !gated.includes(candidate) && !unusable.has(candidate));
       // The calls of this step that went pending (G-391.6 A).
-      const inStep: InStep = { session, runId, parentRunId: run.parentRunId, opened: [] };
+      const inStep: InStep = { session, runId, parentRunId: run.parentRunId, ledger: run.ledger, opened: [] };
       let runnable = new Set<LlmToolCall>(ungated);
       if (ungated.length > 0 && recordedStep !== undefined) {
         const open: LlmToolCall[] = [];
@@ -2642,6 +2645,8 @@ export class AgentRuntime {
   async #goPending(pending: PendingTool, call: LlmToolCall, inStep: InStep | null): Promise<Invoked> {
     const refused = (text: string): Invoked => ({ entry: toolResultEntry(call, text), outcome: REFUSED_CALL });
     if (inStep === null) return refused(NOT_HERE);
+    // Cancelled before this call's tool ran (READY R2): it never starts.
+    if (inStep.ledger.cancelled) return refused(CANCEL_REFUSED);
     const refusal = pendingRefusal(pending);
     if (refusal !== null) return refused(refusal);
     const { session, runId } = inStep;
