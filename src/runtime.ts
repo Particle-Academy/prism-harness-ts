@@ -1645,20 +1645,23 @@ export class AgentRuntime {
       steps?.stepFinish(response.text);
 
       // What is STILL pending, read again after the batch (round 17, TS
-      // run20 F3a, Py run21 F2): a tool's own send may have parked a NEWER
-      // step (then this run stops, parked_elsewhere, as at the top of the
-      // loop: the newer step is never replaced), and a row written since the
-      // step may have replaced it (its approvals are no longer pending, so
-      // they are never listed; the run still stops here, as the reference's
-      // parked response does, and takes no model step on a row it did not
-      // ask for). Never an approval that is no longer pending.
+      // run20 F3a, Py run21 F2; DECISION 8, the reference's shape). A row
+      // written since the step (a person's message, a host, a tool's own
+      // send) may have replaced it: its approvals are then no longer pending
+      // and are never listed. When NONE of them is, the turn is not awaiting
+      // approval: it ends "replaced" (nothing waits) or "parked_elsewhere"
+      // (a newer step's approvals wait; that step is never replaced), with
+      // no pending approvals and no further model step.
       let waiting = requests;
       if (requests.length > 0) {
-        const after = await thread.readerRows();
-        const pausedAt = pausedStepIndex(after);
-        if (pausedAt !== null && pausedAt > stepIndex && isToolStep(after[pausedAt]) && pendingApprovalIds(after).length > 0) throw HarnessError.parkedElsewhere();
-        const pending = new Set(pausedAt === stepIndex ? pendingApprovalIds(after) : []);
-        waiting = requests.filter((request) => pending.has(request.approval_id));
+        const after = await thread.settledReaderRows();
+        const pending = pendingApprovalIds(after);
+        const own = new Set(pausedStepIndex(after) === stepIndex ? pending : []);
+        waiting = requests.filter((request) => own.has(request.approval_id));
+        if (waiting.length === 0) {
+          const stopped = pending.length > 0 ? 'parked_elsewhere' : 'replaced';
+          return await this.#finish(session, runId, called, stopped, text, run, stopped, false);
+        }
       }
 
       if (requests.length > 0) {
@@ -2124,6 +2127,8 @@ export class AgentRuntime {
     text: string,
     run: RunContext,
     stoppedBecause: string | null,
+    /** False when `stoppedBecause` is not a budget stop (DECISION 8: replaced / parked_elsewhere). */
+    budgetStop = true,
   ): Promise<AgentResponse> {
     await session.completeRun(runId, finishReason, called);
     // Released BEFORE the event, as on the failure path (round 13): settling
@@ -2133,7 +2138,7 @@ export class AgentRuntime {
     } catch {
       // The hold stays and only over-charges until it expires.
     }
-    const stop = stoppedBecause === null ? null : run.ledger.stopCode(run.budget);
+    const stop = stoppedBecause === null || !budgetStop ? null : run.ledger.stopCode(run.budget);
     this.#events?.emit({
       type: 'run.finished',
       runId,

@@ -261,6 +261,26 @@ export class Thread {
   }
 
   /**
+   * Every stored row as the readers take them, read INSIDE the thread lock and
+   * never from the turn's snapshot, so a write already queued when it is
+   * called (a listener's or a host's, made while the run was stopping) has
+   * landed first. DECISION 8: what a parked turn reports as still pending is
+   * read this way. @internal
+   */
+  async settledReaderRows(): Promise<JsonObject[]> {
+    const store = this.store;
+    forgetThreadSnapshot(this.key);
+    try {
+      return await store.withLock(this.key, async () => {
+        const entries = supportsAppendLog(store) ? ((await store.readLog(this.key)) ?? (await this.#stored())) : await this.#stored();
+        return this.#view(entries);
+      });
+    } finally {
+      forgetThreadSnapshot(this.key);
+    }
+  }
+
+  /**
    * Whether the paused step has a call with no result (a new message would
    * supersede it): read from the open-step fact kept beside a log, else the
    * rows. @internal

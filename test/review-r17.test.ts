@@ -341,16 +341,13 @@ describe('item 3: nested parks and ungated outcomes', () => {
       const response = await r.runtime.send(r.session(), 'Inner.');
       inner = response.pendingApprovals.map((pending) => pending.id);
     };
-    const outer = await r.runtime.send(r.session(), 'Go').then((response) => response, (error: { code?: string }) => error);
+    const outer = await r.runtime.send(r.session(), 'Go');
     const rows = await r.rows();
     const pending = pendingApprovalIds(rows);
     expect(inner).toHaveLength(1);
     expect(pending).toEqual(inner);
-    if ('finishReason' in outer && typeof outer.finishReason === 'string') {
-      for (const approval of (outer as unknown as { pendingApprovals: readonly { id: string }[] }).pendingApprovals) expect(pending).toContain(approval.id);
-    } else {
-      expect(code(outer as { code?: string })).toBe('parked_elsewhere');
-    }
+    // DECISION 8: not awaiting approval; the newer step's approvals wait.
+    expect({ finishReason: outer.finishReason, stoppedBecause: outer.stoppedBecause, pending: outer.pendingApprovals }).toEqual({ finishReason: 'parked_elsewhere', stoppedBecause: 'parked_elsewhere', pending: [] });
     expect(r.freed).toEqual([1]);
     expect(outcomes(rows, 1, 'free')).toEqual(['free:1']);
     expect(outcomes(rows, 2, 'echo')).toEqual([REPLACED]);
@@ -377,8 +374,9 @@ describe('item 3: nested parks and ungated outcomes', () => {
       expect(free).toHaveLength(1);
       expect(r.freed.length === 0 ? [REPLACED] : ['free:1']).toEqual(free);
       expect(outcomes(rows, 2, 'echo')).toHaveLength(1);
-      const pending = pendingApprovalIds(rows);
-      for (const approval of response.pendingApprovals) expect(pending).toContain(approval.id);
+      expect(pendingApprovalIds(rows)).toEqual([]);
+      // DECISION 8: the step was replaced and nothing waits.
+      expect({ finishReason: response.finishReason, stoppedBecause: response.stoppedBecause, pending: response.pendingApprovals }).toEqual({ finishReason: 'replaced', stoppedBecause: 'replaced', pending: [] });
       await everyRequestValid(r);
     });
   }
