@@ -19,7 +19,9 @@
 - `session.cancelPendingTools()` settles pending calls as interrupted, ends
   the run `cancelled` (a failed run stays failed) and never resumes; a pending
   tool under a cancelled run never starts. Events `run.cancel_requested`
-  and `run.cancelled`. A `start` that throws reads as interrupted.
+  and `run.cancelled`. For a run that had already ended while holding, only
+  its held tools are cancelled: status kept, `held_cancelled: true` on the
+  run row, `run.held_tools_cancelled`. A `start` that throws reads as interrupted.
 - A failed attempt in which the model client dispatched an offered tool
   itself never falls back. `fallback_backoff_ms` is capped at 5000. `thread().clear()` is refused while a
   call is pending.

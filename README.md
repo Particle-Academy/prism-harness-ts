@@ -728,13 +728,16 @@ await session.completeTool(capability, reportText); // 'ok' | 'unknown' | 'expir
 - **Cancel.** `session.cancelPendingTools()` settles every pending call with
   `Tool call was interrupted, it may have run` (each had started), records the
   step, returns held tasks and ends the run `cancelled`; it never resumes, and
-  a later completion reads `already_done` until the session's next request. It
-  also works on a run that failed after its step was held (the run stays
-  `failed`). A pending tool whose run is already cancelled never starts: it
-  reads `Not run: the run was cancelled.` Events: `run.cancel_requested`
-  (`state`: `awaiting_tool`, `ended_holding` for a run that had already ended
-  with its step held, or `running`), then `run.cancelled` once the calls are
-  settled.
+  a later completion reads `already_done` until the session's next request.
+  Events: `run.cancel_requested` (`state` `awaiting_tool` or `running`), then
+  `run.cancelled` once the calls are settled. A pending tool whose run is
+  already cancelled never starts: it reads `Not run: the run was cancelled.`
+- **A run that had already ended** (failed or completed) while its step was
+  held: cancelling it cancels its HELD TOOLS, not the run. Its status stays
+  what it was (it is what billing and UX read), the run row gains
+  `held_cancelled: true`, and the events are `run.cancel_requested`
+  (`ended_holding`) then `run.held_tools_cancelled` (with the calls'
+  `toolCallIds`), never `run.cancelled`. A second cancel returns false.
 - **Deadlines.** A completion past its deadline settles the call as expired
   (`Error: the tool did not complete before its deadline.`), and so does
   `session.expirePendingTools()` for every overdue call. Run it on a schedule.
