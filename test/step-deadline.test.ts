@@ -2,7 +2,7 @@ import { mkdtemp } from 'node:fs/promises';
 import { inspect } from 'node:util';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   AgentRuntime,
   FileSessionStore,
@@ -30,6 +30,12 @@ import { stopCodeOf } from '../src/runtime.js';
  */
 
 const done: LlmResponse = { text: 'done', finishReason: 'stop' };
+
+// The run's clock (Date) is frozen, so setting up a session on a loaded
+// machine never spends a run's maxSeconds before its step starts; the step
+// deadline itself is a real timer, and fires on time.
+beforeEach(() => { vi.useFakeTimers({ toFake: ['Date'] }); });
+afterEach(() => { vi.useRealTimers(); });
 
 function modes(chat: Record<string, unknown> = {}): ModeRegistry {
   return new ModeRegistry({ default: 'chat', modes: { chat: { system_prompt: 'Be brief.', tools: [], max_steps: 4, ...chat } } });
@@ -265,12 +271,12 @@ describe('G-430 when the deadline passes', () => {
 
   it('stops a client that ignores the signal, and reports no partial text it never had', async () => {
     const session = (await aSession()).withStepDeadline(0.05);
-    const started = Date.now();
+    const started = performance.now();
     const failure = await runtime(hanging).send(session, 'go').catch((error: unknown) => error);
 
     expect((failure as HarnessError).code).toBe('step_deadline_exceeded');
     expect((failure as HarnessError).partialText).toBeNull();
-    expect(Date.now() - started).toBeLessThan(5000);
+    expect(performance.now() - started).toBeLessThan(5000);
   });
 
   it('drops an answer that arrives after the deadline, never recording it', async () => {
@@ -391,7 +397,8 @@ describe('G-430 only a deadline is relabelled', () => {
 
 describe('G-430 a late answer\'s reported cost is charged (cross-language ruling)', () => {
   it('charges the cost a late answer reports, and treats one with none as unmetered', async () => {
-    for (const [cost, metered] of [[0.25, true], [null, false]] as const) {
+    // A cost that is not a finite number is no cost at all: unmetered, never 0.
+    for (const [cost, metered] of [[0.25, true], [null, false], [Number.NaN, false], [Infinity, false], [-Infinity, false]] as const) {
       const run = RunContext.root('late', new RunBudget(10, 5, 3600));
       const failure = await runtime(onAbort((resolve) => { resolve({ text: 'too late', finishReason: 'stop', costUsd: cost }); }))
         .send((await aSession()).withStepDeadline(0.05), 'go', undefined, run)
@@ -539,5 +546,23 @@ describe('G-430 review round 4: nothing a client builds steers the classificatio
     expect(run?.status).toBe('failed');
     expect(run !== null && Object.hasOwn(run, 'deadline_failure')).toBe(false);
     expect(JSON.stringify(run)).not.toContain('FORGED');
+  });
+});
+
+describe('G-430 review round 5', () => {
+  it('labels only the row of the run that stopped: its error rethrown by another run labels nothing', async () => {
+    const first = await aSession();
+    const stopped = await runtime(hanging).send(first.withStepDeadline(0.05), 'go').catch((error: unknown) => error);
+    expect((stopped as HarnessError).code).toBe('step_deadline_exceeded');
+    expect((await first.run())?.deadline_failure).toBe('DOMException');
+
+    // A second run, with no deadline at all, whose client rethrows that same error.
+    const second = await aSession();
+    const failure = await runtime(async () => { throw stopped; }).send(second, 'go').catch((error: unknown) => error);
+
+    expect(failure).toBe(stopped);
+    const row = await second.run();
+    expect(row?.status).toBe('failed');
+    expect(row !== null && Object.hasOwn(row, 'deadline_failure')).toBe(false);
   });
 });

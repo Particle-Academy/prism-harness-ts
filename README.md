@@ -503,7 +503,9 @@ session.withStepDeadline(null); // back to the mode's or the app's
   (prism-ts's request timeout is one), one with such an error as its `cause`, or an error carrying
   `partialText`. Anything else, a 401 included, fails the run as it always did. When an error is
   relabelled, its class (never its message) goes to `console.warn` and onto the run row as
-  `deadline_failure`; a refused late answer is recorded as `late answer`.
+  `deadline_failure`; a refused late answer is recorded as `late answer`. Only the row of the run
+  that stopped is labelled: the same error rethrown into another run labels nothing. A late
+  answer whose cost is not a finite number is charged as unmetered.
 
 ## Structured turns
 

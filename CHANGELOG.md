@@ -24,7 +24,7 @@
   `TimeoutError` or `AbortError`, one along `cause`, or one carrying
   `partialText`) is relabelled; a late 401 still fails the run. A relabelled
   error's class is warned and written on the run row as `deadline_failure`,
-  never its message.
+  never its message, and only on the row of the run that stopped.
 
 ### Fixed: every request a provider is sent answers every call, in its own step (G-387 round 17)
 

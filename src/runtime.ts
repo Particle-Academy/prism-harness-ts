@@ -70,20 +70,26 @@ import { LateStepAnswer, isDeadlineFailure, isLateStepAnswer, partialTextOf, ste
 
 /**
  * The step deadline errors this runtime threw itself, by identity, with the
- * label each records on the run row (G-430). An error a client built (a forged
- * `step_deadline_exceeded`, say) is never in it, so the row never takes a
- * label from anywhere but the runtime.
+ * run that threw each and the label it records on that run's row (G-430). An
+ * error a client built (a forged `step_deadline_exceeded`, say) is never in
+ * it, so the row never takes a label from anywhere but the runtime; and one
+ * run's error rethrown by another run's client labels neither.
  */
-const DEADLINE_LABELS = new WeakMap<object, string>();
+const DEADLINE_LABELS = new WeakMap<object, { runId: string; label: string }>();
 
-function branded(error: HarnessError, label: string): HarnessError {
-  DEADLINE_LABELS.set(error, label);
+function branded(error: HarnessError, runId: string, label: string): HarnessError {
+  DEADLINE_LABELS.set(error, { runId, label });
 
   return error;
 }
 
-function deadlineLabelOf(error: unknown): string | null {
-  return typeof error === 'object' && error !== null ? DEADLINE_LABELS.get(error) ?? null : null;
+/** The label for `runId`'s own row, read once: the brand goes with the read. */
+function deadlineLabelOf(error: unknown, runId: string): string | null {
+  if (typeof error !== 'object' || error === null) return null;
+  const brand = DEADLINE_LABELS.get(error);
+  DEADLINE_LABELS.delete(error);
+
+  return brand !== undefined && brand.runId === runId ? brand.label : null;
 }
 
 /** The client's answer, or the abort reason once `signal` aborts; a late answer is dropped. */
@@ -1385,7 +1391,7 @@ export class AgentRuntime {
       const failure = documentCode(error) ?? runFailure(error);
 
       try {
-        await session.failRun(runId, failure, deadlineLabelOf(error));
+        await session.failRun(runId, failure, deadlineLabelOf(error, runId));
       } catch {
         // The event is still emitted and the error still reaches the caller.
       }
@@ -1525,7 +1531,7 @@ export class AgentRuntime {
           // fails closed on it, as PHP settles a failed call).
           run.ledger.recordSteps(1);
           run.ledger.recordCost(stopped.costUsd, session.agent);
-          if (deadline.bound === 'step') throw branded(HarnessError.stepDeadlineExceeded(deadline.seconds, stopped.partialText, stopped.passed, stopped.stoppedBy), stopped.stoppedBy);
+          if (deadline.bound === 'step') throw branded(HarnessError.stepDeadlineExceeded(deadline.seconds, stopped.partialText, stopped.passed, stopped.stoppedBy), runId, stopped.stoppedBy);
           // The run's own time ran out: exactly the between-steps time stop.
           // Decided here, never re-derived from the ledger's clock: a timer can
           // fire a millisecond before Date.now() agrees, and a step just counted
