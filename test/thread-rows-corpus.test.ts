@@ -158,8 +158,8 @@ describe('harness-thread-rows corpus', () => {
   }
 
   it('is the whole suite, not a subset someone trimmed to green', () => {
-    // 0.8.0 (round 18): thr-0042..thr-0053 added, thr-0020 changed (G-418).
-    expect(corpus.cases).toHaveLength(53);
+    // 0.8.0 (round 18): thr-0042..thr-0053 added, thr-0020 changed (G-418); 5th edition: thr-0054..thr-0056.
+    expect(corpus.cases).toHaveLength(56);
   });
 
   it.each(corpus.cases.map((testCase) => [testCase.id, testCase] as const))('%s stores and replays the rows the corpus records for this port', (_id, testCase) => {

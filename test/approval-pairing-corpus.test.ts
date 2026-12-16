@@ -34,7 +34,8 @@ interface PairingCase {
   calls: { id: string; name: string; args: JsonObject }[];
   rounds: [number, boolean][][];
   /** DECISION B (0.2.0): what supersedes the parked step, after the park and before the rounds. */
-  supersede?: 'assistant_tool_step' | 'assistant_text' | 'user' | 'user_owning_run_id' | 'new_message' | 'new_message_failed' | 'altered_copy' | 'altered_copy_after_approval' | 'host_result' | 'denial_after_run' | 'concurrent_user' | 'concurrent_text';
+  supersede?: 'assistant_tool_step' | 'assistant_text' | 'user' | 'user_owning_run_id' | 'new_message' | 'new_message_failed' | 'altered_copy' | 'altered_copy_after_approval' | 'host_result' | 'denial_after_run' | 'concurrent_user' | 'concurrent_text'
+    | 'approved_in_window' | 'denied_in_window';
   /**
    * SEGMENT OWNERSHIP (0.2.0, round 13b): a later step a host records after
    * the park, each echo call asking its own approval (`apr_later_<k>`, k
@@ -59,6 +60,38 @@ const corpus = JSON.parse(
 class DurableMemory extends MemorySessionStore {
   override durability(): 'durable' {
     return 'durable';
+  }
+}
+
+/**
+ * 0.7.0 (round 18, A20/A14): a host decides every approval of the parking
+ * step IN THE WINDOW, after the step is stored and before the turn returns.
+ * The reference records it at RunFinished of the parking send; this port's
+ * turn reads what is still pending once, under the thread lock, after its
+ * step, so the decision is recorded just before that read: at the first
+ * thread lock taken after the step with approval requests is stored.
+ */
+class WindowStore extends DurableMemory {
+  #ids: string[] | null = null;
+  decide: ((ids: string[]) => Promise<void>) | null = null;
+
+  override async put(key: string, payload: JsonObject, ttlSeconds?: number | null): Promise<void> {
+    await super.put(key, payload, ttlSeconds);
+    if (this.decide === null || !key.endsWith(':thread') || !Array.isArray(payload.messages)) return;
+    const last = (payload.messages.at(-1) as JsonObject | undefined)?.message as JsonObject | undefined;
+    const requests = Array.isArray(last?.tool_approval_requests) ? last.tool_approval_requests as JsonObject[] : [];
+    if (requests.length > 0) this.#ids = requests.map((request) => String(request.approval_id));
+  }
+
+  override async withLock<T>(key: string, callback: () => T | Promise<T>, ttlSeconds?: number, waitSeconds?: number): Promise<T> {
+    const ids = this.#ids;
+    const decide = this.decide;
+    if (ids !== null && decide !== null && key.endsWith(':thread')) {
+      this.#ids = null;
+      this.decide = null;
+      await decide(ids);
+    }
+    return super.withLock(key, callback, ttlSeconds, waitSeconds);
   }
 }
 
@@ -95,15 +128,32 @@ async function record(row: PairingCase): Promise<unknown> {
       ? { text: '', finishReason: 'tool_calls', toolCalls: row.calls.map((call) => ({ id: call.id, name: call.name, arguments: call.args })) }
       : { text: 'done', finishReason: 'stop' };
   };
+  const durable = new WindowStore();
+  const inWindow = row.supersede === 'approved_in_window' || row.supersede === 'denied_in_window';
   const harness = new PrismHarness({
-    drivers: { memory: () => new MemorySessionStore(), durable: () => new DurableMemory() },
+    drivers: { memory: () => new MemorySessionStore(), durable: () => durable },
     stores: { ephemeral: 'memory', durable: 'durable' },
   });
   const session = harness.for({ type: 'User', id: 1 }).session('corpus');
   const runtime = new AgentRuntime({ client, modes, tools });
 
+  if (inWindow) {
+    durable.decide = async (ids) => { await recordDecisions(session, ids.map((approvalId) => ({ approvalId, approved: row.supersede === 'approved_in_window' }))); };
+  }
   const parked = await runtime.send(session, 'go');
-  const pending = parked.pendingApprovals;
+  // In the window the approvals are decided before the turn returns: the
+  // decided ones are read from the stored step, in issue order.
+  const pending = inWindow
+    ? ((await session.thread().messages()).map((entry) => entry.message).find((message) => Array.isArray(message.tool_approval_requests) && message.tool_approval_requests.length > 0)
+      ?.tool_approval_requests as JsonObject[]).map((request) => ({ id: String(request.approval_id), toolCallId: String(request.tool_call_id) }))
+    : parked.pendingApprovals;
+  const turn = inWindow ? {
+    awaiting_approval: parked.finishReason === 'awaiting_approval',
+    pending: parked.pendingApprovals.length,
+    decided_awaiting_resume: parked.decidedAwaitingResume,
+    stopped_because: parked.stoppedBecause,
+  } : undefined;
+  if (inWindow) await runtime.send(session, '');
   // DECISION B (0.2.0): a row that supersedes the parked step, recorded by a
   // host (outside the run that owns the step), or a new message.
   if (row.supersede === 'assistant_tool_step') await session.thread().record([{ type: 'assistant', content: '', tool_calls: [{ id: 'later', name: 'free', arguments: {} }], tool_approval_requests: [] }]);
@@ -209,6 +259,8 @@ async function record(row: PairingCase): Promise<unknown> {
   // 0.6.0: every request the fake model received answers every call of
   // every step it carries, exactly once, in that step's own result run.
   if (row.supersede === 'concurrent_user' || row.supersede === 'concurrent_text') outcome.sent = sent.every((request) => answersInOwnRun(request.messages));
+  // 0.7.0: the parking turn's own response.
+  if (turn !== undefined) outcome.turn = turn;
 
   return outcome;
 }

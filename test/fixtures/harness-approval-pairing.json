@@ -1,7 +1,7 @@
 {
   "suite": "harness-approval-pairing",
   "schema_version": 1,
-  "corpus_version": "0.6.0",
+  "corpus_version": "0.7.0",
   "generated_by": "Hand-written expectations (G-392), written before any language ran. Each language's runner drives its real runtime offline with a fake model and asserts the outcome equals `expected`; `result` records those measured outcomes.",
   "pins_note": "Whether each approval decision reaches exactly the call it was issued for. Tools: `echo` (gated by mode, integer arg `n`) and `free` (ungated). The fake model's first reply is the row's `calls` in order; every later reply is the text `done`. Each round decides the listed approvals, by index into the parked step's pending approvals in issue order, as one batch where the language has one, then resumes once with an empty prompt; a decision the harness refuses is swallowed and the row continues. Recorded: `approvals` (how many approvals the first step issued), `free` (times the ungated tool ran), `ran` (the sorted `n` of every echo that ran) and (0.2.0) `decided`: the decision the thread RECORDED for each approval the first step issued, in issue order, the first answer or null when none was recorded. On a step whose call ids repeat, every recorded decision is a denial whatever was decided. Rows with `supersede` (0.2.0, DECISION B) first write a row that supersedes the parked step (`assistant_tool_step`, `assistant_text`, `user`, recorded by a host, or `new_message` sent through the harness), then run the rounds, and also record `outcomes`: the first result each call of the first step ended with, in call order, or null. Rows with `later` (0.2.0, SEGMENT OWNERSHIP) record, after the park, a later step with the calls `later.calls` (each `echo` call asking an approval `apr_later_<k>`, k counting that step's echo calls, naming its call id), then ONE result row `later.result` (`id`, `name`, `args`, `result`, plus the approvals of `apr_later_<k>` for each k in `approved`); then `later.rounds` (indexes into the later step's approvals), then the rounds, then `later.resumes` empty-prompt resumes. Every outcome column is read BY SEGMENT: a result counts only for the step whose segment it sits in (the rows after that step and before the next assistant row with tool calls), matched by exact arguments, then id and tool name, then id. Such rows record `outcomes` (the first step's calls), `later_outcomes` (the later step's calls) and `refusals` (each of `later.rounds` then `rounds`). Rows with `supersede` `concurrent_user` or `concurrent_text` (0.6.0, G-387 round 17) record every pending approval approved, then resume once while, inside the first echo call, a host records a user row (or an assistant text row), then send one more turn with the prompt `later`; they also record `sent`: whether every request the fake model received answers every call of every step it carries, exactly once, in that step's own result run.",
   "cases": [
@@ -2438,6 +2438,126 @@
         }
       },
       "agrees": true
+    },
+    {
+      "id": "apr-0030",
+      "title": "an approval a host records while the turn stops: the turn stays awaiting approval with nothing left to decide, and one resume runs the call once",
+      "since": "0.7.0",
+      "notes": "G-387 round 18, A20 (folds in A13). The host records the approval at RunFinished of the turn that parked, before send() returns. The turn's own step is still the paused one, so it is never replaced: awaiting_approval true, pending empty, decided_awaiting_resume true, stopped_because null. Then one resume (an empty send) acts on the decision: the call runs once and keeps one outcome. `turn` is read from the response of the parking send.",
+      "supersede": "approved_in_window",
+      "calls": [
+        {
+          "id": "c1",
+          "name": "echo",
+          "args": {
+            "n": 1
+          }
+        }
+      ],
+      "rounds": [],
+      "expected": {
+        "approvals": 1,
+        "free": 0,
+        "ran": [
+          1
+        ],
+        "decided": [
+          true
+        ],
+        "outcomes": [
+          "ok"
+        ],
+        "refusals": [],
+        "turn": {
+          "awaiting_approval": true,
+          "pending": 0,
+          "decided_awaiting_resume": true,
+          "stopped_because": null
+        }
+      },
+      "result": {
+        "php": {
+          "approvals": 1,
+          "free": 0,
+          "ran": [
+            1
+          ],
+          "decided": [
+            true
+          ],
+          "outcomes": [
+            "ok"
+          ],
+          "refusals": [],
+          "turn": {
+            "awaiting_approval": true,
+            "pending": 0,
+            "decided_awaiting_resume": true,
+            "stopped_because": null
+          }
+        },
+        "ts": null,
+        "py": null
+      },
+      "agrees": false
+    },
+    {
+      "id": "apr-0031",
+      "title": "a denial a host records while the turn stops: the turn stays awaiting approval with nothing left to decide, and one resume records exactly one denial",
+      "since": "0.7.0",
+      "notes": "G-387 round 18, A14 and A20. As apr-0030 with a denial: the same turn shape, the call never runs, and the resume records exactly one outcome, the denial.",
+      "supersede": "denied_in_window",
+      "calls": [
+        {
+          "id": "c1",
+          "name": "echo",
+          "args": {
+            "n": 1
+          }
+        }
+      ],
+      "rounds": [],
+      "expected": {
+        "approvals": 1,
+        "free": 0,
+        "ran": [],
+        "decided": [
+          false
+        ],
+        "outcomes": [
+          "User denied tool execution"
+        ],
+        "refusals": [],
+        "turn": {
+          "awaiting_approval": true,
+          "pending": 0,
+          "decided_awaiting_resume": true,
+          "stopped_because": null
+        }
+      },
+      "result": {
+        "php": {
+          "approvals": 1,
+          "free": 0,
+          "ran": [],
+          "decided": [
+            false
+          ],
+          "outcomes": [
+            "User denied tool execution"
+          ],
+          "refusals": [],
+          "turn": {
+            "awaiting_approval": true,
+            "pending": 0,
+            "decided_awaiting_resume": true,
+            "stopped_because": null
+          }
+        },
+        "ts": null,
+        "py": null
+      },
+      "agrees": false
     }
   ]
 }
