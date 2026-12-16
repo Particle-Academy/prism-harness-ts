@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from 'node:crypto';
-import { mkdtemp } from 'node:fs/promises';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -41,8 +41,11 @@ beforeEach(() => {
   vi.stubGlobal('fetch', () => { throw new Error('A test tried to use the network.'); });
 });
 
-afterEach(() => {
+const directories: string[] = [];
+
+afterEach(async () => {
   vi.unstubAllGlobals();
+  for (const directory of directories.splice(0)) await rm(directory, { recursive: true, force: true }).catch(() => undefined);
 });
 
 const REFUSAL = 'Not run: the run was cancelled.';
@@ -113,7 +116,10 @@ class Rig {
   }
 
   static async make(options: RigOptions = {}): Promise<Rig> {
-    return new Rig(await mkdtemp(join(tmpdir(), 'prism-harness-g285-')), options);
+    const directory = await mkdtemp(join(tmpdir(), 'prism-harness-g285-'));
+    directories.push(directory);
+
+    return new Rig(directory, options);
   }
 
   static modes(options: RigOptions): ModeRegistry {

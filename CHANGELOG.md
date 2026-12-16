@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+### Added: durable cross-process cancel (G-285)
+
+- `session.cancel(runId)` stops a run from any process: a durable flag the run
+  reads before every model step and before every tool call. A call already
+  running finishes and its result is kept; the next call records
+  `Not run: the run was cancelled.`; the run ends `cancelled` and rejects with
+  `run_cancelled`. Returns `ok`, `not-running`, `no-turn`, `unsupported` or
+  `refused` (an id that is not this session's own run: malformed, padded,
+  forged or another session's).
+- A run parked on a person, on undecided approvals or on decisions no resume
+  has acted on, is settled at once: its approvals read `cancelled`
+  (`session.approvalStatus()`), every decision path refuses them with
+  `approval_not_pending`, and an empty-prompt turn that would continue it
+  rejects with `run_cancelled`. The approved call never runs.
+- A cancel that lands during a run's last step still ends it `cancelled`, under
+  a lock of its own, so a cancel that returned `ok` is never followed by a run
+  that reads `completed`.
+- Cancelling a run stops its whole run tree: subagent children, running or
+  parked in their own sessions, and a root parked in the tree a cancelled child
+  belongs to. A plan whose step turn was cancelled, or whose held step waits
+  on approvals of a cancelled run, blocks with `run_cancelled`.
+- New events `run.cancel_requested` and `run.cancelled` (instead of
+  `run.finished` / `run.failed`), new error code `run_cancelled`, run status
+  `cancelled`.
+
 ### Fixed: every request a provider is sent answers every call, in its own step (G-387 round 17)
 
 - The replay places each step's results directly after that step, past any
