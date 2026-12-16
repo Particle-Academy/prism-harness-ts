@@ -41,7 +41,11 @@ const VARIANTS: [string, (old: JsonObject) => JsonValue[], string[]][] = [
   ['stringThenNew', (old) => ['x', newCall(old)], [NO_RESPONSE]],
   ['nullThenNew', (old) => [null, newCall(old)], [NO_RESPONSE]],
   ['newThenJunk', (old) => [newCall(old), 'x', null], [NO_RESPONSE]],
-  ['oldAndNewSameId', (old) => [{ ...old }, newCall(old)], [REPEATED, REPEATED]],
+  // Round 18 (G-418, r18-READY section 1 (a)): the old call here is an EXACT
+  // copy of the parked step's call (the runtime's own row), so it is no call;
+  // the copy holds only the new call, as `newOnly` does. (Before round 18:
+  // two calls under one id, each with the repeated-id denial.)
+  ['oldAndNewSameId', (old) => [{ ...old }, newCall(old)], [NO_RESPONSE]],
 ];
 
 async function run(variant: (old: JsonObject) => JsonValue[], options: { maxSteps: number; failAfter: boolean }): Promise<{ ran: number[]; refused: unknown; byN: Record<number, string[]> }> {
@@ -86,8 +90,7 @@ describe('G-408 order B: a copy with a new call recorded before the person decid
         // The old call (n 1) is replaced once; the copy's calls are answered
         // once each (a copy of the old call shares n 1 with it).
         expect([...new Set(byN[2])]).toEqual([fresh.at(-1)]);
-        if (name === 'oldAndNewSameId') expect([...new Set(byN[1])].sort()).toEqual([REPEATED, REPLACED].sort());
-        else expect([...new Set(byN[1])]).toEqual([REPLACED]);
+        expect([...new Set(byN[1])]).toEqual([REPLACED]);
       });
     }
   }

@@ -55,19 +55,40 @@ const step = (id: string, args: JsonValue, approval: string): JsonObject => ({
   harness_tool_names: ['echo', 'free'],
 });
 
-/** An earlier answered step with `earlier` arguments (or none), then a parked step whose one call has `parked` arguments. */
+/**
+ * An earlier answered step with `earlier` arguments (or none), then a parked
+ * step whose one call has `parked` arguments.
+ *
+ * main (0.12), round 18: when an earlier step is there, the parked step is
+ * stored as the RUNTIME writes its own (`harness: true` on the entry, the one
+ * trust signal). A HOST step that repeats an earlier step's call exactly (the
+ * same id, tool and arguments) is a copy of it and no call (G-418, r18-READY
+ * section 1 (a)); that shape is pinned on its own below. A step the runtime
+ * wrote is never changed, so these shapes still ask what they asked on the
+ * release line: a stored result with the same id and arguments, in an EARLIER
+ * segment, never answers the parked call.
+ */
 async function thread(s: Session, earlier: JsonValue | null, parked: JsonValue): Promise<void> {
-  const rows: JsonObject[] = [];
+  const rows: [JsonObject, boolean][] = [];
   if (earlier !== null) {
     rows.push(
-      { type: 'user', content: 'one' },
-      step('c1', earlier, 'apr_e'),
-      toolResultRow([toolResultEntry({ id: 'c1', name: 'echo', arguments: { n: 1 } }, 'ran:old')], [{ approval_id: 'apr_e', approved: true, reason: null }]),
-      { type: 'assistant', content: 'ok', tool_calls: [], tool_approval_requests: [] },
+      [{ type: 'user', content: 'one' }, false],
+      [step('c1', earlier, 'apr_e'), false],
+      [toolResultRow([toolResultEntry({ id: 'c1', name: 'echo', arguments: { n: 1 } }, 'ran:old')], [{ approval_id: 'apr_e', approved: true, reason: null }]), false],
+      [{ type: 'assistant', content: 'ok', tool_calls: [], tool_approval_requests: [] }, false],
     );
   }
-  rows.push({ type: 'user', content: 'two' }, step('c1', parked, 'apr_s'));
-  await s.thread().record(rows, 'run_x');
+  rows.push([{ type: 'user', content: 'two' }, false], [step('c1', parked, 'apr_s'), earlier !== null]);
+  if (earlier === null) {
+    await s.thread().record(rows.map(([row]) => row), 'run_x');
+    return;
+  }
+  // Through record() for the binding the runtime writes on its own request,
+  // then the parked step's entry marked as the runtime's.
+  await s.thread().record(rows.map(([row]) => row), 'run_x');
+  const thread = s.thread() as unknown as { store: MemorySessionStore; key: string };
+  const payload = (await thread.store.get(thread.key)) as unknown as { messages: JsonObject[] };
+  await thread.store.put(thread.key, { ...payload, messages: payload.messages.map((entry, index) => (rows[index]![1] ? { ...entry, harness: true } : entry)) } as never);
 }
 
 async function outcomesAfterPark(s: Session): Promise<string[]> {
@@ -123,6 +144,31 @@ describe('G-397: an approved call runs once, whatever form its arguments are sto
 
       expect(ran).toEqual([1]);
       expect(await outcomesAfterPark(s)).toEqual(['ran:1']);
+    });
+  }
+});
+
+describe('G-418 (round 18): a HOST step repeating an earlier host step\'s call exactly is a copy, and no call', () => {
+  for (const [label, earlier, parked] of SHAPES.filter(([, earlier]) => earlier !== null)) {
+    it(`${label}, both steps recorded by a host: the copy's request is gone, so the approval is refused and nothing runs`, async () => {
+      const s = session();
+      const ran: number[] = [];
+      let model = 0;
+      const agent = new AgentRuntime({ modes: mode(6), tools: tools(ran), client: async (): Promise<LlmResponse> => { model += 1; return { text: 'done', finishReason: 'stop' }; } });
+      await s.thread().record([
+        { type: 'user', content: 'one' },
+        step('c1', earlier, 'apr_e'),
+        toolResultRow([toolResultEntry({ id: 'c1', name: 'echo', arguments: { n: 1 } }, 'ran:old')], [{ approval_id: 'apr_e', approved: true, reason: null }]),
+        { type: 'assistant', content: 'ok', tool_calls: [], tool_approval_requests: [] },
+        { type: 'user', content: 'two' },
+        step('c1', parked, 'apr_s'),
+      ], 'run_x');
+
+      expect((await s.thread().readerRows()).at(-1)!.tool_calls).toEqual([]);
+      await expect(recordApproval(s, 'apr_s', true)).rejects.toThrow();
+      for (let i = 0; i < 2; i += 1) await agent.send(s, '');
+      expect(ran).toEqual([]);
+      expect(model).toBeGreaterThan(0);
     });
   }
 });

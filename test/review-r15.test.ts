@@ -729,7 +729,14 @@ describe('added: an approval binds to the exact call the person was shown', () =
     });
   }
 
-  it('a copy holding BOTH the old call and the altered one, under the kept request: neither runs, one outcome each', async () => {
+  // Round 18 (G-418, r18-READY section 1 (a)): the old call in the copy is an
+  // EXACT copy of the parked step's call (same id, tool and arguments), and a
+  // host's exact copy is no call. The copy then holds only the altered call,
+  // so this is the ALTERED case above: the parked call keeps its one
+  // replaced outcome (before round 18 it gained a second, the repeated-id
+  // denial for its copy), and the altered call is refused for want of an
+  // approval of its own.
+  it('a copy holding BOTH the old call and the altered one, under the kept request: neither runs, one outcome each (the old call\'s exact copy is no call)', async () => {
     const r = new Rig();
     const [id] = await r.parked();
     await recordApproval(r.session(), id!, true);
@@ -737,9 +744,8 @@ describe('added: an approval binds to the exact call the person was shown', () =
     for (let i = 0; i < 3; i += 1) await r.runtime.send(r.session(), '');
     const rows = await r.rows();
     expect(r.echoed).toEqual([]);
-    expect(echoOutcomes(rows, 5)).toHaveLength(1);
-    expect(echoOutcomes(rows, 1)).toHaveLength(2);
-    expect(echoOutcomes(rows, 1)).toContain(REPLACED);
+    expect(echoOutcomes(rows, 1)).toEqual([REPLACED]);
+    expect(echoOutcomes(rows, 5)).toEqual(['No approval response provided']);
   });
 
   it('a host cannot choose a binding: record() binds each request to its own call, whatever binding the row carried', async () => {

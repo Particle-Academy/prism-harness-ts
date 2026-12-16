@@ -624,10 +624,17 @@ function expected(c: Case): Expected {
   // open with no approval, and its resume refuses it.
   if (c.junk?.kind === 'copy') put(decided.outcome, 902, NO_RESPONSE);
   if (c.junk?.kind === 'mixed') put(decided.outcome, 901, NO_RESPONSE);
-  // A copy holding the old call AND an altered twin under one id repeats an
-  // id: neither runs, each gets the repeated-id denial (the old call's token
-  // gains that one outcome beside the parked call's).
-  if (c.junk?.kind === 'both') {
+  // A copy holding the old call AND an altered twin under one id: the old
+  // call there is an EXACT copy of the parked step's call (same id, tool and
+  // arguments), and a host's exact copy is no call (G-418, round 18, r18-READY
+  // section 1 (a)). The row holds only the twin, a new call under that id:
+  // as `copy`, it owns none of the old requests, is open with no approval,
+  // and its resume refuses it. (Before round 18: both calls under one id, a
+  // repeated id, each with the repeated-id denial.) An EMPTY id is never a
+  // copy: there the row still repeats an id, and the old rule stands (the old
+  // call's token gains the repeated-id denial beside the parked call's).
+  if (c.junk?.kind === 'both' && firstGated(c).id !== '') put(decided.outcome, 903, NO_RESPONSE);
+  if (c.junk?.kind === 'both' && firstGated(c).id === '') {
     put(decided.outcome, firstGated(c).token, REPEATED);
     put(decided.outcome, 903, REPEATED);
   }
@@ -1057,7 +1064,7 @@ async function runCase(c: Case): Promise<void> {
     check(sameSet(ok, r.ran) && ok.length === r.ran.length, '6: the ok tool_result steps are the calls that ran', ok);
     const hit = forgedTarget(c);
     const forgedToken = hit === null ? -1 : (hit.step === 'later' ? c.later!.calls : c.calls)[hit.index]!.token;
-    const open = c.junk !== null ? (c.junk.kind === 'copy' ? [902] : c.junk.kind === 'mixed' ? [901] : c.junk.kind === 'both' ? [firstGated(c).token, 903] : [])
+    const open = c.junk !== null ? (c.junk.kind === 'copy' ? [902] : c.junk.kind === 'mixed' ? [901] : c.junk.kind === 'both' ? (firstGated(c).id === '' ? [firstGated(c).token, 903] : [903]) : [])
       : c.later !== null ? (laterSuperseded(c) ? [] : c.later.calls.filter((call) => call.tool === 'echo' && call.token !== forgedToken).map((call) => call.token))
       : superseded(c) ? []
         // Round 17: the row written while the first approved call ran
@@ -1082,6 +1089,7 @@ async function runCase(c: Case): Promise<void> {
   check(pendingApprovalIds(await r.session.thread().readerRows()).length === 0, 'A: a pending approval names a call with no outcome', pendingApprovalIds(await r.session.thread().readerRows()));
   await replaySentAnswersEveryCall(r.session, c, '7b');
   everySentRequestAnswersEveryCall(r, c, '7c');
+  await noSentIdRepeats(r, '9');
 
   // Repeat resumes, with later decisions in between: nothing runs twice and
   // no outcome changes, and no result entry is written again (round 15).
@@ -1112,6 +1120,7 @@ async function runCase(c: Case): Promise<void> {
   await settledOutcomes(r, c, oracle, '5 (after repeat resumes)');
   await replayShowsEachResultOnce(r.session, '7 (after repeat resumes)');
   everySentRequestAnswersEveryCall(r, c, '7c (after repeat resumes)');
+  await noSentIdRepeats(r, '9 (after repeat resumes)');
 }
 
 /**
@@ -1152,6 +1161,56 @@ function everySentRequestAnswersEveryCall(r: Rig, c: Case, label: string): void 
     const reasoned = (Array.isArray(row.tool_calls) ? row.tool_calls as JsonObject[] : []).filter((call) => (call.reasoning_id !== null && call.reasoning_id !== undefined) || (call.reasoning_summary !== null && call.reasoning_summary !== undefined));
     check(reasoned.length === 0, `${label}: 8: a tool call is sent without a copied reasoning id or summary (G-415)`, { request: at, row: index, reasoned });
   }));
+}
+
+/**
+ * Invariant 9 (round 18, G-418, r18-READY section 4 second edition): no
+ * (id, tool name, arguments) call is sent twice in one request unless the
+ * model itself issued it twice. The fake model reuses ids (pool a, b, c,
+ * ""), so an id alone may repeat legitimately; a call with the same id, name
+ * and arguments may not, beyond the count among the runtime's own steps (or
+ * the most any one stored host step carries it, for a host's call). Read from every request
+ * ACTUALLY SENT; the oracle keys calls itself (canonical JSON of the
+ * arguments as sent) and reads no harness reader.
+ */
+async function noSentIdRepeats(r: Rig, label: string): Promise<void> {
+  const canonical = (value: unknown): string => Array.isArray(value)
+    ? `[${value.map(canonical).join(',')}]`
+    : typeof value === 'object' && value !== null
+      ? `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${canonical((value as JsonObject)[key])}`).join(',')}}`
+      : JSON.stringify(value ?? null);
+  const key = (call: JsonObject): string => `${String(call.id).length}:${String(call.id)}|${String(call.name).length}:${String(call.name)}|${canonical(call.arguments)}`;
+  // What the model issued: the runtime's own steps, summed (sent as issued),
+  // and each STORED host step on its own (a host step may carry one call
+  // twice: ruling 5; a later copy of it is no new call). Read from the
+  // stored rows as written, not from any reader.
+  const issued = new Map<string, number>();
+  const own = new Map<string, number>();
+  // Which rows the runtime wrote: the one trust signal (readerRows() keeps one
+  // row per stored row, in order); the calls are read from the stored rows.
+  const written = (await r.session.thread().readerRows()).map((row) => row.harness === true);
+  for (const [index, { message: row }] of (await r.session.thread().messages()).entries()) {
+    const harness = written[index];
+    if (row.type !== 'assistant' || !Array.isArray(row.tool_calls)) continue;
+    const here = new Map<string, number>();
+    for (const call of (row.tool_calls as unknown[]).filter(isCall)) here.set(key(call), (here.get(key(call)) ?? 0) + 1);
+    for (const [call, count] of here) {
+      if (harness === true) own.set(call, (own.get(call) ?? 0) + count);
+      else issued.set(call, Math.max(issued.get(call) ?? 0, count));
+    }
+  }
+  for (const [call, count] of own) issued.set(call, Math.max(issued.get(call) ?? 0, count));
+  r.requests.forEach((request, at) => {
+    const counts = new Map<string, number>();
+    for (const row of request.messages as JsonObject[]) {
+      if (row.type !== 'assistant' || !Array.isArray(row.tool_calls)) continue;
+      for (const call of (row.tool_calls as unknown[]).filter(isCall)) counts.set(key(call), (counts.get(key(call)) ?? 0) + 1);
+    }
+    // An empty id is no provider item id and never a copy (r18-READY section
+    // 1 (a): "its id is a non-empty string"): a host row repeating one is
+    // refused by the repeated-id rule instead (invariant 5's REPEATED).
+    for (const [call, count] of counts) if (!call.startsWith('0:|')) check(count <= Math.max(issued.get(call) ?? 0, 1), `${label}: no (id, name, arguments) call is sent twice unless the model issued it twice (G-418)`, { request: at, call, count, issued: issued.get(call) ?? 0 });
+  });
 }
 
 /** The oracle's own reading of G-415: tool items (id, name) as the row's tool calls, and text as the row's content. */

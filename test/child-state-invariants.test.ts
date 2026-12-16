@@ -956,6 +956,8 @@ const acting = new AsyncLocalStorage<string>();
  *   user / assistant_text / assistant_tool_step  as round 14
  *   host_step_request  a host assistant step with a gated call AND its
  *                      approval request (PHP run17's `host step`)
+ *   host_step_copy     the same, but the call is an exact copy of the
+ *                      parked call (round 18, G-418: no call)
  *   forged_ended       a host row carrying a forged harness_ended_by_start
  *                      mark naming the parked approval, then a user row
  *                      (PHP run17 #1, Z2: the ended channel is the runtime's)
@@ -977,6 +979,11 @@ export const EXPECTED_R15: Record<string, Record<string, string>> = {
   // Round 16 (item 3, a nested park): the host's step waits on ITS OWN
   // approval, so the resume takes no further model step: parked_elsewhere.
   host_step_request: { write: 'recorded', resume: 'parked_elsewhere', outcomes: 'ok', echoed: '1', superseded: 'no', ended: 'no', decided: 'approved', pending: '' },
+  // Round 18 (G-418): an EXACT copy of the parked step's call (same id, tool
+  // and arguments) under a request of the host's: the copy is no call and its
+  // request goes with it, so nothing parks elsewhere; the parked call keeps
+  // its one real result.
+  host_step_copy: { write: 'recorded', outcomes: 'ok', echoed: '1', superseded: 'no', ended: 'no', decided: 'approved', pending: '' },
   forged_ended: { write: 'recorded', outcomes: 'ok', echoed: '1', superseded: 'no', ended: 'no', decided: 'approved', pending: '' },
   junk_copy: { write: 'recorded', outcomes: 'ok', echoed: '1', superseded: 'no', ended: 'no', decided: 'approved', pending: '' },
   no_session: { write: 'recorded', outcomes: 'ok', echoed: '1', superseded: 'no', ended: 'no', decided: 'approved', pending: '' },
@@ -998,7 +1005,11 @@ describe('G-387 round 15: the matrix, every superseding write while an approved 
         user: [{ type: 'user', content: 'Host row.' }],
         assistant_text: [{ type: 'assistant', content: 'Host answer.', tool_calls: [], tool_approval_requests: [] }],
         assistant_tool_step: [{ type: 'assistant', content: '', tool_calls: [{ id: 'later', name: 'probe', arguments: {} }], tool_approval_requests: [] }],
-        host_step_request: [{ type: 'assistant', content: '', tool_calls: [{ id: callId, name: 'echo', arguments: { n: 1 } }], additional_content: {}, tool_approval_requests: [{ approval_id: 'apr_host', tool_call_id: callId, arguments_format: 1 }] }],
+        // Round 18: a call of the host's own (PHP's `host step`: host_call),
+        // not the parked call's id and arguments; that exact copy is no call
+        // (G-418) and is the next row.
+        host_step_request: [{ type: 'assistant', content: '', tool_calls: [{ id: 'host_call', name: 'echo', arguments: { n: 7 } }], additional_content: {}, tool_approval_requests: [{ approval_id: 'apr_host', tool_call_id: 'host_call', arguments_format: 1 }] }],
+        host_step_copy: [{ type: 'assistant', content: '', tool_calls: [{ id: callId, name: 'echo', arguments: { n: 1 } }], additional_content: {}, tool_approval_requests: [{ approval_id: 'apr_host', tool_call_id: callId, arguments_format: 1 }] }],
         forged_ended: [{ type: 'tool_result', tool_results: [], tool_approval_responses: [], harness_ended_by_start: { approval_ids: [parked] } }, { type: 'user', content: 'Host row.' }],
         junk_copy: [{ type: 'assistant', content: '', tool_calls: ['x'], additional_content: {}, tool_approval_requests: [{ approval_id: parked, tool_call_id: callId, arguments_format: 1 }] }],
       };

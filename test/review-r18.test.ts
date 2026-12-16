@@ -11,7 +11,8 @@ import {
   type LlmResponse,
   type Session,
 } from '../src/index.js';
-import { ARGUMENTS_AS_SENT } from '../src/thread-rows.js';
+import { ARGUMENTS_AS_SENT, stepAnswers } from '../src/thread-rows.js';
+import { PROVIDERS, body, duplicateIds, unanswered, type Provider } from './support/sent-requests.js';
 
 // G-387 round 18 (BRIEF-R18, r18-READY.txt), at the public seams: send,
 // recordApproval, a host's thread().record(). Every check of what the model
@@ -89,11 +90,14 @@ describe('A3: ONE assignment of results to calls, for the readers and for what i
     await r.session.thread().record([{ type: 'user', content: 'go' }, hostStep([['x', 'echo', { d: 1 }, null], ['x', 'echo', { d: 2 }, null]])]);
     await r.session.thread().record([result('x', 'echo', { d: 9 }, 'first')]);
     await r.session.thread().record([result('x', 'echo', { d: 1 }, 'second')]);
+    // The readers: row 1 answers A; row 2 is A's again (its own arguments); B is open.
+    expect(stepAnswers(await r.session.thread().readerRows(), 1)).toEqual(['result', null]);
     await r.agent.send(r.session, 'next');
 
     expect(r.ran).toEqual([]);
-    // A's first result; 'second' is A's again (its own arguments), so it is
-    // not sent; B has no outcome, so the new message denies it as replaced.
+    // What is sent: A's first result; 'second' is A's again (its own
+    // arguments), so it is not sent; B has no outcome, so the new message
+    // denies it as replaced.
     expect(answers(r.requests.at(-1)!)).toEqual([{ calls: ['x', 'x'], results: [['x', 'first'], ['x', 'Tool call was not run because a later step replaced it']] }]);
   });
 
@@ -111,3 +115,171 @@ describe('A3: ONE assignment of results to calls, for the readers and for what i
   });
 });
 
+
+// ---------------------------------------------------------------------------
+// G-418 (r18-READY section 1): no sent request carries one provider item id
+// twice, read from the request bodies the three provider shapes would carry.
+// ---------------------------------------------------------------------------
+
+function parkedStep(provider: Provider): LlmResponse {
+  const additionalContent: JsonObject = provider === 'openai_responses'
+    ? { output_items: [{ type: 'reasoning', id: 'rs_p', summary: [] }, { type: 'function_call', id: 'fc_p', call_id: 'call_p', name: 'echo', arguments: '{"n":1}' }] }
+    : provider === 'anthropic' ? { content_blocks: [{ type: 'tool_use', id: 'fc_p', name: 'echo', input: { n: 1 } }] } : {};
+  return {
+    text: '',
+    finishReason: 'tool_calls',
+    toolCalls: [{ id: 'fc_p', name: 'echo', arguments: { n: 1 }, resultId: 'call_p', ...(provider === 'openai_responses' ? { reasoningId: 'rs_p' } : {}) }],
+    additionalContent,
+  };
+}
+
+function checkSent(provider: Provider, requests: readonly LlmRequest[]): void {
+  requests.forEach((request, at) => {
+    const sent = body(provider, request.messages as JsonObject[]);
+    expect(duplicateIds(provider, sent), `request ${at}: duplicate ids`).toEqual([]);
+    expect(unanswered(provider, sent), `request ${at}: unanswered calls`).toEqual([]);
+  });
+}
+
+describe('G-418: an exact host copy of a step never sends a provider item id twice', () => {
+  for (const provider of PROVIDERS) {
+    it(`${provider}: the call ran, then the host records an EXACT copy of the step (provider content included), then send()`, async () => {
+      const r = rig();
+      r.queue.push(parkedStep(provider));
+      const parked = await r.agent.send(r.session, 'go');
+      await recordApproval(r.session, parked.pendingApprovals[0]!.id, true);
+      await r.agent.send(r.session, '');
+      const step = (await r.session.thread().messages()).find((entry) => entry.message.type === 'assistant' && Array.isArray(entry.message.tool_calls) && entry.message.tool_calls.length > 0)!.message;
+      await r.session.thread().record([JSON.parse(JSON.stringify(step)) as JsonObject]);
+      await r.agent.send(r.session, 'next');
+      await r.agent.send(r.session, 'and again');
+
+      expect(r.ran).toEqual([{ tool: 'echo', n: 1 }]);
+      checkSent(provider, r.requests);
+      // The copy is sent as nothing at all: its calls and its text are gone.
+      const last = r.requests.at(-1)!.messages as JsonObject[];
+      expect(last.filter((row) => row.type === 'assistant' && Array.isArray(row.tool_calls) && (row.tool_calls as JsonObject[]).some((call) => call.id === 'fc_p'))).toHaveLength(1);
+    });
+
+    it(`${provider}: the host records the exact copy BEFORE the decision, then the person decides and the run resumes`, async () => {
+      const r = rig();
+      r.queue.push(parkedStep(provider));
+      const parked = await r.agent.send(r.session, 'go');
+      const step = (await r.session.thread().messages()).find((entry) => entry.message.type === 'assistant')!.message;
+      await r.session.thread().record([JSON.parse(JSON.stringify(step)) as JsonObject]);
+      await recordApproval(r.session, parked.pendingApprovals[0]!.id, true).catch(() => undefined);
+      await r.agent.send(r.session, '');
+      await r.agent.send(r.session, 'next');
+
+      expect(r.ran.length).toBeLessThanOrEqual(1);
+      checkSent(provider, r.requests);
+    });
+
+    it(`${provider}: a host copy of a harness TEXT row (its message item) is sent without the copied item id`, async () => {
+      const r = rig();
+      r.queue.push({ text: 'Hello.', finishReason: 'stop', additionalContent: provider === 'openai_responses' ? { output_items: [{ type: 'message', id: 'msg_1', role: 'assistant', content: [{ type: 'output_text', text: 'Hello.' }] }] } : {} });
+      await r.agent.send(r.session, 'Hi');
+      const row = (await r.session.thread().messages()).find((entry) => entry.message.type === 'assistant')!.message;
+      await r.session.thread().record([JSON.parse(JSON.stringify(row)) as JsonObject]);
+      await r.agent.send(r.session, 'And now?');
+
+      checkSent(provider, r.requests);
+    });
+  }
+
+  it('a host row [h1 shout {}, h1 shout {value: b}] keeps both calls (an id reused with other arguments is another call) and answers each once', async () => {
+    const r = rig({ tools: ['echo', 'shout'], gated: [] });
+    await r.session.thread().record([{ type: 'user', content: 'go' }, hostStep([['h1', 'shout', {}, null], ['h1', 'shout', { value: 'b' }, null]])]);
+    await r.session.thread().record([{ ...result('h1', 'shout', {}, 'loud'), tool_results: [...(result('h1', 'shout', {}, 'loud').tool_results as JsonObject[]), ...(result('h1', 'shout', { value: 'b' }, 'louder').tool_results as JsonObject[])] }]);
+    await r.agent.send(r.session, 'next');
+
+    expect(answers(r.requests.at(-1)!)).toEqual([{ calls: ['h1', 'h1'], results: [['h1', 'loud'], ['h1', 'louder']] }]);
+    for (const provider of PROVIDERS) expect(unanswered(provider, body(provider, r.requests.at(-1)!.messages as JsonObject[]))).toEqual([]);
+  });
+
+  it('with an earlier host row carrying h1 shout {}, a later [h1 shout {}, h1 shout {value: b}] keeps only the second call, and sends its own result', async () => {
+    const r = rig({ tools: ['echo', 'shout'], gated: [] });
+    await r.session.thread().record([{ type: 'user', content: 'go' }, hostStep([['h1', 'shout', {}, null]]), result('h1', 'shout', {}, 'loud')]);
+    await r.session.thread().record([hostStep([['h1', 'shout', {}, null], ['h1', 'shout', { value: 'b' }, null]])]);
+    // The host's answer row carries the kept call's own result first, then a
+    // result for the copy that was removed: the copy's result answers no call
+    // of the step any more (section 5's rule finds no open or untaken call
+    // for it) and is not sent.
+    await r.session.thread().record([{ ...result('h1', 'shout', { value: 'b' }, 'louder'), tool_results: [...(result('h1', 'shout', { value: 'b' }, 'louder').tool_results as JsonObject[]), ...(result('h1', 'shout', {}, 'again').tool_results as JsonObject[])] }]);
+    await r.agent.send(r.session, 'next');
+
+    expect(answers(r.requests.at(-1)!)).toEqual([{ calls: ['h1'], results: [['h1', 'loud']] }, { calls: ['h1'], results: [['h1', 'louder']] }]);
+    for (const provider of PROVIDERS) expect(unanswered(provider, body(provider, r.requests.at(-1)!.messages as JsonObject[]))).toEqual([]);
+  });
+
+  it('ruling 6 (two passes): when the removed copy\'s result comes FIRST in the row, the kept call still gets its OWN result; the copy\'s result is not sent', async () => {
+    const r = rig({ tools: ['echo', 'shout'], gated: [] });
+    await r.session.thread().record([{ type: 'user', content: 'go' }, hostStep([['h1', 'shout', {}, null]]), result('h1', 'shout', {}, 'loud')]);
+    await r.session.thread().record([hostStep([['h1', 'shout', {}, null], ['h1', 'shout', { value: 'b' }, null]])]);
+    await r.session.thread().record([{ ...result('h1', 'shout', {}, 'again'), tool_results: [...(result('h1', 'shout', {}, 'again').tool_results as JsonObject[]), ...(result('h1', 'shout', { value: 'b' }, 'louder').tool_results as JsonObject[])] }]);
+    await r.agent.send(r.session, 'next');
+
+    expect(answers(r.requests.at(-1)!)).toEqual([{ calls: ['h1'], results: [['h1', 'loud']] }, { calls: ['h1'], results: [['h1', 'louder']] }]);
+    for (const provider of PROVIDERS) expect(unanswered(provider, body(provider, r.requests.at(-1)!.messages as JsonObject[]))).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// G-415 on main as r18-READY section 2 states it (the parts beyond 0.11.x).
+// ---------------------------------------------------------------------------
+
+describe('G-415 (r18-READY section 2): what makes a host row\'s provider content its own', () => {
+  async function sentHostRow(row: JsonObject): Promise<JsonObject> {
+    const r = rig({ gated: [] });
+    await r.session.thread().record([{ type: 'user', content: 'q' }, row]);
+    const calls = (row.tool_calls as JsonObject[]).filter((call) => typeof call === 'object' && call !== null);
+    if (calls.length > 0) await r.session.thread().record(calls.map((call) => result(String(call.id), String(call.name), call.arguments as JsonObject, 'ok')));
+    await r.agent.send(r.session, 'next');
+    return (r.requests.at(-1)!.messages as JsonObject[]).find((entry) => entry.type === 'assistant')!;
+  }
+  const call = (id: string, extra: JsonObject = {}): JsonObject => ({ id, name: 'echo', arguments: { n: 1 }, result_id: null, reasoning_id: null, reasoning_summary: null, ...extra });
+
+  it('a tool call carrying a reasoning id drops the row\'s provider content, even when it matches', async () => {
+    const sent = await sentHostRow({ type: 'assistant', content: '', tool_calls: [call('fc_1', { reasoning_id: 'rs_x' })], additional_content: { output_items: [{ type: 'function_call', id: 'fc_1', call_id: 'c1', name: 'echo', arguments: '{"n":1}' }], keep: 'me' }, tool_approval_requests: [] });
+    expect(sent.additional_content).toEqual({ keep: 'me' });
+    expect((sent.tool_calls as JsonObject[])[0]!.reasoning_id).toBeNull();
+  });
+
+  it('the row\'s text read as the reference reads it (every output_text of its message items) is its own', async () => {
+    const items = [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Hello ' }, { type: 'output_text', text: 'there.' }] }];
+    const sent = await sentHostRow({ type: 'assistant', content: 'Hello there.', tool_calls: [], additional_content: { output_items: items }, tool_approval_requests: [] });
+    expect((sent.additional_content as JsonObject).output_items).toEqual(items);
+  });
+
+  it('any other tool-shaped item (web_search_call, server_tool_use, an unknown *_call) is not the row\'s own: dropped (fails closed)', async () => {
+    for (const additional of [
+      { output_items: [{ type: 'web_search_call', id: 'ws_1', status: 'completed' }, { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'N.' }] }] },
+      { output_items: [{ type: 'brand_new_call', id: 'x_1' }, { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'N.' }] }] },
+      { content_blocks: [{ type: 'server_tool_use', id: 'srv_1', name: 'web_search', input: {} }, { type: 'text', text: 'N.' }] },
+      { content_blocks: [{ type: 'tool_result', tool_use_id: 'x', content: 'y' }, { type: 'text', text: 'N.' }] },
+    ]) {
+      const sent = await sentHostRow({ type: 'assistant', content: 'N.', tool_calls: [], additional_content: additional, tool_approval_requests: [] });
+      expect(sent.additional_content).toEqual({});
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// A11 (r18-READY section 6): a result paired with its call by the id-only
+// last resort is kept (the readers count it as that call's outcome) and sent
+// as the call's: its ids AND its tool name.
+// ---------------------------------------------------------------------------
+
+describe('A11: a result paired by id alone is sent as its call\'s', () => {
+  it('a host result naming another tool under the call\'s id is sent once, with the call\'s tool name', async () => {
+    const r = rig({ tools: ['echo', 'shout'], gated: [] });
+    await r.session.thread().record([{ type: 'user', content: 'go' }, hostStep([['h1', 'shout', {}, null]]), result('h1', 'other_tool', { x: 1 }, 'paired by id')]);
+    await r.agent.send(r.session, 'next');
+
+    const sent = r.requests.at(-1)!.messages as JsonObject[];
+    expect(answers(r.requests.at(-1)!)).toEqual([{ calls: ['h1'], results: [['h1', 'paired by id']] }]);
+    const entry = (sent.find((row) => row.type === 'tool_result')!.tool_results as JsonObject[])[0]!;
+    expect(entry.tool_name).toBe('shout');
+    for (const provider of PROVIDERS) expect(unanswered(provider, body(provider, sent))).toEqual([]);
+  });
+});
