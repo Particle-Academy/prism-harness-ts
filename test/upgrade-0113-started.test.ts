@@ -97,3 +97,48 @@ describe('upgrade from 0.11.3: a call that started and then crashed never runs a
     expect(ran).toEqual([1]);
   });
 });
+
+// A21 (Lane C): a line BEFORE 0.11.3 wrote no started row at all and no entry
+// flag. An ungated call of a step that also parked a gated call, with no
+// result (it may have run before a crash), is answered INTERRUPTED at resume
+// ("it may have run"), never "not run": a "not run" would stand (the first
+// result stands) and invite the model to call a side-effecting tool again.
+describe('A21: an ungated call with no started row and no result, from a line before 0.11.3', () => {
+  it('is answered interrupted at resume, never run, never "not run"', async () => {
+    const harness = new PrismHarness({ drivers: { m: () => new MemorySessionStore(), d: () => new Durable() }, stores: { ephemeral: 'm', durable: 'd' } });
+    const session = harness.for({ type: 'User', id: 1 }).session('upgrade-a21');
+    await session.thread().messages();
+    const thread = session.thread() as unknown as { store: MemorySessionStore; key: string };
+    const at = '2026-11-01T10:00:00.000Z';
+    const rows: [JsonObject, string | null][] = [
+      [{ type: 'user', content: 'Do both.', additional_content: [], additional_attributes: [] }, 'run_1'],
+      [{
+        type: 'assistant', content: '',
+        tool_calls: [
+          { id: 'c1', name: 'echo', arguments: { n: 1 }, result_id: null, reasoning_id: null, reasoning_summary: null },
+          { id: 'u1', name: 'free', arguments: { n: 9 }, result_id: null, reasoning_id: null, reasoning_summary: null },
+        ],
+        additional_content: {},
+        tool_approval_requests: [{ approval_id: 'apr_1', tool_call_id: 'c1', arguments_format: 1 }],
+      }, 'run_1'],
+      [{ type: 'tool_result', tool_results: [], tool_approval_responses: [{ approval_id: 'apr_1', approved: true, reason: null }] }, null],
+    ];
+    const payload = ((await thread.store.get(thread.key)) ?? {}) as JsonObject;
+    await thread.store.put(thread.key, { ...payload, messages: rows.map(([message, runId], index) => ({ position: index + 1, message, run_id: runId, recorded_at: at })) } as never);
+    const ran: string[] = [];
+    const agent = new AgentRuntime({
+      modes: new ModeRegistry({ default: 'guarded', modes: { guarded: { system_prompt: 'Careful.', tools: ['echo', 'free'], max_steps: 4, requires_approval: ['echo'] } } }),
+      tools: new ToolRegistry()
+        .register({ name: 'echo', handle: (args: JsonObject) => { ran.push(`echo:${String(args.n)}`); return 'ran'; } })
+        .register({ name: 'free', handle: (args: JsonObject) => { ran.push(`free:${String(args.n)}`); return 'free'; } }),
+      client: async (): Promise<LlmResponse> => ({ text: 'done', finishReason: 'stop' }),
+    });
+    await agent.send(session, '');
+    await agent.send(session, '');
+
+    expect(ran.filter((entry) => entry.startsWith('free'))).toEqual([]);
+    const outcomes = (await session.thread().messages()).map((entry) => entry.message)
+      .flatMap((row) => (row.type === 'tool_result' ? row.tool_results as JsonObject[] : [])).filter((entry) => entry.tool_call_id === 'u1').map((entry) => entry.result);
+    expect(outcomes).toEqual([INTERRUPTED]);
+  });
+});
