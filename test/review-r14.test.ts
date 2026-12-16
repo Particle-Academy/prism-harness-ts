@@ -585,10 +585,14 @@ describe('item 7 (G-406): a write made inside the runtime\'s own record window i
     expect(reentry).not.toBeNull();
     await reentry;
     const rows = await r.rows();
-    const id = parked.pendingApprovals[0]!.id;
+    // DECISION 8 (round 17): the step was replaced before the turn returned,
+    // so the turn is not awaiting approval and lists nothing.
+    expect({ finishReason: parked.finishReason, stoppedBecause: parked.stoppedBecause, pending: parked.pendingApprovals }).toEqual({ finishReason: 'replaced', stoppedBecause: 'replaced', pending: [] });
+    const [id] = [...supersededApprovals(rows)];
+    expect(id).toBeDefined();
     expect(rows.some((row) => row.type === 'user' && row.content === 'Re-entered.')).toBe(true);
-    expect(supersededApprovals(rows).has(id)).toBe(true);
-    await expect(recordApproval(r.session(), id, true)).rejects.toMatchObject({ code: 'approval_not_pending' });
+    expect(pendingApprovalIds(rows)).toEqual([]);
+    await expect(recordApproval(r.session(), id!, true)).rejects.toMatchObject({ code: 'approval_not_pending' });
   });
 
   it("control: the runtime's own rows inside its run still never supersede its step", async () => {
