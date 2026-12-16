@@ -2516,9 +2516,28 @@
             "stopped_because": null
           }
         },
-        "py": null
+        "py": {
+          "approvals": 1,
+          "free": 0,
+          "ran": [
+            1
+          ],
+          "decided": [
+            true
+          ],
+          "outcomes": [
+            "ok"
+          ],
+          "refusals": [],
+          "turn": {
+            "awaiting_approval": true,
+            "pending": 0,
+            "decided_awaiting_resume": true,
+            "stopped_because": null
+          }
+        }
       },
-      "agrees": false
+      "agrees": true
     },
     {
       "id": "apr-0031",
@@ -2591,9 +2610,26 @@
             "stopped_because": null
           }
         },
-        "py": null
+        "py": {
+          "approvals": 1,
+          "free": 0,
+          "ran": [],
+          "decided": [
+            false
+          ],
+          "outcomes": [
+            "User denied tool execution"
+          ],
+          "refusals": [],
+          "turn": {
+            "awaiting_approval": true,
+            "pending": 0,
+            "decided_awaiting_resume": true,
+            "stopped_because": null
+          }
+        }
       },
-      "agrees": false
+      "agrees": true
     }
   ]
 }

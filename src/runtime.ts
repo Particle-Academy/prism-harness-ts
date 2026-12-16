@@ -41,6 +41,8 @@ import {
   bindsCall,
   newResults,
   stepCalls,
+  unusableCallRecord,
+  type ToolCallRow,
   UNBOUND_APPROVAL_RESULT,
   ownRequests,
   revocableApprovalIds,
@@ -1599,6 +1601,12 @@ export class AgentRuntime {
         : (response.additionalContent as JsonObject | undefined);
 
       const row: JsonObject = assistantRow(response.text, toolCalls, metadata, requests);
+      // A call whose arguments the client could not use is recorded as the
+      // reference records it (round 18, thr-0055): the marker, flagged; the raw
+      // text the model sent is never stored, and the record never runs.
+      if (unusable.size > 0) {
+        row.tool_calls = (row.tool_calls as ToolCallRow[]).map((call, at) => (unusable.has(toolCalls[at]!) ? unusableCallRecord(call) : call));
+      }
       if (requests.length > 0) {
         row.harness_tool_names = offered.map(tool => tool.name);
         // The steps this run has used, its children's included, which its

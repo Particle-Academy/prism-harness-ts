@@ -1,6 +1,6 @@
 import type { JsonObject, JsonValue } from './json.js';
 import { createHash } from 'node:crypto';
-import { usableArguments } from './tool-arguments.js';
+import { UNUSABLE_ARGUMENTS_RECORD, usableArguments } from './tool-arguments.js';
 import { canonicalJson } from './tool-policy.js';
 
 /**
@@ -176,6 +176,16 @@ export function assistantRow(
     additional_content: { ...additionalContent },
     tool_approval_requests: approvalRequests.map((request) => ({ ...request })),
   };
+}
+
+/**
+ * A call whose arguments are unusable, as it is recorded and viewed (round 18,
+ * thr-0055): UNUSABLE_ARGUMENTS_RECORD in place of its arguments, flagged
+ * `arguments_malformed: true`, its other keys in place. @internal
+ */
+export function unusableCallRecord(call: ToolCallRow): ToolCallRow {
+  const { id, name, arguments: _arguments, arguments_malformed: _flag, ...rest } = call;
+  return { id, name, arguments: UNUSABLE_ARGUMENTS_RECORD, arguments_malformed: true, ...rest } as unknown as ToolCallRow;
 }
 
 export function toolResultEntry(call: ToolCallInput, result: string): ToolResultEntry {
@@ -2119,18 +2129,13 @@ function normalise(row: JsonObject, view: JsonObject[]): JsonObject | null {
         })),
       );
       // A call whose stored arguments are not usable (malformed_tool_call_arguments)
-      // keeps its RAW stored value in the view, flagged `arguments_malformed: true`
-      // (round 18, thr-0055, the reference's shape). It is never sent as it is: a
-      // client refuses it before building the request (prism-ts 0.13.0's replay
-      // guard), so neither the raw text nor a made-up {} reaches a provider.
+      // is viewed as the reference records it (round 18, thr-0055): the marker
+      // UNUSABLE_ARGUMENTS_RECORD flagged `arguments_malformed: true`, never the
+      // raw text and never a made-up {}. A client never sends the marker: prism-ts
+      // refuses an unanswered one and sends an answered one with no arguments.
       const stored = stepCalls(row);
       if (stored.some((call) => usableArguments(call.arguments) === null)) {
-        normalised.tool_calls = normalised.tool_calls.map((call, at) => {
-          const raw = stored[at]!.arguments;
-          if (usableArguments(raw) !== null) return call;
-          const { id, name, arguments: _usable, ...rest } = call;
-          return { id, name, arguments: raw as JsonValue, arguments_malformed: true, ...rest } as unknown as ToolCallRow;
-        });
+        normalised.tool_calls = normalised.tool_calls.map((call, at) => (usableArguments(stored[at]!.arguments) === null ? unusableCallRecord(call) : call));
       }
       STORED_ARGUMENT_KEYS.set(normalised, keys);
       return normalised;

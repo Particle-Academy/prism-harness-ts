@@ -49,8 +49,11 @@ describe('a tool call whose arguments are not an object', () => {
     expect(requests).toHaveLength(2);
     expect(JSON.stringify(requests[1]!.messages)).toContain('Not run: the arguments for lookup are not a JSON object.');
 
-    const assistant = rows.find(row => row.type === 'assistant') as {tool_calls: {arguments: unknown}[]};
-    expect(assistant.tool_calls[0]!.arguments).toEqual({});
+    // Round 18 (thr-0055): recorded as the reference's core records it, the
+    // marker "]" flagged arguments_malformed; never the raw text, never {}.
+    const assistant = rows.find(row => row.type === 'assistant') as {tool_calls: {arguments: unknown; arguments_malformed?: unknown}[]};
+    expect(assistant.tool_calls[0]!.arguments).toBe(']');
+    expect(assistant.tool_calls[0]!.arguments_malformed).toBe(true);
   });
 
   it('does not ask a person to approve it', async () => {
@@ -126,8 +129,11 @@ describe('arguments as the loop reads them', () => {
     expect(requests).toHaveLength(2);
     expect(JSON.stringify(requests[1]!.messages)).toContain('Not run: the arguments for lookup are not a JSON object.');
 
-    const assistant = rows.find(row => row.type === 'assistant') as {tool_calls: {arguments: unknown}[]};
-    expect(assistant.tool_calls[0]!.arguments).toEqual({});
+    // Round 18 (thr-0055): recorded as the reference's core records it, the
+    // marker "]" flagged arguments_malformed; never the raw text, never {}.
+    const assistant = rows.find(row => row.type === 'assistant') as {tool_calls: {arguments: unknown; arguments_malformed?: unknown}[]};
+    expect(assistant.tool_calls[0]!.arguments).toBe(']');
+    expect(assistant.tool_calls[0]!.arguments_malformed).toBe(true);
   });
 
   it('keeps a control character inside a string and accepts a long digit key', async () => {

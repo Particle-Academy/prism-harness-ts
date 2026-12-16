@@ -27,10 +27,11 @@
   what a provider is sent; a result paired by id alone is sent under its
   call's ids and tool name. Stored string arguments that encode an object are
   keyed and sent as that object; an empty arguments string is `{}`, so a host
-  copy stored as `""` of an open call is no call. A call whose stored
-  arguments cannot be used reaches the model client with its raw value and
-  `arguments_malformed: true` (it was `{}`); the client must refuse it rather
-  than send it, as prism-ts does.
+  copy stored as `""` of an open call is no call.
+- A call whose arguments cannot be used is stored, and reaches the model
+  client, as the PHP reference records it: arguments `"]"` with
+  `arguments_malformed: true` (it was `{}`). The text the model sent is never
+  stored, and the record can never run.
 - A turn reports `parked_elsewhere` (not `replaced`) while a newer step has
   any unresolved approval, decided or not, and takes no further model step
   over a newer step with an open call. Each call of a batch is re-checked

@@ -10,9 +10,8 @@ import { body, PROVIDERS } from './support/sent-requests.js';
  * usable is recorded and viewed as the reference's core records it: the marker
  * "]" (UNUSABLE_ARGUMENTS_RECORD), flagged `arguments_malformed: true`. The raw
  * text is never stored or sent, and "]" can never decode, so a record read back
- * never runs. Only "" is {} (thr-0056). It is never sent as
- * it is: a client refuses it before building the request (prism-ts 0.13.0,
- * malformed_tool_call_arguments), which the request oracle here models.
+ * never runs. Only "" is {} (thr-0056). "]" is never sent: the request
+ * oracle here refuses a flagged call (malformed_tool_call_arguments).
  */
 const network = vi.fn(() => { throw new Error('A test tried to use the network.'); });
 beforeEach(() => { vi.stubGlobal('fetch', network); });
