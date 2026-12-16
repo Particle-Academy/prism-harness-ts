@@ -18,6 +18,9 @@ import { PROVIDERS, body, duplicateIds, unanswered, type Provider } from './supp
 // recordApproval, a host's thread().record(). Every check of what the model
 // is shown reads the request ACTUALLY SENT. No network; stores in memory.
 
+const REPLACED = 'Tool call was not run because a later step replaced it';
+const INTERRUPTED = 'Tool call was interrupted, it may have run';
+
 const network = vi.fn(() => { throw new Error('A test tried to use the network.'); });
 beforeEach(() => { vi.stubGlobal('fetch', network); });
 afterEach(() => { expect(network).not.toHaveBeenCalled(); vi.unstubAllGlobals(); });
@@ -197,9 +200,12 @@ describe('G-418: an exact host copy of a step never sends a provider item id twi
     for (const provider of PROVIDERS) expect(unanswered(provider, body(provider, r.requests.at(-1)!.messages as JsonObject[]))).toEqual([]);
   });
 
-  it('with an earlier host row carrying h1 shout {}, a later [h1 shout {}, h1 shout {value: b}] keeps only the second call, and sends its own result', async () => {
+  // Fourth edition: the earlier h1 shout {} is still OPEN (no result) when
+  // the later row repeats it, so the row shows it is a copy (READY 1(a)(i));
+  // the earlier call, with no outcome, replays as interrupted (thr-0050).
+  it('with an earlier OPEN host call h1 shout {}, a later [h1 shout {}, h1 shout {value: b}] keeps only the second call, and sends its own result', async () => {
     const r = rig({ tools: ['echo', 'shout'], gated: [] });
-    await r.session.thread().record([{ type: 'user', content: 'go' }, hostStep([['h1', 'shout', {}, null]]), result('h1', 'shout', {}, 'loud')]);
+    await r.session.thread().record([{ type: 'user', content: 'go' }, hostStep([['h1', 'shout', {}, null]])]);
     await r.session.thread().record([hostStep([['h1', 'shout', {}, null], ['h1', 'shout', { value: 'b' }, null]])]);
     // The host's answer row carries the kept call's own result first, then a
     // result for the copy that was removed: the copy's result answers no call
@@ -208,19 +214,61 @@ describe('G-418: an exact host copy of a step never sends a provider item id twi
     await r.session.thread().record([{ ...result('h1', 'shout', { value: 'b' }, 'louder'), tool_results: [...(result('h1', 'shout', { value: 'b' }, 'louder').tool_results as JsonObject[]), ...(result('h1', 'shout', {}, 'again').tool_results as JsonObject[])] }]);
     await r.agent.send(r.session, 'next');
 
-    expect(answers(r.requests.at(-1)!)).toEqual([{ calls: ['h1'], results: [['h1', 'loud']] }, { calls: ['h1'], results: [['h1', 'louder']] }]);
+    // The earlier call has no outcome: the runtime's send writes the replaced
+    // denial for it (the placement alone would answer it interrupted, thr-0050).
+    expect(answers(r.requests.at(-1)!)).toEqual([{ calls: ['h1'], results: [['h1', REPLACED]] }, { calls: ['h1'], results: [['h1', 'louder']] }]);
     for (const provider of PROVIDERS) expect(unanswered(provider, body(provider, r.requests.at(-1)!.messages as JsonObject[]))).toEqual([]);
   });
 
-  it('ruling 6 (two passes): when the removed copy\'s result comes FIRST in the row, the kept call still gets its OWN result; the copy\'s result is not sent', async () => {
+  it('ruling 6 (passes): when the removed copy\'s result comes FIRST in the row, the kept call still gets its OWN result; the copy\'s result is not sent', async () => {
     const r = rig({ tools: ['echo', 'shout'], gated: [] });
-    await r.session.thread().record([{ type: 'user', content: 'go' }, hostStep([['h1', 'shout', {}, null]]), result('h1', 'shout', {}, 'loud')]);
+    await r.session.thread().record([{ type: 'user', content: 'go' }, hostStep([['h1', 'shout', {}, null]])]);
     await r.session.thread().record([hostStep([['h1', 'shout', {}, null], ['h1', 'shout', { value: 'b' }, null]])]);
     await r.session.thread().record([{ ...result('h1', 'shout', {}, 'again'), tool_results: [...(result('h1', 'shout', {}, 'again').tool_results as JsonObject[]), ...(result('h1', 'shout', { value: 'b' }, 'louder').tool_results as JsonObject[])] }]);
     await r.agent.send(r.session, 'next');
 
-    expect(answers(r.requests.at(-1)!)).toEqual([{ calls: ['h1'], results: [['h1', 'loud']] }, { calls: ['h1'], results: [['h1', 'louder']] }]);
+    // The earlier call has no outcome: the runtime's send writes the replaced
+    // denial for it (the placement alone would answer it interrupted, thr-0050).
+    expect(answers(r.requests.at(-1)!)).toEqual([{ calls: ['h1'], results: [['h1', REPLACED]] }, { calls: ['h1'], results: [['h1', 'louder']] }]);
     for (const provider of PROVIDERS) expect(unanswered(provider, body(provider, r.requests.at(-1)!.messages as JsonObject[]))).toEqual([]);
+  });
+});
+
+describe('G-418 fourth edition: a host repeat is a copy only when its row shows it', () => {
+  it('keeps a host step that asks the same call again after its answer (a Gemini-style id), and runs it only with a person (G-418)', async () => {
+    const r = rig({ tools: ['echo'], gated: ['echo'] });
+    await r.session.thread().record([
+      { type: 'user', content: 'go' },
+      hostStep([['echo', 'echo', { n: 1 }, 'apr_1']]),
+      { ...result('echo', 'echo', { n: 1 }, 'first answer'), tool_approval_responses: [{ approval_id: 'apr_1', approved: true, reason: null }] },
+      { type: 'assistant', content: 'Done once.', tool_calls: [], tool_approval_requests: [] },
+      { type: 'user', content: 'again' },
+      hostStep([['echo', 'echo', { n: 1 }, 'apr_2']]),
+    ]);
+    // A step of its own, with its own request: nothing runs before a person decides.
+    const step = (await r.session.thread().readerRows()).at(-1)!;
+    expect((step.tool_calls as JsonObject[]).map((call) => call.id)).toEqual(['echo']);
+    await recordApproval(r.session, 'apr_2', true);
+    r.queue.push({ text: 'Done twice.', finishReason: 'stop' });
+    await r.agent.send(r.session, '');
+    expect(r.ran).toEqual([{ tool: 'echo', n: 1 }]);
+    r.queue.push({ text: 'Again.', finishReason: 'stop' });
+    await r.agent.send(r.session, '');
+    expect(r.ran).toEqual([{ tool: 'echo', n: 1 }]);
+  });
+
+  it('a host row re-carrying an earlier approval id is a copy even after the answer (READY 1(a)(ii)): its call is no call, nothing runs', async () => {
+    const r = rig({ tools: ['echo'], gated: ['echo'] });
+    await r.session.thread().record([
+      { type: 'user', content: 'go' },
+      hostStep([['echo', 'echo', { n: 1 }, 'apr_1']]),
+      { ...result('echo', 'echo', { n: 1 }, 'first answer'), tool_approval_responses: [{ approval_id: 'apr_1', approved: true, reason: null }] },
+      hostStep([['echo', 'echo', { n: 1 }, 'apr_1']]),
+    ]);
+    expect((await r.session.thread().readerRows()).at(-1)!.tool_calls).toEqual([]);
+    r.queue.push({ text: 'ok', finishReason: 'stop' });
+    await r.agent.send(r.session, 'next');
+    expect(r.ran).toEqual([]);
   });
 });
 

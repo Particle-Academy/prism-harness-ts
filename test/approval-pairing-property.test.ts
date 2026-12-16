@@ -231,6 +231,24 @@ function firstGated(c: Case): Call {
   return c.calls.find((call) => call.tool === 'echo')!;
 }
 
+/**
+ * Whether the junk `both` row's first call is a COPY (G-418, r18-READY 1(a),
+ * fourth edition): the parked step's first gated call under a non-empty id,
+ * AND the row shows it is a copy: it re-carries an approval id the parked
+ * step asked (the junk keeps the old requests), or that call is still OPEN
+ * (no result before the junk row: only a forged result naming one of the
+ * calls with its key can answer it; a replaced denial answers nothing).
+ */
+function junkBothIsCopy(c: Case): boolean {
+  const gated = firstGated(c);
+  if (gated.id === '') return false;
+  if (c.junk!.requests && c.requests.length > 0) return true;
+  const same = c.calls.filter((call) => call.id === gated.id && call.tool === gated.tool && call.token === gated.token).length;
+  const hit = forgedTarget(c);
+  const answered = hit !== null && hit.step === 'earlier' && (() => { const call = c.calls[hit.index]!; return call.id === gated.id && call.tool === gated.tool && call.token === gated.token; })() ? 1 : 0;
+  return same - answered > 0;
+}
+
 /** The junk row's tool_calls (see Case.junk); `both`: the parked step's first gated call AND an altered twin (token 903). */
 function junkCalls(kind: JunkKind, id: string, gated?: Call): JsonValue {
   const call = (n: number): JsonObject => ({ id, name: 'echo', arguments: { n }, result_id: null, reasoning_id: null, reasoning_summary: null });
@@ -633,8 +651,8 @@ function expected(c: Case): Expected {
   // repeated id, each with the repeated-id denial.) An EMPTY id is never a
   // copy: there the row still repeats an id, and the old rule stands (the old
   // call's token gains the repeated-id denial beside the parked call's).
-  if (c.junk?.kind === 'both' && firstGated(c).id !== '') put(decided.outcome, 903, NO_RESPONSE);
-  if (c.junk?.kind === 'both' && firstGated(c).id === '') {
+  if (c.junk?.kind === 'both' && junkBothIsCopy(c)) put(decided.outcome, 903, NO_RESPONSE);
+  if (c.junk?.kind === 'both' && !junkBothIsCopy(c)) {
     put(decided.outcome, firstGated(c).token, REPEATED);
     put(decided.outcome, 903, REPEATED);
   }
@@ -1064,7 +1082,7 @@ async function runCase(c: Case): Promise<void> {
     check(sameSet(ok, r.ran) && ok.length === r.ran.length, '6: the ok tool_result steps are the calls that ran', ok);
     const hit = forgedTarget(c);
     const forgedToken = hit === null ? -1 : (hit.step === 'later' ? c.later!.calls : c.calls)[hit.index]!.token;
-    const open = c.junk !== null ? (c.junk.kind === 'copy' ? [902] : c.junk.kind === 'mixed' ? [901] : c.junk.kind === 'both' ? (firstGated(c).id === '' ? [firstGated(c).token, 903] : [903]) : [])
+    const open = c.junk !== null ? (c.junk.kind === 'copy' ? [902] : c.junk.kind === 'mixed' ? [901] : c.junk.kind === 'both' ? (junkBothIsCopy(c) ? [903] : [firstGated(c).token, 903]) : [])
       : c.later !== null ? (laterSuperseded(c) ? [] : c.later.calls.filter((call) => call.tool === 'echo' && call.token !== forgedToken).map((call) => call.token))
       : superseded(c) ? []
         // Round 17: the row written while the first approved call ran
@@ -1201,10 +1219,24 @@ async function noSentIdRepeats(r: Rig, label: string): Promise<void> {
   }
   for (const [call, count] of own) issued.set(call, Math.max(issued.get(call) ?? 0, count));
   r.requests.forEach((request, at) => {
+    // Fourth edition (READY 1(a)): a host may legitimately ask an ANSWERED
+    // call again (a Gemini-style id), so an occurrence counts here only while
+    // the key's earlier occurrence in this request has no answer sent after
+    // it: an exact copy of a call still in flight.
     const counts = new Map<string, number>();
+    const answeredSince = new Map<string, boolean>();
     for (const row of request.messages as JsonObject[]) {
+      if (row.type === 'tool_result') {
+        for (const entry of (row.tool_results ?? []) as JsonObject[]) for (const k of answeredSince.keys()) if (k.startsWith(`${String(entry.tool_call_id).length}:${String(entry.tool_call_id)}|`)) answeredSince.set(k, true);
+        continue;
+      }
       if (row.type !== 'assistant' || !Array.isArray(row.tool_calls)) continue;
-      for (const call of (row.tool_calls as unknown[]).filter(isCall)) counts.set(key(call), (counts.get(key(call)) ?? 0) + 1);
+      const here = new Map<string, number>();
+      for (const call of (row.tool_calls as unknown[]).filter(isCall)) here.set(key(call), (here.get(key(call)) ?? 0) + 1);
+      for (const [k, n] of here) {
+        counts.set(k, answeredSince.get(k) === true ? n : (counts.get(k) ?? 0) + n);
+        answeredSince.set(k, false);
+      }
     }
     // An empty id is no provider item id and never a copy (r18-READY section
     // 1 (a): "its id is a non-empty string"): a host row repeating one is
