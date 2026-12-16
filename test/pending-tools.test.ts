@@ -44,7 +44,10 @@ class Store extends MemorySessionStore {
   readonly written: string[] = [];
   constructor(private readonly kind: Durability) { super(); }
   override durability(): Durability { return this.kind; }
+  /** Refuse a task-list write that holds a task (a store failing right after the step is held). */
+  failHolds = false;
   override async put(key: string, payload: JsonObject, ttlSeconds: number | null = null): Promise<void> {
+    if (this.failHolds && key.endsWith(':tasks') && JSON.stringify(payload).includes('"state":"held"')) throw new Error('store write failed');
     this.written.push(`${key}=${JSON.stringify(payload)}`);
     return super.put(key, payload, ttlSeconds);
   }
@@ -642,6 +645,113 @@ describe('G-391.6 A: tools that outlast their turn', () => {
     const mine = (await tasks.find('plan-1'))!;
     expect(mine.state()).toBe('held');
     expect(mine.toRecord()).toMatchObject({ held_run: response.runId, held_until: r.clock + 1800 });
+  });
+
+  // -- the reference's second review (structured seam, failed-after-hold, stream actor, forged cost) --
+
+  it.each([
+    ['uncapped', null],
+    ['capped', 1],
+  ])('a structured turn holds its pending call (%s): awaiting, refused, no marker anywhere, then the result pairs on the resumed request', async (_label, cap) => {
+    const r = new Rig();
+    const schema = { name: 'doc', type: 'object', properties: { ok: { type: 'boolean' } }, required: ['ok'] };
+    r.queue.push({ text: '', finishReason: 'tool_calls', costUsd: 0.01, toolCalls: [{ id: 'fc_w', name: 'write_doc', arguments: {}, resultId: 'call_w' }] });
+    const context = cap === null ? undefined : new RunContext(RunLedger.start('host-root'), new RunBudget(8, cap));
+
+    const response = await r.runtime.sendStructured(r.session(), 'go', schema, undefined, context);
+
+    expect(response.structured).toBeNull();
+    expect(response.finishReason).toBe('awaiting_tool');
+    expect(response.awaitingTool.map((call) => call.toolCallId)).toEqual(['fc_w']);
+    expect((await r.session().run())?.status).toBe('awaiting_tool');
+    expect(await code(r.runtime.sendStructured(r.session(), 'again', schema))).toBe('awaiting_tool');
+    expect(await code(r.runtime.send(r.session(), 'again'))).toBe('awaiting_tool');
+    expect(r.requests).toHaveLength(1);
+    expect(JSON.stringify(await r.session().thread().messages())).not.toContain(PENDING_TEXT);
+    expect(JSON.stringify(r.requests)).not.toContain(PENDING_TEXT);
+
+    expect(await r.session().completeTool(r.capabilities[0]!, 'written')).toBe('ok');
+    // A structured turn is resumed by its host, with its schema.
+    r.queue.push({ text: '{"ok":true}', finishReason: 'stop', costUsd: 0.01, structured: { ok: true } });
+    expect((await r.runtime.sendStructured(r.session(), '', schema, undefined, context)).structured).toEqual({ ok: true });
+
+    const sent = r.requests[1]!.messages.flatMap((row) => (Array.isArray(row.tool_results) ? row.tool_results as JsonObject[] : []));
+    expect(sent.map((entry) => [entry.tool_call_id, entry.tool_call_result_id, entry.result])).toEqual([['fc_w', 'call_w', 'written']]);
+    expect(JSON.stringify(r.requests)).not.toContain(PENDING_TEXT);
+  });
+
+  it('a run that fails after its step was held can still be cancelled: calls cancelled, run stays failed, nothing resumes', async () => {
+    const r = new Rig();
+    const tasks = r.session().tasks({ now: () => r.clock });
+    await tasks.add('Write', 'plan-1');
+    r.durable.failHolds = true;
+    r.queue.push(r.calls(['grab', 'call_g'], ['write_doc', 'call_w']), { text: 'never', finishReason: 'stop' });
+
+    await expect(r.runtime.send(r.session(), 'go')).rejects.toThrow();
+    r.durable.failHolds = false;
+    expect((await r.session().run())?.status).toBe('failed');
+    expect(await code(r.runtime.send(r.session(), 'next'))).toBe('awaiting_tool');
+
+    expect(await r.session().cancelPendingTools()).toBe(true);
+
+    expect(await r.storedResults('call_w')).toEqual([CANCELLED_TEXT]);
+    expect((await r.session().run())?.status).toBe('failed');
+    expect(await r.session().completeTool(r.capabilities[0]!, 'late')).toBe('already_done');
+    expect(r.requests).toHaveLength(1);
+    expect((await r.runtime.send(r.session(), 'next')).text).toBe('never');
+  });
+
+  it('a streamed run holds the claims its own turn made, and its resume keeps the actor', async () => {
+    const r = new Rig();
+    const tasks = r.session().tasks({ now: () => r.clock });
+    await tasks.add('Write', 'plan-1');
+    r.queue.push(r.calls(['grab', 'call_g'], ['write_doc', 'call_w']));
+    const context = new RunContext(RunLedger.start('x'), new RunBudget(8), null, 0, { actor: 'alice', metadataOnly: true });
+
+    const stream = r.runtime.streamSteps(r.session(), 'go', undefined, context);
+    let step = await stream.next();
+    while (step.done !== true) step = await stream.next();
+
+    expect(step.value.finishReason).toBe('awaiting_tool');
+    expect((await tasks.find('plan-1'))!.state()).toBe('held');
+    expect(((await r.session().pendingToolRecord())!.resume as JsonObject).actor).toBe('alice');
+  });
+
+  it('a forged resume record cannot lift the configured spend ceiling: the resume makes at most one call', async () => {
+    let clock = 1_800_000_000;
+    const capabilities: string[] = [];
+    const requests: LlmRequest[] = [];
+    const registry = new ModeRegistry({ modes: {}, agents: { planner: { owner: 'app', modes: { chat: { system_prompt: 'Work.', tools: ['write_doc', 'tick'] } } } } });
+    const tools = new ToolRegistry();
+    tools.forAgent('planner').register({ name: 'write_doc', handle: () => pendingTool({ start: (capability: string) => { capabilities.push(capability); }, deadlineSeconds: 900 }) }, 'app');
+    tools.forAgent('planner').register({ name: 'tick', handle: () => 'ticked' }, 'app');
+    const runtime = new AgentRuntime({
+      agents: { planner: { spend_ceiling: 0.105 } }, modes: registry, tools, now: () => clock,
+      client: async (request) => {
+        requests.push(request);
+        // Every step costs 0.1 and asks for another: only a budget stops it.
+        return requests.length === 1
+          ? { text: '', finishReason: 'tool_calls', costUsd: 0.1, toolCalls: [{ id: 'call_w', name: 'write_doc', arguments: {} }] }
+          : { text: '', finishReason: 'tool_calls', costUsd: 0.1, toolCalls: [{ id: `call_t${requests.length}`, name: 'tick', arguments: {} }] };
+      },
+    });
+    const durable = new Store('durable'), ephemeral = new Store('volatile');
+    const harness = new PrismHarness({ drivers: { ephemeral: () => ephemeral, durable: () => durable }, stores: { ephemeral: 'ephemeral', durable: 'durable' }, runtime });
+    const session = harness.pending({ type: 'User', id: 1 }, 'planner').session('support') as unknown as Session;
+    await session.usingMode('chat');
+    vi.spyOn(process, 'emitWarning').mockImplementation(() => undefined);
+
+    expect((await runtime.send(session, 'go')).finishReason).toBe('awaiting_tool');
+    // The durable record is forged: any cost cap, a fresh step count, nothing spent.
+    await session.changePendingTools(async (record) => {
+      const resume = record!.resume as JsonObject;
+      return { record: { ...record!, resume: { ...resume, max_cost_usd: 1e9, max_steps: 1000, steps_used: 0, cost_usd: 0 } }, value: null };
+    });
+    clock += 1;
+    expect(await session.completeTool(capabilities[0]!, 'written')).toBe('ok');
+
+    // The resume ran (one call), and the configured ceiling stopped the next one.
+    expect(requests).toHaveLength(2);
   });
 
   it('LEAK TEST: the raw capability appears in no event, step, log, store value, thread row or response', async () => {
