@@ -980,7 +980,7 @@ export class Session {
     // Under the THREAD lock too: a run's own write checks its fence inside
     // that lock, so a takeover (a new token) waits for a write already past
     // its fence, and the lease never changes hands in the middle of one.
-    return this.#threadOf().withWriteLock(() => this.#withLease(async (record) => {
+    return this.thread().withWriteLock(() => this.#withLease(async (record) => {
       const live = record === null ? {} : liveRuns(record.runs, now, runId);
       if (resume && Object.keys(live).length > 0) throw HarnessError.runLive();
       const token = record !== null && Object.keys(live).length > 0 ? record.token : randomBytes(16).toString('hex');
