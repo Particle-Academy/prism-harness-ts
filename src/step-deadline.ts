@@ -86,10 +86,24 @@ export function isDeadlineFailure(failure: unknown, reason: unknown): boolean {
   return false;
 }
 
-/** What a client answered after its step's deadline had passed: refused, never returned. */
-export class LateStepAnswer<T> extends Error {
-  constructor(readonly answer: T) {
+/**
+ * A client answered after its step's deadline had passed: refused, never
+ * returned. Only the cost it reported is kept, to charge it; the answer
+ * itself (text, tool calls) is dropped here, so it cannot travel on as the
+ * cause of the error the run ends with.
+ */
+export class LateStepAnswer extends Error {
+  readonly costUsd: number | null;
+
+  constructor(answer: unknown) {
     super('The model step answered after its deadline.');
     this.name = 'LateStepAnswer';
+    let cost: unknown = null;
+    try {
+      cost = typeof answer === 'object' && answer !== null ? (answer as { costUsd?: unknown }).costUsd : null;
+    } catch {
+      cost = null;
+    }
+    this.costUsd = typeof cost === 'number' && Number.isFinite(cost) ? cost : null;
   }
 }

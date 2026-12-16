@@ -1,4 +1,5 @@
 import { mkdtemp } from 'node:fs/promises';
+import { inspect } from 'node:util';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { describe, expect, it } from 'vitest';
@@ -457,4 +458,59 @@ describe('G-430 end to end: a subagent child stopped by its deadline', () => {
       expect(parentRequests).toHaveLength(1);
     },
   );
+});
+
+describe('G-430 review round 3', () => {
+  it('keeps only the cost of a refused late answer: its text and tool calls never ride on the error', async () => {
+    const run = RunContext.root('late-leak', new RunBudget(10, 5, 3600));
+    const failure = await runtime(onAbort((resolve) => {
+      resolve({ text: 'LATE-SECRET-TEXT', finishReason: 'tool_calls', toolCalls: [{ id: 'c1', name: 'LATE-SECRET-TOOL', arguments: { q: 'LATE-SECRET-ARG' } }], costUsd: 0.25 });
+    }))
+      .send((await aSession()).withStepDeadline(0.05), 'go', undefined, run)
+      .catch((error: unknown) => error);
+
+    expect((failure as HarnessError).code).toBe('step_deadline_exceeded');
+    const shown = inspect(failure, { depth: 20, showHidden: true });
+    expect(shown).not.toContain('LATE-SECRET-TEXT');
+    expect(shown).not.toContain('LATE-SECRET-TOOL');
+    expect(shown).not.toContain('LATE-SECRET-ARG');
+    expect(run.ledger.costUsd).toBe(0.25);
+  });
+
+  it('accepts a client that returns a plain value rather than a promise', async () => {
+    const plain = ((_request: LlmRequest) => done) as unknown as (request: LlmRequest) => Promise<LlmResponse>;
+    const response = await runtime(plain).send((await aSession()).withStepDeadline(30), 'go');
+
+    expect(response.text).toBe('done');
+  });
+
+  it('leaves a late failure whose cause getter throws as the client\'s own failure', async () => {
+    const hostile = new AuthFailure('401');
+    Object.defineProperty(hostile, 'cause', { get() { throw new Error('hostile getter'); } });
+    const failure = await runtime(onAbort((_resolve, reject) => { reject(hostile); }))
+      .send((await aSession()).withStepDeadline(0.05), 'go', undefined, RunContext.root('hostile', new RunBudget(10, null, 3600)))
+      .catch((error: unknown) => error);
+
+    expect(failure).toBe(hostile);
+  });
+
+  it('ends the cause walk on a cycle: a non-deadline cycle stays a failure, a timeout in it is the deadline', async () => {
+    const a = new AuthFailure('a');
+    const b = new AuthFailure('b');
+    Object.assign(a, { cause: b });
+    Object.assign(b, { cause: a });
+    const plainCycle = await runtime(onAbort((_resolve, reject) => { reject(a); }))
+      .send((await aSession()).withStepDeadline(0.05), 'go', undefined, RunContext.root('cycle', new RunBudget(10, null, 3600)))
+      .catch((error: unknown) => error);
+    expect(plainCycle).toBe(a);
+
+    const c = new AuthFailure('c');
+    const timeout = new ProviderTimeout('t');
+    Object.assign(c, { cause: timeout });
+    Object.assign(timeout, { cause: c });
+    const timedCycle = await runtime(onAbort((_resolve, reject) => { reject(c); }))
+      .send((await aSession()).withStepDeadline(0.05), 'go', undefined, RunContext.root('cycle-t', new RunBudget(10, null, 3600)))
+      .catch((error: unknown) => error);
+    expect((timedCycle as HarnessError).code).toBe('step_deadline_exceeded');
+  });
 });

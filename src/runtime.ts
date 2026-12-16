@@ -69,7 +69,7 @@ import { planApprovalGate } from './plans/tools.js';
 import { LateStepAnswer, isDeadlineFailure, partialTextOf, stepDeadlineFor, stepDeadlineSeconds, type StepDeadline } from './step-deadline.js';
 
 /** The client's answer, or the abort reason once `signal` aborts; a late answer is dropped. */
-function abortableStep<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+function abortableStep<T>(work: T | PromiseLike<T>, signal: AbortSignal): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     const aborted = (): void => {
       // One macrotask of grace: a client that honours the signal rejects
@@ -77,7 +77,8 @@ function abortableStep<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
       // A client that ignores the signal is stopped here regardless.
       setTimeout(() => { reject(signal.reason); }, 0);
     };
-    work.then(
+    // Promise.resolve: a client may hand back a plain value rather than a promise.
+    Promise.resolve(work).then(
       (value) => { signal.removeEventListener('abort', aborted); if (signal.aborted) reject(new LateStepAnswer(value)); else resolve(value); },
       (error: unknown) => { signal.removeEventListener('abort', aborted); reject(error); },
     );
@@ -1427,8 +1428,7 @@ export class AgentRuntime {
       if (failure instanceof LateStepAnswer) {
         // Answered inside the grace, after the deadline: refused, and charged
         // what it reports (unmetered when it reports nothing).
-        const late = failure.answer as LlmResponse;
-        const cost = typeof late.costUsd === 'number' ? late.costUsd : null;
+        const cost = failure.costUsd;
         console.warn(`A model step answered after its ${deadline.bound} deadline; the answer was refused.`);
         return { passed: failure, partialText: null, stoppedBy: 'late answer', costUsd: cost };
       }
