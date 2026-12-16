@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Added: `mediaInputBound`, the media input cost bound (G-391.1)
+
+- `mediaInputBound(parts, price, { provider, baseTokens, serverTools, inspector, counter })`
+  returns the most input tokens and USD a call carrying documents, audio or
+  video can cost, part by part, with the source of each bound. It is the same
+  function as the PHP reference's `MediaInputBound::compute`, pinned by the
+  `harness-media-bound` corpus. A part with no justified bound is refused
+  (`budget_input_unbounded`), as is media the provider does not take
+  (`media_unsupported`); both are new `HarnessError` codes.
+- This port has no USD call cap yet, so the runtime does not call it.
+
 ### Fixed: every request a provider is sent answers every call, in its own step (G-387 round 17)
 
 - The replay places each step's results directly after that step, past any

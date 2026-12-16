@@ -160,6 +160,8 @@ export type { SubagentOutcome, SubagentResult } from './subagent-runner.js';
 export { admitAttachments } from './attachments.js';
 export { RegistrationCollision } from './registration.js';
 export type { Attachment, MediaLike } from './attachments.js';
+export { DEFAULT_COUNT_MARGIN, MAX_TOKENS, MediaBound, MediaPartBound, mediaInputBound } from './media-bound.js';
+export type { MediaBoundDiagnostic, MediaBoundSource, MediaInputBoundOptions, MediaKind, MediaPart, MediaTransport, MediaUnits } from './media-bound.js';
 
 export { PLAN_BUDGET_EXHAUSTED, PlanBudget, PlanBudgetInvalid } from './plans/budget.js';
 export type { PlanBudgetConfig, PlanBudgetGrant, PlanBudgetHold, PlanBudgetLimit, PlanBudgetMode, PlanBudgetSettings, PlanBudgetState } from './plans/budget.js';
