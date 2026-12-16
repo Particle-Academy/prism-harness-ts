@@ -383,6 +383,29 @@ describe('G-391.5 the run reaper', () => {
     expect(r.seen.filter((event) => event.type === 'run.index_overflowed')).toEqual([]);
   });
 
+  it('logs a run it could not index under one stable key, at warning, with no error text', async () => {
+    const r = new Rig();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const durable = new (class extends Store {
+      override async withLock<T>(key: string, callback: () => T | Promise<T>, ttl?: number, wait?: number): Promise<T> {
+        if (key === RUN_INDEX_KEY) throw new RangeError('secret-looking detail sk-live-123');
+        return super.withLock(key, callback, ttl, wait);
+      }
+    })('durable');
+    const ephemeral = new Store('volatile');
+    const theirs = new PrismHarness({
+      drivers: { ephemeral: () => ephemeral, durable: () => durable }, stores: { ephemeral: 'ephemeral', durable: 'durable' }, runtime: r.runtime,
+      runs: { installationId: 'inst-a', now: () => T0, process: { host: 'host-a', pid: 4242, processStartedAt: WORKER_START } },
+    });
+    const session = theirs.for({ type: 'User', id: 1 }).session('chat') as unknown as Session;
+    const runId = `run_${'d'.repeat(24)}`;
+    // The run still begins: the index is a candidate list, never the run's state.
+    await session.beginRun(runId, 'chat', 'openai', 'gpt-4o', undefined, undefined, false, 300);
+
+    expect((await session.run())!.status).toBe('running');
+    expect(warn.mock.calls).toEqual([['prism-harness.run_index_write_failed', { session_key: session.key(), run_id: runId, error: 'RangeError' }]]);
+  });
+
   it('ends a dead run whose cancel was requested as cancelled, never as failed', async () => {
     const r = new Rig();
     const runId = await r.crashed();

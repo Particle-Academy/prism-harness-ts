@@ -23,6 +23,12 @@ export const RUN_INDEX_KEY = 'prism-harness:runs:running';
 export const RUN_INDEX_MAX = 5000;
 /** `{count}`: entries the cap dropped since a sweep last announced them. */
 export const RUN_INDEX_DROPPED_KEY = 'prism-harness:runs:running:dropped';
+/**
+ * The log key of a run that could not be indexed: such a run is never reaped.
+ * `console.warn(key, { session_key, run_id, error })`, `error` the error's
+ * name only, never its message. Hosts should alert on it.
+ */
+export const RUN_INDEX_WRITE_FAILED_LOG = 'prism-harness.run_index_write_failed';
 export const REAPER_HEARTBEAT_KEY = 'prism-harness:runs:reaper-heartbeat';
 const LEASE_ID = /^[0-9a-f]{32}$/;
 const START_IDENTITY = /^linux:([0-9a-f-]{36}):(pid:\[[0-9]{1,20}\]):([0-9]{1,20})$/;
@@ -252,6 +258,8 @@ export const RunIndex = {
         for (const key of keys.slice(0, dropped)) delete index[key];
       }
       return index;
+    }, (error) => {
+      console.warn(RUN_INDEX_WRITE_FAILED_LOG, { session_key: sessionKey, run_id: runId, error: error instanceof Error ? error.name : 'Error' });
     });
   },
 
@@ -306,7 +314,7 @@ export const RunIndex = {
   },
 };
 
-async function changeIndex(store: SessionStore, change: (index: JsonObject) => JsonObject | Promise<JsonObject>): Promise<void> {
+async function changeIndex(store: SessionStore, change: (index: JsonObject) => JsonObject | Promise<JsonObject>, failed?: (error: unknown) => void): Promise<void> {
   try {
     await store.withLock(RUN_INDEX_KEY, async () => {
       const index = { ...((await store.get(RUN_INDEX_KEY)) ?? {}) };
@@ -315,7 +323,8 @@ async function changeIndex(store: SessionStore, change: (index: JsonObject) => J
   } catch (error) {
     // A candidate list, never the run's own state: failing to keep it never
     // fails the run. A run missing from it is simply not reaped.
-    console.error('prism-harness: the run index could not be updated.', error instanceof Error ? error.name : 'Error');
+    if (failed !== undefined) failed(error);
+    else console.error('prism-harness: the run index could not be updated.', error instanceof Error ? error.name : 'Error');
   }
 }
 

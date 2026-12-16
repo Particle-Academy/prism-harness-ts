@@ -658,6 +658,10 @@ a dropped run is never reaped. That is never silent: the next sweep emits
 `run.index_overflowed` once, with `dropped` (how many runs were dropped since the last
 announcement), `max` (the cap) and `sessionKey` (the index's own record key).
 
+A run whose index write fails still runs, but is never reaped. It is logged with `console.warn`
+under the key `prism-harness.run_index_write_failed` (`RUN_INDEX_WRITE_FAILED_LOG`), with
+`session_key`, `run_id` and `error` (the error's name, never its message): alert on that key.
+
 ## Run steps for a UI
 
 `streamSteps()` takes the same arguments as `send()` and yields run steps as the
