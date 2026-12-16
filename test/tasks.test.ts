@@ -251,11 +251,22 @@ function ticking(start: number): { now: () => number; set: (value: number) => vo
 
 // -- the contracts and the state machine -------------------------------------
 
-describe('the four states', () => {
-  it('has exactly four, and they are these four', () => {
-    // A fifth state is not an extension, it is a value another language cannot
-    // map. Pinned as a list rather than described in prose.
-    expect(TASK_STATES).toEqual(['todo', 'claimed', 'done', 'failed']);
+describe('the five states', () => {
+  it('has exactly five, and they are these five', () => {
+    // A sixth state is not an extension, it is a value another language cannot
+    // map. Pinned as a list rather than described in prose. `held` (G-391.6 A)
+    // is the reference's, in its order.
+    expect(TASK_STATES).toEqual(['todo', 'claimed', 'held', 'done', 'failed']);
+  });
+
+  it('reads a held record only with its run, call, deadline and worker', () => {
+    const held = { id: 't-1', instruction: 'x', state: 'held', claimed_by: 'w-1', claimed_until: 10, held_run: 'r', held_call: 'c', held_until: 20 };
+    expect(canonicalTaskJson(taskRecordFrom(held))).toBe('{"claimed_by":"w-1","claimed_until":10,"held_call":"c","held_run":"r","held_until":20,"id":"t-1","instruction":"x","state":"held"}');
+    for (const broken of [{ held_run: undefined }, { held_call: 7 }, { held_until: 20.5 }, { claimed_by: null }]) {
+      expect(codeOfSync(() => taskRecordFrom({ ...held, ...broken }))).toBe('unmappable_content');
+    }
+    // A record that is not held never carries the held keys.
+    expect(Object.keys(taskRecordFrom({ ...held, state: 'claimed' }))).toEqual(['claimed_by', 'claimed_until', 'id', 'instruction', 'state']);
   });
 
   it('recognises the four and refuses anything else', () => {
