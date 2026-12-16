@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+### Added: a blank end_turn is asked again, bounded, and otherwise ends `empty` (G-391.3)
+
+- A step that ends cleanly with nothing visible in it (no text outside a fixed
+  12-codepoint set, no tool call, no document) is blank. The run sends the
+  mode's `continuation_text` (default `Please continue.`) and asks again, up to
+  `blank_continuations` times (0 to 3, default 1), each through every pre-step
+  gate. A cancel, the limit or the step budget ends it `empty`.
+- An empty run's `finishReason` (response, `run.finished`, run row) reads
+  `empty`, never `stop`. Responses and `run.finished` carry `outcome`,
+  `stopReason`, `providerStopReason` and `blankContinuations`; responses also
+  carry `empty` and `isError`.
+- New event `run.continued` (no text). `run.stepped` carries `blank`, true only
+  on a blank step's `step_finish`; the step itself is unchanged.
+- The blank row is flagged `harness_blank`, the continuation row
+  `harness_origin` / `harness_reason`. They join the runtime-only marks: on a
+  row a host recorded they read as absent.
+- `session.usingBlankContinuations(n)` lowers the mode's limit; asking for more
+  is refused before the run begins. `BlankTurns` and `RunOutcome` are exported.
+- A structured turn that stays blank ends `empty` with `structured: null`, no
+  schema check.
+
 ### Fixed: every request a provider is sent answers every call, in its own step (G-387 round 17)
 
 - The replay places each step's results directly after that step, past any
