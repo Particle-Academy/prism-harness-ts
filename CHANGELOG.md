@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Documented: the store lock contract; no out-of-process tool calls (round-16 final review)
+
+- The README and `SessionStore.withLock` now state the store lock contract:
+  what runs inside the lock, that it is not reentrant on one key, that the
+  thread-row readers stay synchronous, and what a custom store must guarantee.
+  Tests pin the built-in memory store to it.
+- Info 5a (PHP journals calls core runs in child processes from the parent)
+  has no TypeScript counterpart: every ungated call runs in this process, one
+  at a time, after its started row. A test proves it at `send()`, and a scan
+  fails if src ever imports a worker or child-process API outside the file
+  store's identity query.
+
 ### Fixed: every request a provider is sent answers every call, in its own step (G-387 round 17)
 
 - The replay places each step's results directly after that step, past any

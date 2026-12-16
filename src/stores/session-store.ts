@@ -66,6 +66,23 @@ export interface SessionStore {
    * Returns the callback's value. Throws `HarnessError` code `session_locked`
    * if the lock cannot be acquired within `waitSeconds`, rather than running
    * the callback anyway.
+   *
+   * The contract every implementation keeps (README "Store lock contract"):
+   *  - Inside the lock: every read-decide-write that must not happen twice;
+   *    state is read AFTER the lock is acquired.
+   *  - NOT reentrant: a `withLock` on the same key from inside its own
+   *    callback waits and then fails `session_locked`. It never runs the
+   *    inner callback without the lock. Only different keys nest.
+   *  - Readers stay synchronous: the thread-row readers (thread-rows.ts) work
+   *    on rows already read and never await, the store or anything else,
+   *    partway through a read. Their per-call index cache is module state
+   *    that lives until the outermost reader returns; an await inside a
+   *    reader would let another call's reads share it.
+   *  - A custom store is exclusive per key across every process sharing it,
+   *    bounds the wait, releases on every exit (a rejection included),
+   *    expires a dead holder's lock after `ttlSeconds`, releases only its own
+   *    hold, and resolves with the callback's value or rejects with its error
+   *    unchanged.
    */
   withLock<T>(
     key: string,

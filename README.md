@@ -364,7 +364,10 @@ at once (those that need nobody) get their `started` rows too, before they
 run, so one whose result could not be stored reads interrupted as well, never
 "not run". The replay a provider is sent gives any call of an earlier step
 that has no stored result that interrupted result, so every request answers
-every call. If a newer step on the session (a tool's own `send()`, another
+every call. Every such call runs in this process, one after another: unlike
+PHP, where core runs a `concurrent()` tool in a child process and the parent
+writes its journal row, TypeScript has no worker or child-process path for a
+tool call, and a tool that says `concurrent: true` is run the same way. If a newer step on the session (a tool's own `send()`, another
 run, a host) parks for a person while a run is going, that run takes no
 further model step: it fails with `parked_elsewhere` (a `HarnessError` code)
 after recording what it ran, and never replaces a step that was just
@@ -928,6 +931,29 @@ recently.
 - The plan block the model reads each turn is built per run and never stored
   in the thread. Instructions, notes, questions and answers do not appear in
   events, plan steps or warnings.
+
+## Store lock contract
+
+`SessionStore.withLock(key, callback, ttlSeconds, waitSeconds)` is what every
+"must not happen twice" in the harness stands on. What it promises, and what a
+custom store must keep:
+
+- **Inside the lock:** every read-decide-write that must not happen twice. Read
+  the state *after* the lock is acquired; a value read before it may be stale.
+- **Not reentrant.** A `withLock()` on the same key from inside its own callback
+  waits and then fails with `session_locked`; it never runs the inner callback
+  without the lock. Nest only different keys, always in the same order.
+- **Readers stay synchronous.** The thread-row readers work on rows already read
+  and never `await` partway through a read: their per-call index cache is
+  module state that lives until the outermost reader returns, and an `await`
+  inside one would let another call's reads share it. A store is never called
+  from inside a reader; do not make one fetch lazily.
+- **A custom store must:** be exclusive per key across every process that shares
+  it; never run the callback without the lock; bound the wait by `waitSeconds`
+  and then fail `session_locked`; release the lock on every exit, a rejection
+  included; let a dead holder's lock expire after `ttlSeconds`; release only its
+  own hold, never a lock another holder took after its own expired; and resolve
+  with the callback's value, or reject with its error, unchanged.
 
 ## Drivers
 
