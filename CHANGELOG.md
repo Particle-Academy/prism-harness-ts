@@ -15,6 +15,8 @@
   never ended. Off until an installation id is set.
 - A run the reaper ended is never overwritten: a worker that wakes after it
   throws `session_lock_lost`, and writes no failure and emits no `run.failed`.
+- A pid the reaper cannot see because `/proc` is mounted with `hidepid` is
+  never read as a dead worker (`unknown`, so the run stays `suspect`).
 
 ### Fixed: every request a provider is sent answers every call, in its own step (G-387 round 17)
 

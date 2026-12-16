@@ -637,7 +637,8 @@ reaper ends a run only when **all** of these hold: it is still `running` and **t
 installation's**; it is **not parked** on a person's decision (a parked run here reads
 `running`, and is never reaped); its lease ended more than `skewMargin` (30 s) ago on the
 reaper's clock; there is a **positive death signal** (on the reaper's own host, the recorded
-`{pid, process start}` pair is gone, so a reused pid never counts; on another host, that host's
+`{pid, process start}` pair is gone, so a reused pid never counts, and a pid merely hidden by a
+`/proc` mounted with `hidepid` is never read as gone; on another host, that host's
 heartbeat lapsed or your `WorkerRegistry` says the worker is gone); and the session lock can be
 taken without waiting. Anything else whose lease ended is **suspect**: `run.suspect` is
 emitted, and the run is never ended.

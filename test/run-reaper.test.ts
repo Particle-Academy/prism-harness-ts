@@ -12,6 +12,7 @@ import {
   StoreWorkerRegistry,
   ToolRegistry,
   decideReap,
+  hidesPids,
   recordApproval,
   type Durability,
   type HarnessEvent,
@@ -166,6 +167,29 @@ describe('G-391.5 the run reaper', () => {
     expect(probeOf({}).status(owner(null))).toBe('unknown');
     expect(new ProcRunProbe(() => null, () => null).status(owner(WORKER_START))).toBe('unknown');
     expect(probeOf({}).status(owner('darwin:something'))).toBe('unknown');
+  });
+
+  it('never reads a pid hidden from it as a dead one: a /proc mounted with hidepid answers unknown', () => {
+    const owner: RunOwner = { installation_id: 'inst-a', host: 'host-a', pid: 4242, process_started_at: WORKER_START, worker_id: null, lease_id: 'a'.repeat(32), lease_until: T0 };
+    // Another user's live worker is invisible under hidepid: that is not a death signal.
+    expect(new ProcRunProbe(() => null, () => WORKER_START, () => true).status(owner)).toBe('unknown');
+    // A reboot is still read from the boot id, which hidepid does not hide.
+    expect(new ProcRunProbe(() => null, () => 'linux:00000000-0000-4000-8000-000000000000:pid:[4026531836]:1', () => true).status(owner)).toBe('gone');
+
+    const line = (point: string, type: string, options: string): string => `22 26 0:21 / ${point} rw,nosuid,nodev,noexec,relatime shared:12 - ${type} ${type} ${options}`;
+    expect(hidesPids(line('/proc', 'proc', 'rw'))).toBe(false);
+    expect(hidesPids(line('/proc', 'proc', 'rw,hidepid=0'))).toBe(false);
+    expect(hidesPids(line('/proc', 'proc', 'rw,hidepid=off'))).toBe(false);
+    expect(hidesPids(line('/proc', 'proc', 'rw,hidepid=2'))).toBe(true);
+    expect(hidesPids(line('/proc', 'proc', 'rw,hidepid=invisible'))).toBe(true);
+    expect(hidesPids(line('/proc', 'proc', 'rw,hidepid=1'))).toBe(true);
+    // The last mount on /proc is the one a read sees.
+    expect(hidesPids(`${line('/proc', 'proc', 'rw')}\n${line('/proc', 'proc', 'rw,hidepid=2')}`)).toBe(true);
+    // Another file system, or another mount point, never decides it; no /proc mount at all is unknown, so hidden.
+    expect(hidesPids(`${line('/proc', 'proc', 'rw')}\n${line('/proc/sys', 'proc', 'rw,hidepid=2')}`)).toBe(false);
+    expect(hidesPids(line('/srv/proc', 'proc', 'rw'))).toBe(true);
+    expect(hidesPids('')).toBe(true);
+    expect(hidesPids('garbage\n- proc proc')).toBe(true);
   });
 
   it('never touches another installation’s run, or a run whose owner could not have been written', async () => {

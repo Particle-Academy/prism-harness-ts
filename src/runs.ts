@@ -134,16 +134,49 @@ function blankToNull(value: string | null | undefined): string | null {
   return typeof value === 'string' && value.trim() !== '' ? value : null;
 }
 
+/**
+ * Whether a /proc/self/mountinfo text mounts /proc with `hidepid` set to anything
+ * but `0` or `off`. The LAST proc mount on exactly `/proc` is the one a read sees.
+ * No such mount, or an unreadable text, reads as hidden: what cannot be confirmed
+ * visible never yields a death signal.
+ */
+export function hidesPids(mountinfo: string): boolean {
+  let options: string | null = null;
+  for (const line of mountinfo.split('\n')) {
+    const split = line.indexOf(' - ');
+    if (split < 0) continue;
+    const before = line.slice(0, split).split(' ');
+    const after = line.slice(split + 3).split(' ');
+    if (before[4] === '/proc' && after[0] === 'proc' && after[2] !== undefined) options = after[2];
+  }
+  if (options === null) return true;
+  return options.split(',').some((option) => option.startsWith('hidepid=') && !['0', 'off'].includes(option.slice(8)));
+}
+
+/** Whether this process's /proc hides other users' processes; true when that cannot be read. */
+export function pidsHidden(): boolean {
+  let mounts = '';
+  try { mounts = readFileSync('/proc/self/mountinfo', 'utf8'); } catch { mounts = ''; }
+  return hidesPids(mounts);
+}
+
 /** Is a run's owning process still there? Only ever LOOKS. `unknown` never reaps. */
 export interface RunProbe {
   status(owner: RunOwner): 'alive' | 'gone' | 'unknown';
 }
 
-/** The default probe: /proc on Linux, `unknown` anywhere else. Both reads are injectable for tests. */
+/**
+ * The default probe: /proc on Linux, `unknown` anywhere else. The reads are
+ * injectable for tests. A pid this process cannot see is a death signal ONLY
+ * when /proc shows it every process: under `hidepid`, another user's live
+ * worker is invisible, so its absence answers `unknown`. With an injected
+ * `ticksOf` and no `hidden`, the table is taken to show everything.
+ */
 export class ProcRunProbe implements RunProbe {
   constructor(
     private readonly ticksOf: (pid: number) => string | null = startTicks,
     private readonly identity: () => string | null = () => startIdentity(process.pid),
+    private readonly hidden?: () => boolean,
   ) {}
 
   status(owner: RunOwner): 'alive' | 'gone' | 'unknown' {
@@ -157,8 +190,14 @@ export class ProcRunProbe implements RunProbe {
     if (theirs[2] !== ours[2]) return 'unknown';
     // The machine has rebooted since: every process of that boot is gone.
     if (theirs[1] !== ours[1]) return 'gone';
+    const ticks = this.ticksOf(owner.pid);
+    if (ticks === null) {
+      const hidden = this.hidden !== undefined ? this.hidden() : this.ticksOf === startTicks && pidsHidden();
+      // Invisible is not gone: /proc hides other users' processes.
+      if (hidden) return 'unknown';
+    }
     // No such pid, or the pid now names a process that started at another time.
-    return this.ticksOf(owner.pid) === theirs[3] ? 'alive' : 'gone';
+    return ticks === theirs[3] ? 'alive' : 'gone';
   }
 }
 

@@ -21,7 +21,7 @@ export { Thread } from './thread.js';
 export type { ThreadMessage } from './thread.js';
 
 export { AgentHarness, PendingSession, PrismHarness } from './harness.js';
-export { ProcRunProbe, RunIndex, RunOwners, RunReaper, StoreWorkerRegistry, decide as decideReap, runOwnerFrom } from './runs.js';
+export { ProcRunProbe, RunIndex, RunOwners, RunReaper, StoreWorkerRegistry, decide as decideReap, hidesPids, runOwnerFrom } from './runs.js';
 export type { ProcessIdentity, ReapDecision, ReapVerdict, RunOwner, RunProbe, RunReaperOptions, WorkerRegistry } from './runs.js';
 export { ParticipantAdapters, ParticipantRef, SessionAddress } from './address.js';
 export { AddressLimitExceeded, IndexLockScopeUnsupported, IndexRecoveryRequired, StoreAddressIndex } from './address-index.js';
