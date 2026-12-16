@@ -1167,6 +1167,13 @@ interface RowIndex {
  * array shares one pass; across calls nothing is kept, so a caller that
  * edits its array between two calls (even in place, at the same length)
  * is never answered from a stale index.
+ *
+ * THE READERS MUST STAY SYNCHRONOUS (round 18, A12). The cache is module
+ * state scoped by a depth counter, not by an async context: a reader that
+ * awaited inside reading() would let another caller's reader run in the gap,
+ * share (or drop) this call's indexes, and answer from an index built for a
+ * rows array that one of them has since edited. Make a reader async only
+ * after moving this cache to an AsyncLocalStorage scope.
  */
 let INDEXES = new WeakMap<readonly JsonObject[], RowIndex>();
 let DEPTH = 0;

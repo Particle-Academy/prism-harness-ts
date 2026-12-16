@@ -576,8 +576,28 @@ undecided, or decided and not yet acted on). When its step is still paused but
 every approval was decided before it returned, it stays `awaiting_approval`
 with no pending approvals and `decidedAwaitingResume: true`: send an empty
 prompt to act on the decisions, and do not wait for approvals to appear (a
-stream shows none). Record a decision for every pending approval,
-then resume with an empty prompt:
+stream shows none).
+
+`parked_elsewhere` reaches you in one of two ways, and a caller should handle
+both:
+
+- **Returned**: the turn's own step stopped waiting (a row replaced it) while
+  another step still waits. `send()` resolves with `finishReason` and
+  `stoppedBecause` both `parked_elsewhere` and no pending approvals.
+- **Raised**: the run found a newer step waiting for a person before taking
+  its next model step. `send()` rejects with a `HarnessError` whose `code` is
+  `parked_elsewhere`, after recording what it ran.
+
+Either way, the step that waits is answered by its own approvals and a resume.
+
+A resumed run also gates every tool the resumed step's approvals asked about,
+for the whole run. When that step was not written by the runtime itself (a
+host's step, or one an older version wrote), each of those tools needs a
+person's approval for every call in the run, whatever the mode or the host
+`ToolPolicy` says: a tool a person denied is never called again without a new
+approval.
+
+Record a decision for every pending approval, then resume with an empty prompt:
 
 ```ts
 import { recordApproval } from '@particle-academy/prism-harness';
@@ -610,6 +630,24 @@ session while its turn holds that session's lock waits the agent's configured
 `lock_wait`, not 30 s. A caller that cannot get the lock gets
 `session_locked`, and nothing is recorded; the error's text names no session,
 thread key or participant.
+
+### The run lease
+
+Every turn holds a run lease on its session for the agent's `lock_ttl`
+(seconds), renewed before each model step and each tool call. A tool call that
+outlasts `lock_ttl` lets the lease lapse, and another worker may then take the
+session. The run that lost its lease stores nothing more: its next write fails
+with a `HarnessError` coded `session_lock_lost` ("session_lock_lost: the
+harness run no longer owns the session lock."), and it records no failure of
+its own. A call it had started reads "Tool call was interrupted, it may have
+run". Set `lock_ttl` above your longest tool call.
+
+A resume (an empty prompt) while another run on the session still holds its
+lease is refused with `run_live`, and nothing is written; resume again once
+that run has ended. A new message during a live run is not refused. Writes you
+make yourself through `thread().record()` are never refused. The lease is
+timed by the runtime's `clock` option (whole Unix seconds; the system clock by
+default).
 
 A decision must answer an approval the session is waiting on. `recordApproval()`,
 `recordDecisions()` and `streamDecision()` reject with a `HarnessError` coded

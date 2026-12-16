@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   AgentRuntime,
+  HarnessError,
   MemorySessionStore,
   ModeRegistry,
   PrismHarness,
@@ -281,5 +282,30 @@ describe('A6: the still-pending list is read only while the paused step is the s
     expect(outer.finishReason).not.toBe('awaiting_approval');
     expect(outer.pendingApprovals).toEqual([]);
     expect(r.echoed).toEqual([]);
+  });
+});
+
+describe('A7: parked_elsewhere has two surfaces, RAISED and RETURNED', () => {
+  it('RAISED: a newer step found waiting during the run, before its next model step: send() rejects with HarnessError parked_elsewhere', async () => {
+    const r = new Rig();
+    r.queue.push(r.calls([['free', { n: 1 }, 'u1']]));
+    r.during.free = async () => { await r.session().thread().record([r.hostStep('h9', 'echo', 9, 'apr_h9')]); };
+    const error = await r.runtime.send(r.session(), 'Go').then(() => null, (failure: unknown) => failure);
+
+    expect(error).toBeInstanceOf(HarnessError);
+    expect((error as HarnessError).code).toBe('parked_elsewhere');
+    expect(r.requests).toHaveLength(1);
+  });
+
+  it('RETURNED: the turn\'s own step stopped waiting while a newer step waits (decision 8): send() resolves with finishReason and stoppedBecause parked_elsewhere, no pending approvals', async () => {
+    const r = new Rig();
+    r.queue.push(r.calls([['free', { n: 1 }, 'u1'], ['echo', { n: 2 }, 'c2']]));
+    r.during.free = async () => { await r.session().thread().record([r.hostStep('h9', 'echo', 9, 'apr_h9')]); };
+    const response = await r.runtime.send(r.session(), 'Go');
+
+    expect(response.finishReason).toBe('parked_elsewhere');
+    expect(response.stoppedBecause).toBe('parked_elsewhere');
+    expect(response.pendingApprovals).toEqual([]);
+    expect(response.decidedAwaitingResume).toBe(false);
   });
 });
