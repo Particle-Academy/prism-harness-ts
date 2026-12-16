@@ -1104,12 +1104,11 @@ export class Session {
    * never reads `pending`. A read: allowed in a read-only resolution view.
    */
   async approvalStatus(approvalId: string): Promise<ApprovalStatus> {
-    const thread = this.#threadOf();
-    if (!(await thread.exists())) return 'unknown';
-    const entries = await thread.messages();
+    if (!(await this.#threadOf().exists())) return 'unknown';
+    const entries = await this.#threadOf().messages();
     const runId = approvalRunId(entries, approvalId);
     if (runId === null) return 'unknown';
-    const rows = await thread.readerRows();
+    const rows = await this.#threadOf().readerRows();
     const decided = standingDecisions(rows).get(approvalId);
     if (decided !== undefined) {
       if (supersededApprovals(rows).has(approvalId) || endedByStart(rows).has(approvalId)) return 'superseded';
@@ -1162,9 +1161,8 @@ export class Session {
    */
   async resumesCancelledRun(prompt: string): Promise<boolean> {
     if (prompt !== '') return false;
-    const thread = this.#threadOf();
-    const entries = await thread.messages();
-    for (const approvalId of pausedApprovalIds(await thread.readerRows())) {
+    const entries = await this.#threadOf().messages();
+    for (const approvalId of pausedApprovalIds(await this.#threadOf().readerRows())) {
       const runId = approvalRunId(entries, approvalId);
       if (runId !== null && await this.cancelRequestedFor(runId)) return true;
     }
@@ -1233,9 +1231,8 @@ export class Session {
    * a run the person stopped (G-285 v2).
    */
   async #parkedOn(runId: string): Promise<boolean> {
-    const thread = this.#threadOf();
-    const entries = await thread.messages();
-    const rows = await thread.readerRows();
+    const entries = await this.#threadOf().messages();
+    const rows = await this.#threadOf().readerRows();
 
     return [...pendingApprovalIds(rows), ...unresolvedApprovalIds(rows)].some((approvalId) => approvalRunId(entries, approvalId) === runId);
   }

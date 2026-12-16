@@ -1378,7 +1378,8 @@ export class AgentRuntime {
       }
       // G-285: a person's cancel ends the run `cancelled`, with run.cancelled
       // INSTEAD of run.failed, never beside it.
-      if (error instanceof HarnessError && error.code === 'run_cancelled') {
+      // The code read guarded (round 9): a getter that throws is no cancel.
+      if (cancelCodeOf(error)) {
         try {
           if (!(await session.runWasCancelled(runId))) await session.cancelRun(runId);
         } catch {
@@ -2681,4 +2682,13 @@ function ungatedAnswers(rows: readonly JsonObject[], mode: AgentMode): JsonObjec
   if (open.length === 0) return [];
   const calls = stepCalls(rows[step]);
   return [answeringStep(toolResultRow(open.map((at) => interruptedEntry(calls[at]!))) as unknown as JsonObject, step + 1)];
+}
+
+/** Whether an error is the harness's own run_cancelled, read guarded: a code getter that throws, or an object whose prototype read throws, is not a cancel. */
+function cancelCodeOf(error: unknown): boolean {
+  try {
+    return error instanceof HarnessError && error.code === 'run_cancelled';
+  } catch {
+    return false;
+  }
 }
