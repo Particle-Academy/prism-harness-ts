@@ -22,8 +22,7 @@
   and `run.cancelled`. For a run that had already ended while holding, only
   its held tools are cancelled: status kept, `held_cancelled: true` on the
   run row, `run.held_tools_cancelled`. A `start` that throws reads as interrupted.
-- A failed attempt in which the model client dispatched an offered tool
-  itself never falls back. `fallback_backoff_ms` is capped at 5000. `thread().clear()` is refused while a
+- `fallback_backoff_ms` is capped at 5000. `thread().clear()` is refused while a
   call is pending.
 
 ### Added: sequential provider fallback (G-391.6 B)

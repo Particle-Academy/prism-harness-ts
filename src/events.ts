@@ -242,21 +242,23 @@ export interface RunAwaitingTool extends HarnessAgentTag {
 }
 
 /**
- * A cancel reached a run (G-391.6 A; the reference's `RunCancelRequested`).
- * `state` says what the run was doing: `awaiting_tool` (waiting on tools that
- * outlast its turn), `ended_holding` (it had already ended, failed or
- * completed, with its step still held) or `running` (inside its step; it
- * settles when the step is held). Closed once the held calls are settled: by
- * `run.cancelled`, or by `run.held_tools_cancelled` for `ended_holding`.
+ * A cancel reached a run (G-285's `run.cancel_requested`, same shape; this
+ * port emits it for G-391.6 A until G-285 lands). `state` is G-285's
+ * `running` / `parked`, plus G-391.6's `awaiting_tool` (waiting on tools
+ * that outlast its turn) and `ended_holding` (it had already ended, failed
+ * or completed, with its step still held). Closed once the held calls are
+ * settled: by `run.cancelled`, or by `run.held_tools_cancelled` for
+ * `ended_holding`.
  */
 export interface RunCancelRequested extends HarnessAgentTag {
   type: 'run.cancel_requested';
-  sessionKey: string;
   runId: string;
+  sessionKey: string;
   parentRunId: string | null;
   rootRunId: string | null;
+  /** The ACP turn the run serves, when it serves one. */
   turnId: string | null;
-  state: 'awaiting_tool' | 'ended_holding' | 'running';
+  state: 'running' | 'parked' | 'awaiting_tool' | 'ended_holding';
   at: string;
 }
 
@@ -267,8 +269,8 @@ export interface RunCancelRequested extends HarnessAgentTag {
  */
 export interface RunCancelled extends HarnessAgentTag {
   type: 'run.cancelled';
-  sessionKey: string;
   runId: string;
+  sessionKey: string;
   parentRunId: string | null;
   rootRunId: string | null;
   turnId: string | null;
@@ -280,7 +282,8 @@ export interface RunCancelled extends HarnessAgentTag {
  * had its held tools cancelled (G-391.6 A): their calls are settled and the
  * run row carries `held_cancelled: true`. The run's own status and end stand,
  * so this is never `run.cancelled`. Closes `run.cancel_requested`
- * (`ended_holding`).
+ * (`ended_holding`). `toolCallIds`: the calls the cancel settled (those still
+ * pending when it came).
  */
 export interface RunHeldToolsCancelled extends HarnessAgentTag {
   type: 'run.held_tools_cancelled';

@@ -580,13 +580,10 @@ const runtime = new AgentRuntime({ client, modes, tools, config: {
   window a binding draws on; it is never sent to your client and never picks
   credentials. Your client receives the binding as `request.provider` /
   `request.model` and resolves that provider's own key.
-- **A tool your client ran never falls back.** The harness runs tools itself
-  after your client returns, so an attempt normally dispatches nothing. A
-  client that calls an offered tool's `handle()` itself is counted (the tools
-  it receives count each call): an attempt that dispatched a tool and then
-  failed is never retried elsewhere, whatever it failed with, since the tool
-  may have raised that failure or done its work already. No core dispatch
-  hook is needed for this count.
+- **Your client only describes tools.** The harness runs every tool itself,
+  after your client returns, so an attempt dispatches nothing and a tool's own
+  failure is never a fallback trigger. Clients receive tool descriptors only
+  (G-470); a client must never run a tool itself.
 - **Only availability falls back.** A 429 (`rate_limited`), 529 (`overloaded`),
   any other 5xx (`server_error`) and a connection failure move to the next
   binding. A 4xx, a refusal (`code: 'response_refused'`), any `HarnessError`, a

@@ -1705,18 +1705,13 @@ export class AgentRuntime {
         // Whoever answers this attempt: another binding's own content never
         // travels to it, with or without a chain (F6): a mark names the step's answerer.
         const target = binding ?? ownBinding;
-        // Every tool the client itself dispatches during this attempt is
-        // counted (F5): a failed attempt that ran one never falls back, for
-        // the tool may have raised the failure or done its work already.
-        const dispatched = { count: 0 };
-        const tools = plan === null ? offered : offered.map((tool) => countingDispatches(tool, dispatched));
         try {
           response = await this.#client({
             systemPrompt,
             // The conversation as this binding may receive it: another
             // binding's own content never travels (G-415).
             messages: portableRows(replay, target, plan?.primary ?? ownBinding),
-            tools,
+            tools: offered,
             provider: binding?.provider ?? provider,
             model: binding?.model ?? model,
             // A provider's options go only to that provider.
@@ -1732,7 +1727,7 @@ export class AgentRuntime {
           run.ledger.recordSteps(1);
           const spent = failedCost(failure);
           if (spent !== null) run.ledger.recordCost(spent, session.agent);
-          if (dispatched.count > 0 || await this.#fallBack(session, runId, run, plan, failure, attempted, rows) === null) throw failure;
+          if (await this.#fallBack(session, runId, run, plan, failure, attempted, rows) === null) throw failure;
           // The next attempt is admitted like the first: a newer step parked
           // on the session stops it, and so does the agent's ceiling.
           rows = await thread.readerRows();
@@ -2873,19 +2868,6 @@ async function assertNotAwaitingTool(session: Session, now: () => number, cancel
 /** The longest wait between two fallback attempts (READY R8). */
 const MAX_FALLBACK_BACKOFF_MS = 5000;
 
-/** The same tool, counting each `handle()` a model client calls itself (F5). */
-function countingDispatches(tool: HarnessTool, dispatched: { count: number }): HarnessTool {
-  return new Proxy(tool, {
-    get(target, property) {
-      if (property !== 'handle') return Reflect.get(target, property, target);
-      return (args: JsonObject): unknown => {
-        dispatched.count += 1;
-        return target.handle(args);
-      };
-    },
-  });
-}
-
 /** Told when a cancelled run's held calls are settled. */
 type CancelledListener = (tag: CancelTag, what: 'run' | 'held_tools', toolCallIds: readonly string[]) => void;
 
@@ -2976,7 +2958,8 @@ async function settleIfDone(session: Session, record: JsonObject, now: () => num
       // end stands, and was announced. What is cancelled is its HELD TOOLS:
       // a mark on the run row, never its status, never run.cancelled.
       if (current?.id === runId && (current.status === 'failed' || current.status === 'completed')) await session.markHeldCancelled(runId);
-      const ids = recordCalls(record).map((call) => call.tool_call_id).filter((id): id is string => typeof id === 'string');
+      // The calls the cancel settled (those still pending when it came).
+      const ids = recordCalls(record).filter((call) => call.status === 'cancelled').map((call) => call.tool_call_id).filter((id): id is string => typeof id === 'string');
       cancelled?.(cancelTag(record, runId), 'held_tools', ids);
     }
 

@@ -857,6 +857,21 @@ describe('G-391.6 A: tools that outlast their turn', () => {
     expect(r.requests).toHaveLength(1);
   });
 
+  it('run.held_tools_cancelled names only the calls the cancel settled, never one already completed', async () => {
+    const r = new Rig();
+    r.queue.push(r.calls(['write_doc', 'call_a'], ['write_doc', 'call_b']));
+    const response = await r.runtime.send(r.session(), 'go');
+    await r.session().failRun(response.runId, 'listener');
+    expect(await r.session().completeTool(r.capabilities[0]!, 'doc written')).toBe('ok');
+
+    expect(await r.session().cancelPendingTools()).toBe(true);
+
+    const held = r.events.filter((event) => event.type === 'run.held_tools_cancelled');
+    expect(held).toEqual([expect.objectContaining({ toolCallIds: ['call_b'] })]);
+    expect(await r.storedResults('call_a')).toEqual(['doc written']);
+    expect(await r.storedResults('call_b')).toEqual(['Tool call was interrupted, it may have run']);
+  });
+
   it('an awaiting_tool run that is cancelled ends cancelled: cancel_requested, then run.cancelled, no held-tools event', async () => {
     const r = new Rig();
     r.queue.push(r.calls(['write_doc', 'call_w']));
