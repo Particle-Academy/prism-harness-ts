@@ -36,7 +36,8 @@ const EXPIRED_TEXT = 'Error: the tool did not complete before its deadline.';
 const NOT_HERE = 'Not run: this tool can go pending only inside a harness model step.';
 const BAD_DEADLINE = "Not run: a pending tool's deadline must be between 1 and 86400 seconds.";
 const BAD_HANDLE = "Not run: a pending tool's handle is malformed.";
-const NOT_STARTED = 'Not run: the tool could not start.';
+// A start that threw may have dispatched first: the standard interrupted text (round 3, F4).
+const NOT_STARTED = 'Tool call was interrupted, it may have run';
 // The standard interrupted text: every held call has started, so it may have run (READY R2, round 3).
 const CANCELLED_TEXT = 'Tool call was interrupted, it may have run';
 
@@ -357,7 +358,10 @@ describe('G-391.6 A: tools that outlast their turn', () => {
 
     expect(r.starts).toBe(1);
     expect(response.finishReason).toBe('stop');
-    expect(await r.storedResults('call_w')).toEqual([NOT_STARTED]);
+    expect(await r.storedResults('call_w')).toEqual(['Tool call was interrupted, it may have run']);
+    // On the wire: the next request carries that text, never "Not run".
+    expect(r.resultsSent(1, 'call_w')).toEqual(['Tool call was interrupted, it may have run']);
+    expect(JSON.stringify(r.requests[1])).not.toContain('Not run');
     expect(await r.session().pendingTools()).toEqual([]);
     expect(JSON.stringify(r.requests)).not.toContain('could not reach the writer');
     expect(r.durable.written.join('\n')).not.toContain('could not reach the writer');
@@ -592,6 +596,8 @@ describe('G-391.6 A: tools that outlast their turn', () => {
 
     expect(await r.session().cancelPendingTools()).toBe(true);
 
+    expect(r.events.filter((event) => event.type === 'run.cancel_requested' || event.type === 'run.cancelled')
+      .map((event) => (event.type === 'run.cancel_requested' ? `requested:${event.state}` : 'cancelled'))).toEqual(['requested:awaiting_tool', 'cancelled']);
     expect(await r.storedResults('call_a')).toEqual([CANCELLED_TEXT]);
     expect(await r.storedResults('call_b')).toEqual([CANCELLED_TEXT]);
     expect(r.requests).toHaveLength(1);
@@ -774,6 +780,51 @@ describe('G-391.6 A: tools that outlast their turn', () => {
 
     // The resume ran (one call), and the configured ceiling stopped the next one.
     expect(requests).toHaveLength(2);
+  });
+
+  // -- the reference's third review (F1, F3) ----------------------------------
+
+  it('a cancel fired inside the pending tool\'s own handler: start is never called, no record, the cancel refusal', async () => {
+    const r = new Rig();
+    const context = new RunContext(RunLedger.start('host-root'), new RunBudget(8));
+    let starts = 0;
+    const tools = new ToolRegistry().register({
+      name: 'cancel_then_pend',
+      handle: () => { context.ledger.cancel(); return pendingTool({ start: () => { starts += 1; }, deadlineSeconds: 900 }); },
+    });
+    const runtime = new AgentRuntime({
+      modes: new ModeRegistry({ default: 'chat', modes: { chat: { system_prompt: 'Work.', tools: ['cancel_then_pend'] } } }), tools, now: () => r.clock,
+      client: async (request) => { r.requests.push(request); return r.queue.shift() ?? { text: 'Done.', finishReason: 'stop' }; },
+    });
+    r.queue.push(r.calls(['cancel_then_pend', 'call_c']));
+
+    const response = await runtime.send(r.session(), 'go', undefined, context);
+
+    expect(starts).toBe(0);
+    expect(await r.storedResults('call_c')).toEqual(['Not run: the run was cancelled.']);
+    expect(await r.session().pendingToolRecord()).toBeNull();
+    expect(response.stoppedBecause).toBe('cancelled');
+    expect(r.requests).toHaveLength(1);
+  });
+
+  it.each(['failed', 'completed'] as const)('cancelling a run that ended (%s) while its step was held: ended_holding, then cancelled; the run keeps its status', async (ended) => {
+    const r = new Rig();
+    r.queue.push(r.calls(['write_doc', 'call_w']));
+    const response = await r.runtime.send(r.session(), 'go');
+    if (ended === 'failed') await r.session().failRun(response.runId, 'listener');
+    else await r.session().completeRun(response.runId, 'stop');
+
+    expect(await r.session().cancelPendingTools()).toBe(true);
+
+    expect(r.events.filter((event) => event.type === 'run.cancel_requested' || event.type === 'run.cancelled')
+      .map((event) => (event.type === 'run.cancel_requested' ? `requested:${event.state}` : 'cancelled'))).toEqual(['requested:ended_holding', 'cancelled']);
+    const pair = r.events.filter((event) => event.type === 'run.cancel_requested' || event.type === 'run.cancelled');
+    expect(pair.every((event) => event.runId === response.runId && event.sessionKey === r.session().key())).toBe(true);
+    expect((await r.session().run())?.status).toBe(ended);
+    expect(await r.session().pendingTools()).toEqual([]);
+    expect(await r.storedResults('call_w')).toEqual(['Tool call was interrupted, it may have run']);
+    expect(await r.session().completeTool(r.capabilities[0]!, 'late')).toBe('already_done');
+    expect(r.requests).toHaveLength(1);
   });
 
   it('LEAK TEST: the raw capability appears in no event, step, log, store value, thread row or response', async () => {

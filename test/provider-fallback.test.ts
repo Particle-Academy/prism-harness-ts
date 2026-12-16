@@ -711,4 +711,23 @@ describe('G-391.6 B: sequential provider fallback', () => {
       expect(r.wire.body(2)).not.toContain(own);
     }
   });
+  it('F5 (round 3): a tool the client ran during a failed attempt blocks fallback, even when it raised a 429 itself', async () => {
+    const r = new Rig(withChain([{ provider: 'openai', model: 'gpt-a' }]));
+    r.tickError = new ProviderUnavailable('rate_limited', { status: 429, retryAfter: 30 });
+    // A host client that dispatches an offered tool itself, then reports what it raised.
+    r.wire.reply('claude-a', (request) => {
+      try {
+        request.tools.find((tool) => tool.name === 'tick')!.handle({});
+      } catch (error) {
+        return error as Error;
+      }
+      return text('unreached');
+    }).reply('gpt-a', text('fell back')).reply('claude-a', text('retried'));
+
+    await expect(r.runtime.send(r.session(), 'go')).rejects.toBeInstanceOf(ProviderUnavailable);
+
+    expect(r.ran).toBe(1);
+    expect(r.wire.models()).toEqual(['claude-a']);
+    expect(r.of('run.fell_back')).toHaveLength(0);
+  });
 });
