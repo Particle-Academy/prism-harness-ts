@@ -691,10 +691,16 @@ const outcome = await session.inject(runId, 'Also check Paris.'); // or { type: 
   accepts new user text there.
 - **Recorded as the person's words, first.** The thread gets a `user` row
   before the request that carries it is sent, with
-  `injected: { origin: 'person', injected_at, after_step }` beside the message.
-  It is NEVER a harness-written row: no trust the harness gives its own rows
-  reaches it. A worker that dies before the boundary loses nothing; the inbox
-  still holds it.
+  `injected: { id, origin: 'person', injected_at, after_step }` beside the
+  message. It is NEVER a harness-written row: no trust the harness gives its
+  own rows reaches it. A worker that dies before the boundary loses nothing;
+  the inbox still holds it.
+- **Effectively once.** Delivery runs under the cancel lock, and each row
+  carries its inbox entry's random id. A worker that dies between recording a
+  message and clearing the inbox does not deliver it twice: the next delivery
+  finds the row (a user row with a run id, that id AND that text) and only
+  clears the entry. A row with other words naming the same id suppresses
+  nothing.
 - **When the turn ends first.** A message the turn finished before delivering
   is not lost. By default (`injection.on_turn_end` = `next_turn`) the session's
   next turn delivers it at its first request, after that turn's own input. With

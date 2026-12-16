@@ -1170,21 +1170,45 @@ export class Session {
   }
 
   /**
-   * Remove delivered messages from the inbox, once the thread holds them.
+   * Deliver the inbox EFFECTIVELY ONCE (G-391.4), under the cancel lock:
+   * entries a delivery already recorded in the thread (a worker died before
+   * clearing them) are removed, never delivered again; the rest are handed
+   * to `deliver`, which records them, and removed once it returns true.
+   * False: not now (they stay queued). Returns what was delivered now.
    *
-   * @internal Called by the runtime after recording them.
+   * @internal Called by the runtime at a step boundary.
    */
-  async acknowledgeInjections(ids: readonly string[]): Promise<void> {
-    if (ids.length === 0) return;
-    await this.#underCancelLock(async () => {
-      const kept = (await this.#injectionEntries()).filter((entry) => !ids.includes(entry.id));
-      if (kept.length === 0) {
-        await this.#durable.forget(this.#injectKey());
+  async deliverInjections(deliver: (fresh: InjectionEntry[]) => Promise<boolean>): Promise<InjectionEntry[]> {
+    return this.#underCancelLock(async (): Promise<InjectionEntry[]> => {
+      const entries = await this.#injectionEntries();
+      if (entries.length === 0) return [];
+      const ids = new Set(entries.map((entry) => entry.id));
+      // The user rows with a run id that name one of these ids, as
+      // alreadyRecorded() reads them.
+      const rows = (await this.#threadOf().messages()).flatMap((stored) => {
+        const injected = stored.message[InjectedInput.ROW_KEY];
+        return stored.message.type === 'user' && stored.runId !== null && isJsonObject(injected) && typeof injected.id === 'string' && ids.has(injected.id)
+          ? [{ type: 'user', run_id: stored.runId, payload: stored.message }] : [];
+      });
+      const recorded = InjectedInput.alreadyRecorded(entries, rows);
+      const fresh = entries.filter((entry) => !recorded.includes(entry.id));
+      const delivered = fresh.length > 0 && await deliver(fresh);
+      await this.#removeInjections([...recorded, ...(delivered ? fresh.map((entry) => entry.id) : [])]);
 
-        return;
-      }
-      await this.#durable.put(this.#injectKey(), { entries: kept as unknown as JsonValue[] });
+      return delivered ? fresh : [];
     });
+  }
+
+  /** Remove these ids from the inbox; forget it when empty. Under the cancel lock. */
+  async #removeInjections(ids: readonly string[]): Promise<void> {
+    if (ids.length === 0) return;
+    const kept = (await this.#injectionEntries()).filter((entry) => !ids.includes(entry.id));
+    if (kept.length === 0) {
+      await this.#durable.forget(this.#injectKey());
+
+      return;
+    }
+    await this.#durable.put(this.#injectKey(), { entries: kept as unknown as JsonValue[] });
   }
 
   /** The inbox, malformed entries skipped. */

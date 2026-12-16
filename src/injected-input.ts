@@ -84,6 +84,37 @@ export const InjectedInput = {
     return true;
   },
 
+  /**
+   * Of the inbox `entries`, the ids a delivery ALREADY recorded in the thread
+   * (effectively-once delivery): a worker that died between recording them
+   * and clearing the inbox must not deliver them again.
+   *
+   * A row counts only when it is a `user` row with a run id, its
+   * `injected.id` is the entry's id AND its `content` is the entry's text.
+   * The id is random and never published, and a row with other words never
+   * matches, so a row a host wrote cannot suppress a different message.
+   * Pure, so the cross-language corpus drives it. In inbox order.
+   */
+  alreadyRecorded(entries: readonly { id: unknown; text: unknown }[], rows: Iterable<{ type?: unknown; run_id?: unknown; payload?: unknown }>): string[] {
+    const seen = new Map<string, string[]>();
+    for (const row of rows) {
+      const payload = row.payload;
+      if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) continue;
+      const record = payload as Record<string, unknown>;
+      const injected = record[InjectedInput.ROW_KEY];
+      if (row.type !== 'user' || typeof row.run_id !== 'string' || typeof injected !== 'object' || injected === null || Array.isArray(injected)) continue;
+      const id = (injected as Record<string, unknown>).id;
+      if (typeof id !== 'string' || typeof record.content !== 'string') continue;
+      seen.set(id, [...(seen.get(id) ?? []), record.content]);
+    }
+    const recorded: string[] = [];
+    for (const entry of entries) {
+      if (typeof entry.id === 'string' && typeof entry.text === 'string' && (seen.get(entry.id) ?? []).includes(entry.text)) recorded.push(entry.id);
+    }
+
+    return recorded;
+  },
+
   maxPending(config: InjectionConfig | undefined): number {
     return bounded(config?.max_pending, InjectedInput.DEFAULT_MAX_PENDING, InjectedInput.HARD_MAX_PENDING);
   },

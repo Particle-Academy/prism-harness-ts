@@ -724,25 +724,32 @@ export class AgentRuntime {
    * gives its own rows reaches them), then removed from the inbox, then
    * announced. The request is built from the thread, so it carries them after
    * the step's tool results. A crash before the record leaves them in the
-   * inbox; one between the record and the removal can deliver one twice.
+   * inbox; nothing is lost. EFFECTIVELY ONCE: each row carries its inbox
+   * entry's random id, and a delivery skips (and clears) an entry the thread
+   * already holds, so a crash between the record and the inbox write never
+   * delivers twice.
    *
    * Never while a step on the session waits on a person: a user row would
    * replace that step, and chat must never stand in for a decision. True when
    * anything was recorded.
    */
-  async #deliver(session: Session, runId: string, run: RunContext, rows: readonly JsonObject[]): Promise<boolean> {
-    const entries = await session.pendingInjections();
-    if (entries.length === 0 || pendingApprovalIds(rows).length > 0) return false;
+  async #deliver(session: Session, runId: string, run: RunContext): Promise<boolean> {
+    // A cheap read first: no lock at a boundary with nothing queued.
+    if ((await session.pendingInjections()).length === 0) return false;
     const step = run.ledger.steps;
-    // Outside recordingInRun: the row carries this run's id, never the
-    // harness's trust flag.
-    await session.thread().record(entries.map((entry): JsonObject => ({
-      type: 'user',
-      content: entry.text,
-      [InjectedInput.ROW_KEY]: { origin: 'person', injected_at: entry.injected_at, after_step: step },
-    })), runId);
-    await session.acknowledgeInjections(entries.map((entry) => entry.id));
-    for (const _entry of entries) {
+    const delivered = await session.deliverInjections(async (fresh) => {
+      if (pendingApprovalIds(await session.thread().readerRows()).length > 0) return false;
+      // Outside recordingInRun: the row carries this run's id, never the
+      // harness's trust flag.
+      await session.thread().record(fresh.map((entry): JsonObject => ({
+        type: 'user',
+        content: entry.text,
+        [InjectedInput.ROW_KEY]: { id: entry.id, origin: 'person', injected_at: entry.injected_at, after_step: step },
+      })), runId);
+
+      return true;
+    });
+    for (const _entry of delivered) {
       this.#events?.emit({
         type: 'run.input_injected',
         sessionKey: session.key(),
@@ -754,7 +761,7 @@ export class AgentRuntime {
       });
     }
 
-    return true;
+    return delivered.length > 0;
   }
 
   /** Whether a finished turn takes one more step for injected input (G-391.4): only under `continue`, with input waiting and nothing waiting on a person. */
@@ -1647,7 +1654,7 @@ export class AgentRuntime {
       // Then a person's injected messages, recorded as theirs before the
       // request that carries them. Not on a structured turn: its entries
       // wait for the next text turn.
-      const request = schema === undefined && await this.#deliver(session, runId, run, sent) ? await thread.readerRows() : sent;
+      const request = schema === undefined && await this.#deliver(session, runId, run) ? await thread.readerRows() : sent;
 
       steps?.stepStart();
       const response = await this.#client({

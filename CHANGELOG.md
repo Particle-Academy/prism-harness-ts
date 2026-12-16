@@ -9,7 +9,11 @@
   lock and delivered at the run's next step boundary, after the step's tool
   results and before the next provider request, recorded first as the
   person's `user` row (never harness-written, with
-  `injected: { origin, injected_at, after_step }`). Returns `queued`,
+  `injected: { id, origin, injected_at, after_step }`). Delivery is
+  effectively once: under the cancel lock, an entry the thread already holds
+  (same id and text, on a user row with a run id) is cleared, never delivered
+  again, so a worker dying between the record and the inbox write never
+  repeats a message. Returns `queued`,
   `not-running`, `refused`, `full` or `unsupported`.
 - Plain text only, within `injection.max_bytes` UTF-8 bytes (default 16384,
   hard maximum 65536), not blank by an explicit codepoint set; at most
