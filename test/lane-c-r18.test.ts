@@ -309,3 +309,53 @@ describe('A7: parked_elsewhere has two surfaces, RAISED and RETURNED', () => {
     expect(response.decidedAwaitingResume).toBe(false);
   });
 });
+
+describe('A14: a decision, or a concurrent resume, in the window while the turn\'s ungated call runs', () => {
+  async function ownApproval(r: Rig, callId: string): Promise<string> {
+    const request = (await r.rows()).flatMap((row) => (Array.isArray(row.tool_approval_requests) ? row.tool_approval_requests as JsonObject[] : []))
+      .find((candidate) => candidate.tool_call_id === callId);
+    return String(request?.approval_id);
+  }
+  const outcomes = async (r: Rig, callId: string): Promise<string[]> => (await r.rows())
+    .flatMap((row) => (row.type === 'tool_result' ? row.tool_results as JsonObject[] : []))
+    .filter((entry) => entry.tool_call_id === callId).map((entry) => String(entry.result));
+
+  it('a DENIAL recorded in the window leaves the turn awaiting approval (decided), and the resume records exactly one denial', async () => {
+    const r = new Rig();
+    r.queue.push(r.calls([['free', { n: 1 }, 'u1'], ['echo', { n: 2 }, 'c2']]));
+    r.during.free = async () => { await recordApproval(r.session(), await ownApproval(r, 'c2'), false, 'not now'); };
+    const turn = await r.runtime.send(r.session(), 'Go');
+
+    expect(turn.finishReason).toBe('awaiting_approval');
+    expect(turn.pendingApprovals).toEqual([]);
+    expect(turn.decidedAwaitingResume).toBe(true);
+
+    await r.runtime.send(r.session(), '');
+    expect(r.echoed).toEqual([]);
+    const denied = await outcomes(r, 'c2');
+    expect(denied).toHaveLength(1);
+    expect(denied[0]).toContain('not now');
+    everyCallAnswered(r);
+  });
+
+  it('a concurrent resume in the window is refused run_live while the turn is live; the step stays the turn\'s, and the next resume runs the approved call once', async () => {
+    const r = new Rig();
+    r.queue.push(r.calls([['free', { n: 1 }, 'u1'], ['echo', { n: 2 }, 'c2']]));
+    let concurrent = '';
+    r.during.free = async () => {
+      await recordApproval(r.session(), await ownApproval(r, 'c2'), true);
+      concurrent = await r.runtime.send(r.session(), '').then((response) => response.finishReason, code);
+    };
+    const turn = await r.runtime.send(r.session(), 'Go');
+
+    expect(concurrent).toBe('run_live');
+    expect(r.echoed).toEqual([]);
+    expect(turn.finishReason).toBe('awaiting_approval');
+    expect(turn.decidedAwaitingResume).toBe(true);
+
+    await r.runtime.send(r.session(), '');
+    expect(r.echoed).toEqual([2]);
+    expect(await outcomes(r, 'c2')).toEqual(['ran:2']);
+    everyCallAnswered(r);
+  });
+});
