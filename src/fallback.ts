@@ -423,20 +423,8 @@ export function answeredBy(row: JsonObject): FallbackBinding | null {
  * options dropped. Copies are request-only: the thread keeps the original.
  */
 export function portableRows(rows: readonly JsonObject[], target: FallbackBinding | null, primary: FallbackBinding | null): JsonObject[] {
-  // The calls of the step last stripped: their results' provider ids go too.
-  let foreign = new Set<string>();
-
   return rows.map((row) => {
-    if (row.type === 'tool_result') {
-      if (foreign.size === 0 || !Array.isArray(row.tool_results)) return row;
-      return {
-        ...row,
-        tool_results: row.tool_results.map((entry) => (isJsonObject(entry) && typeof entry.tool_call_id === 'string' && foreign.has(entry.tool_call_id)
-          ? { ...entry, tool_call_result_id: null } : entry)),
-      };
-    }
     if (row.type !== 'assistant') return row;
-    foreign = new Set();
     const answered = answeredBy(row);
     // An unmarked step is the primary's; a binding that is not an
     // identifier (no chain) owns only unmarked steps. A mark that cannot be
@@ -447,12 +435,12 @@ export function portableRows(rows: readonly JsonObject[], target: FallbackBindin
       : (target !== null && target.equals(answered));
     if (own) return row;
     const copy: JsonObject = { ...row };
+    // The call's ids stay: `id` and `result_id` are the call's pairing with
+    // its result (OpenAI's function_call `id` / `call_id`, matched by the
+    // result's `tool_call_result_id`), and a call sent with its pairing id
+    // removed is refused. Only the binding's own reasoning goes.
     if (Array.isArray(row.tool_calls)) {
-      copy.tool_calls = row.tool_calls.map((call) => {
-        if (!isJsonObject(call)) return call;
-        if (typeof call.id === 'string') foreign.add(call.id);
-        return { ...call, result_id: null, reasoning_id: null, reasoning_summary: null };
-      });
+      copy.tool_calls = row.tool_calls.map((call) => (isJsonObject(call) ? { ...call, reasoning_id: null, reasoning_summary: null } : call));
     }
     const content = isJsonObject(row.additional_content) ? row.additional_content : {};
     copy.additional_content = Object.fromEntries(Object.entries(content).filter(([key]) => OWN_KEYS.includes(key)));
