@@ -71,6 +71,7 @@ export type {
   RunAwaitingTool,
   RunCancelRequested,
   RunCancelled,
+  RunHeldToolsCancelled,
   RunFallbackSkipped,
   RunFellBack,
   HarnessAgentTag,

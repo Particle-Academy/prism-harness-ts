@@ -50,6 +50,11 @@ export interface RunState extends JsonObject {
   depth?: number;
   /** The last run step `seq` this run emitted, so a resumed stream continues it. */
   last_seq?: number;
+  /**
+   * G-391.6 A: the run had already ended (failed or completed) while its
+   * step was held, and its held tools were cancelled. Its status stands.
+   */
+  held_cancelled?: boolean;
 }
 
 export interface SessionOptions {
@@ -932,6 +937,19 @@ export class Session {
    */
   async awaitTool(id: string, toolCalls: readonly string[] = []): Promise<this> {
     return this.#finishRun(id, 'awaiting_tool', { finish_reason: 'awaiting_tool', tool_calls: [...toolCalls] });
+  }
+
+  /**
+   * The held tools of a run that had already ended were cancelled (G-391.6
+   * A): `held_cancelled: true` on the run row; its status is unchanged. A run
+   * that is not the one in flight is left alone.
+   *
+   * @internal Written by the runtime.
+   */
+  async markHeldCancelled(id: string): Promise<this> {
+    const current = await this.run();
+    if (current === null || current.id !== id) return this;
+    return this.#write('run', { ...current, held_cancelled: true });
   }
 
   /**

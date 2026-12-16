@@ -572,12 +572,12 @@ export class AgentRuntime {
   }
 
   /** @internal Emits `run.cancelled` when a cancelled run's held calls are settled. */
-  pendingCancelled(session: Session): (tag: { runId: string; parentRunId: string | null; turnId: string | null }) => void {
-    return (tag) => {
-      this.#events?.emit({
-        type: 'run.cancelled', sessionKey: session.key(), ...tag, at: new Date().toISOString(),
-        ...(session.agent === null ? {} : { harnessAgent: session.agent }),
-      });
+  pendingCancelled(session: Session): (tag: { runId: string; parentRunId: string | null; rootRunId: string | null; turnId: string | null }, what: 'run' | 'held_tools', toolCallIds: readonly string[]) => void {
+    return (tag, what, toolCallIds) => {
+      const agent = session.agent === null ? {} : { harnessAgent: session.agent };
+      const at = new Date().toISOString();
+      if (what === 'run') this.#events?.emit({ type: 'run.cancelled', sessionKey: session.key(), ...tag, at, ...agent });
+      else this.#events?.emit({ type: 'run.held_tools_cancelled', sessionKey: session.key(), ...tag, toolCallIds: [...toolCallIds], at, ...agent });
     };
   }
 
@@ -2697,7 +2697,7 @@ export class AgentRuntime {
       if (live !== null && live.run_id !== runId) return { record: undefined, value: false };
       // Cancelled since the handler returned: nothing is written.
       if (inStep.ledger.cancelled) return { record: undefined, value: 'cancelled' as const };
-      const next: JsonObject = live ?? { run_id: runId, parent_run_id: inStep.parentRunId, held: [], calls: [] };
+      const next: JsonObject = live ?? { run_id: runId, parent_run_id: inStep.parentRunId, root_run_id: inStep.ledger.rootRunId, held: [], calls: [] };
       next.calls = [...recordCalls(next), entry];
 
       return { record: next, value: true };
@@ -2887,11 +2887,12 @@ function countingDispatches(tool: HarnessTool, dispatched: { count: number }): H
 }
 
 /** Told when a cancelled run's held calls are settled. */
-type CancelledListener = (tag: CancelTag) => void;
+type CancelledListener = (tag: CancelTag, what: 'run' | 'held_tools', toolCallIds: readonly string[]) => void;
 
 interface CancelTag {
   runId: string;
   parentRunId: string | null;
+  rootRunId: string | null;
   turnId: string | null;
 }
 
@@ -2901,6 +2902,7 @@ function cancelTag(record: JsonObject, runId: string): CancelTag {
   return {
     runId,
     parentRunId: typeof record.parent_run_id === 'string' ? record.parent_run_id : null,
+    rootRunId: typeof record.root_run_id === 'string' ? record.root_run_id : null,
     turnId: resume !== null && typeof resume.turn_id === 'string' ? resume.turn_id : null,
   };
 }
@@ -2965,9 +2967,18 @@ async function settleIfDone(session: Session, record: JsonObject, now: () => num
   if (record.cancel_requested === true) {
     const runId = typeof record.run_id === 'string' ? record.run_id : null;
     const current = runId === null ? null : await session.run();
-    if (runId !== null && current?.id === runId && current.status === 'awaiting_tool') await session.cancelRun(runId);
-    // Closes the pair `run.cancel_requested` opened.
-    if (runId !== null) cancelled?.(cancelTag(record, runId));
+    if (runId !== null && current?.id === runId && current.status === 'awaiting_tool') {
+      // A run waiting on its tools: the RUN is cancelled, which closes the pair.
+      await session.cancelRun(runId);
+      cancelled?.(cancelTag(record, runId), 'run', []);
+    } else if (runId !== null) {
+      // A run that had already ended (failed, completed) while holding: its
+      // end stands, and was announced. What is cancelled is its HELD TOOLS:
+      // a mark on the run row, never its status, never run.cancelled.
+      if (current?.id === runId && (current.status === 'failed' || current.status === 'completed')) await session.markHeldCancelled(runId);
+      const ids = recordCalls(record).map((call) => call.tool_call_id).filter((id): id is string => typeof id === 'string');
+      cancelled?.(cancelTag(record, runId), 'held_tools', ids);
+    }
 
     return {
       record: {

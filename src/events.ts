@@ -32,6 +32,7 @@ export type HarnessEvent =
   | RunAwaitingTool
   | RunCancelRequested
   | RunCancelled
+  | RunHeldToolsCancelled
   | ToolAutoAllowed
   | ToolApprovalAsked
   | ToolApproved
@@ -245,26 +246,50 @@ export interface RunAwaitingTool extends HarnessAgentTag {
  * `state` says what the run was doing: `awaiting_tool` (waiting on tools that
  * outlast its turn), `ended_holding` (it had already ended, failed or
  * completed, with its step still held) or `running` (inside its step; it
- * settles when the step is held). Always followed by `run.cancelled` once the
- * held calls are settled.
+ * settles when the step is held). Closed once the held calls are settled: by
+ * `run.cancelled`, or by `run.held_tools_cancelled` for `ended_holding`.
  */
 export interface RunCancelRequested extends HarnessAgentTag {
   type: 'run.cancel_requested';
   sessionKey: string;
   runId: string;
   parentRunId: string | null;
+  rootRunId: string | null;
   turnId: string | null;
   state: 'awaiting_tool' | 'ended_holding' | 'running';
   at: string;
 }
 
-/** A cancelled run's held calls are settled (G-391.6 A): it never resumes. Closes `run.cancel_requested`. */
+/**
+ * A run waiting on its tools was cancelled and its held calls are settled
+ * (G-391.6 A): its status is `cancelled` and it never resumes. Closes
+ * `run.cancel_requested` (`awaiting_tool`, `running`).
+ */
 export interface RunCancelled extends HarnessAgentTag {
   type: 'run.cancelled';
   sessionKey: string;
   runId: string;
   parentRunId: string | null;
+  rootRunId: string | null;
   turnId: string | null;
+  at: string;
+}
+
+/**
+ * A run that had ALREADY ENDED (failed or completed) while its step was held
+ * had its held tools cancelled (G-391.6 A): their calls are settled and the
+ * run row carries `held_cancelled: true`. The run's own status and end stand,
+ * so this is never `run.cancelled`. Closes `run.cancel_requested`
+ * (`ended_holding`).
+ */
+export interface RunHeldToolsCancelled extends HarnessAgentTag {
+  type: 'run.held_tools_cancelled';
+  sessionKey: string;
+  runId: string;
+  parentRunId: string | null;
+  rootRunId: string | null;
+  turnId: string | null;
+  toolCallIds: readonly string[];
   at: string;
 }
 
