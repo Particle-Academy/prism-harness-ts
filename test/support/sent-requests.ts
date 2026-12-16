@@ -26,6 +26,14 @@ const objects = (value: JsonValue | undefined): JsonObject[] => (Array.isArray(v
 const str = (value: JsonValue | undefined): string => (typeof value === 'string' ? value : '');
 
 export function body(provider: Provider, messages: readonly JsonObject[]): Body {
+  // prism-ts 0.13.0's replay guard: a call whose stored arguments were not
+  // usable is flagged by the harness (`arguments_malformed`) and refused
+  // before any request is built, for every provider; never sent as {} or raw.
+  for (const row of messages) {
+    if (row.type === 'assistant' && objects(row.tool_calls).some((call) => call.arguments_malformed === true)) {
+      throw new Error('malformed_tool_call_arguments: a tool call\'s stored arguments are not usable, so the request is not sent.');
+    }
+  }
   switch (provider) {
     case 'openai_responses': return { input: messages.flatMap(responsesItems) };
     case 'openai_chat': return { messages: messages.flatMap(chatMessages) };
