@@ -265,3 +265,21 @@ describe('A2: a tool asked about on a step with no trusted offer needs a person 
     expect(outcome).toBe('tool_not_available');
   });
 });
+
+describe('A6: the still-pending list is read only while the paused step is the step this response parked on', () => {
+  it('a host step written while the turn\'s ungated call runs RE-USES the turn\'s approval id: the turn lists nothing, it is no longer its step', async () => {
+    const r = new Rig();
+    r.queue.push(r.calls([['free', { n: 1 }, 'u1'], ['echo', { n: 2 }, 'c2']]));
+    r.during.free = async () => {
+      const rows = await r.rows();
+      const ours = rows.flatMap((row) => (Array.isArray(row.tool_approval_requests) ? row.tool_approval_requests as JsonObject[] : []))
+        .find((request) => request.tool_call_id === 'c2');
+      await r.session().thread().record([r.hostStep('h9', 'echo', 9, String(ours?.approval_id))]);
+    };
+    const outer = await r.runtime.send(r.session(), 'Go');
+
+    expect(outer.finishReason).not.toBe('awaiting_approval');
+    expect(outer.pendingApprovals).toEqual([]);
+    expect(r.echoed).toEqual([]);
+  });
+});

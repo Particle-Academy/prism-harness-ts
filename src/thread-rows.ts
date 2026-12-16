@@ -1360,7 +1360,7 @@ function revocableApprovalIds$(rows: readonly JsonObject[]): string[] {
 }
 
 /** Stored approval authority, kept separate from the provider replay view. */
-function approvalToolScope$(rows: readonly JsonObject[]): { names: string[]; legacy: boolean } | null {
+function approvalToolScope$(rows: readonly JsonObject[]): { names: string[]; legacy: boolean; requested: string[] } | null {
   // The paused step (G-397), as stored, and the same row in the view (which
   // folds a 0.3.0 request row into the assistant row before it).
   const step = pausedStepIndex(rows);
@@ -1371,22 +1371,23 @@ function approvalToolScope$(rows: readonly JsonObject[]): { names: string[]; leg
   const asked = askedBefore(rows, step);
   const requests = list(row.tool_approval_requests).filter((request) => typeof request.approval_id !== 'string' || !asked.has(request.approval_id));
   if (requests.length === 0) return null;
+  // The tools of EVERY call the step's requests were issued for, approved or
+  // not (round 18, A2: gated for the whole run that resolves the step).
+  const requestedCalls = new Set(requests.map(request => request.tool_call_id));
+  const requested = [...new Set(list(row.tool_calls).filter(call => requestedCalls.has(call.id) && typeof call.name === 'string' && call.name !== '' && call.name !== '*')
+    .map(call => call.name as string))];
   const stored = rows[step]!;
   const scope = stored.harness_tool_names;
   if (Array.isArray(scope) && scope.every((name): name is string => typeof name === 'string' && name !== '' && name !== '*')) {
-    return {names: [...new Set(scope)], legacy: false};
+    return {names: [...new Set(scope)], legacy: false, requested};
   }
   // A step that repeats a call id approves nothing (G-392).
-  if (pairStepApprovals(list(row.tool_calls), requests).repeated) return {names: [], legacy: true};
+  if (pairStepApprovals(list(row.tool_calls), requests).repeated) return {names: [], legacy: true, requested: []};
   // No trusted offer (a host's step, or one an older worker wrote; round 17,
-  // the reference's rule): the tools of EVERY call its requests were issued
-  // for, approved or not, so the resolution answers each request (a denial,
-  // or no response) and no request is left with a call unanswered. A call
-  // still runs only on its own approval.
-  const requestedCalls = new Set(requests.map(request => request.tool_call_id));
-  const names = list(row.tool_calls).filter(call => requestedCalls.has(call.id) && typeof call.name === 'string' && call.name !== '' && call.name !== '*')
-    .map(call => call.name as string);
-  return {names: [...new Set(names)], legacy: true};
+  // the reference's rule): the requested tools, so the resolution answers
+  // each request (a denial, or no response) and no request is left with a
+  // call unanswered. A call still runs only on its own approval.
+  return {names: requested, legacy: true, requested};
 }
 
 /**

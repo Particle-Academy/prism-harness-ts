@@ -346,6 +346,14 @@ export class AgentRuntime {
   readonly #clock: Clock;
   /** Each live turn's lease renewal, by run id (G-387 round 18). */
   readonly #leases = new Map<string, () => Promise<void>>();
+  /**
+   * The tools a resumed run must gate whatever its mode says (round 18, A2),
+   * by run id: `person` (the resumed step had no trusted offer) need a
+   * person's recorded approval, which neither the mode nor the host
+   * ToolPolicy waives; `ordinary` (a trusted offer) are gated as the mode
+   * gates, the ToolPolicy shortcut included.
+   */
+  readonly #resumeGates = new Map<string, { person: ReadonlySet<string>; ordinary: ReadonlySet<string> }>();
 
   constructor(options: AgentRuntimeOptions) {
     if (options.stepEvents !== undefined && typeof options.stepEvents !== 'boolean') throw new TypeError('stepEvents must be a boolean');
@@ -1267,6 +1275,19 @@ export class AgentRuntime {
       // A new message supersedes the paused step (below): its approved scope
       // does not narrow the new turn's tools.
       if (scope !== null && !(started === null && prompt !== '')) {
+        // A2 (round 18): every tool the resumed step's requests name (approved,
+        // denied or unanswered) is gated for this whole run, the resolution
+        // and the continuation alike: PERSON-gated when the step had no
+        // trusted offer (a host's step, or an older worker's), so a denied
+        // tool is never called again without a new person's approval; gated
+        // as the mode gates under a trusted offer, so a person-gated call it
+        // parked (in a step whose offer may leave the tool ungated) is
+        // resolved and continued under a gate.
+        if (started === null && prompt === '') {
+          this.#resumeGates.set(runId, scope.legacy
+            ? { person: new Set(scope.requested), ordinary: new Set() }
+            : { person: new Set(), ordinary: new Set(scope.requested) });
+        }
         if (scope.legacy) console.warn('Pending approval has no valid stored tool scope; offering the requested tools only.');
         offered = offered.filter(tool => scope.names.includes(tool.name)
           && (mode.tools.includes('*') || mode.tools.includes(tool.name) || planApprovalGate(tool) !== null));
@@ -1412,6 +1433,7 @@ export class AgentRuntime {
 
       throw error;
     } finally {
+      this.#resumeGates.delete(runId);
       await endLease();
       session.endChildStartView(runId);
       unwatchPlan();
@@ -1530,8 +1552,10 @@ export class AgentRuntime {
           if (await own(call.arguments, authorized)) gated.push(call);
           continue;
         }
-        if (!mode.needsApproval(call.name)) continue;
-        if (tool !== undefined && this.#toolPolicy.allows(tool)) {
+        const resumeGate = this.#resumeGates.get(runId);
+        const personGated = resumeGate?.person.has(call.name) === true;
+        if (!personGated && resumeGate?.ordinary.has(call.name) !== true && !mode.needsApproval(call.name)) continue;
+        if (!personGated && tool !== undefined && this.#toolPolicy.allows(tool)) {
           autoAllowed.add(call);
           continue;
         }
