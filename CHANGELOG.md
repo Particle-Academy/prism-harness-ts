@@ -2,6 +2,43 @@
 
 ## Unreleased
 
+### Fixed: a run that lost its session stores nothing more, and a host's copy of a call is no call (G-387 round 18)
+
+- Every turn holds a run lease on its session (`<sessionKey>:lease`, for the
+  agent's `lock_ttl`), renewed before each model step and each tool call. A
+  run that no longer holds it (a call outlived `lock_ttl` while another turn
+  began, or the run was ended from outside) stores nothing more: its next own
+  write fails with the new code `session_lock_lost`, and it records no failure
+  of its own. A call it had started reads "Tool call was interrupted, it may
+  have run". Host writes through `thread().record()` are never refused. New
+  `AgentRuntimeOptions.clock` (whole Unix seconds) times the lease.
+- A resume while another run on the session still holds its lease is refused
+  with the new code `run_live`, and writes nothing.
+- A resumed run gates every tool the resumed step's approvals asked about. When
+  the runtime did not write that step (a host's step, or an older version's),
+  each of those tools needs a person's approval for every call in the run,
+  whatever the mode or the host `ToolPolicy` says.
+- A host row that repeats a call still open (same id, tool and arguments), or
+  re-carries an earlier approval or provider item id, is read as a copy: the
+  copy is no call, and is never sent. Two identical calls in one row both
+  stay. A host row's provider content that is not its own is not sent.
+- Each result answers one call, assigned strictest first (id, tool and
+  arguments; then id and tool; then id), the same for the readers and for
+  what a provider is sent; a result paired by id alone is sent under its
+  call's ids and tool name. Stored string arguments that encode an object are
+  keyed and sent as that object.
+- A turn reports `parked_elsewhere` (not `replaced`) while a newer step has
+  any unresolved approval, decided or not, and takes no further model step
+  over a newer step with an open call. Each call of a batch is re-checked
+  just before it runs.
+- New `AgentResponse.decidedAwaitingResume`: the turn's step is still paused
+  and every approval it asked for was decided before it returned; send an
+  empty prompt to act on them.
+- A step's tool calls keyed from 1 (a sparse array, or an object) are stored,
+  run and sent as a list; any other shape that is not a list is refused
+  before anything is stored.
+- An unlocked resume reads the stored thread once fewer.
+
 ### Fixed: every request a provider is sent answers every call, in its own step (G-387 round 17)
 
 - The replay places each step's results directly after that step, past any
