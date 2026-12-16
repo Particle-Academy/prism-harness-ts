@@ -66,7 +66,7 @@ import type { HarnessTool, ToolAuthorizer, ToolRegistry } from './tools.js';
 import { settleWithRefusalScope } from './refusals.js';
 import { RunStepTagger, StepChannel, type RunStep, type ToolCallOutcome } from './steps.js';
 import { planApprovalGate } from './plans/tools.js';
-import { buildPromptLayout, contextIndex, hostMarksFromOptions, type PromptLayoutShape } from './prompt-cache.js';
+import { buildPromptLayout, contextIndex, hostMarksFromOptions, refuseSensitiveMarks, type PromptLayoutShape } from './prompt-cache.js';
 
 /**
  * What the runtime needs from a model, and NOTHING MORE.
@@ -1134,6 +1134,8 @@ export class AgentRuntime {
       // G-391.2: refused before anything is recorded when the session asks
       // for more caching than the mode allows.
       const cachePolicy = mode.cache.narrowedBy(await session.cachePolicy());
+      const hostMarks = hostMarksFromOptions(mode.providerOptions);
+      refuseSensitiveMarks(provider, mode.sensitive, hostMarks);
       // The plan tools, when the host and this mode turned plans on. They gate
       // themselves, so the mode's approval list and the host policy never
       // wrap them; the authorizer still filters them like any other tool.
@@ -1312,7 +1314,7 @@ export class AgentRuntime {
         const layout = buildPromptLayout(provider, model, mode.systemPrompt,
           planContext === '' ? [] : [{ text: planContext, stable: false }],
           cachePolicy, offered.map((tool) => tool.name),
-          hostMarksFromOptions(mode.providerOptions), mode.contextPosition, prompt !== '');
+          hostMarks, mode.contextPosition, prompt !== '', mode.sensitive);
 
         return this.#loop(session, mode, turn, runId, provider, model, offered, called, systemPrompt, layout, schema, steps, stored.length);
       });
@@ -1424,10 +1426,12 @@ export class AgentRuntime {
 
       steps?.stepStart();
       const messages = replayView(sent);
+      // Each request its own copy: a client that edits the layout it was
+      // handed never changes a later step of the same run.
       const response = await this.#client({
         systemPrompt,
         messages,
-        layout,
+        layout: structuredClone(layout),
         contextIndex: contextIndex(layout, messages),
         tools: offered,
         provider,

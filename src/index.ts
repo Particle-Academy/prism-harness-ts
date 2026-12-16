@@ -27,7 +27,7 @@ export type { AddressIndexPage } from './address-index.js';
 export type { AgentHarnessConfig, HarnessOptions } from './harness.js';
 
 export { AgentMode, ModeRegistry } from './modes.js';
-export { CACHE_MARK_LIMIT, CachePolicy, buildPromptLayout, contextIndex, hostMarksFromOptions, planBreakpoints, prefixDigest, promptCacheKey } from './prompt-cache.js';
+export { CACHE_MARK_LIMIT, CachePolicy, buildPromptLayout, contextIndex, hostMarksFromOptions, planBreakpoints, prefixDigest, promptCacheKey, refuseSensitiveMarks } from './prompt-cache.js';
 export type { CacheKeyPolicy, CacheTtl, ContextEntry, ConversationCache, DroppedMark, HostMark, PromptLayoutShape, SystemBlock, SystemCache } from './prompt-cache.js';
 export type { ModeConfig, ModeRegistryConfig } from './modes.js';
 

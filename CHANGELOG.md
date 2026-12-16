@@ -14,6 +14,13 @@
   Byte for byte the PHP reference's layout (`prompt-cache-layout` corpus).
 - The prompt-cache key is built only from the mode's shared prefix, never from
   a session, participant, tenant or Stable context.
+- A `sensitive` mode never caches its context or conversation: every context
+  is Volatile whatever it declared, declaring conversation caching on is
+  refused, and a host cache mark after the system prompt is refused with
+  `cache_policy_widened` before anything is sent. Context is Stable only by an
+  explicit `true`.
+- Each request carries its own copy of the layout: a client that edits it
+  never changes a later step of the same run.
 - `systemPrompt` is unchanged, so a client that does not read the layout behaves as
   before.
 

@@ -62,6 +62,9 @@ export class CachePolicy {
     const conversation = record.conversation ?? defaults.conversation;
     const key = record.key ?? defaults.key;
     if (typeof system !== 'string' || typeof conversation !== 'string' || typeof key !== 'string') throw new HarnessError('mode_malformed', MALFORMED);
+    // A sensitive conversation is never written to the provider's cache:
+    // declaring it on is refused, not quietly honoured.
+    if (sensitive && conversation !== 'off') throw new HarnessError('mode_malformed', 'A sensitive mode may not cache its conversation.');
 
     return new CachePolicy(system as SystemCache, conversation as ConversationCache, key as CacheKeyPolicy);
   }
@@ -175,6 +178,23 @@ export function hostMarksFromOptions(options: Readonly<JsonObject>): HostMark[] 
   return marks;
 }
 
+/**
+ * A sensitive mode's context and conversation never sit before a cache mark.
+ * The harness places none after the mode prompt (its conversation mark is
+ * off), so a host's mark after it would cache them: refused with
+ * `cache_policy_widened`. Only providers the harness marks.
+ */
+export function refuseSensitiveMarks(providerName: string, sensitive: boolean, host: readonly HostMark[]): void {
+  if (!sensitive || !MARK_PROVIDERS.includes(asciiLower(providerName))) return;
+  if (host.some((mark) => mark.at !== 'tools')) {
+    throw new HarnessError('cache_policy_widened', "A sensitive mode's context and conversation may not sit before a cache mark; remove the host's cache marks after the system prompt from this mode.");
+  }
+}
+
+// ASCII only, as PHP 8's strtolower(): toLowerCase() would fold the Kelvin
+// sign to 'k' and hash a different key than the reference.
+const asciiLower = (text: string): string => text.replace(/[A-Z]/g, (char) => char.toLowerCase());
+
 /** PHP trim()'s default set, spelled out so the three languages skip the same contexts. */
 const PHP_TRIM = new Set([' ', '\t', '\n', '\r', '\0', '\x0B']);
 const blank = (text: string): boolean => [...text].every((char) => PHP_TRIM.has(char));
@@ -227,18 +247,23 @@ export function buildPromptLayout(
   hostMarks: readonly HostMark[],
   position: 'conversation' | 'system_prompt',
   newUserTurn: boolean,
+  sensitive = false,
 ): PromptLayoutShape {
-  // ASCII only, as PHP 8's strtolower(): toLowerCase() would fold the Kelvin
-  // sign to 'k' and hash a different key than the reference.
-  const provider = providerName.replace(/[A-Z]/g, (char) => char.toLowerCase());
+  const provider = asciiLower(providerName);
+  // A sensitive conversation is never cached, however the policy was built (a
+  // mode constructed directly skips the declaration check).
+  if (sensitive && policy.conversation !== 'off') policy = new CachePolicy(policy.system, 'off', policy.key);
   const stable: string[] = [];
   const volatile: string[] = [];
   const all = base === '' ? [] : [base];
   for (const context of contexts) {
     if (blank(context.text)) continue;
     all.push(context.text);
-    (context.stable ? stable : volatile).push(context.text);
+    // Stable only by an explicit `true`, and never in a sensitive mode:
+    // Stable text joins block #1, under the system mark.
+    ((context.stable as unknown) === true && !sensitive ? stable : volatile).push(context.text);
   }
+  refuseSensitiveMarks(provider, sensitive, hostMarks);
   const key = promptCacheKey(provider, model, base, toolNames, policy);
 
   if (position === 'system_prompt') {
