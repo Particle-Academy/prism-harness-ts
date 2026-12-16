@@ -27,8 +27,9 @@
   refusal, a deadline or a timeout never falls back.
 - Config `step_retries`, `fallback_backoff_ms` and `pricing`. Every binding in
   a chain must be priced, or the run is refused `budget_unpriced`.
-- Another binding's own content (reasoning, provider state, result ids) is
-  stripped from history for whoever answers next, with or without a chain.
+- Another binding's own content (reasoning, provider state) is stripped from
+  history for whoever answers next, with or without a chain; each call keeps
+  its ids and result ids, which pair it with its result.
 - Limit windows are kept per account and provider base URL
   (`providerBaseUrl`); an empty window with no reset holds 60 seconds.
 - Events `run.fell_back` and `run.fallback_skipped`; `ProviderUnavailable`,

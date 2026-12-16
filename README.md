@@ -598,8 +598,9 @@ const runtime = new AgentRuntime({ client, modes, tools, config: {
 - **Own content stays with its provider.** `providerOptions` go only to the
   mode's own provider. A step another binding answered (its
   `harness_answered_by` mark names another binding) reaches whoever answers
-  next without that binding's reasoning, provider state or result ids, with
-  or without a chain. A step whose replay carries provider file ids is
+  next without that binding's reasoning or provider state, with or without a
+  chain. Its calls keep their ids and result ids, which pair each call with
+  its result. A step whose replay carries provider file ids is
   skipped on a different provider (`run.fallback_skipped`, `non_portable_content`).
 - **Events.** `run.fell_back` (`from`, `to`, `reason`, `primaryMayStillBill`,
   `cacheLost: true`) for each hop, and `run.fallback_skipped` for a binding
