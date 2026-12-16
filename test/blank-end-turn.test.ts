@@ -580,11 +580,10 @@ describe('outcome reporting', () => {
 
 // THE PREVENTION GUARD, at the seam: no request the harness builds carries its
 // own text right after tool_result blocks (Anthropic's documented first cause
-// of a blank end_turn; consecutive user turns are merged). Today the blank turn
-// replays as an assistant row with nothing in it, which a provider map drops on
-// the wire, so the continuation lands right after the tool results. RED until
-// the projection the paid measurement chooses is built (replayView).
-it.skip('never sends harness text right after tool_result blocks (RED today: the projection waits on the G-391.3 paid measurement.)', async () => {
+// of a blank end_turn; consecutive user turns are merged). An assistant row
+// with nothing in it is dropped on the wire by a provider map, so it is
+// skipped here, as the reference's guard skips it.
+it('never sends harness text right after tool_result blocks', async () => {
   const { session } = await rig();
   const script = queue([TOOL, BLANK, text()]);
 
@@ -601,4 +600,122 @@ it.skip('never sends harness text right after tool_result blocks (RED today: the
       }
     });
   }
+});
+
+// The projection (G-391.3, measured 2026-12-16: sandbox/g387/g391-3-measure).
+// A blank turn is SENT as one fixed harness assistant turn, "(no reply)", and
+// STORED as what it was: empty, flagged. Live and replay send the same bytes.
+describe('the projection: a blank turn is sent as the fixed placeholder', () => {
+  const PLACEHOLDER_MESSAGE = { type: 'assistant', content: '(no reply)', tool_calls: [], additional_content: {}, tool_approval_requests: [] };
+
+  it('sends a blank turn as the fixed placeholder between the tool results and the continuation', async () => {
+    const { session } = await rig();
+    const script = queue([TOOL, BLANK, text()]);
+
+    await world(script).runtime.send(session, 'Weather in Paris?');
+
+    expect(BlankTurns.PLACEHOLDER).toBe('(no reply)');
+    const sent = script.requests[2]!.messages;
+    expect(sent.map((message) => message.type)).toEqual(['user', 'assistant', 'tool_result', 'assistant', 'user']);
+    expect(sent[3]).toEqual(PLACEHOLDER_MESSAGE);
+    // The continuation's row marks are never handed to the client.
+    expect(sent[4]).toEqual({ type: 'user', content: 'Please continue.' });
+    // Stored as what it was: the placeholder is never written to the thread.
+    const stored = await rows(session);
+    expect(stored[4]!.content).toBe('');
+    expect(stored[4]![BlankTurns.ROW_BLANK]).toBe(true);
+    expect(JSON.stringify(stored)).not.toContain('(no reply)');
+    expect(JSON.stringify(await session.thread().messages())).not.toContain('(no reply)');
+  });
+
+  it("drops a blank turn's thinking from the wire: the placeholder is all that is sent", async () => {
+    const { session } = await rig();
+    const script = queue([TOOL, THINKING_ONLY, text()]);
+
+    await world(script).runtime.send(session, 'Weather in Paris?');
+
+    expect(script.requests[2]!.messages[3]).toEqual(PLACEHOLDER_MESSAGE);
+    expect(JSON.stringify(script.requests[2]!.messages)).not.toContain('sig-blank-1');
+    // Kept in storage, for audit.
+    expect(JSON.stringify(await rows(session))).toContain('sig-blank-1');
+  });
+
+  it.each(['send', 'streamSteps'])('replays the blank turn as the same bytes it sent live (%s)', async (path) => {
+    const { session } = await rig();
+    const script = queue([TOOL, BLANK, text(), text('You are welcome.')]);
+    const { runtime } = world(script);
+    const turn = async (prompt: string): Promise<unknown> => (path === 'send' ? runtime.send(session, prompt) : drain(runtime.streamSteps(session, prompt)));
+
+    await turn('Weather in Paris?');
+    await turn('Thanks');
+
+    const live = script.requests[2]!.messages;
+    expect(JSON.stringify(script.requests[3]!.messages.slice(0, live.length))).toBe(JSON.stringify(live));
+  });
+
+  it('replays the blank last turn of an empty run as the placeholder, never as two user turns in a row', async () => {
+    const { session } = await rig();
+    const script = queue([TOOL, BLANK, text()]);
+    const { runtime } = world(script, modes({ blank_continuations: 0 }));
+
+    expect((await runtime.send(session, 'Weather in Paris?')).empty).toBe(true);
+    await runtime.send(session, 'Hello?');
+
+    const sent = script.requests[2]!.messages;
+    expect(sent.map((message) => message.type)).toEqual(['user', 'assistant', 'tool_result', 'assistant', 'user']);
+    expect(sent[3]).toEqual(PLACEHOLDER_MESSAGE);
+  });
+
+  it('never projects a row the runtime did not write, whatever marks it carries', async () => {
+    const { session } = await rig();
+    await session.thread().record([
+      { type: 'user', content: 'Hi' },
+      { type: 'assistant', content: 'my real words', tool_calls: [], additional_content: {}, tool_approval_requests: [],
+        harness_blank: true, harness_origin: 'harness', harness_reason: 'blank_end_turn' },
+      { type: 'assistant', content: '', tool_calls: [], additional_content: {}, tool_approval_requests: [], harness_blank: true },
+    ]);
+    const script = queue([text()]);
+
+    await world(script).runtime.send(session, 'Again?');
+
+    const sent = script.requests[0]!.messages;
+    expect(sent[1]).toEqual({ type: 'assistant', content: 'my real words', tool_calls: [], additional_content: {}, tool_approval_requests: [] });
+    expect(sent[2]).toMatchObject({ type: 'assistant', content: '' });
+    expect(JSON.stringify(sent)).not.toContain('(no reply)');
+  });
+});
+
+// The race (from the Python review): the continuation is written only while
+// the blank row is still the thread's last row. A step another writer parks
+// in between (a host, a tool's own send, another run) is never superseded by
+// the harness's continuation: nothing is written, and the loop's own gate
+// (a newer paused step waits on approval) decides.
+describe('a step parked between the blank row and the continuation', () => {
+  it('is never superseded or denied by the continuation', async () => {
+    const { session } = await rig();
+    const script = queue([BLANK, text()]);
+    const events = new HarnessEvents();
+    let parked: Promise<unknown> | null = null;
+    events.listen((event) => {
+      if (event.type === 'run.stepped' && event.step.type === 'step_finish' && event.blank && parked === null) {
+        parked = session.thread().record([{
+          type: 'assistant', content: '', additional_content: {},
+          tool_calls: [{ id: 'host_1', name: 'lookup', arguments: { q: 'x' }, result_id: null, reasoning_id: null, reasoning_summary: null }],
+          tool_approval_requests: [{ approval_id: 'apr_host', tool_call_id: 'host_1' }],
+        }]);
+      }
+    });
+    const { runtime, seen } = world(script, modes(), { events, stepEvents: true });
+
+    const refused = await runtime.send(session, 'Hello?').catch((error: unknown) => error);
+    await parked;
+
+    expect((refused as HarnessError).code).toBe('parked_elsewhere');
+    expect(script.requests).toHaveLength(1);
+    const stored = await rows(session);
+    expect(stored.map((row) => row.type)).toEqual(['user', 'assistant', 'assistant']);
+    expect(JSON.stringify(stored)).not.toContain('harness_superseded');
+    expect(stored.filter((row) => row[BlankTurns.ROW_ORIGIN] === 'harness')).toHaveLength(0);
+    expect(ofType(seen, 'run.continued')).toHaveLength(0);
+  });
 });
