@@ -468,9 +468,10 @@ function answering(row: ToolResultRow | null, step: AssistantRow | null, sent: S
 }
 
 /**
- * A later row's result replaces only the SAME result (resultKey), occurrence
- * by occurrence: the k-th with a key in the later row replaces the k-th with
- * that key so far, in its position; any other is added after (TS 0.11.x #83).
+ * A later row's result is matched to the SAME result (resultKey), occurrence
+ * by occurrence: the k-th with a key in the later row meets the k-th with that
+ * key so far, and the earlier one stands (decision 7); any other is added
+ * after (TS 0.11.x #83).
  */
 function fold(earlier: ToolResultRow, later: ToolResultRow): ToolResultRow {
   const results = [...earlier.tool_results];
@@ -486,7 +487,10 @@ function fold(earlier: ToolResultRow, later: ToolResultRow): ToolResultRow {
       if (found === occurrence) { at = index; break; }
       found += 1;
     }
-    if (at === -1) { results.push(entry); keys.push(key); } else results[at] = entry;
+    // DECISION 7 (round 17, the reference's fold): of two results with one
+    // key the FIRST stands, in its position (the one every outcome reader
+    // counts); a later same-key result is left out of what is sent.
+    if (at === -1) { results.push(entry); keys.push(key); }
   }
   const decisions = new Map<string, ApprovalDecisionEntry>();
   for (const entry of [...earlier.tool_approval_responses, ...later.tool_approval_responses]) decisions.set(entry.approval_id, entry);
