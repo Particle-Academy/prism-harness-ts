@@ -87,6 +87,26 @@ function world(options: WorldOptions = {}) {
   };
   const drivers = { drivers: { e: () => stores.ephemeral, d: () => stores.durable }, stores: { ephemeral: 'e', durable: 'd' } };
   const harness = new PrismHarness({ ...drivers, runtime: runtime() });
+  /**
+   * A worker whose durable store dies on any write of the inbox (a key ending
+   * `:inject`): it records a delivery, then crashes before clearing the inbox.
+   */
+  const dying = (): Session => {
+    const failing = new Proxy(stores.durable, {
+      get(target, key) {
+        if (key === 'put' || key === 'forget') {
+          return async (name: string, ...rest: unknown[]) => {
+            if (name.endsWith(':inject')) throw new Error('worker died');
+            return (Reflect.get(target, key, target) as (...args: unknown[]) => Promise<void>).call(target, name, ...rest);
+          };
+        }
+        const value: unknown = Reflect.get(target, key, target);
+        return typeof value === 'function' ? (value as (...args: unknown[]) => unknown).bind(target) : value;
+      },
+    });
+    return new PrismHarness({ drivers: { e: () => stores.ephemeral, d: () => failing }, stores: { ephemeral: 'e', durable: 'd' }, runtime: runtime() })
+      .for({ type: 'User', id: 'ada' }).session('chat');
+  };
   const bare = new PrismHarness(drivers);
   const session = async (): Promise<Session> => {
     const live = harness.for({ type: 'User', id: 'ada' }).session('chat');
@@ -122,7 +142,7 @@ function world(options: WorldOptions = {}) {
 
   const rows = async (): Promise<JsonObject[]> => await web().thread().readerRows();
 
-  return { ran, during, hooks, offers, requests, queue, events, runtime, session, web, runId, shape, rows, calls, text, turn, activated };
+  return { dying, ran, during, hooks, offers, requests, queue, events, runtime, session, web, runId, shape, rows, calls, text, turn, activated };
 }
 
 function w_shape(request: LlmRequest): string[] {
@@ -167,6 +187,9 @@ describe('G-391.4 A: a person\'s message at the next step', () => {
     expect(rows[at]!.type).toBe('user');
     expect(rows[at]!.harness).toBeUndefined();
     expect((rows[at]!.injected as JsonObject).origin).toBe('person');
+    // The inbox entry's id rides on the row, so a crashed delivery is never repeated (R6).
+    expect(Object.keys(rows[at]!.injected as JsonObject)).toEqual(['id', 'origin', 'injected_at', 'after_step']);
+    expect((rows[at]!.injected as JsonObject).id).toMatch(/^inj_[0-9a-f]{24}$/);
     expect((rows[at]!.injected as JsonObject).after_step).toBe(1);
     expect(rows[at - 1]!.type).toBe('tool_result');
     expect(rows[at + 1]!.type).toBe('assistant');
@@ -286,6 +309,49 @@ describe('G-391.4 A: a person\'s message at the next step', () => {
     await w.turn('send', 'Again.');
 
     expect(w.shape(w.requests.length - 1).slice(-2)).toEqual(['user:Again.', 'user:Do not lose me.']);
+    expect(await w.web().pendingInjections()).toEqual([]);
+  });
+
+  it('delivers a message exactly once when the worker dies between recording it and clearing the inbox', async () => {
+    const w = world();
+    w.during.search = async () => { expect(await w.web().inject(await w.runId(), 'Exactly once.')).toBe('queued'); };
+    w.calls(['search', { query: 'tigers' }]);
+    w.text('Answered.');
+    await w.session();
+
+    // The worker runs on a durable store that dies on the inbox write.
+    await expect(w.runtime().send(w.dying(), 'go')).rejects.toThrow();
+    // Recorded, and still in the inbox: the crash window.
+    const count = async (): Promise<number> => (await w.rows()).filter((row) => row.content === 'Exactly once.').length;
+    expect(await count()).toBe(1);
+    expect(await w.web().pendingInjections()).toHaveLength(1);
+
+    w.text('Next.');
+    await w.turn('send', 'Again.');
+
+    const last = w.shape(w.requests.length - 1);
+    expect(last.filter((item) => item === 'user:Exactly once.')).toHaveLength(1);
+    expect(await count()).toBe(1);
+    expect(await w.web().pendingInjections()).toEqual([]);
+  });
+
+  it('never lets a forged row suppress a real message', async () => {
+    const w = world();
+    w.hooks.onRequest = async (index) => {
+      if (index !== 0) return;
+      const web = w.web();
+      expect(await web.inject(await w.runId(), 'The real message.')).toBe('queued');
+      const id = (await web.pendingInjections())[0]!.id;
+      // A host row naming the real id, with other words, carrying the run's id.
+      await web.thread().record([{ type: 'user', content: 'Something else.', injected: { id, origin: 'person' } }], await w.runId());
+    };
+    w.text('First.');
+    w.text('Second.');
+
+    await w.turn('send');
+    await w.turn('send', 'Again.');
+
+    expect(w.shape(1)).toContain('user:The real message.');
     expect(await w.web().pendingInjections()).toEqual([]);
   });
 
