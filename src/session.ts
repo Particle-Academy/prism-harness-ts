@@ -1051,7 +1051,16 @@ export class Session {
         ...(this.agent === null ? {} : { harnessAgent: this.agent }),
       };
       const requested = await this.cancelRequestedFor(runId);
-      if (run.status === 'running' && typeof run.parked_at !== 'string') {
+      // A run an earlier build parked (ruling 2026-12-16): that build wrote
+      // no parked_at, so its parked run still reads `running`. It is parked,
+      // not executing, when it carries none of the tags this build writes at
+      // begin, is not live in this process, and its thread ends on approvals
+      // it issued. A run of this build always has the tags, so an executing
+      // one is never settled here: it stops at its own next check.
+      const legacyParked = run.status === 'running' && typeof run.parked_at !== 'string'
+        && !Object.hasOwn(run, 'root_run_id') && RunTrees.memberOf(runId) === null
+        && await this.#parkedOn(runId);
+      if (run.status === 'running' && typeof run.parked_at !== 'string' && !legacyParked) {
         // Twice is harmless: the flag is already set, and the run stops
         // once. Only the first cancel announces it.
         if (!requested) {
@@ -1062,7 +1071,7 @@ export class Session {
 
         return 'ok';
       }
-      if (requested || run.status === 'cancelled' || !(await this.#parkedOn(runId))) return 'not-running';
+      if (requested || run.status === 'cancelled' || !(legacyParked || await this.#parkedOn(runId))) return 'not-running';
       // Parked on a person: no process is running it, so it is settled here.
       // Its approvals now read as cancelled and cannot be decided.
       await this.#recordCancel(runId);
