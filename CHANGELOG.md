@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+### Added: tools that outlast their turn (G-391.6 A)
+
+- A tool may return `pendingTool({ start, deadlineSeconds, handle })`. The run
+  goes `awaiting_tool` (`run.awaiting_tool`, `AgentResponse.awaitingTool`) and
+  resumes as an empty-prompt send once `session.completeTool(capability,
+  output)` or `session.expirePendingTools()` has settled every call.
+- The capability is single-use and only its sha256 is stored; a forged,
+  guessed or other session's capability is `unknown`. While a call is pending,
+  new turns and decisions are refused `awaiting_tool`.
+- Task state `held`: a task whose run is waiting on a tool is never reclaimed
+  while its hold lasts.
+
+### Added: sequential provider fallback (G-391.6 B)
+
+- A mode's `fallback` list of `{ provider, model, account? }` is tried in order
+  when the provider is unavailable (429, 529, 5xx, connection). A 4xx, a
+  refusal, a deadline or a timeout never falls back.
+- Config `step_retries`, `fallback_backoff_ms` and `pricing`. Every binding in
+  a chain must be priced, or the run is refused `budget_unpriced`.
+- Events `run.fell_back` and `run.fallback_skipped`; `ProviderUnavailable`,
+  `FallbackBinding`, `LimitWindows` and `RunContext.withFallback()` exported.
+
 ### Fixed: every request a provider is sent answers every call, in its own step (G-387 round 17)
 
 - The replay places each step's results directly after that step, past any

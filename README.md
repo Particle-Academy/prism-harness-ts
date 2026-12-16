@@ -555,6 +555,58 @@ The step, cost, and assistant response are recorded before the error is raised.
 Tools requested by that response are refused, with no pending approval authority,
 so approving or resuming later cannot execute them. A new turn can still be sent.
 
+## Provider fallback
+
+A mode may list the providers that answer when its own one is unavailable.
+The list is explicit and ordered, and nothing outside it is ever tried.
+
+```ts
+const modes = new ModeRegistry({ modes: { chat: {
+  provider: 'anthropic', model: 'claude-a',
+  fallback: [{ provider: 'openai', model: 'gpt-b' }, { provider: 'mistral', model: 'm-c', account: 'eu' }],
+} } });
+
+const runtime = new AgentRuntime({ client, modes, tools, config: {
+  pricing: { anthropic: { 'claude-a': price }, openai: { 'gpt-b': price }, mistral: { 'm-c': price } },
+  step_retries: 2,          // a step makes at most 1 + step_retries calls
+  fallback_backoff_ms: 0,   // the wait before each next attempt
+} });
+```
+
+- **Bindings.** `provider`, `model` and the optional `account` must each match
+  `/^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}$/` exactly: no trimming, no case
+  folding. A list has at most 8 entries. A malformed list is refused when the
+  mode resolves, not at the first failure. `account` only names the rate-limit
+  window a binding draws on; it is never sent to your client and never picks
+  credentials. Your client receives the binding as `request.provider` /
+  `request.model` and resolves that provider's own key.
+- **Only availability falls back.** A 429 (`rate_limited`), 529 (`overloaded`),
+  any other 5xx (`server_error`) and a connection failure move to the next
+  binding. A 4xx, a refusal (`code: 'response_refused'`), any `HarnessError`, a
+  step deadline and a timeout never do; they fail the step as before.
+- **Your client reports availability** by throwing `ProviderUnavailable(kind,
+  { status, retryAfter, rateLimits })`, or any error carrying a numeric
+  `status` or `statusCode` (and optionally `retryAfter` in seconds and
+  `rateLimits`), anywhere in its `cause` chain (up to 8 deep). An error that
+  carries `costUsd` is charged to the run's ledger.
+- **Priced at start.** Every binding in the chain needs finite, non-negative
+  input and output prices in `pricing`; otherwise the run is refused
+  `budget_unpriced` before any call.
+- **One ledger.** Every attempt counts as a step against the run's budget, and
+  a budget-exhausted retry rethrows the original failure.
+- **Sticky.** Once a binding answers, the run stays on it.
+- **Own content stays with its provider.** `providerOptions` go only to the
+  mode's own provider; a step whose replay carries provider file ids is
+  skipped on a different provider (`run.fallback_skipped`, `non_portable_content`).
+- **Events.** `run.fell_back` (`from`, `to`, `reason`, `primaryMayStillBill`,
+  `cacheLost: true`) for each hop, and `run.fallback_skipped` for a binding
+  passed over (`limit_exhausted`: its rate-limit window is still closed;
+  `non_portable_content`). The assistant
+  step records which binding answered in `additional_content.harness_answered_by`
+  when a chain exists.
+- `RunContext.withFallback(bindings)` narrows a run's chain to a subset of the
+  mode's list; it can never add a binding.
+
 ## Approvals
 
 A mode names the tools a person must approve:
@@ -614,6 +666,64 @@ A decision must answer an approval the session is waiting on. `recordApproval()`
 answered, and refuse the whole batch when any one decision is like that. Nothing
 is written and nothing is sent, so a made-up id cannot cancel a real one, and a
 decision with nothing pending starts no model turn.
+
+## Tools that outlast their turn
+
+A tool whose work takes minutes (a report writer, a build, a human outside the
+chat) returns `pendingTool()` instead of a result:
+
+```ts
+import { pendingTool } from '@particle-academy/prism-harness';
+
+tools.register({
+  name: 'write_report',
+  handle: (args) => pendingTool({
+    start: (capability) => queue.push({ args, capability }), // hand the job its capability
+    deadlineSeconds: 900,   // 1..86400, default 3600
+    handle: 'job-42',       // optional, shown to hosts; /^[A-Za-z0-9._:/@+-]{1,128}$/
+  }),
+});
+
+// later, from the job:
+await session.completeTool(capability, reportText); // 'ok' | 'unknown' | 'expired' | 'already_done'
+```
+
+- The step's other calls run as usual. The model takes no further step: the run
+  is `awaiting_tool`, `send()` returns `finishReason: 'awaiting_tool'` with
+  `awaitingTool` (`toolCallId`, `toolName`, `deadlineAt`, `handle`), and
+  `run.awaiting_tool` is emitted. A stream yields the fixed pending text for the
+  call.
+- **The capability is the only authority.** It is `phc_` plus 64 hex, handed to
+  `start` once; only its sha256 is stored and it is compared in constant time.
+  It never appears in an event, a step, a thread row, a stored value or a
+  response. A malformed, forged, guessed or other session's capability is
+  `unknown`, alike. A second completion while a sibling call is still pending is
+  `already_done`; once every call is settled the record is gone, and the
+  capability is `unknown`.
+- **Once every call is settled** the results are written in the step's order and
+  the turn resumes as an empty-prompt `send()`, with that path's usual events. A
+  child run is not resumed (its parent decides), nor a run that is no longer
+  awaiting its tool. A resume that fails is reported by class name only and
+  swallowed; the completion stands.
+- **Deadlines.** A completion past its deadline settles the call as expired
+  (`Error: the tool did not complete before its deadline.`), and so does
+  `session.expirePendingTools()` for every overdue call. Run it on a schedule.
+- **While a call is pending** a new message, a decision or a stream is refused
+  `awaiting_tool` before anything is written. Once every deadline has passed, a
+  new message settles them as expired and proceeds.
+- **Refused, never started:** a deadline outside 1..86400 seconds or not an
+  integer, a malformed handle, a pending tool outside a harness model step, and a
+  `start` that throws (its text is never echoed). Each call reads a fixed
+  `Not run: ...` result.
+- `completeTool` and `expirePendingTools` take the session lock without
+  waiting; one that meets the run's own step holding it gets `session_locked`
+  and is sent again.
+- **Tasks.** A task claimed by a run whose call goes pending is `held` until the
+  call settles: `claim` skips it, lease expiry ignores it, and `release` and
+  `extendLease` are refused. A hold past its deadline reads as the claim it was,
+  with a lease from the hold's end.
+- `session.pendingTools()` lists the calls (`toolCallId`, `toolName`, `status`,
+  `deadlineAt`, `handle`): never a hash, never a capability.
 
 ## Run steps for a UI
 
