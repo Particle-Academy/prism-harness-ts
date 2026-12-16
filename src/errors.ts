@@ -104,6 +104,12 @@ export type HarnessErrorCode =
   | 'budget_unpriced'
   /** A named agent reached its `spend_ceiling` in this run tree (G-321 E). */
   | 'agent_spend_ceiling_exceeded'
+  /**
+   * The session's last turn waits on a tool that outlasts it (G-391.6 A): no
+   * new message, decision or turn until each pending call completes or
+   * reaches its deadline. Refused before any run exists.
+   */
+  | 'awaiting_tool'
   /** An agent plan operation was refused (G-360); the same codes in every language. */
   | import('./plans/refusal.js').PlanRefusalCode
   /** Plans are off for this session: the host config or the mode does not turn them on (G-360). */
@@ -124,7 +130,7 @@ export const HARNESS_ERROR_CODES = [
   'task_lease_invalid', 'task_not_found', 'task_already_terminal', 'task_lease_not_held', 'task_outcome_invalid',
   'attachment_by_reference', 'attachment_not_media', 'attachment_empty', 'attachment_without_prompt',
   'structured_unreadable', 'structured_schema_violation', 'budget_unpriced', 'agent_spend_ceiling_exceeded',
-  'plan.disabled',
+  'awaiting_tool', 'plan.disabled',
 ] as const satisfies readonly HarnessErrorCode[];
 
 // Every non-plan code in the type is in the list: a code added to the type
@@ -215,6 +221,11 @@ export class HarnessError extends Error {
 
   static runNotPermitted(reason: string): HarnessError {
     return new HarnessError('run_not_permitted', reason);
+  }
+
+  /** The session's last turn waits on a tool that has not completed (G-391.6 A). */
+  static awaitingTool(): HarnessError {
+    return new HarnessError('awaiting_tool', 'This session may not start a turn (awaiting_tool): its last turn is waiting on a tool that has not completed.');
   }
 
   /** A newer step on the run's session waits on approval: the run takes no further model step (G-387 round 16). */

@@ -39,6 +39,16 @@ export {
   statusReason,
 } from './fallback.js';
 export type { FallbackReason, FallbackTimer, RateLimitWindow } from './fallback.js';
+
+export {
+  DEFAULT_PENDING_DEADLINE,
+  MAX_PENDING_DEADLINE,
+  MIN_PENDING_DEADLINE,
+  PENDING_TEXT,
+  PendingTool,
+  pendingTool,
+} from './pending-tools.js';
+export type { AwaitingTool, CompleteOutcome, PendingToolView } from './pending-tools.js';
 export type { ModeConfig, ModeRegistryConfig } from './modes.js';
 
 export { MAX_DEPTH, RunBudget, RunContext, RunLedger, Subagent, bindingRoute, isAgentId, subagentFromConfig } from './subagents.js';

@@ -13,6 +13,7 @@ import type { ModelBinding } from './subagents.js';
 import type { AgentRuntime } from './runtime.js';
 import { PlansDisabled } from './plans/refusal.js';
 import type { PlanHandle, Plans } from './plans/plans.js';
+import { pendingView, type CompleteOutcome, type PendingToolView } from './pending-tools.js';
 
 /**
  * Who a session belongs to.
@@ -37,7 +38,8 @@ const RUN_HISTORY = 20;
 
 export interface RunState extends JsonObject {
   id: string;
-  status: 'running' | 'completed' | 'failed';
+  /** `awaiting_tool` (G-391.6 A): the run's step started a tool that outlasts the turn. */
+  status: 'running' | 'completed' | 'failed' | 'awaiting_tool';
   mode?: string;
   provider?: string;
   model?: string;
@@ -917,6 +919,78 @@ export class Session {
   }
 
   /**
+   * The run waits on a tool that outlasts its turn (G-391.6 A): status
+   * `awaiting_tool`. A run that is not the one in flight is left alone, as
+   * `completeRun()` does.
+   *
+   * @internal Written by the runtime.
+   */
+  async awaitTool(id: string, toolCalls: readonly string[] = []): Promise<this> {
+    return this.#finishRun(id, 'awaiting_tool', { finish_reason: 'awaiting_tool', tool_calls: [...toolCalls] });
+  }
+
+  // -- tools that outlast their turn (G-391.6 A) -------------------------------
+
+  /**
+   * Complete a pending call with the capability its tool's `start` was
+   * handed, and its output (what the model reads as the call's result).
+   *
+   * `ok`: recorded; once every pending call of the step has settled, the
+   * step's results are written and the turn resumes as a new run (unless the
+   * step also waits on a person). `already_done`: that call already settled.
+   * `expired`: its deadline had passed; its result is the deadline error.
+   * `unknown`: no such call on THIS session (malformed, forged, guessed or
+   * another session's capability alike); nothing is written.
+   *
+   * Authorize before calling: whoever holds the capability completes the
+   * call. Never log the capability.
+   */
+  async completeTool(capability: string, output: unknown): Promise<CompleteOutcome> {
+    if (this.#runtime === null) throw HarnessError.noAgentRuntime('complete a pending tool');
+    return this.#runtime.completeTool(this, capability, output);
+  }
+
+  /** Settle every pending call whose deadline has passed as expired (and resume when all have settled). The number settled. */
+  async expirePendingTools(): Promise<number> {
+    if (this.#runtime === null) throw HarnessError.noAgentRuntime('expire pending tools');
+    return this.#runtime.expirePendingTools(this);
+  }
+
+  /** The calls this session's turn is waiting on: never a hash, never a capability. */
+  async pendingTools(): Promise<PendingToolView[]> {
+    return pendingView(await this.pendingToolRecord());
+  }
+
+  /** @internal The pending-tools record, `<sessionKey>:pending-tools` in the durable store. */
+  async pendingToolRecord(): Promise<JsonObject | null> {
+    return await this.#durable.get(this.#pendingToolsKey());
+  }
+
+  /**
+   * Change the pending-tools record under its own lock: `change` returns the
+   * record to store (null removes it) and a value.
+   *
+   * @internal The runtime.
+   */
+  async changePendingTools<T>(change: (record: JsonObject | null) => Promise<{ record: JsonObject | null | undefined; value: T }>): Promise<T> {
+    this.#assertWritable();
+    const name = this.#pendingToolsKey();
+    return this.#durable.withLock(name, async () => {
+      const before = await this.#durable.get(name);
+      const { record, value } = await change(before === null ? null : structuredClone(before));
+      // undefined: unchanged.
+      if (record === null && before !== null) await this.#durable.forget(name);
+      else if (record !== null && record !== undefined) await this.#durable.put(name, record);
+
+      return value;
+    }, 10, 5);
+  }
+
+  #pendingToolsKey(): string {
+    return `${this.key()}:pending-tools`;
+  }
+
+  /**
    * The last run step `seq` this run emitted, so a resumed stream continues it.
    * A run that is not the one in flight is left alone, as `completeRun()` does.
    *
@@ -1021,7 +1095,7 @@ export class Session {
     return this;
   }
 
-  async #finishRun(id: string, status: 'completed' | 'failed', extra: JsonObject): Promise<this> {
+  async #finishRun(id: string, status: 'completed' | 'failed' | 'awaiting_tool', extra: JsonObject): Promise<this> {
     const current = await this.run();
 
     // A run that is not the one in flight does not overwrite it. A late worker

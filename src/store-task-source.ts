@@ -272,7 +272,8 @@ export class StoreTaskSource implements AgentTaskSource {
 
       const raw = stored.records[index] as AgentTaskRecord;
       const { records, changed } = expireLeases(stored.records, now);
-      const refusal = refuseUnheld(raw, worker, now);
+      // A hold that has passed reads as its claim (G-391.6 A).
+      const refusal = refuseUnheld(raw.state === 'held' ? records[index] as AgentTaskRecord : raw, worker, now);
 
       if (refusal !== null) {
         if (changed) await this.#write(records, stored.nextId);
@@ -369,10 +370,11 @@ export class StoreTaskSource implements AgentTaskSource {
 
       // Judged against the row AS STORED, not the expired-normalised copy, so
       // the message can still say which of the three cases it was even though
-      // all three share one code.
+      // all three share one code. A hold that has passed reads as its claim
+      // (G-391.6 A), so that row is judged as normalised.
       const raw = stored.records[index] as AgentTaskRecord;
       const { records, changed } = expireLeases(stored.records, now);
-      const refusal = refuseUnheld(raw, worker, now);
+      const refusal = refuseUnheld(raw.state === 'held' ? records[index] as AgentTaskRecord : raw, worker, now);
 
       if (refusal !== null) {
         if (changed) await this.#write(records, stored.nextId);
@@ -409,6 +411,53 @@ export class StoreTaskSource implements AgentTaskSource {
       await this.#write(records, stored.nextId);
 
       return until;
+    });
+  }
+
+  /**
+   * Hold every live claim on this list for a tool of run `run` that outlasts
+   * its turn (G-391.6 A), until `until` (integer unix seconds). The worker
+   * stays the holder. The number held.
+   *
+   * @internal The harness runtime.
+   */
+  async holdClaimed(run: string, call: string, until: number): Promise<number> {
+    return this.#store.withLock(this.#key, async () => {
+      const now = this.#seconds();
+      const stored = await this.#read();
+      const { records, changed } = expireLeases(stored.records, now);
+      let held = 0;
+      for (const [index, record] of records.entries()) {
+        if (record.state !== 'claimed' || record.claimed_by === null) continue;
+        records[index] = makeHeld(record, run, call, Math.floor(until));
+        held += 1;
+      }
+      if (held > 0 || changed) await this.#write(records, stored.nextId);
+
+      return held;
+    });
+  }
+
+  /**
+   * Return the tasks run `run` held to their workers, each with a fresh
+   * lease (DEFAULT_LEASE_SECONDS). The number returned.
+   *
+   * @internal The harness runtime.
+   */
+  async releaseHeld(run: string): Promise<number> {
+    return this.#store.withLock(this.#key, async () => {
+      const now = this.#seconds();
+      const stored = await this.#read();
+      let back = 0;
+      const records = stored.records.map((record) => {
+        if (record.state !== 'held' || record.held_run !== run || record.claimed_by === null) return record;
+        back += 1;
+
+        return makeRecord(record.id, record.instruction, 'claimed', record.claimed_by, now + DEFAULT_LEASE_SECONDS);
+      });
+      if (back > 0) await this.#write(records, stored.nextId);
+
+      return back;
     });
   }
 
@@ -490,7 +539,15 @@ function expireLeases(
 ): { records: AgentTaskRecord[]; changed: boolean } {
   let changed = false;
 
-  const next = records.map((record) => {
+  const next = records.map((stored) => {
+    let record = stored;
+    // A hold that outlived its tool's deadline (G-391.6 A) reads as the claim
+    // it was, with a lease from the hold's end; never as a task in the queue
+    // while that lease runs. Before it, a held task never expires.
+    if (record.state === 'held' && record.claimed_by !== null && record.held_until !== undefined && record.held_until <= now) {
+      record = makeRecord(record.id, record.instruction, 'claimed', record.claimed_by, record.held_until + DEFAULT_LEASE_SECONDS);
+      changed = true;
+    }
     if (!leaseExpired(record, now)) return { ...record };
 
     changed = true;
@@ -499,6 +556,20 @@ function expireLeases(
   });
 
   return { records: next, changed };
+}
+
+/** The same claim, held for a pending tool of `run` (G-391.6 A). */
+function makeHeld(record: AgentTaskRecord, run: string, call: string, until: number): AgentTaskRecord {
+  return {
+    claimed_by: record.claimed_by,
+    claimed_until: record.claimed_until,
+    held_call: call,
+    held_run: run,
+    held_until: until,
+    id: record.id,
+    instruction: record.instruction,
+    state: 'held',
+  };
 }
 
 function leaseExpired(record: AgentTaskRecord, now: number): boolean {
@@ -522,6 +593,8 @@ function refuseUnheld(record: AgentTaskRecord, worker: string, now: number): Har
     return HarnessError.taskAlreadyTerminal(record.id, record.state);
   }
 
+  // A `held` task (G-391.6 A) falls to the refusal below: no worker may
+  // release or extend it, its own holder included, until the tool settles.
   if (record.state !== 'claimed') {
     return HarnessError.taskLeaseNotHeld(record.id, worker, 'nothing is holding it');
   }

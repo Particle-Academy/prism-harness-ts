@@ -148,7 +148,9 @@ describe('G-391.6 A: tools that outlast their turn', () => {
     expect(r.requests).toHaveLength(2);
     expect(r.resultsSent(1, 'call_w')).toEqual(['doc-42 written']);
     expect(await r.storedResults('call_w')).toEqual(['doc-42 written']);
-    expect(r.of('run.resumed')).toHaveLength(1);
+    // The resume is exactly an empty-prompt send: its own run.started, no run.resumed.
+    expect(r.of('run.resumed')).toHaveLength(0);
+    expect(r.of('run.started')).toHaveLength(2);
     expect(r.of('run.finished')).toHaveLength(1);
     expect((await r.session().run())?.status).toBe('completed');
     expect(await r.session().pendingTools()).toEqual([]);
@@ -157,8 +159,8 @@ describe('G-391.6 A: tools that outlast their turn', () => {
       && (entry.message.tool_results as JsonObject[]).some((result) => result.tool_call_id === 'call_w'));
     expect(row?.runId).toBe(response.runId);
 
-    // A duplicate completion changes nothing.
-    expect(await r.session().completeTool(r.capabilities[0]!, 'again')).toBe('already_done');
+    // A duplicate completion changes nothing: the settled record is gone, so the capability is unknown.
+    expect(await r.session().completeTool(r.capabilities[0]!, 'again')).toBe('unknown');
     expect(r.requests).toHaveLength(2);
     expect(r.starts).toBe(1);
     expect(await r.storedResults('call_w')).toEqual(['doc-42 written']);
@@ -234,8 +236,44 @@ describe('G-391.6 A: tools that outlast their turn', () => {
 
     expect(await r.storedResults('call_w')).toEqual([EXPIRED_TEXT]);
     expect(r.resultsSent(1, 'call_w')).toEqual([EXPIRED_TEXT]);
-    expect(r.of('run.resumed')).toHaveLength(1);
-    expect(await r.session().completeTool(r.capabilities[0]!, 'later still')).toBe('already_done');
+    expect(r.of('run.started')).toHaveLength(2);
+    expect(await r.session().completeTool(r.capabilities[0]!, 'later still')).toBe('unknown');
+  });
+
+  it('a second completion while a sibling is still pending is already_done; the turn resumes once both settle', async () => {
+    const r = new Rig();
+    r.queue.push(r.calls(['write_doc', 'call_a'], ['write_doc', 'call_b']), { text: 'Both done.', finishReason: 'stop' });
+    const response = await r.runtime.send(r.session(), 'write two');
+
+    expect(response.awaitingTool.map((call) => call.toolCallId)).toEqual(['call_a', 'call_b']);
+    const [a, b] = r.capabilities;
+    expect(await r.session().completeTool(a!, 'A')).toBe('ok');
+    expect(await r.session().completeTool(a!, 'A again')).toBe('already_done');
+    expect(r.requests).toHaveLength(1);
+    expect(await r.session().completeTool(b!, 'B')).toBe('ok');
+    expect(r.requests).toHaveLength(2);
+    expect(r.resultsSent(1, 'call_a')).toEqual(['A']);
+    expect(r.resultsSent(1, 'call_b')).toEqual(['B']);
+  });
+
+  it('a resume that fails is reported by class name only and swallowed: the completion stands', async () => {
+    const r = new Rig();
+    r.queue.push(r.calls(['write_doc', 'call_w']));
+    await r.runtime.send(r.session(), 'go');
+    const warn = vi.spyOn(process, 'emitWarning').mockImplementation(() => undefined);
+    const failing = r.requests.length;
+    // The scripted client throws on the resume step with a secret-bearing message.
+    const original = r.queue.shift;
+    r.queue.shift = () => { throw new Error('upstream said sk-secret-value'); };
+
+    expect(await r.session().completeTool(r.capabilities[0]!, 'written')).toBe('ok');
+    r.queue.shift = original;
+
+    expect(r.requests.length).toBe(failing + 1);
+    expect(await r.storedResults('call_w')).toEqual(['written']);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(String(warn.mock.calls[0]![0])).toContain('Error');
+    expect(String(warn.mock.calls[0]![0])).not.toContain('sk-secret-value');
   });
 
   it('expirePendingTools() settles every expired call and resumes', async () => {
@@ -362,7 +400,7 @@ describe('G-391.6 A: tools that outlast their turn', () => {
     expect(await r.session().completeTool(r.capabilities[0]!, 'written')).toBe('ok');
 
     expect(r.requests).toHaveLength(1);
-    expect(r.of('run.resumed')).toHaveLength(0);
+    expect(r.of('run.started')).toHaveLength(1);
     const rows = await r.session().thread().readerRows();
     expect(pendingApprovalIds(rows)).toHaveLength(1);
     expect(await r.storedResults('call_w')).toEqual(['written']);
@@ -456,6 +494,7 @@ describe('G-391.6 A: tools that outlast their turn', () => {
       Buffer.from(body, 'hex').toString('base64'),
       Buffer.from(body, 'hex').toString('base64url'),
       Buffer.from(raw, 'utf8').toString('hex'),
+      encodeURIComponent(raw),
     ];
     const haystack = [
       JSON.stringify(r.events),

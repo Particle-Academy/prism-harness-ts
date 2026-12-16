@@ -47,7 +47,27 @@ import {
   START_DENIED_RESULT,
   unansweredUngatedCalls,
   interruptedEntry,
+  stepAnswers,
+  stepRequests,
 } from './thread-rows.js';
+import {
+  EXPIRED_TEXT,
+  NOT_HERE,
+  NOT_STARTED,
+  PENDING_TEXT,
+  PendingTool,
+  callFor,
+  capabilityHash,
+  deadlineOf,
+  issueCapability,
+  outputText,
+  pendingRefusal,
+  recordCalls,
+  settled as callSettled,
+  wellFormed,
+  type AwaitingTool,
+  type CompleteOutcome,
+} from './pending-tools.js';
 import { usableArguments } from './tool-arguments.js';
 import { admitAttachments } from './attachments.js';
 import { HarnessError } from './errors.js';
@@ -178,6 +198,12 @@ export interface AgentResponse {
   pendingApprovals: readonly PendingApproval[];
   /** Set when the run stopped because the tree ran out of budget, or was cancelled. */
   stoppedBecause: string | null;
+  /**
+   * The calls the run waits on when it stopped because a tool outlasts its
+   * turn (`finishReason` `awaiting_tool`, G-391.6 A); empty otherwise. Never a
+   * capability, never a hash.
+   */
+  awaitingTool: readonly AwaitingTool[];
 }
 
 /**
@@ -246,6 +272,11 @@ export interface AgentRuntimeOptions {
    * of one process to share what they read.
    */
   limitWindows?: LimitWindows;
+  /**
+   * The clock pending tools' deadlines and task holds read (G-391.6 A), in
+   * unix seconds. Defaults to the system clock.
+   */
+  now?: () => number;
 }
 
 /** One human decision on a pending approval. `approvalId` is `PendingApproval.id`. */
@@ -273,6 +304,16 @@ interface Stepping {
 interface Invoked {
   entry: ToolResultEntry;
   outcome: ToolCallOutcome;
+  /** The call went pending (G-391.6 A): its result is not recorded until it settles. */
+  pending?: true;
+}
+
+/** Where an ungated call runs inside a model step: the only place a tool may go pending (G-391.6 A). */
+interface InStep {
+  session: Session;
+  runId: string;
+  parentRunId: string | null;
+  opened: { nonce: string; call: LlmToolCall; deadlineAt: number; handle: string | null }[];
 }
 
 const REFUSED_CALL: ToolCallOutcome = { ok: false, code: 'tool_call_refused', refused: true };
@@ -371,6 +412,7 @@ export class AgentRuntime {
   #toolPolicy: ToolPolicy;
   readonly #fallbackTimer: FallbackTimer;
   readonly #limitWindows: LimitWindows;
+  readonly #now: () => number;
 
   constructor(options: AgentRuntimeOptions) {
     if (options.stepEvents !== undefined && typeof options.stepEvents !== 'boolean') throw new TypeError('stepEvents must be a boolean');
@@ -397,6 +439,109 @@ export class AgentRuntime {
     if (options.limitWindows !== undefined && !(options.limitWindows instanceof LimitWindows)) throw new TypeError('limitWindows must be a LimitWindows.');
     this.#fallbackTimer = options.fallbackTimer ?? sleepingTimer;
     this.#limitWindows = options.limitWindows ?? new LimitWindows();
+    if (options.now !== undefined && typeof options.now !== 'function') throw new TypeError('now must be a function returning unix seconds.');
+    this.#now = options.now ?? (() => Date.now() / 1000);
+  }
+
+  /** @internal The clock pending tools read, whole unix seconds. */
+  pendingNow(): number {
+    return Math.floor(this.#now());
+  }
+
+  /**
+   * Complete a pending call (G-391.6 A); see `Session.completeTool()`.
+   * Under the session lock. When every call of the held step has settled,
+   * its results are written (attributed to the run that went pending), its
+   * held tasks return to their workers, the record is removed, and the turn
+   * resumes as a NEW run (event `run.resumed`) unless the step also asked a
+   * person, who then answers as usual. A failure of that resumed run is
+   * thrown here, as `send()` would throw it; the completion stays recorded.
+   */
+  async completeTool(session: Session, capability: string, output: unknown): Promise<CompleteOutcome> {
+    // The format first, before any read.
+    if (!wellFormed(capability)) return 'unknown';
+    const text = outputText(output);
+    const result = await this.#pendingLocked(session, (live) => live.changePendingTools<{ outcome: CompleteOutcome; resume: string | null }>(async (record) => {
+      const index = record === null ? null : callFor(record, capability);
+      if (record === null || index === null) return { record: undefined, value: { outcome: 'unknown' as CompleteOutcome, resume: null } };
+      const calls = recordCalls(record);
+      const call = calls[index]!;
+      if (callSettled(call)) return { record: undefined, value: { outcome: 'already_done' as CompleteOutcome, resume: null } };
+      // Still starting (its run has not held the step): no such call yet.
+      if (call.status !== 'pending') return { record: undefined, value: { outcome: 'unknown' as CompleteOutcome, resume: null } };
+      const now = this.pendingNow();
+      let outcome: CompleteOutcome;
+      if (deadlineOf(call) <= now) {
+        call.status = 'expired';
+        call.output = EXPIRED_TEXT;
+        outcome = 'expired';
+      } else {
+        call.status = 'done';
+        call.output = text;
+        outcome = 'ok';
+      }
+      // Every other overdue call settles as expired too.
+      expireOverdue(calls, now);
+      if (!calls.every(callSettled) || typeof record.step_position !== 'number') return { record, value: { outcome, resume: null } };
+      const resumes = await settleRecord(live, record, () => this.pendingNow());
+
+      return { record: null, value: { outcome, resume: resumes ? resumeTarget(record) : null } };
+    }));
+    if (result.resume !== null) await this.#resumeAfterTool(session, result.resume);
+
+    return result.outcome;
+  }
+
+  /** Settle every pending call past its deadline as expired (G-391.6 A); see `Session.expirePendingTools()`. */
+  async expirePendingTools(session: Session): Promise<number> {
+    const result = await this.#pendingLocked(session, (live) => live.changePendingTools<{ count: number; resume: string | null }>(async (record) => {
+      if (record === null) return { record: undefined, value: { count: 0, resume: null as string | null } };
+      const calls = recordCalls(record);
+      const count = expireOverdue(calls, this.pendingNow());
+      if (count === 0) return { record: undefined, value: { count, resume: null } };
+      if (!calls.every(callSettled) || typeof record.step_position !== 'number') return { record, value: { count, resume: null } };
+      const resumes = await settleRecord(live, record, () => this.pendingNow());
+
+      return { record: null, value: { count, resume: resumes ? resumeTarget(record) : null } };
+    }));
+    if (result.resume !== null) await this.#resumeAfterTool(session, result.resume);
+
+    return result.count;
+  }
+
+  /**
+   * A completion or an expiry under the session lock with this agent's
+   * `lock_ttl` and NO wait (G-391.6 A): one that meets the run's own step
+   * holding the lock gets `session_locked` and is sent again.
+   */
+  async #pendingLocked<T>(session: Session, callback: (live: Session) => Promise<T>): Promise<T> {
+    const ttl = this.#setting(session, 'lock_ttl') ?? RESOLUTION_LOCK_SECONDS;
+    return await session.lock(
+      (live) => heldLocks.run([...(heldLocks.getStore() ?? []), { key: session.key(), ttl, wait: 0 }], () => callback(live)),
+      ttl,
+      0,
+    );
+  }
+
+  /**
+   * The turn a settled step resumes: exactly an empty-prompt `send()`, with
+   * that path's own events. Not when the run that went pending no longer is
+   * the session's run awaiting its tool (it was cancelled or replaced). A
+   * failure is reported (class name only) and swallowed: the completion
+   * stays recorded and its outcome is returned.
+   */
+  async #resumeAfterTool(session: Session, runId: string): Promise<void> {
+    try {
+      const current = await session.run();
+      if (current === null || current.id !== runId || current.status !== 'awaiting_tool') return;
+      await this.send(session, '');
+    } catch (error) {
+      try {
+        process.emitWarning(`prism-harness could not resume a turn after its pending tool settled: ${failureName(error)}.`);
+      } catch {
+        // A host's warning handler that throws is the host's.
+      }
+    }
   }
 
   /** The host tool policy in force. */
@@ -1024,6 +1169,9 @@ export class AgentRuntime {
     // Refused before a run exists: a bad attachment is a mistake in the call,
     // and it should not cost a run, events or budget.
     const attachments = admitAttachments(prompt, additionalContent);
+    // G-391.6 A: no turn while the last one waits on a tool, before any run
+    // row. Calls whose deadlines have all passed settle as expired first.
+    await assertNotAwaitingTool(session, () => this.pendingNow());
     // A runner start runs in the mode the runner names; it is written on the
     // child only once the start has committed (G-387 round 7).
     const start = context != null && RunTrees.contextKind(context) === 'runner' ? RunStarts.startOf(context) : null;
@@ -1673,6 +1821,8 @@ export class AgentRuntime {
       // has run: each call is answered "not run" (best effort), so it never
       // reads as a call with no outcome.
       const ungated = toolCalls.filter((candidate) => !gated.includes(candidate) && !unusable.has(candidate));
+      // The calls of this step that went pending (G-391.6 A).
+      const inStep: InStep = { session, runId, parentRunId: run.parentRunId, opened: [] };
       let runnable = new Set<LlmToolCall>(ungated);
       if (ungated.length > 0 && recordedStep !== undefined) {
         const open: LlmToolCall[] = [];
@@ -1726,9 +1876,10 @@ export class AgentRuntime {
           this.#toolDecision('tool_auto_allowed', session, runId, call, tool, 'policy');
         }
         called.push(call.name);
-        const invoked = await this.#invoke(offered, call);
+        const invoked = await this.#invoke(offered, call, inStep);
         steps?.toolResult(call.id, invoked.entry.result, invoked.outcome);
-        results.push({ entry: invoked.entry, at, started: true });
+        // A pending call's result is recorded when it settles, never now.
+        if (invoked.pending !== true) results.push({ entry: invoked.entry, at, started: true });
       }
 
       if (results.length > 0) {
@@ -1748,6 +1899,13 @@ export class AgentRuntime {
       // ones waiting on a person.
       for (const request of requests) steps?.approvalRequest(request.approval_id, request.tool_call_id);
       steps?.stepFinish(response.text);
+
+      // G-391.6 A: a call went pending. The run holds its step and takes no
+      // further model step, unless every such call already settled.
+      if (inStep.opened.length > 0) {
+        const awaiting = await this.#holdStep(session, runId, run, recordedStep?.position ?? 0, inStep, called, text);
+        if (awaiting !== null) return awaiting;
+      }
 
       // What is STILL pending, read again after the batch (round 17, TS
       // run20 F3a, Py run21 F2; DECISION 8, the reference's shape). A row
@@ -1793,9 +1951,77 @@ export class AgentRuntime {
             arguments: call.arguments,
           }] : [])),
           stoppedBecause: null,
+          awaitingTool: [],
         };
       }
     }
+  }
+
+  /**
+   * Hold a step whose calls went pending (G-391.6 A): each call is now
+   * `pending` with its tool call id; the session's live claims become
+   * `held`; the run's status is `awaiting_tool` and `run.awaiting_tool` is
+   * emitted (never `run.finished`). Null when every call already settled
+   * (completed while the step ran): its results are written and the step
+   * goes on as any other.
+   */
+  async #holdStep(session: Session, runId: string, run: RunContext, position: number, inStep: InStep, called: readonly string[], text: string): Promise<AgentResponse | null> {
+    const awaiting = await session.changePendingTools(async (record) => {
+      if (record === null || record.run_id !== runId) return { record: undefined, value: [] as AwaitingTool[] };
+      const calls = recordCalls(record);
+      for (const opened of inStep.opened) {
+        const entry = calls.find((call) => call.id === opened.nonce);
+        if (entry === undefined) continue;
+        entry.tool_call_id = opened.call.id;
+        if (entry.status === 'starting') entry.status = 'pending';
+      }
+      record.step_position = position;
+      if (calls.every(callSettled)) {
+        await settleRecord(session, record, () => this.pendingNow());
+        return { record: null, value: [] as AwaitingTool[] };
+      }
+      const waiting = calls.filter((call) => !callSettled(call) && typeof call.tool_call_id === 'string').map((call) => ({
+        toolCallId: call.tool_call_id as string,
+        toolName: typeof call.tool_name === 'string' ? call.tool_name : '',
+        deadlineAt: deadlineOf(call),
+        handle: typeof call.handle === 'string' ? call.handle : null,
+      }));
+
+      return { record, value: waiting };
+    });
+    if (awaiting.length === 0) return null;
+    const deadlineAt = Math.min(...awaiting.map((call) => call.deadlineAt));
+    // Every live claim on the session's own list waits with the run: never
+    // reclaimed, never lease-expired, until the tool settles.
+    await session.tasks({ now: () => this.pendingNow() }).holdClaimed(runId, awaiting[0]!.toolCallId, deadlineAt);
+    await session.awaitTool(runId, called);
+    try {
+      await this.#releases.get(runId)?.();
+    } catch {
+      // The hold stays and only over-charges until it expires.
+    }
+    this.#events?.emit({
+      type: 'run.awaiting_tool',
+      sessionKey: session.key(),
+      runId,
+      parentRunId: run.parentRunId,
+      rootRunId: run.rootRunId,
+      toolCallIds: awaiting.map((call) => call.toolCallId),
+      deadlineAt,
+      at: new Date().toISOString(),
+      ...(session.agent === null ? {} : { harnessAgent: session.agent }),
+    });
+
+    return {
+      runId,
+      text,
+      steps: run.ledger.steps,
+      toolCalls: called,
+      finishReason: 'awaiting_tool',
+      pendingApprovals: [],
+      stoppedBecause: null,
+      awaitingTool: awaiting,
+    };
   }
 
   /**
@@ -2172,7 +2398,7 @@ export class AgentRuntime {
     }
   }
 
-  async #invoke(offered: readonly HarnessTool[], call: LlmToolCall): Promise<Invoked> {
+  async #invoke(offered: readonly HarnessTool[], call: LlmToolCall, inStep: InStep | null = null): Promise<Invoked> {
     const tool = offered.find((candidate) => candidate.name === call.name);
 
     if (tool === undefined) {
@@ -2189,6 +2415,7 @@ export class AgentRuntime {
 
     if (settled.ok) {
       const result = settled.value;
+      if (result instanceof PendingTool) return await this.#goPending(result, call, inStep);
 
       return {
         entry: toolResultEntry(call, typeof result === 'string' ? result : JSON.stringify(result ?? null)),
@@ -2285,6 +2512,64 @@ export class AgentRuntime {
   }
 
   /**
+   * A tool returned `pendingTool()` (G-391.6 A). Only an ungated call the
+   * runtime runs inside a model step may go pending. The call is recorded
+   * durably (`starting`, the capability's HASH only) BEFORE `start` runs; a
+   * start that throws drops it, and its error is never read (it may carry the
+   * capability). The raw capability lives in this frame and `start`'s
+   * argument only.
+   */
+  async #goPending(pending: PendingTool, call: LlmToolCall, inStep: InStep | null): Promise<Invoked> {
+    const refused = (text: string): Invoked => ({ entry: toolResultEntry(call, text), outcome: REFUSED_CALL });
+    if (inStep === null) return refused(NOT_HERE);
+    const refusal = pendingRefusal(pending);
+    if (refusal !== null) return refused(refusal);
+    const { session, runId } = inStep;
+    const deadlineAt = this.pendingNow() + (pending.deadlineSeconds as number);
+    const handle = pending.handle as string | null;
+    let { capability, nonce } = issueCapability();
+    const entry: JsonObject = {
+      id: nonce,
+      hash: capabilityHash(capability),
+      tool_call_id: null,
+      tool_name: call.name,
+      deadline_at: deadlineAt,
+      handle,
+      status: 'starting',
+      output: null,
+    };
+    // DURABLE BEFORE THE JOB STARTS.
+    const opened = await session.changePendingTools(async (record) => {
+      if (record !== null && record.run_id !== runId) return { record: undefined, value: false };
+      const next: JsonObject = record ?? { run_id: runId, parent_run_id: inStep.parentRunId, held: [], calls: [] };
+      next.calls = [...recordCalls(next), entry];
+
+      return { record: next, value: true };
+    });
+    if (!opened) {
+      capability = '';
+      return refused(NOT_HERE);
+    }
+    try {
+      await pending.startWith(capability);
+    } catch {
+      // The error is never read: its text may carry the capability.
+      await session.changePendingTools(async (record) => {
+        if (record === null) return { record: undefined, value: null };
+        const calls = recordCalls(record).filter((stored) => stored.id !== nonce);
+        return { record: calls.length === 0 ? null : { ...record, calls }, value: null };
+      });
+
+      return refused(NOT_STARTED);
+    } finally {
+      capability = '';
+    }
+    inStep.opened.push({ nonce, call, deadlineAt, handle });
+
+    return { entry: toolResultEntry(call, PENDING_TEXT), outcome: { ok: true }, pending: true };
+  }
+
+  /**
    * Refuse a document the caller cannot use, naming which of the two it is.
    *
    * Text holding no document at all and a document with the wrong shape are
@@ -2343,6 +2628,7 @@ export class AgentRuntime {
       finishReason,
       pendingApprovals: [],
       stoppedBecause,
+      awaitingTool: [],
     };
     if (stop !== null) STOPS.set(response, stop);
 
@@ -2388,6 +2674,97 @@ function validateRuntimeConfig(config: RuntimeConfig): void {
   if (ceiling !== undefined && ceiling !== null && (typeof ceiling !== 'number' || !Number.isFinite(ceiling) || ceiling <= 0)) {
     throw new TypeError('Agent spend_ceiling must be a positive finite number of USD or null.');
   }
+}
+
+/**
+ * Refuse a turn or a decision while the session's last turn waits on a tool
+ * (G-391.6 A5): `awaiting_tool` while any call is unsettled with its deadline
+ * ahead. When every unsettled call's deadline has passed, they settle as
+ * expired first (their step's results written, held tasks returned) and the
+ * caller proceeds: its own turn is the continuation.
+ */
+async function assertNotAwaitingTool(session: Session, now: () => number): Promise<void> {
+  if ((await session.pendingToolRecord()) === null) return;
+  const refused = await session.changePendingTools(async (record): Promise<{ record: JsonObject | null | undefined; value: 'refused' | null }> => {
+    if (record === null) return { record: undefined, value: null };
+    const calls = recordCalls(record);
+    const expired = expireOverdue(calls, now());
+    // Anything still pending refuses; the expiries are saved.
+    if (!calls.every(callSettled)) return { record: expired > 0 ? record : undefined, value: 'refused' as const };
+    // A record whose step was never held (its run ended inside the step)
+    // has no results to write: its calls read as interrupted.
+    if (typeof record.step_position === 'number') await settleRecord(session, record, now);
+    else if (typeof record.run_id === 'string') await session.tasks({ now }).releaseHeld(record.run_id);
+
+    return { record: null, value: null };
+  });
+  if (refused === 'refused') throw HarnessError.awaitingTool();
+}
+
+/** Mark every unsettled call past its deadline expired, with the deadline error. The number marked. */
+function expireOverdue(calls: readonly JsonObject[], now: number): number {
+  let count = 0;
+  for (const call of calls) {
+    if (callSettled(call) || deadlineOf(call) > now) continue;
+    call.status = 'expired';
+    call.output = EXPIRED_TEXT;
+    count += 1;
+  }
+
+  return count;
+}
+
+/** The run a settled record resumes: never a child run (its parent decides). */
+function resumeTarget(record: JsonObject): string | null {
+  return typeof record.run_id === 'string' && (record.parent_run_id === null || record.parent_run_id === undefined) ? record.run_id : null;
+}
+
+/**
+ * Write a settled held step's results (G-391.6 A6): each pending call's
+ * output (or the deadline error), attributed to the run that went pending,
+ * as the harness's own row answering its step; only for a call still open
+ * on that step. Then the run's held tasks go back to their workers. Call it
+ * under the record's lock; the caller removes the record. True when the turn
+ * resumes: the step asked no person.
+ */
+async function settleRecord(session: Session, record: JsonObject, now: () => number): Promise<boolean> {
+  const runId = typeof record.run_id === 'string' ? record.run_id : null;
+  const position = typeof record.step_position === 'number' ? record.step_position : 0;
+  const pending = recordCalls(record);
+  let resume = true;
+  if (runId !== null && position > 0) {
+    const thread = session.thread();
+    await recordingInRun(runId, () => thread.record([toolResultRow([])], runId, {
+      build: (rows) => {
+        const index = position - 1;
+        const step = rows[index];
+        if (!isToolStep(step)) return [];
+        resume = stepRequests(step).length === 0;
+        const calls = stepCalls(step);
+        const answers = stepAnswers(rows, index);
+        const used = new Set<number>();
+        const entries: ToolResultEntry[] = [];
+        for (const entry of pending) {
+          if (typeof entry.tool_call_id !== 'string') continue;
+          const at = calls.findIndex((call, position) => !used.has(position) && call.id === entry.tool_call_id && (answers[position] === null || answers[position] === 'started'));
+          if (at < 0) continue;
+          used.add(at);
+          const call = calls[at]!;
+          entries.push(toolResultEntry({
+            id: String(call.id),
+            name: String(call.name),
+            arguments: usableArguments(call.arguments) ?? {},
+            resultId: typeof call.result_id === 'string' ? call.result_id : null,
+          }, entry.status === 'expired' ? EXPIRED_TEXT : (typeof entry.output === 'string' ? entry.output : EXPIRED_TEXT)));
+        }
+
+        return entries.length === 0 ? [] : [answeringStep(toolResultRow(entries), position)];
+      },
+    }));
+  }
+  if (runId !== null) await session.tasks({ now }).releaseHeld(runId);
+
+  return resume;
 }
 
 /** One run's sequential fallback (G-391.6): sticky on the binding that last answered. */
@@ -2509,6 +2886,9 @@ function assertPending(rows: readonly JsonObject[], given: readonly ApprovalDeci
 
 /** Writes the decisions and returns them as RECORDED (a repeated-id step's as denials). */
 async function writeDecisionsIn(session: Session, given: readonly ApprovalDecision[], context?: RunContext): Promise<ApprovalDecision[]> {
+  // G-391.6 A: no decision while the turn waits on a tool, before anything is written.
+  const runtime = session.planRuntime();
+  await assertNotAwaitingTool(session, () => runtime?.pendingNow() ?? Math.floor(Date.now() / 1000));
   const rows = (await session.thread().readerRows());
   assertPending(rows, given);
   // A step whose call ids repeat runs none of its gated calls (G-392), so
