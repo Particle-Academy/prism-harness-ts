@@ -15,8 +15,10 @@ import {
 // G-414: "Tool call was interrupted, it may have run" is a REPLAY-ONLY answer.
 // It is built for the request the model is sent and never stored. A call
 // that is still running in one worker while another resolves the session
-// keeps exactly ONE stored outcome, its real result, and every request the
-// model is sent still answers every call. Two workers share the stores; the
+// keeps exactly ONE outcome, and every request the model is sent still
+// answers every call. Since round 18 (A1) the run whose lease lapsed stores
+// nothing more: the started row, read and sent as interrupted, is that one
+// outcome (before: its real result, appended after the other worker's rows). Two workers share the stores; the
 // lock store is a host driver that honours ttlSeconds, so the lease can expire
 // while the call runs. The clock is faked (Date only). Offline.
 
@@ -113,7 +115,7 @@ function answerIn(request: LlmRequest, id: string): string | undefined {
 
 afterEach(() => { vi.useRealTimers(); });
 
-describe('G-414: a call still running elsewhere keeps one stored outcome', () => {
+describe('G-414: a call still running elsewhere keeps one outcome', () => {
   it('an approved call: B resumes after the lease expired; A\'s result is the one stored outcome, it ran once, every request answers every call', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     const w = workers(true);
@@ -124,12 +126,15 @@ describe('G-414: a call still running elsewhere keeps one stored outcome', () =>
       await w.b.agent.send(w.b.session, '');
       bRequest = w.b.requests.at(-1);
     });
-    // main (0.12, round 16 nested park): B's model parked a NEWER step (B1)
-    // while A's call ran, so A takes no further model step: parked_elsewhere.
-    await expect(w.a.agent.send(w.a.session, '')).rejects.toMatchObject({ code: 'parked_elsewhere' });
+    // Round 18 (A1, G-414): A's call outlived its run lease and B took the
+    // session, so A's result write is refused: A fails session_lock_lost and
+    // stores nothing more. The call ran once; its started row is its ONE
+    // outcome, read and sent as interrupted. (Before round 18: A's result was
+    // appended after B's newer step and A failed parked_elsewhere.)
+    await expect(w.a.agent.send(w.a.session, '')).rejects.toMatchObject({ code: 'session_lock_lost' });
 
     expect(w.runs).toEqual(['A:1']);
-    expect(await stored(w.a.session, 'A1')).toEqual(['slow:1']);
+    expect(await stored(w.a.session, 'A1')).toEqual([]);
     // While A's call ran, B was shown it as interrupted, without storing that.
     expect(bRequest).toBeDefined();
     expect(answerIn(bRequest!, 'A1')).toBe(INTERRUPTED);
@@ -144,10 +149,14 @@ describe('G-414: a call still running elsewhere keeps one stored outcome', () =>
       await w.b.agent.send(w.b.session, 'from B');
       bRequest = w.b.requests[0];
     });
-    await w.a.agent.send(w.a.session, 'go');
+    // Round 18 (A1, G-414): B took the session after A's lease lapsed, so A's
+    // result and reply are refused (session_lock_lost), never written after
+    // B's turn. (Before round 18: A's result and "A done" were appended after
+    // B's whole turn.)
+    await expect(w.a.agent.send(w.a.session, 'go')).rejects.toMatchObject({ code: 'session_lock_lost' });
 
     expect(w.runs).toEqual(['A:1', 'B:2']);
-    expect(await stored(w.a.session, 'A1')).toEqual(['slow:1']);
+    expect(await stored(w.a.session, 'A1')).toEqual([]);
     expect(answerIn(bRequest!, 'A1')).toBe(INTERRUPTED);
     expect([...w.a.requests, ...w.b.requests].flatMap(unanswered)).toEqual([]);
   });
