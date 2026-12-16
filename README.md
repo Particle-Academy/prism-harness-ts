@@ -732,10 +732,15 @@ await session.completeTool(capability, reportText); // 'ok' | 'unknown' | 'expir
   already cancelled never starts: it reads `Not run: the run was cancelled.`
 - **A run that had already ended** (failed or completed) while its step was
   held: cancelling it cancels its HELD TOOLS, not the run. Its status stays
-  what it was (it is what billing and UX read), the run row gains
-  `held_cancelled: true`, and the events are `run.cancel_requested`
-  (`ended_holding`) then `run.held_tools_cancelled` (with the calls'
-  `toolCallIds`), never `run.cancelled`. A second cancel returns false.
+  what it was (it is what billing and UX read), `session.run()` reads
+  `held_cancelled: true` (kept in its own durable key, `<sessionKey>:held-cancel`,
+  never written onto the run row), and the events are `run.cancel_requested`
+  (`ended_holding`) then `run.held_tools_cancelled` (with the `toolCallIds`
+  the cancel settled), never `run.cancelled`. The cancel is decided under the
+  session lock: a completion or a new turn that came first wins, and the
+  cancel returns false with nothing written. When the session lock is busy it
+  throws `session_locked`, with nothing written; send it again. A second
+  cancel returns false.
 - **Deadlines.** A completion past its deadline settles the call as expired
   (`Error: the tool did not complete before its deadline.`), and so does
   `session.expirePendingTools()` for every overdue call. Run it on a schedule.

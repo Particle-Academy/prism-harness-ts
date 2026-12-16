@@ -50,6 +50,17 @@ class Store extends MemorySessionStore {
   failHolds = false;
   /** Called after the pending record is written (a cancel landing between the write and the start). */
   afterPendingWrite: (() => void) | null = null;
+  /** Called once, after the next read of the pending record (another process interleaving there). */
+  afterPendingRead: (() => Promise<void>) | null = null;
+  override async get(key: string): Promise<JsonObject | null> {
+    const value = await super.get(key);
+    if (this.afterPendingRead !== null && key.endsWith(':pending-tools')) {
+      const work = this.afterPendingRead;
+      this.afterPendingRead = null;
+      await work();
+    }
+    return value;
+  }
   override async put(key: string, payload: JsonObject, ttlSeconds: number | null = null): Promise<void> {
     if (this.afterPendingWrite !== null && key.endsWith(':pending-tools')) {
       await super.put(key, payload, ttlSeconds);
@@ -870,6 +881,74 @@ describe('G-391.6 A: tools that outlast their turn', () => {
     expect(held).toEqual([expect.objectContaining({ toolCallIds: ['call_b'] })]);
     expect(await r.storedResults('call_a')).toEqual(['doc written']);
     expect(await r.storedResults('call_b')).toEqual(['Tool call was interrupted, it may have run']);
+  });
+
+  describe('round 4: the ended_holding cancel is decided under the session lock', () => {
+    const closing = new Set(['run.cancel_requested', 'run.cancelled', 'run.held_tools_cancelled']);
+
+    it('lost update: another process clears the record and begins run Y right after the cancel first reads it; Y stays the stored run', async () => {
+      const r = new Rig();
+      r.queue.push(r.calls(['write_doc', 'call_a']));
+      const x = await r.runtime.send(r.session(), 'go');
+      await r.session().failRun(x.runId, 'listener');
+      const cancelling = r.session();
+      r.durable.afterPendingRead = async () => {
+        const other = r.session();
+        await r.durable.forget(`${other.key()}:pending-tools`);
+        await other.beginRun('run-y', 'chat', 'anthropic', 'claude-a');
+      };
+
+      expect(await cancelling.cancelPendingTools()).toBe(false);
+
+      const run = (await r.session().run())!;
+      expect(run.id).toBe('run-y');
+      expect(run.status).toBe('running');
+      expect(Object.hasOwn(run, 'held_cancelled')).toBe(false);
+      expect(r.events.filter((event) => closing.has(event.type))).toEqual([]);
+      // Nothing stale was put back: Y is not blocked by X's record.
+      expect(await r.session().pendingToolRecord()).toBeNull();
+      // The mark lives in its own key, and none was written.
+      expect(await r.durable.get(`${r.session().key()}:held-cancel`)).toBeNull();
+    });
+
+    it('a completion that lands right after the cancel first reads the record wins: not running, no events, no mark, its result recorded', async () => {
+      const r = new Rig();
+      r.queue.push(r.calls(['write_doc', 'call_a']));
+      const x = await r.runtime.send(r.session(), 'go');
+      await r.session().failRun(x.runId, 'listener');
+      let completed: string | null = null;
+      r.durable.afterPendingRead = async () => { completed = await r.session().completeTool(r.capabilities[0]!, 'doc written'); };
+
+      expect(await r.session().cancelPendingTools()).toBe(false);
+
+      expect(completed).toBe('ok');
+      expect(r.events.filter((event) => closing.has(event.type))).toEqual([]);
+      const run = (await r.session().run())!;
+      expect(run.status).toBe('failed');
+      expect(Object.hasOwn(run, 'held_cancelled')).toBe(false);
+      expect(await r.storedResults('call_a')).toEqual(['doc written']);
+    });
+
+    it('a busy session lock refuses the cancel with session_locked, and nothing is written', async () => {
+      const r = new Rig();
+      r.queue.push(r.calls(['write_doc', 'call_a']));
+      const x = await r.runtime.send(r.session(), 'go');
+      await r.session().failRun(x.runId, 'listener');
+
+      await r.session().lock(async () => {
+        await expect(r.session().cancelPendingTools()).rejects.toMatchObject({ code: 'session_locked' });
+      });
+
+      expect(r.events.filter((event) => closing.has(event.type))).toEqual([]);
+      const record = (await r.session().pendingToolRecord())!;
+      expect(Object.hasOwn(record, 'cancel_requested')).toBe(false);
+      expect(Object.hasOwn((await r.session().run())!, 'held_cancelled')).toBe(false);
+      // Sent again once the lock is free: the pair opens and closes in one go.
+      expect(await r.session().cancelPendingTools()).toBe(true);
+      expect(r.events.filter((event) => closing.has(event.type)).map((event) => event.type)).toEqual(['run.cancel_requested', 'run.held_tools_cancelled']);
+      expect((await r.session().run())!.held_cancelled).toBe(true);
+      expect(await r.durable.get(`${r.session().key()}:held-cancel`)).not.toBeNull();
+    });
   });
 
   it('an awaiting_tool run that is cancelled ends cancelled: cancel_requested, then run.cancelled, no held-tools event', async () => {

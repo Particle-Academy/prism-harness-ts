@@ -544,6 +544,9 @@ export class AgentRuntime {
     const states: Record<string, 'awaiting_tool' | 'ended_holding' | 'running'> = { awaiting_tool: 'awaiting_tool', failed: 'ended_holding', completed: 'ended_holding', running: 'running' };
     const state = current === null ? undefined : states[current.status];
     if (current === null || state === undefined) return false;
+    // Nothing held: nothing to cancel, and no lock is taken.
+    if ((await session.pendingToolRecord()) === null) return false;
+    if (state === 'ended_holding') return this.#cancelHeldTools(session, current.id);
     const tag = await session.changePendingTools<CancelTag | null>(async (record) => {
       if (record === null || record.cancelled === true || record.cancel_requested === true || record.run_id !== current.id) return { record: undefined, value: null };
       record.cancel_requested = true;
@@ -569,6 +572,41 @@ export class AgentRuntime {
     }
 
     return true;
+  }
+
+  /**
+   * Cancel the held tools of a run that ENDED while its step was held
+   * (G-391.6 review round 4). Decided under the session lock, then the
+   * cancel (pending-tools) lock, in that order, re-reading both: a
+   * completion or a new turn that came first wins, and nothing is written
+   * and nothing emitted. Otherwise the mark is written, `run.cancel_requested`
+   * (`ended_holding`) is emitted, and the calls are settled in the same lock,
+   * so `run.held_tools_cancelled` always closes the pair. A busy session
+   * throws `session_locked` with nothing written: cancel again.
+   */
+  async #cancelHeldTools(session: Session, runId: string): Promise<boolean> {
+    return await this.#pendingLocked(session, async (live) => {
+      const run = await live.run();
+      // The record's own flags say whether its tools were cancelled already:
+      // they change with the settle, atomically, so a settle that failed
+      // half-way can be cancelled again (the mark alone would refuse it).
+      if (run === null || run.id !== runId || (run.status !== 'failed' && run.status !== 'completed')) return false;
+
+      return live.changePendingTools<boolean>(async (record) => {
+        if (record === null || record.cancelled === true || record.cancel_requested === true || record.run_id !== runId
+          || typeof record.step_position !== 'number' || recordCalls(record).every(callSettled)) return { record: undefined, value: false };
+        await live.markHeldCancelled(runId);
+        record.cancel_requested = true;
+        this.#events?.emit({
+          type: 'run.cancel_requested', sessionKey: live.key(), ...cancelTag(record, runId), state: 'ended_holding', at: new Date().toISOString(),
+          ...(live.agent === null ? {} : { harnessAgent: live.agent }),
+        });
+        dueCalls(record, this.pendingNow());
+        const settledNow = await settleIfDone(live, record, () => this.pendingNow(), this.pendingCancelled(live));
+
+        return { record: settledNow.record, value: true };
+      });
+    });
   }
 
   /** @internal Emits `run.cancelled` when a cancelled run's held calls are settled. */

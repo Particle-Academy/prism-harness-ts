@@ -870,6 +870,17 @@ export class Session {
    * task row leaves the parked or finished run current, with no second write.
    */
   async run(): Promise<RunState | null> {
+    const run = await this.#currentRun();
+    // The held-tools cancel of a run that ended is its own durable key, never
+    // a write of the run row (G-391.6 review round 4).
+    if (run !== null && (run.status === 'failed' || run.status === 'completed') && await this.heldCancelledFor(run.id)) {
+      return { ...run, held_cancelled: true };
+    }
+
+    return run;
+  }
+
+  async #currentRun(): Promise<RunState | null> {
     const run = (await this.state()).run;
     if (!isJsonObject(run) || typeof run.id !== 'string') return null;
     if (!Object.hasOwn(run, 'provisional')) return run as RunState;
@@ -940,16 +951,39 @@ export class Session {
   }
 
   /**
-   * The held tools of a run that had already ended were cancelled (G-391.6
-   * A): `held_cancelled: true` on the run row; its status is unchanged. A run
-   * that is not the one in flight is left alone.
+   * The held tools of run `id`, which had already ended, were cancelled
+   * (G-391.6 A): its status is unchanged, and `run()` reads
+   * `held_cancelled: true` for it. Recorded in its own durable key, keyed by
+   * run id (`<sessionKey>:held-cancel`), under that key's lock: never a write
+   * of the session's state or the run row, which another worker may have
+   * moved on (review round 4).
    *
    * @internal Written by the runtime.
    */
   async markHeldCancelled(id: string): Promise<this> {
-    const current = await this.run();
-    if (current === null || current.id !== id) return this;
-    return this.#write('run', { ...current, held_cancelled: true });
+    this.#assertWritable();
+    const name = this.#heldCancelKey();
+    await this.#durable.withLock(name, async () => {
+      const stored = await this.#durable.get(name);
+      const runs = isJsonObject(stored?.runs) ? { ...stored.runs } : {};
+      delete runs[id];
+      runs[id] = new Date().toISOString();
+      const kept = Object.keys(runs).slice(-RUN_HISTORY);
+      await this.#durable.put(name, { runs: Object.fromEntries(kept.map((key) => [key, runs[key]!])) });
+    }, 10, 5);
+
+    return this;
+  }
+
+  /** @internal Whether the held tools of run `id`, which had already ended, were cancelled. */
+  async heldCancelledFor(id: string): Promise<boolean> {
+    const stored = await this.#durable.get(this.#heldCancelKey());
+
+    return isJsonObject(stored?.runs) && Object.hasOwn(stored.runs, id);
+  }
+
+  #heldCancelKey(): string {
+    return `${this.key()}:held-cancel`;
   }
 
   /**
