@@ -344,7 +344,9 @@ function withoutRepeatedItemIds(rows: readonly JsonObject[]): JsonObject[] {
       next = { ...row, additional_content: rest };
     }
     for (const id of providerItemIds(next)) seen.add(id);
-    if (stepCalls(next).length === 0 && (typeof next.content !== 'string' || next.content === '')) continue;
+    // Nothing of its own left: no tool_calls entry at all (a non-object
+    // entry counts, as the reference's ofHostRows() counts it) and no text.
+    if ((!Array.isArray(next.tool_calls) || next.tool_calls.length === 0) && (typeof next.content !== 'string' || next.content === '')) continue;
     out.push(next);
   }
   return out;
@@ -366,6 +368,9 @@ function withoutRepeatedItemIds(rows: readonly JsonObject[]): JsonObject[] {
  *
  * @internal
  */
+/** Reader rows withoutCopiedCalls() left with no call: no step and no segment boundary. */
+const COPY_EMPTIED = new WeakSet<JsonObject>();
+
 export function withoutCopiedCalls(rows: readonly JsonObject[]): JsonObject[] {
   const key = (call: JsonObject): string | null => {
     const id = nonEmpty(call.id);
@@ -405,6 +410,7 @@ export function withoutCopiedCalls(rows: readonly JsonObject[]): JsonObject[] {
     changed = true;
     const keptIds = new Set(kept.filter(isObject).map((call) => text(call.id)));
     const next: JsonObject = { ...row, tool_calls: kept };
+    if (!kept.some(isObject)) COPY_EMPTIED.add(next);
     if (Array.isArray(row.tool_approval_requests)) {
       next.tool_approval_requests = row.tool_approval_requests.filter((request) => !isObject(request)
         || typeof request.tool_call_id !== 'string' || !removed.includes(request.tool_call_id) || keptIds.has(request.tool_call_id));
@@ -1040,15 +1046,15 @@ class StepAnswers {
 /**
  * The call each result of ONE result row answers (G-387 round 18, A3 and
  * ruling 6: ONE assignment for the readers and for what is sent; the
- * reference's CallPairing::answered() per-row rule), in TWO passes over the
- * row. Pass 1, for each result that carries arguments, in row order: its own
- * call (id, tool name and arguments) among the calls no EARLIER row answered
- * and this row has not taken, then among the calls this row has not taken (a
- * call an earlier row answered: a repeated result). Pass 2, for each result
- * pass 1 left unassigned, in row order: id and tool name (open, then not
- * taken in this row), then id alone (open, then not taken in this row). So a
- * result's exact call is never taken first by another result's fallback.
- * -1: no call of the step.
+ * reference's CallPairing::assignRow()), in PASSES over the whole row,
+ * strictest first. Pass 1 (args), for each result that carries an
+ * arguments map, in row order: the first call with its id, tool name and
+ * arguments among the calls no EARLIER row answered and this row has not
+ * taken, else the first such call this row has not taken (a call an earlier
+ * row answered: a repeated result). Pass 2 (tool), for each result still
+ * unassigned, in row order: the same search by id and tool name. Pass 3
+ * (id): the same search by id. So a result's exact call is never taken first
+ * by another result's looser match. -1: no pass assigns it (no call).
  *
  * `args`: each call's arguments as compared (JSON of its usable
  * arguments); `answered`: which calls an earlier row answered.
@@ -1057,26 +1063,21 @@ class StepAnswers {
  */
 export function assignRow(calls: readonly JsonObject[], args: readonly string[], entries: readonly JsonObject[], answered: readonly boolean[]): number[] {
   const taken = new Set<number>();
-  const free = (entry: JsonObject, test: (call: JsonObject, position: number) => boolean, open: boolean): number => calls.findIndex((call, position) => !taken.has(position)
-    && (!open || !answered[position]) && text(call.id) === text(entry.tool_call_id) && test(call, position));
-  const take = (at: number): number => { if (at !== -1) taken.add(at); return at; };
-  const assigned = entries.map((entry) => {
-    if (!Object.hasOwn(entry, 'args')) return -1;
-    const digest = sortedJson(isObject(entry.args) ? entry.args : {});
-    const byArgs = (call: JsonObject, position: number): boolean => text(call.name) === text(entry.tool_name) && args[position] === digest;
-    let at = free(entry, byArgs, true);
-    if (at === -1) at = free(entry, byArgs, false);
-    return take(at);
-  });
-  return entries.map((entry, index) => {
-    if (assigned[index] !== -1) return assigned[index]!;
-    const byName = (call: JsonObject): boolean => text(call.name) === text(entry.tool_name);
-    let at = free(entry, byName, true);
-    if (at === -1) at = free(entry, byName, false);
-    if (at === -1) at = free(entry, () => true, true);
-    if (at === -1) at = free(entry, () => true, false);
-    return take(at);
-  });
+  const assigned = entries.map(() => -1);
+  const pass = (test: (entry: JsonObject, call: JsonObject, position: number) => boolean, applies: (entry: JsonObject) => boolean = () => true): void => {
+    entries.forEach((entry, index) => {
+      if (assigned[index] !== -1 || !applies(entry)) return;
+      const find = (open: boolean): number => calls.findIndex((call, position) => !taken.has(position)
+        && (!open || !answered[position]) && text(call.id) === text(entry.tool_call_id) && test(entry, call, position));
+      let at = find(true);
+      if (at === -1) at = find(false);
+      if (at !== -1) { taken.add(at); assigned[index] = at; }
+    });
+  };
+  pass((entry, call, position) => text(call.name) === text(entry.tool_name) && args[position] === sortedJson(entry.args as JsonObject), (entry) => isObject(entry.args));
+  pass((entry, call) => text(call.name) === text(entry.tool_name));
+  pass(() => true);
+  return assigned;
 }
 
 /**
@@ -1193,7 +1194,10 @@ function buildIndex(rows: readonly JsonObject[]): RowIndex {
     answers.push(row.type === 'tool_result' && !isReplacedStepRow(row) ? owner ?? segment : null);
     if (row.type === 'assistant') {
       lastAssistant = at;
-      if (!isToolStep(row)) { segment = null; continue; }
+      // A host step whose every call was an exact copy (G-418) is no step,
+      // and no boundary either: its results belong to the step before it
+      // (r18-READY section 1 (a); the reference's owners()).
+      if (!isToolStep(row)) { if (!COPY_EMPTIED.has(row)) segment = null; continue; }
       segment = at;
       steps.set(at, new StepAnswers(row));
       const own: JsonObject[] = [];
