@@ -582,8 +582,9 @@ const runtime = new AgentRuntime({ client, modes, tools, config: {
   `request.model` and resolves that provider's own key.
 - **Your client only describes tools.** The harness runs every tool itself,
   after your client returns, so an attempt dispatches nothing and a tool's own
-  failure is never a fallback trigger. Clients receive tool descriptors only
-  (G-470); a client must never run a tool itself.
+  failure is never a fallback trigger. A client must never run a tool itself:
+  with G-470, clients receive tool descriptors only (name, description,
+  parameters), and nothing in `request.tools` is callable.
 - **Only availability falls back.** A 429 (`rate_limited`), 529 (`overloaded`),
   any other 5xx (`server_error`) and a connection failure move to the next
   binding. A 4xx, a refusal (`code: 'response_refused'`), any `HarnessError`, a
