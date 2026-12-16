@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { stepDeadlineSeconds } from './step-deadline.js';
 import { ParticipantRef, SessionAddress } from './address.js';
 import { indexedStore, storeLockRank, StoreAddressIndex } from './address-index.js';
 import type { JsonObject, JsonValue } from './json.js';
@@ -83,6 +84,8 @@ export interface SessionOptions {
  *  - the thread and stored capabilities are DURABLE.
  */
 export class Session {
+  /** This object's step deadline (G-430); never stored. */
+  #stepDeadline: number | null = null;
   readonly address: SessionAddress;
   readonly actor: object;
   readonly #addressIndex: StoreAddressIndex | undefined;
@@ -185,6 +188,26 @@ export class Session {
 
   async model(): Promise<string | null> {
     return this.#readString('model');
+  }
+
+  /**
+   * Hold every model step of the calls made through THIS object to `seconds`
+   * (G-430): from 0.001 to 86400, or null to clear it. It outranks the mode's
+   * and the app's `step_deadline`, and never the run's remaining `maxSeconds`.
+   *
+   * Not written to the session's state: another worker, another Session object
+   * for the same conversation, and a subagent's child never see it. A value
+   * outside the bounds, zero included, is refused here, before anything is sent.
+   */
+  withStepDeadline(seconds: number | null): this {
+    this.#stepDeadline = stepDeadlineSeconds(seconds, 'withStepDeadline()');
+
+    return this;
+  }
+
+  /** The step deadline set on this object, if one was. */
+  stepDeadline(): number | null {
+    return this.#stepDeadline;
   }
 
   async usingModel(model: string): Promise<this> {

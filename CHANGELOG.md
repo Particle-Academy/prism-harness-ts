@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### Added: a per-step deadline (G-430)
+
+- `step_deadline` in the runtime config, an agent's config or a mode, and
+  `session.withStepDeadline(seconds)` for the calls made through that Session
+  object (never stored). Precedence: the session object, the mode, the agent,
+  the runtime. From 0.001 to 86400 seconds; anything else, zero included, is
+  refused before anything is sent.
+- Each step is cut to the run tree's remaining `maxSeconds`, which is also the
+  deadline when none is set. The client receives `stepDeadline` and an aborting
+  `signal`; the harness holds the step to it whether or not the client does.
+- A step's own deadline ends the run with `step_deadline_exceeded`. A step cut
+  to the run's remaining time ends it as a spent time budget does between steps
+  (`budget_exhausted`). Text a streaming client reports on abort
+  (`partialText`) is on the error or response, never in the thread.
+
 ### Fixed: every request a provider is sent answers every call, in its own step (G-387 round 17)
 
 - The replay places each step's results directly after that step, past any

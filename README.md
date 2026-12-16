@@ -464,6 +464,38 @@ sent to the provider once. Return a call's provider ids as `resultId`,
 `reasoningId` and `reasoningSummary`, and provider state for the turn as
 `additionalContent`: they are recorded and come back in `messages`.
 
+## Step deadlines
+
+How long one model step (one call of your client) may take:
+
+```ts
+new ModeRegistry({ modes: { documents: { system_prompt: '…', step_deadline: 840 } } });
+new AgentRuntime({ client, modes, tools, config: { step_deadline: 120 } });
+
+// For the calls made through this Session object only; never stored.
+await runtime.sendStructured(session.withStepDeadline(840), prompt, schema);
+session.withStepDeadline(null); // back to the mode's or the app's
+```
+
+- **Precedence.** `withStepDeadline()`, then the mode's `step_deadline`, then the named agent's,
+  then the runtime's `config.step_deadline`. Each works on its own.
+- **Never longer than the run.** With a `maxSeconds` on the run's budget, each step is cut to
+  the time the run tree has left; with no deadline set, that remaining time is the deadline.
+  With neither, the request carries no deadline, as before.
+- **What your client receives.** `request.stepDeadline` (seconds) and `request.signal`, which
+  aborts when it passes. A client on prism-ts passes them on as
+  `clientOptions: { timeout: request.stepDeadline, signal: request.signal }`. The harness holds
+  the step to the deadline whether or not the client does, and drops an answer that arrives late.
+- **Bounds.** A number of seconds from 0.001 to 86400. Zero, negative, non-finite, non-number
+  and larger values are refused before anything is sent: by `withStepDeadline()`, when the
+  runtime is built, or when the mode is read (`mode_malformed`).
+- **When it runs out.** A step's own deadline throws `HarnessError` `step_deadline_exceeded`. A
+  step cut to the run's remaining time ends the run exactly as a spent time budget does between
+  steps: `finishReason` `budget_exhausted`, `stoppedBecause` `time budget exhausted (...)`. A
+  client that streams may reject on abort with an error carrying `partialText`; that text is on
+  the error (`error.partialText`) or the response (`response.partialText`), is never recorded in
+  the thread, and is model output to treat as untrusted data.
+
 ## Structured turns
 
 When the answer is a document rather than prose, hand the turn a schema:

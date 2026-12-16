@@ -66,6 +66,25 @@ import type { HarnessTool, ToolAuthorizer, ToolRegistry } from './tools.js';
 import { settleWithRefusalScope } from './refusals.js';
 import { RunStepTagger, StepChannel, type RunStep, type ToolCallOutcome } from './steps.js';
 import { planApprovalGate } from './plans/tools.js';
+import { partialTextOf, stepDeadlineFor, stepDeadlineSeconds, type StepDeadline } from './step-deadline.js';
+
+/** The client's answer, or the abort reason once `signal` aborts; a late answer is dropped. */
+function abortableStep<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const aborted = (): void => {
+      // One macrotask of grace: a client that honours the signal rejects
+      // within it, with what it had received (`partialText`), and that wins.
+      // A client that ignores the signal is stopped here regardless.
+      setTimeout(() => { reject(signal.reason); }, 0);
+    };
+    work.then(
+      (value) => { signal.removeEventListener('abort', aborted); if (signal.aborted) reject(signal.reason); else resolve(value); },
+      (error: unknown) => { signal.removeEventListener('abort', aborted); reject(error); },
+    );
+    if (signal.aborted) aborted();
+    else signal.addEventListener('abort', aborted, { once: true });
+  });
+}
 
 /**
  * What the runtime needs from a model, and NOTHING MORE.
@@ -102,6 +121,20 @@ export interface LlmRequest {
    * before the caller sees it.
    */
   schema?: Readonly<JsonObject>;
+  /**
+   * The longest this step may take, in seconds (G-430), when one applies: the
+   * caller's, the mode's or the app's `step_deadline`, cut to the run's
+   * remaining `maxSeconds`. A client on prism-ts passes it as
+   * `clientOptions: { timeout }`. The harness holds the step to it whether or
+   * not the client does.
+   */
+  stepDeadline?: number;
+  /**
+   * Aborts when `stepDeadline` passes; present exactly when it is. A client
+   * that streams may reject with an error carrying `partialText` (what it had
+   * received); the harness passes that on and never records it.
+   */
+  signal?: AbortSignal;
 }
 
 export interface LlmToolCall {
@@ -157,6 +190,12 @@ export interface AgentResponse {
   pendingApprovals: readonly PendingApproval[];
   /** Set when the run stopped because the tree ran out of budget, or was cancelled. */
   stoppedBecause: string | null;
+  /**
+   * Present only when the run's time ran out DURING a model step whose client
+   * reported what it had received (G-430): that text, for a closing call of
+   * the caller's own. Not in the thread; it never replays as an answer.
+   */
+  partialText?: string;
 }
 
 /**
@@ -269,6 +308,13 @@ export interface RuntimeConfig {
    * agent with a ceiling fails closed (`budget_unpriced`) once one does.
    */
   spend_ceiling?: number | null;
+  /**
+   * The longest one model step may take, in seconds (G-430): from 0.001 to
+   * 86400. A mode's `step_deadline` and `session.withStepDeadline()` outrank it;
+   * the run's remaining `maxSeconds` always cuts it. Refused when the runtime
+   * is built if it is anything else.
+   */
+  step_deadline?: number | null;
 }
 
 export interface EffectiveTool {
@@ -1352,6 +1398,33 @@ export class AgentRuntime {
     }
   }
 
+  /** The step deadline this session's run asks for (G-430): this object's, the mode's, the agent's or the app's. */
+  #requestedStepDeadline(session: Session, mode: AgentMode): number | null {
+    return session.stepDeadline() ?? mode.stepDeadline ?? stepDeadlineSeconds(this.#setting(session, 'step_deadline'), 'runtime config');
+  }
+
+  /**
+   * One model step held to its deadline (G-430): the client gets the deadline
+   * and a signal that aborts when it passes, and is raced against it, so a
+   * client that ignores both is still stopped. A client failure before the
+   * deadline is rethrown as it was.
+   */
+  async #withinDeadline(request: LlmRequest, deadline: StepDeadline): Promise<{ response: LlmResponse } | { passed: unknown; partialText: string | null }> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      controller.abort(new DOMException('The model step passed its deadline.', 'TimeoutError'));
+    }, deadline.seconds * 1000);
+    try {
+      const call = this.#client({ ...request, stepDeadline: deadline.seconds, signal: controller.signal });
+      return { response: await abortableStep(call, controller.signal) };
+    } catch (failure) {
+      if (!controller.signal.aborted) throw failure;
+      return { passed: failure, partialText: partialTextOf(failure) };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   async #loop(
     session: Session,
     mode: AgentMode,
@@ -1395,7 +1468,7 @@ export class AgentRuntime {
       if (pausedAt !== null && pausedAt >= history && isToolStep(sent[pausedAt]) && pendingApprovalIds(sent).length > 0) throw HarnessError.parkedElsewhere();
 
       steps?.stepStart();
-      const response = await this.#client({
+      const request: LlmRequest = {
         systemPrompt,
         messages: replayView(sent),
         tools: offered,
@@ -1404,7 +1477,26 @@ export class AgentRuntime {
         providerOptions: mode.providerOptions,
         ...(run.budget.maxOutputTokensPerCall === null ? {} : { maxOutputTokens: run.budget.maxOutputTokensPerCall }),
         ...(schema === undefined ? {} : { schema }),
-      });
+      };
+      // Recomputed before every step: the run's remaining time shrinks (G-430).
+      const deadline = stepDeadlineFor(this.#requestedStepDeadline(session, mode), run);
+      let response: LlmResponse;
+      if (deadline === null) {
+        response = await this.#client(request);
+      } else {
+        const stopped = await this.#withinDeadline(request, deadline);
+        if ('passed' in stopped) {
+          // The request was sent; its cost is unknown, as on any failed step.
+          run.ledger.recordSteps(1);
+          if (deadline.bound === 'step') throw HarnessError.stepDeadlineExceeded(deadline.seconds, stopped.partialText, stopped.passed);
+          // The run's own time ran out: exactly the between-steps stop.
+          const budgetStop = run.ledger.exhaustion(run.budget)
+            ?? `time budget exhausted (${Math.trunc(run.ledger.elapsedSeconds())}s of ${run.budget.maxSeconds}s used)`;
+          const ended = await this.#finish(session, runId, called, 'budget_exhausted', text, run, budgetStop);
+          return stopped.partialText === null ? ended : { ...ended, partialText: stopped.partialText };
+        }
+        response = stopped.response;
+      }
 
       run.ledger.recordSteps(1);
       run.ledger.recordCost(response.costUsd ?? null, session.agent);
@@ -2198,6 +2290,7 @@ function validateRuntimeConfig(config: RuntimeConfig): void {
     const value = config[key];
     if (value !== undefined && (!Number.isSafeInteger(value) || value < (key === 'lock_ttl' ? 1 : 0))) throw new TypeError('Agent lock settings must be whole seconds with positive TTL and nonnegative wait.');
   }
+  stepDeadlineSeconds(config.step_deadline, 'runtime config');
   const ceiling: unknown = config.spend_ceiling;
   if (ceiling !== undefined && ceiling !== null && (typeof ceiling !== 'number' || !Number.isFinite(ceiling) || ceiling <= 0)) {
     throw new TypeError('Agent spend_ceiling must be a positive finite number of USD or null.');
