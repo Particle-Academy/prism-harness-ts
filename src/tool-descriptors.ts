@@ -39,11 +39,17 @@ function describe(tool: HarnessTool): LlmToolDescriptor {
   return Object.freeze({
     name: String(tool.name),
     description: typeof description === 'string' ? description : null,
-    parameters: schemaOf(tool),
+    parameters: toolSchema(tool),
   });
 }
 
-function schemaOf(tool: HarnessTool): Readonly<JsonObject> | null {
+/**
+ * The tool's argument schema as a deep, frozen JSON copy, or null.
+ *
+ * @internal Also carried through `authorizedTool()`, so a wrapped tool is
+ * described with its schema.
+ */
+export function toolSchema(tool: HarnessTool): Readonly<JsonObject> | null {
   const source = tool as { parametersAsSchema?: unknown; parameters?: unknown };
   const declared: unknown = typeof source.parametersAsSchema === 'function'
     ? (source.parametersAsSchema as () => unknown).call(tool)

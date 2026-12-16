@@ -14,6 +14,8 @@
   model asked for; it never runs them.
 - `parameters` is read from the tool's `parametersAsSchema()` when it has one,
   else from a `parameters` JSON object, and is a deep, frozen copy.
+- A tool the host `ToolAuthorizer` wraps keeps its schema, so it is described
+  with its `parameters` like any other.
 - Migration: a client that read `tool.handle`, or any other field of the tool
   object, reads the descriptor instead. A client built on an SDK that executes
   tool calls itself (for example `prism-ts` with `withMaxSteps()` above 1) must
