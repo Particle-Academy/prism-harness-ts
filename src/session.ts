@@ -1078,6 +1078,12 @@ export class Session {
       await this.#recordCancel(runId);
       await this.#cancelTreeOf(runId);
       const at = new Date().toISOString();
+      // An earlier build's parked run still reads `running` in its slot, so
+      // the flag alone would not show it ended: it is closed here, under the
+      // cancel lock every slot write of this build takes (ruling R5).
+      // Only the slot that holds it: a runner start's provisional run is
+      // never overwritten by the run it replaced.
+      if (legacyParked && stored !== null && stored.id === runId && !Object.hasOwn(stored, 'provisional')) await this.#write('run', { ...run, status: 'cancelled', failure: 'cancelled', ended_as: 'awaiting_approval', finished_at: at });
       events.push({ type: 'run.cancel_requested', ...tags, state: 'parked', at });
       events.push({ type: 'run.cancelled', ...tags, at });
 
