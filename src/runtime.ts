@@ -68,6 +68,7 @@ import { RunStepTagger, StepChannel, type RunStep, type ToolCallOutcome } from '
 import { planApprovalGate } from './plans/tools.js';
 import { inRunTool, type SkillRegistry } from './skills.js';
 import { ToolOffer } from './tool-offer.js';
+import { InjectedInput, type InjectionConfig } from './injected-input.js';
 
 /**
  * What the runtime needs from a model, and NOTHING MORE.
@@ -159,6 +160,12 @@ export interface AgentResponse {
   pendingApprovals: readonly PendingApproval[];
   /** Set when the run stopped because the tree ran out of budget, or was cancelled. */
   stoppedBecause: string | null;
+  /**
+   * How many injected messages (G-391.4) were still undelivered when the run
+   * ended: the turn finished before a step boundary took them. They are not
+   * lost: the session's next turn opens with them.
+   */
+  injectionsCarried?: number;
 }
 
 /**
@@ -224,6 +231,15 @@ export interface AgentRuntimeOptions {
    * until the run reads it. Without it, skills are not wired (as before).
    */
   skills?: SkillRegistry;
+  /**
+   * A person's message injected into a running run with `Session.inject()`
+   * (G-391.4). `max_pending` (default 5, hard maximum 20), `max_bytes`
+   * (default 16384, hard maximum 65536) and `on_turn_end`: `next_turn` (the
+   * default: the next turn opens with what the turn did not deliver) or
+   * `continue` (the run takes one more step for it, through every gate, once
+   * per run).
+   */
+  injection?: InjectionConfig;
 }
 
 /** One human decision on a pending approval. `approvalId` is `PendingApproval.id`. */
@@ -338,6 +354,7 @@ export class AgentRuntime {
   readonly #narrowRequestedTools: boolean;
   readonly #stepEvents: boolean;
   readonly #skills?: SkillRegistry;
+  readonly #injection: InjectionConfig;
   #toolPolicy: ToolPolicy;
 
   constructor(options: AgentRuntimeOptions) {
@@ -354,6 +371,7 @@ export class AgentRuntime {
     this.#authorizer = options.authorizer;
     this.#events = options.events;
     this.#skills = options.skills;
+    this.#injection = { ...options.injection };
     this.#config = { ...options.config };
     this.#agents = Object.fromEntries(Object.entries(options.agents ?? {}).map(([agent, config]) => {
       validateAgent(agent); validateRuntimeConfig(config); return [agent, { ...config }];
@@ -384,6 +402,11 @@ export class AgentRuntime {
       at: new Date().toISOString(),
       ...(session.agent === null ? {} : { harnessAgent: session.agent }),
     });
+  }
+
+  /** @internal The injection settings (G-391.4), read by `Session.inject()`. */
+  injectionConfig(): InjectionConfig {
+    return this.#injection;
   }
 
   /** The host tool policy in force. */
@@ -693,6 +716,53 @@ export class AgentRuntime {
       const descriptors = offered.map(tool => ({ name: tool.name, owner: owners.get(tool.name)!.owner, source: owners.get(tool.name)!.source }));
       return { tools: offered, descriptors };
     });
+  }
+
+  /**
+   * Deliver the session's injected messages (G-391.4): recorded in the thread
+   * as the PERSON'S rows first (never harness-written, so no trust the harness
+   * gives its own rows reaches them), then removed from the inbox, then
+   * announced. The request is built from the thread, so it carries them after
+   * the step's tool results. A crash before the record leaves them in the
+   * inbox; one between the record and the removal can deliver one twice.
+   *
+   * Never while a step on the session waits on a person: a user row would
+   * replace that step, and chat must never stand in for a decision. True when
+   * anything was recorded.
+   */
+  async #deliver(session: Session, runId: string, run: RunContext, rows: readonly JsonObject[]): Promise<boolean> {
+    const entries = await session.pendingInjections();
+    if (entries.length === 0 || pendingApprovalIds(rows).length > 0) return false;
+    const step = run.ledger.steps;
+    // Outside recordingInRun: the row carries this run's id, never the
+    // harness's trust flag.
+    await session.thread().record(entries.map((entry): JsonObject => ({
+      type: 'user',
+      content: entry.text,
+      [InjectedInput.ROW_KEY]: { origin: 'person', injected_at: entry.injected_at, after_step: step },
+    })), runId);
+    await session.acknowledgeInjections(entries.map((entry) => entry.id));
+    for (const _entry of entries) {
+      this.#events?.emit({
+        type: 'run.input_injected',
+        sessionKey: session.key(),
+        runId,
+        step,
+        parentRunId: run.parentRunId,
+        rootRunId: run.rootRunId,
+        ...(session.agent === null ? {} : { harnessAgent: session.agent }),
+      });
+    }
+
+    return true;
+  }
+
+  /** Whether a finished turn takes one more step for injected input (G-391.4): only under `continue`, with input waiting and nothing waiting on a person. */
+  async #moreInput(session: Session): Promise<boolean> {
+    if (!InjectedInput.continuesOnTurnEnd(this.#injection)) return false;
+    if ((await session.pendingInjections()).length === 0) return false;
+
+    return pendingApprovalIds(await session.thread().readerRows()).length === 0;
   }
 
   /** By mode skill, the tools its SKILL.md declares (G-391.4); none without a skill registry. */
@@ -1536,6 +1606,8 @@ export class AgentRuntime {
     // What the next request offers: the run's resolved offer, less the tools
     // its mode's skills hold back until read (G-391.4).
     let offered: readonly HarnessTool[] = initialOffer;
+    // Whether this run took its one extra step for late input (G-391.4).
+    let continued = false;
     let text = '';
     let finishReason = 'stop';
 
@@ -1572,11 +1644,15 @@ export class AgentRuntime {
       // before the request. A skill this run read brings its held-back tools
       // in; nothing outside the run's resolved offer can.
       if (toolOffer !== undefined) offered = this.#activate(session, runId, run, toolOffer, offered);
+      // Then a person's injected messages, recorded as theirs before the
+      // request that carries them. Not on a structured turn: its entries
+      // wait for the next text turn.
+      const request = schema === undefined && await this.#deliver(session, runId, run, sent) ? await thread.readerRows() : sent;
 
       steps?.stepStart();
       const response = await this.#client({
         systemPrompt,
-        messages: replayView(sent),
+        messages: replayView(request),
         tools: offered,
         provider,
         model,
@@ -1702,6 +1778,15 @@ export class AgentRuntime {
             toolResultEntry(call, `Not run: model step failed (${failedFinish}).`))))], runId));
         }
         throw HarnessError.modelStepFailed(failedFinish);
+      }
+
+      // G-391.4 `continue`: a finished turn takes ONE more step for input
+      // that arrived after its last boundary, through every gate.
+      if (toolCalls.length === 0 && schema === undefined && !continued && finishReason === 'stop'
+        && run.ledger.exhaustion(run.budget) === null && await this.#moreInput(session)) {
+        continued = true;
+        steps?.stepFinish(response.text);
+        continue;
       }
 
       if (toolCalls.length === 0) {
@@ -1882,6 +1967,7 @@ export class AgentRuntime {
             arguments: call.arguments,
           }] : [])),
           stoppedBecause: null,
+          injectionsCarried: (await session.pendingInjections()).length,
         };
       }
     }
@@ -2354,6 +2440,9 @@ export class AgentRuntime {
       // The hold stays and only over-charges until it expires.
     }
     const stop = stoppedBecause === null || !budgetStop ? null : run.ledger.stopCode(run.budget);
+    // Injected messages the turn ended before delivering (G-391.4): still in
+    // the inbox, and the next turn opens with them.
+    const carried = (await session.pendingInjections()).length;
     this.#events?.emit({
       type: 'run.finished',
       runId,
@@ -2363,6 +2452,7 @@ export class AgentRuntime {
       steps: run.ledger.steps,
       costUsd: run.ledger.unmeteredRuns > 0 ? null : run.ledger.costUsd,
       at: new Date().toISOString(),
+      injectionsCarried: carried,
       ...(session.agent === null ? {} : { harnessAgent: session.agent }),
     });
 
@@ -2374,6 +2464,7 @@ export class AgentRuntime {
       finishReason,
       pendingApprovals: [],
       stoppedBecause,
+      injectionsCarried: carried,
     };
     if (stop !== null) STOPS.set(response, stop);
 

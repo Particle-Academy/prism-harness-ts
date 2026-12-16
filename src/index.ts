@@ -15,7 +15,7 @@ export { SessionStoreManager, SLOT_DURABLE, SLOT_EPHEMERAL } from './stores/stor
 export type { StoreFactory, StoreManagerOptions } from './stores/store-manager.js';
 
 export { Session } from './session.js';
-export type { ApprovalStatus, CancelOutcome, Participant, RunState, SessionOptions } from './session.js';
+export type { ApprovalStatus, CancelOutcome, InjectOutcome, InjectionEntry, Participant, RunState, SessionOptions } from './session.js';
 
 export { Thread } from './thread.js';
 export type { ThreadMessage } from './thread.js';
@@ -64,6 +64,7 @@ export type {
   PlanBudgetExhausted,
   PlanUpdated,
   ToolsActivated,
+  RunInputInjected,
 } from './events.js';
 
 export {
