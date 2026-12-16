@@ -719,7 +719,10 @@ function replayOrder(rows: readonly JsonObject[], synthesise = true): readonly J
  */
 function answeringRows(run: readonly ToolResultRow[], step: AssistantRow, answered: boolean[], sent: Set<number>, decided: Set<string>): ToolResultRow | null {
   const calls = step.tool_calls as unknown as JsonObject[];
-  const args = step.tool_calls.map((call) => sortedJson(call.arguments));
+  // The canonical key of each call's arguments AS STORED (argumentsKey(): the
+  // readers' key), not of the replayed form, which reads unreadable
+  // arguments as {}: one canonicaliser for the readers and what is sent.
+  const args = STORED_ARGUMENT_KEYS.get(step) ?? step.tool_calls.map((call) => argumentsKey(call.arguments as JsonValue));
   const results: ToolResultEntry[] = [];
   const decisions = new Map<string, ApprovalDecisionEntry>();
   let held = false;
@@ -1063,7 +1066,7 @@ class StepAnswers {
   constructor(row: JsonObject) {
     this.calls = stepCalls(row);
     this.has = this.calls.map(() => null);
-    this.#args = this.calls.map((call) => sortedJson(usableArguments(call.arguments) ?? {}));
+    this.#args = this.calls.map((call) => argumentsKey(call.arguments));
   }
 
   /** Apply one row the step owns; `honoured`: its mark named this step. */
@@ -1118,7 +1121,7 @@ export function assignRow(calls: readonly JsonObject[], args: readonly string[],
       if (at !== -1) { taken.add(at); assigned[index] = at; }
     });
   };
-  pass((entry, call, position) => text(call.name) === text(entry.tool_name) && args[position] === sortedJson(entry.args as JsonObject), (entry) => isObject(entry.args));
+  pass((entry, call, position) => text(call.name) === text(entry.tool_name) && args[position] === resultArgumentsKey(entry), (entry) => resultArgumentsKey(entry) !== null);
   pass((entry, call) => text(call.name) === text(entry.tool_name));
   pass(() => true);
   return assigned;
@@ -2059,11 +2062,30 @@ function repeatedIdDenials$(rows: readonly JsonObject[]): Set<string> {
   return denied;
 }
 
+/**
+ * A result entry's arguments key for assignRow()'s exact pass: argumentsKey()
+ * of its arguments AS STORED (coordinator ruling: one canonicaliser; a string
+ * that decodes to JSON is that value, any other scalar its marked raw value),
+ * null when it carries none (the result then skips the exact pass). A replayed entry carries its stored
+ * form's key (normalise() reads non-map arguments as {}): one canonicaliser
+ * for the readers and what is sent.
+ */
+function resultArgumentsKey(entry: JsonObject): string | null {
+  if (STORED_RESULT_KEYS.has(entry)) return STORED_RESULT_KEYS.get(entry)!;
+  return entry.args === undefined || entry.args === null ? null : argumentsKey(entry.args);
+}
+
+const STORED_RESULT_KEYS = new WeakMap<object, string | null>();
+
+/** Each normalised step's argument keys as STORED (argumentsKey()), for the replay's assignment. */
+const STORED_ARGUMENT_KEYS = new WeakMap<object, string[]>();
+
 function normalise(row: JsonObject, view: JsonObject[]): JsonObject | null {
   switch (row.type) {
     case 'assistant': {
       const requests = stepRequests(row);
-      return assistantRow(
+      const keys = stepCalls(row).map((call) => argumentsKey(call.arguments));
+      const normalised = assistantRow(
         typeof row.content === 'string' ? row.content : '',
         stepCalls(row).map((call) => ({
           id: text(call.id),
@@ -2080,6 +2102,8 @@ function normalise(row: JsonObject, view: JsonObject[]): JsonObject | null {
           ...(request.arguments_format === ARGUMENTS_AS_SENT ? { arguments_format: ARGUMENTS_AS_SENT } : {}),
         })),
       );
+      STORED_ARGUMENT_KEYS.set(normalised, keys);
+      return normalised;
     }
 
     case 'tool_result':
@@ -2087,8 +2111,9 @@ function normalise(row: JsonObject, view: JsonObject[]): JsonObject | null {
       // the step it answers: never shown as that later step's results.
       if (isReplacedStepRow(row)) return null;
       if (Array.isArray(row.tool_results) || Array.isArray(row.tool_approval_responses)) {
-        return toolResultRow(
-          list(row.tool_results).map((entry) => ({
+        const stored = list(row.tool_results);
+        const normalised = toolResultRow(
+          stored.map((entry) => ({
             tool_call_id: text(entry.tool_call_id),
             tool_name: text(entry.tool_name),
             args: isObject(entry.args) ? entry.args : {},
@@ -2098,19 +2123,26 @@ function normalise(row: JsonObject, view: JsonObject[]): JsonObject | null {
           })),
           list(row.tool_approval_responses).map(decision),
         );
+        normalised.tool_results.forEach((entry, index) => STORED_RESULT_KEYS.set(entry, resultArgumentsKey(stored[index]!)));
+        return normalised;
       }
 
       // 0.3.0 and earlier: one row per call, with no arguments on it.
-      return toolResultRow([
-        {
-          tool_call_id: text(row.tool_call_id),
-          tool_name: text(row.name),
-          args: {},
-          result: text(row.result),
-          tool_call_result_id: null,
-          artifacts: [],
-        },
-      ]);
+      {
+        const legacy = toolResultRow([
+          {
+            tool_call_id: text(row.tool_call_id),
+            tool_name: text(row.name),
+            args: {},
+            result: text(row.result),
+            tool_call_result_id: null,
+            artifacts: [],
+          },
+        ]);
+        // Stored with no arguments: no exact pass, as the readers read it.
+        STORED_RESULT_KEYS.set(legacy.tool_results[0]!, null);
+        return legacy;
+      }
 
     case 'tool_approval_request': {
       // 0.3.0 and earlier kept the request in its own row, keyed by the CALL id.
