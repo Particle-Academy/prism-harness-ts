@@ -8,6 +8,7 @@ import {
   MemorySessionStore,
   ModeRegistry,
   PrismHarness,
+  ToolAuthorizer,
   ToolRegistry,
   recordApproval,
   type HarnessTool,
@@ -111,6 +112,21 @@ describe('a model client receives tool descriptors, not tools', () => {
     expect(Object.isFrozen(requests[0]!.tools[0])).toBe(true);
     expect(Object.isFrozen(requests[0]!.tools[0]!.parameters)).toBe(true);
     expect(requests[0]!.tools[0]!.parameters).not.toBe(SCHEMA);
+  });
+
+  it('describes a tool the host authorizer wraps, schema included, and still hands over nothing callable', async () => {
+    const { registry, forbidden } = world();
+    const requests: LlmRequest[] = [];
+    const authorizer = new ToolAuthorizer({ enabled: true, offer: () => true, call: () => true });
+    const agent = new AgentRuntime({ client: async (request) => { requests.push(request); return { text: 'done', finishReason: 'stop' }; }, modes, tools: registry, authorizer });
+
+    await agent.send(await aSession(), 'go');
+
+    expect(reachable(requests[0], forbidden)).toEqual([]);
+    expect(requests[0]!.tools).toEqual([
+      { name: 'gated', description: 'Changes something a person must approve.', parameters: SCHEMA },
+      { name: 'open', description: 'Harmless.', parameters: null },
+    ]);
   });
 
   it('a client that tries everything it holds cannot run a gated tool; only an approval runs it, once, in the harness', async () => {
