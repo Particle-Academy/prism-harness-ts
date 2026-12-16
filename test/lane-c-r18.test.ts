@@ -4,6 +4,7 @@ import {
   MemorySessionStore,
   ModeRegistry,
   PrismHarness,
+  ToolPolicy,
   ToolRegistry,
   recordApproval,
   type Durability,
@@ -200,5 +201,67 @@ describe('A20: decidedAwaitingResume, the decided-but-not-resumed state (the ref
     expect(turn.finishReason).toBe('awaiting_approval');
     expect(turn.pendingApprovals).toHaveLength(1);
     expect(turn.decidedAwaitingResume).toBe(false);
+  });
+});
+
+describe('A2: a tool asked about on a step with no trusted offer needs a person for the whole resumed run', () => {
+  it('a host step asks about a mode-UNGATED tool; the person denies; the continuation\'s call to it parks for a new approval, and approving runs it once', async () => {
+    const r = new Rig();
+    await r.session().thread().record([{ type: 'user', content: 'Go' }, r.hostStep('h1', 'free', 1, 'apr_h1')]);
+    await recordApproval(r.session(), 'apr_h1', false);
+    r.queue.push(r.calls([['free', { n: 2 }, 'f2']]));
+    const resumed = await r.runtime.send(r.session(), '');
+
+    expect(r.freed).toEqual([]);
+    expect(resumed.finishReason).toBe('awaiting_approval');
+    expect(resumed.pendingApprovals.map((approval) => approval.toolCallId)).toEqual(['f2']);
+    const rows = await r.rows();
+    const denied = rows.flatMap((row) => (row.type === 'tool_result' ? row.tool_results as JsonObject[] : [])).find((entry) => entry.tool_call_id === 'h1');
+    expect(String(denied?.result)).not.toContain('free:');
+
+    await recordApproval(r.session(), resumed.pendingApprovals[0]!.id, true);
+    r.queue.push({ text: 'Done.', finishReason: 'stop' });
+    const done = await r.runtime.send(r.session(), '');
+    expect(done.finishReason).toBe('stop');
+    expect(r.freed).toEqual([2]);
+    everyCallAnswered(r);
+  });
+
+  it('the host ToolPolicy does not waive it: a host step asks about a gated tool the policy allows; the continuation\'s call parks', async () => {
+    const r = new Rig();
+    r.runtime.setToolPolicy(ToolPolicy.fromJson({ revision: 'r1', allow: [{ tool: 'echo' }, { tool: 'free' }], honor: true }));
+    await r.session().thread().record([{ type: 'user', content: 'Go' }, r.hostStep('h1', 'echo', 1, 'apr_h1')]);
+    await recordApproval(r.session(), 'apr_h1', false);
+    r.queue.push(r.calls([['echo', { n: 2 }, 'e2']]));
+    const resumed = await r.runtime.send(r.session(), '');
+
+    expect(r.echoed).toEqual([]);
+    expect(resumed.finishReason).toBe('awaiting_approval');
+    expect(resumed.pendingApprovals.map((approval) => approval.toolCallId)).toEqual(['e2']);
+  });
+
+  it('an approved host request runs once; the continuation\'s second call to the same tool still parks', async () => {
+    const r = new Rig();
+    await r.session().thread().record([{ type: 'user', content: 'Go' }, r.hostStep('h1', 'free', 1, 'apr_h1')]);
+    await recordApproval(r.session(), 'apr_h1', true);
+    r.queue.push(r.calls([['free', { n: 2 }, 'f2']]));
+    const resumed = await r.runtime.send(r.session(), '');
+
+    expect(r.freed).toEqual([1]);
+    expect(resumed.finishReason).toBe('awaiting_approval');
+    expect(resumed.pendingApprovals.map((approval) => approval.toolCallId)).toEqual(['f2']);
+  });
+
+  it('control: a tool the host step did NOT ask about is not offered to the resumed run (round 17), so it never runs', async () => {
+    const r = new Rig();
+    await r.session().thread().record([{ type: 'user', content: 'Go' }, r.hostStep('h1', 'echo', 1, 'apr_h1')]);
+    await recordApproval(r.session(), 'apr_h1', false);
+    r.queue.push(r.calls([['free', { n: 2 }, 'f2']]));
+    const outcome = await r.runtime.send(r.session(), '').then((response) => response.finishReason, code);
+    // free is in the mode but not in the host step's requests, so it is not
+    // offered to the resumed run at all (round 17's requested-tools-only
+    // fallback): the call is refused and never runs. (Control: unchanged.)
+    expect(r.freed).toEqual([]);
+    expect(outcome).toBe('tool_not_available');
   });
 });
