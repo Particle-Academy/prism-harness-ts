@@ -1572,10 +1572,17 @@ export class AgentRuntime {
       if (toolCalls.length === 0) {
         steps?.stepFinish(response.text, blankStep);
         if (blankStep) {
-          // Cancel FIRST (G-285): a cancel wins over a continuation, and the
-          // run's end reads it as it does for any last step. Then the bound,
-          // then the step budget: every continuation is a real step.
-          if (!(await this.#cancelWaiting(run)) && continued < blank.limit && run.ledger.steps < run.budget.maxSteps) {
+          // G-285: a cancel wins over a continuation. Then the bound, then
+          // the step budget: every continuation is a real step.
+          // Cancel FIRST, before the bound and the step budget: the run ends
+          // as a cancelled run ends at any step boundary today (the pre-step
+          // gate's stop), never as a plain `empty`, and takes no continuation.
+          if (await this.#cancelWaiting(run)) {
+            const finished = await this.#finish(session, runId, called, 'budget_exhausted', text, run, run.ledger.exhaustion(run.budget), true, { continued, empty: false });
+
+            return schema === undefined ? finished : { ...finished, structured: null } as StructuredAgentResponse;
+          }
+          if (continued < blank.limit && run.ledger.steps < run.budget.maxSteps) {
             // The text is the mode's constant, never anything from the turn.
             const continuation: JsonObject = {
               type: 'user',
