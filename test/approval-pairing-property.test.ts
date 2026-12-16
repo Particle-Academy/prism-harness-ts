@@ -1196,7 +1196,10 @@ async function replayShowsEachResultOnce(session: Session, label: string): Promi
     for (const row of list) {
       if (isStep(row)) { out.push({ ids: (row.tool_calls as unknown[]).filter(isCall).map((call) => String(call.id)), results: new Map() }); continue; }
       if (row.type !== 'tool_result' || row.harness_replaced_step !== undefined) continue;
-      // Per stored row, the most often a result occurs in one row; per view row, as shown.
+      // Per stored row, the most often a result occurs in one row; per view
+      // row, as shown. Round 18 (A3, the readers' assignment): a step whose
+      // identical calls (one key) are answered in different rows sends one
+      // result per call, so the bound below also allows one per such call.
       const here = new Map<string, number>();
       for (const entry of (row.tool_results as JsonObject[] | undefined) ?? []) {
         const key = canonicalJson([entry.tool_call_id, entry.tool_name, entry.args]);
@@ -1207,6 +1210,17 @@ async function replayShowsEachResultOnce(session: Session, label: string): Promi
     }
     return out;
   };
+  // Each segment's step: how many of its calls carry each result key.
+  const stepCallsByKey: Map<string, number>[] = [new Map()];
+  for (const row of stored) {
+    if (!isStep(row)) continue;
+    const keys = new Map<string, number>();
+    for (const call of (row.tool_calls as unknown[]).filter(isCall)) {
+      const key = canonicalJson([call.id, call.name, call.arguments]);
+      keys.set(key, (keys.get(key) ?? 0) + 1);
+    }
+    stepCallsByKey.push(keys);
+  }
   const want = segments(stored, false);
   const got = segments(threadView(stored), true);
   check(got.length === want.length, `${label}: the replay view keeps every step`, { stored: want.length, shown: got.length });
@@ -1214,7 +1228,8 @@ async function replayShowsEachResultOnce(session: Session, label: string): Promi
     const shownHere = got[at]?.results ?? new Map<string, number>();
     for (const [key, count] of results) {
       const shown = shownHere.get(key) ?? 0;
-      check(shown <= count, `${label}: the replay view shows a result once, in its own segment`, { step: at, key, stored: count, shown });
+      const sameKeyCalls = at === 0 ? 0 : (stepCallsByKey[at]?.get(key) ?? 0);
+      check(shown <= Math.max(count, sameKeyCalls), `${label}: the replay view shows a result once, in its own segment`, { step: at, key, stored: count, shown });
       // Before any step, every result is shown as stored.
       if (at === 0) check(shown >= count, `${label}: the replay view keeps every result before the first step`, { key, stored: count, shown });
     }
