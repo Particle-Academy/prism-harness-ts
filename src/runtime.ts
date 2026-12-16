@@ -731,9 +731,15 @@ export class AgentRuntime {
     const observer = this.#observerStepping(context);
     // The same test the turn uses for a bare context: none (null included) or metadata only.
     const kind = RunTrees.contextKind(context);
-    if (prompt !== '' || (kind !== 'none' && kind !== 'metadata') || (await session.resumedRunTree()) === null) return turn(session, observer);
+    if (prompt !== '' || (kind !== 'none' && kind !== 'metadata')) return turn(session, observer);
 
-    return this.#holdingTurnLock(session, (live) => turn(live, { ...observer, locked: true }));
+    // One read of the thread (round 18, A10): the turn's snapshot starts
+    // here, so an unlocked resume's turn reuses the read that decided it needs
+    // no lock instead of reading the whole thread again. Taking the session
+    // lock ends the snapshot (Session.lock), so a locked turn reads afresh.
+    return withThreadSnapshots(async () => ((await session.resumedRunTree()) === null
+      ? turn(session, observer)
+      : this.#holdingTurnLock(session, (live) => turn(live, { ...observer, locked: true }))));
   }
 
   /**
