@@ -738,9 +738,10 @@ await session.completeTool(capability, reportText); // 'ok' | 'unknown' | 'expir
   (`ended_holding`) then `run.held_tools_cancelled` (with the `toolCallIds`
   the cancel settled), never `run.cancelled`. The cancel is decided under the
   session lock: a completion or a new turn that came first wins, and the
-  cancel returns false with nothing written. When the session lock is busy it
-  throws `session_locked`, with nothing written; send it again. A second
-  cancel returns false.
+  cancel returns false with nothing written. Cancelling an ended run's held
+  tools takes the session lock: while another request holds it, it throws
+  `session_locked` having written nothing; call it again. A second cancel
+  returns false.
 - **Deadlines.** A completion past its deadline settles the call as expired
   (`Error: the tool did not complete before its deadline.`), and so does
   `session.expirePendingTools()` for every overdue call. Run it on a schedule.

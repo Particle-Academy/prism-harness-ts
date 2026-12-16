@@ -1029,6 +1029,10 @@ export class Session {
    * recorded, held tasks go back to their workers and the run ends
    * `cancelled`. It never resumes, and a later completion reads
    * `already_done`. False when no turn waits on a tool.
+   *
+   * Cancelling an ended run's held tools takes the session lock: while
+   * another request holds it, it throws `session_locked` having written
+   * nothing; call it again.
    */
   async cancelPendingTools(): Promise<boolean> {
     this.#assertWritable();
