@@ -936,7 +936,8 @@ export class Session {
    */
   async #withCancel(run: RunState): Promise<RunState> {
     const idle = run.status !== 'running' || typeof run.parked_at === 'string';
-    if (idle && run.status !== 'cancelled' && await this.cancelRequestedFor(run.id)) return { ...run, status: 'cancelled' };
+    // Why it ended, as for a run a cancel stopped while running (ruling R5).
+    if (idle && run.status !== 'cancelled' && await this.cancelRequestedFor(run.id)) return { ...run, status: 'cancelled', failure: 'cancelled' };
 
     return run;
   }
@@ -1161,8 +1162,13 @@ export class Session {
       const runId = approvalRunId(entries, approvalId);
       if (runId !== null && await this.cancelRequestedFor(runId)) return true;
     }
+    // ONE rule for every cancelled run (ruling R1', 2026-12-16): an empty
+    // prompt continues the current run, and a run a person cancelled, parked
+    // or stopped while running, is never continued. Refused before anything
+    // begins; a new message is a new turn and runs.
+    const current = (await this.run())?.id;
 
-    return false;
+    return typeof current === 'string' && await this.cancelRequestedFor(current);
   }
 
   /**

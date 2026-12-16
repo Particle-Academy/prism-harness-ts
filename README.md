@@ -636,7 +636,10 @@ const outcome = await session.cancel(runId); // 'ok' | 'not-running' | 'no-turn'
   a `HarnessError` coded `run_cancelled`. A cancel that lands during the run's
   last model call still ends the run `cancelled`; the answer that call produced
   is kept in the thread. A run whose step would park on an approval ends
-  `cancelled` instead of parking.
+  `cancelled` instead of parking. A cancelled run reads `status: 'cancelled'`
+  with `failure: 'cancelled'`, and an empty-prompt turn that would continue
+  it rejects with `run_cancelled` before anything begins: no run, no thread
+  row, no event, no provider call. A new prompt starts a new run as usual.
 - **Events.** `run.cancel_requested` fires the moment the flag is written, in
   the process that wrote it, once. `run.cancelled` fires when the run stops,
   instead of `run.finished` or `run.failed`. Both carry the run's `runId`,
