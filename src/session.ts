@@ -963,7 +963,8 @@ export class Session {
    */
   async #withCancel(run: RunState): Promise<RunState> {
     const idle = run.status !== 'running' || typeof run.parked_at === 'string';
-    if (idle && run.status !== 'cancelled' && await this.cancelRequestedFor(run.id)) return { ...run, status: 'cancelled' };
+    // Why it ended, as for a run a cancel stopped while running (ruling R5).
+    if (idle && run.status !== 'cancelled' && await this.cancelRequestedFor(run.id)) return { ...run, status: 'cancelled', failure: 'cancelled' };
 
     return run;
   }
@@ -1078,7 +1079,16 @@ export class Session {
         ...(this.agent === null ? {} : { harnessAgent: this.agent }),
       };
       const requested = await this.cancelRequestedFor(runId);
-      if (run.status === 'running' && typeof run.parked_at !== 'string') {
+      // A run an earlier build parked (ruling 2026-12-16): that build wrote
+      // no parked_at, so its parked run still reads `running`. It is parked,
+      // not executing, when it carries none of the tags this build writes at
+      // begin, is not live in this process, and its thread ends on approvals
+      // it issued. A run of this build always has the tags, so an executing
+      // one is never settled here: it stops at its own next check.
+      const legacyParked = run.status === 'running' && typeof run.parked_at !== 'string'
+        && !Object.hasOwn(run, 'root_run_id') && RunTrees.memberOf(runId) === null
+        && await this.#parkedOn(runId);
+      if (run.status === 'running' && typeof run.parked_at !== 'string' && !legacyParked) {
         // Twice is harmless: the flag is already set, and the run stops
         // once. Only the first cancel announces it.
         if (!requested) {
@@ -1089,12 +1099,18 @@ export class Session {
 
         return 'ok';
       }
-      if (requested || run.status === 'cancelled' || !(await this.#parkedOn(runId))) return 'not-running';
+      if (requested || run.status === 'cancelled' || !(legacyParked || await this.#parkedOn(runId))) return 'not-running';
       // Parked on a person: no process is running it, so it is settled here.
       // Its approvals now read as cancelled and cannot be decided.
       await this.#recordCancel(runId);
       await this.#cancelTreeOf(runId);
       const at = new Date().toISOString();
+      // An earlier build's parked run still reads `running` in its slot, so
+      // the flag alone would not show it ended: it is closed here, under the
+      // cancel lock every slot write of this build takes (ruling R5).
+      // Only the slot that holds it: a runner start's provisional run is
+      // never overwritten by the run it replaced.
+      if (legacyParked && stored !== null && stored.id === runId && !Object.hasOwn(stored, 'provisional')) await this.#write('run', { ...run, status: 'cancelled', failure: 'cancelled', ended_as: 'awaiting_approval', finished_at: at });
       events.push({ type: 'run.cancel_requested', ...tags, state: 'parked', at });
       events.push({ type: 'run.cancelled', ...tags, at });
 
@@ -1238,12 +1254,11 @@ export class Session {
    * never reads `pending`. A read: allowed in a read-only resolution view.
    */
   async approvalStatus(approvalId: string): Promise<ApprovalStatus> {
-    const thread = this.#threadOf();
-    if (!(await thread.exists())) return 'unknown';
-    const entries = await thread.messages();
+    if (!(await this.#threadOf().exists())) return 'unknown';
+    const entries = await this.#threadOf().messages();
     const runId = approvalRunId(entries, approvalId);
     if (runId === null) return 'unknown';
-    const rows = await thread.readerRows();
+    const rows = await this.#threadOf().readerRows();
     const decided = standingDecisions(rows).get(approvalId);
     if (decided !== undefined) {
       if (supersededApprovals(rows).has(approvalId) || endedByStart(rows).has(approvalId)) return 'superseded';
@@ -1296,14 +1311,18 @@ export class Session {
    */
   async resumesCancelledRun(prompt: string): Promise<boolean> {
     if (prompt !== '') return false;
-    const thread = this.#threadOf();
-    const entries = await thread.messages();
-    for (const approvalId of pausedApprovalIds(await thread.readerRows())) {
+    const entries = await this.#threadOf().messages();
+    for (const approvalId of pausedApprovalIds(await this.#threadOf().readerRows())) {
       const runId = approvalRunId(entries, approvalId);
       if (runId !== null && await this.cancelRequestedFor(runId)) return true;
     }
+    // ONE rule for every cancelled run (ruling R1', 2026-12-16): an empty
+    // prompt continues the current run, and a run a person cancelled, parked
+    // or stopped while running, is never continued. Refused before anything
+    // begins; a new message is a new turn and runs.
+    const current = (await this.run())?.id;
 
-    return false;
+    return typeof current === 'string' && await this.cancelRequestedFor(current);
   }
 
   /**
@@ -1362,9 +1381,8 @@ export class Session {
    * a run the person stopped (G-285 v2).
    */
   async #parkedOn(runId: string): Promise<boolean> {
-    const thread = this.#threadOf();
-    const entries = await thread.messages();
-    const rows = await thread.readerRows();
+    const entries = await this.#threadOf().messages();
+    const rows = await this.#threadOf().readerRows();
 
     return [...pendingApprovalIds(rows), ...unresolvedApprovalIds(rows)].some((approvalId) => approvalRunId(entries, approvalId) === runId);
   }

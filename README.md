@@ -636,12 +636,25 @@ const outcome = await session.cancel(runId); // 'ok' | 'not-running' | 'no-turn'
   a `HarnessError` coded `run_cancelled`. A cancel that lands during the run's
   last model call still ends the run `cancelled`; the answer that call produced
   is kept in the thread. A run whose step would park on an approval ends
-  `cancelled` instead of parking.
+  `cancelled` instead of parking. A cancelled run reads `status: 'cancelled'`
+  with `failure: 'cancelled'`, and an empty-prompt turn that would continue
+  it rejects with `run_cancelled` before anything begins: no run, no thread
+  row, no event, no provider call. A new prompt starts a new run as usual.
 - **Events.** `run.cancel_requested` fires the moment the flag is written, in
   the process that wrote it, once. `run.cancelled` fires when the run stops,
   instead of `run.finished` or `run.failed`. Both carry the run's `runId`,
   `sessionKey`, `parentRunId`, `rootRunId` and `harnessAgent`, and `turnId`
   when the run serves an ACP turn.
+- **The first terminal event is final.** `run.finished`, `run.failed` and
+  `run.cancelled` each end a run. A listener should treat the first one it
+  receives for a `runId` as final and ignore any later one for the same id.
+  During a deploy that mixes this release with TS harness ≤0.11.3, an old
+  process does not read the cancel flag: its run continues, and can write and
+  announce its own end after `cancelled`; `session.run()` keeps reading
+  `cancelled` for that run, because the cancel was recorded first. Drain every
+  ≤0.11.3 process before relying on cancel. Until every older harness process
+  is drained, cancel does not stop runs on those processes: their tools keep
+  running to the run's own end.
 - **A run parked on an approval** is cancelled at once. Its approvals read
   `await session.approvalStatus(id) === 'cancelled'`, never `pending`, and
   `recordApproval()`, `recordDecisions()`, `runtime.decide()` and

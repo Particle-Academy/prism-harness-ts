@@ -1209,13 +1209,6 @@ export class AgentRuntime {
     // A root turn resuming its parked run stays in the tree that run began in.
     const resumedTree = prompt === '' && (contextKind === 'none' || contextKind === 'metadata') ? await session.resumedRunTree() : null;
     const membership = RunTrees.membershipOf(session, runId, context, savedRefs, await session.childDepth(), resumedTree);
-    // A turn continuing a run tree a person cancelled never runs (G-285):
-    // the person stopped the whole tree, this run included. A root resuming
-    // its parked run is in that run's tree too. Refused before it begins.
-    if (typeof membership.tree === 'object' && (membership.route === 'continue' || (membership.route === 'open' && resumedTree !== null))
-      && await RunTrees.treeCancelled(session, membership.tree)) {
-      throw HarnessError.runCancelled();
-    }
     let run = this.#boundedRun(session, execution === null || execution === undefined
       ? new RunContext(RunLedger.start(runId), new RunBudget(mode.maxSteps), null, 0, {}, binding)
       : (execution.binding === binding ? execution : execution.withBinding(binding)));
@@ -1283,6 +1276,17 @@ export class AgentRuntime {
     const unwatchCancel = run.ledger.watchCancel(async () => await session.cancelRequestedFor(runId)
       || (resumedFrom !== null && resumedFrom !== runId && await session.cancelRequestedFor(resumedFrom)));
     try {
+      // A turn continuing a run tree a person cancelled never runs (G-285):
+      // the person stopped the whole tree, this run included. A root
+      // resuming its parked run is in that run's tree too. Settled on the
+      // reference's behaviour (ruling 2026-12-16): the run BEGINS, so the
+      // attempt is on record, makes no provider call and records nothing in
+      // the thread, and the catch below closes it `cancelled` with its own
+      // run.cancelled (the request was announced by the cancelling process).
+      if (typeof membership.tree === 'object' && (membership.route === 'continue' || (membership.route === 'open' && resumedTree !== null))
+        && await RunTrees.treeCancelled(session, membership.tree)) {
+        throw HarnessError.runCancelled();
+      }
       // Inside the run's try (G-387 round 12): whatever this emit throws (a
       // host's own HarnessEvents may throw anything) fails the run, releases
       // its holds and emits the terminal event, like any other failure.
@@ -1530,7 +1534,11 @@ export class AgentRuntime {
       }
       // G-285: a person's cancel ends the run `cancelled`, with run.cancelled
       // INSTEAD of run.failed, never beside it.
-      if (error instanceof HarnessError && error.code === 'run_cancelled') {
+      // The code read guarded (round 9): a getter that throws is no cancel.
+      // And the code alone is no cancel: host code (a tool, a provider client)
+      // can throw the same refusal. Only a cancel this run really reads, its
+      // durable flag (or its tree's) or its own ledger, ends it cancelled.
+      if (cancelCodeOf(error) && await cancelReallyRequested(session, runId, run)) {
         try {
           if (!(await session.runWasCancelled(runId))) await session.cancelRun(runId);
         } catch {
@@ -2870,4 +2878,22 @@ function ungatedAnswers(rows: readonly JsonObject[], mode: AgentMode): JsonObjec
   if (open.length === 0) return [];
   const calls = stepCalls(rows[step]);
   return [answeringStep(toolResultRow(open.map((at) => interruptedEntry(calls[at]!))) as unknown as JsonObject, step + 1)];
+}
+
+/** Whether an error is the harness's own run_cancelled, read guarded: a code getter that throws, or an object whose prototype read throws, is not a cancel. */
+function cancelCodeOf(error: unknown): boolean {
+  try {
+    return error instanceof HarnessError && error.code === 'run_cancelled';
+  } catch {
+    return false;
+  }
+}
+
+/** Whether this run reads a real cancel: its durable flag or its tree's, or its own ledger. A failed read is no cancel. */
+async function cancelReallyRequested(session: Session, runId: string, run: RunContext): Promise<boolean> {
+  try {
+    return await session.cancelRequestedFor(runId) || await run.ledger.cancelRequested();
+  } catch {
+    return false;
+  }
 }

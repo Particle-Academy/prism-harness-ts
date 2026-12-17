@@ -239,6 +239,24 @@ class Rig {
       .flatMap((row) => (row.tool_results as JsonObject[]).map((entry) => [entry.tool_call_id as string, entry.result as string])));
   }
 
+  /** Rewrite the stored run slot of Ada's chat session, as another build would have left it. */
+  async rewriteRun(change: (run: JsonObject) => JsonObject): Promise<void> {
+    const store = new FileSessionStore(join(this.directory, 'ephemeral'));
+    const key = `${this.web().key()}:ephemeral`;
+    const state = (await store.get(key))!;
+    await store.put(key, { ...state, run: change(state.run as JsonObject) });
+  }
+
+  /** Every key G-285 could write for Ada's chat session, as stored. */
+  async snapshot(): Promise<string> {
+    const key = this.web().key();
+    const ephemeral = new FileSessionStore(join(this.directory, 'ephemeral'));
+    const durable = new FileSessionStore(join(this.directory, 'durable'));
+
+    return JSON.stringify([await ephemeral.get(`${key}:ephemeral`), await durable.get(`${key}:cancel`), await durable.get(`${key}:run-trees`),
+      (await this.web().thread().messages()).length]);
+  }
+
   /** The approval ids `session` is waiting on, as the harness reads them. */
   async pending(session: Session): Promise<string[]> {
     return pendingApprovalIds(await session.thread().readerRows());
@@ -602,14 +620,44 @@ describe('durable cross-process cancel (G-285)', () => {
     const pending = await r.pending(child);
     expect(pending).toHaveLength(1);
     expect(await approvalStatus(child, pending[0]!)).toBe('cancelled');
+    // The child's own run reads cancelled, from another process too, and
+    // says why (R5): the tree's cancel reached a run no process was running.
+    const childRunId = (await child.run())?.id;
+    expect(typeof childRunId).toBe('string');
+    const read = (await r.web('Ada', true, 'chat::sub::run_op').run())!;
+    expect(read.id).toBe(childRunId);
+    expect(read.status).toBe('cancelled');
+    expect(read.failure).toBe('cancelled');
 
     const requests = r.requests.length;
+    const ran = { ...r.ran };
     r.text('A cancelled child must never be asked for.');
     expect(code(await recordApproval(child, pending[0]!, true).then(() => null, (error: unknown) => error))).toBe('approval_not_pending');
     expect(code(await r.runtime.send(child, '').then(() => null, (error: unknown) => error))).toBe('run_cancelled');
     expect(code(await r.runtime.send(child, 'Carry on').then(() => null, (error: unknown) => error))).toBe('run_cancelled');
     expect(r.requests).toHaveLength(requests);
+    // No tool of the tree runs again: none at all after the cancel.
+    expect(r.ran).toEqual(ran);
     expect(r.ran.weather).toBe(0);
+    expect((await r.web('Ada', true, 'chat::sub::run_op').run())?.status).toBe('cancelled');
+  });
+
+  // G-502 (open): a run-tree cancel does not yet announce run.cancelled for a
+  // member run parked in ANOTHER session that nothing touches afterwards. Its
+  // status reads cancelled (above); the event is the gap. Kept here, skipped,
+  // so the gap stays visible until G-502 lands and this is unskipped.
+  it.skip('G-502: a run-tree cancel does not yet emit run.cancelled for member runs in other sessions that nothing touches; their status reads cancelled', async () => {
+    const r = await Rig.make({ modes: delegating({ tools: ['search', 'run_op'] }, { tools: ['weather'], requires_approval: ['weather'] }) });
+    r.during.search = async () => { await cancel(r.web(), await r.runId()); };
+    r.calls([['run_op', { task: 'Run the billing Op' }]]);
+    r.calls([['weather', { city: 'Detroit' }]]);
+    r.calls([['search', { query: 'billing' }]]);
+    r.text('Never asked for.');
+    await r.turn('send');
+
+    const childRunId = (await r.web('Ada', true, 'chat::sub::run_op').run())?.id;
+    const cancelled = r.events.filter((event) => event.type === 'run.cancelled' && field(event, 'runId') === childRunId);
+    expect(cancelled).toHaveLength(1);
   });
 
   // A plan step held on an approval whose run a person then cancels is
@@ -870,6 +918,26 @@ describe('durable cross-process cancel (G-285)', () => {
     expect(r.names()).toEqual(['run.finished']);
   });
 
+  it('never reads a run_cancelled thrown by host code as a cancel', async () => {
+    // Host code (a tool, a provider client) that throws the harness's own
+    // refusal is not a person's cancel: only the durable flag (or the run's
+    // own ledger) is. The run fails, with run.failed, and nothing reads cancelled.
+    for (const where of ['tool', 'client'] as const) {
+      const r = await Rig.make();
+      if (where === 'tool') r.during.search = async () => { throw HarnessError.runCancelled(); };
+      else r.onRequest = async (request) => { if (request === 2) throw HarnessError.runCancelled(); };
+      r.calls([['search', { query: 'tigers' }]]);
+      r.text('Never.');
+
+      await r.turn('send');
+      const runId = await r.runId();
+      expect((await r.web().run())?.status, where).not.toBe('cancelled');
+      expect(await cancelRequestedFor(r.web(), runId), where).toBe(false);
+      expect(r.names(), where).not.toContain('run.cancelled');
+      if (where === 'client') expect(r.names(), where).toEqual(['run.failed']);
+    }
+  });
+
   it('keeps the running call\'s own result beside the refusal when a cancel races it', async () => {
     const r = await Rig.make();
     const outcome: string[] = [];
@@ -889,5 +957,202 @@ describe('durable cross-process cancel (G-285)', () => {
     expect(unresolvedApprovalIds(rows)).toEqual([]);
     expect(await r.outputs()).toEqual({ call_g285_1: 'Found it', call_g285_2: REFUSAL });
     expect(((await r.web().state()).run as JsonObject).status).toBe('cancelled');
+  });
+
+  // Ruling 1 (2026-12-16): an empty-prompt turn continues the run before it,
+  // so after a cancelled run it is cancelled too, with no provider call; a
+  // new non-empty prompt is a new instruction and runs normally.
+  // Ruling R1' (2026-12-16, PHP f8ab02b): ONE rule. An empty-prompt resume
+  // of any cancelled run, parked or stopped while running, is refused before
+  // it begins: no run, no row, no event, no provider call. A new message is
+  // a new turn, and runs.
+  it.each<Path>(['send', 'streamSteps', 'sendStructured'])('refuses an empty-prompt resume of a run cancelled while running, beginning nothing (%s)', async (path) => {
+    const r = await Rig.make();
+    r.during.search = async () => { await cancel(r.web(), await r.runId()); };
+    r.calls([['search', { query: 'tigers' }], ['weather', { city: 'Detroit' }]]);
+    expect(code(await r.turn('send'))).toBe('run_cancelled');
+    const cancelledRun = await r.runId();
+    delete r.during.search;
+    const rows = await r.threadText();
+    const snapshot = await r.snapshot();
+    r.events = [];
+    const requests = r.requests.length;
+
+    r.text('A resumed run must never be asked for.');
+    expect(code(await r.turn(path, ''))).toBe('run_cancelled');
+    expect(r.requests).toHaveLength(requests);
+    const run = (await r.web().run())!;
+    expect(run.id).toBe(cancelledRun);
+    expect(run.status).toBe('cancelled');
+    expect(run.failure).toBe('cancelled');
+    expect(await r.threadText()).toBe(rows);
+    expect(await r.snapshot()).toEqual(snapshot);
+    expect(r.names()).toEqual([]);
+
+    r.queue.length = 0;
+    r.events = [];
+    r.text('A new instruction runs.');
+    expect(await r.turn(path, 'Something else')).toBeNull();
+    expect(r.requests).toHaveLength(requests + 1);
+    expect((await r.web().run())?.status).toBe('completed');
+  });
+
+  // Ruling R5 (2026-12-16, hrc-0012): a cancelled run says why it ended,
+  // a parked run a cancel settled included.
+  it('reads failure cancelled wherever a run reads cancelled, a settled parked run included', async () => {
+    const r = await Rig.make({ requiresApproval: ['weather'] });
+    r.calls([['search', { query: 'tigers' }], ['weather', { city: 'Detroit' }]]);
+    await r.runtime.send(r.worker(), 'go');
+    const runId = await r.runId();
+    expect(await cancel(r.web(), runId)).toBe('ok');
+    const run = (await r.web().run())!;
+    expect(run.status).toBe('cancelled');
+    expect(run.failure).toBe('cancelled');
+  });
+
+  // Ruling 2 (2026-12-16): one behaviour in every language. A turn that would
+  // continue a cancelled run tree BEGINS its run, makes no provider call, is
+  // closed `cancelled` (failure `cancelled`) and announces its own
+  // run.cancelled, never a second run.cancel_requested.
+  it('records a turn refused for continuing a cancelled tree as a cancelled run, and announces it', async () => {
+    const r = await Rig.make({ modes: delegating({ tools: ['search', 'run_op'] }, { tools: ['weather'], requires_approval: ['weather'] }) });
+    r.during.search = async () => { await cancel(r.web(), await r.runId()); };
+    r.calls([['run_op', { task: 'Run the billing Op' }]]);
+    r.calls([['weather', { city: 'Detroit' }]]);
+    r.calls([['search', { query: 'billing' }]]);
+    expect(code(await r.turn('send'))).toBe('run_cancelled');
+    const child = r.worker('Ada', 'chat::sub::run_op');
+    const before = (await child.run())?.id;
+    r.events = [];
+    const requests = r.requests.length;
+
+    expect(code(await r.runtime.send(child, 'Carry on').then(() => null, (error: unknown) => error))).toBe('run_cancelled');
+    const run = (await r.web('Ada', true, 'chat::sub::run_op').run())!;
+    expect(run.id).not.toBe(before);
+    expect(run.status).toBe('cancelled');
+    expect(run.failure).toBe('cancelled');
+    expect(r.requests).toHaveLength(requests);
+    expect(r.names()).toEqual(['run.cancelled']);
+    expect(field(r.events[0], 'runId')).toBe(run.id);
+    // The refused turn's message is never recorded: nothing reached the thread.
+    expect(await r.threadText('Ada', 'chat::sub::run_op')).not.toContain('Carry on');
+  });
+
+  // Ruling 3 (2026-12-16): a run parked by a build without parked_at, with no
+  // live process, is settled by cancel() itself, as any parked run is.
+  it('settles a run parked by an earlier build (no parked_at) and announces its end', async () => {
+    const r = await Rig.make({ requiresApproval: ['weather'] });
+    r.calls([['search', { query: 'tigers' }], ['weather', { city: 'Detroit' }]]);
+    const pending = (await r.runtime.send(r.worker(), 'go')).pendingApprovals[0]!;
+    const runId = await r.runId();
+    // The run record exactly as a pre-G-285 build left it: still `running`,
+    // no parked_at, none of the tags this build writes.
+    await r.rewriteRun((run) => {
+      const { parked_at: _p, parent_run_id: _a, root_run_id: _b, turn_id: _c, ...legacy } = run;
+      return legacy;
+    });
+    r.events = [];
+
+    expect(await cancel(r.web(), runId)).toBe('ok');
+    expect(r.names()).toEqual(['run.cancel_requested', 'run.cancelled']);
+    expect(field(r.events[0], 'state')).toBe('parked');
+    expect(field(r.events[1], 'runId')).toBe(runId);
+    expect(await approvalStatus(r.web(), pending.id)).toBe('cancelled');
+    // R5: it reads cancelled, and says why, like any settled parked run.
+    const settled = (await r.web().run())!;
+    expect(settled.status).toBe('cancelled');
+    expect(settled.failure).toBe('cancelled');
+    expect(await cancel(r.web(), runId)).toBe('not-running');
+    expect(r.names()).toEqual(['run.cancel_requested', 'run.cancelled']);
+    const requests = r.requests.length;
+    expect(code(await r.turn('send', ''))).toBe('run_cancelled');
+    expect(r.requests).toHaveLength(requests);
+    expect(r.ran.weather).toBe(0);
+  });
+
+  // The accepted rolling-deploy residual (G-285, decision D): a TS <= 0.11.3
+  // send() holds no turn lock, so after cancel() settled its parked run, the
+  // old process can still write its own terminal state over the slot. The
+  // cancel was recorded first, durably, so new-build reads keep `cancelled`.
+  // A run of this build that ends on its own, with no cancel recorded for it,
+  // reads exactly what it wrote: the rule cannot hide a genuine outcome.
+  it('keeps cancelled when an earlier build writes a terminal state after cancel, and leaves a new run\'s own end alone', async () => {
+    const r = await Rig.make({ requiresApproval: ['weather'] });
+    r.calls([['search', { query: 'tigers' }], ['weather', { city: 'Detroit' }]]);
+    await r.runtime.send(r.worker(), 'go');
+    const runId = await r.runId();
+    let legacy: JsonObject = {};
+    await r.rewriteRun((run) => {
+      const { parked_at: _p, parent_run_id: _a, root_run_id: _b, turn_id: _c, ...old } = run;
+      legacy = old;
+      return old;
+    });
+    expect(await cancel(r.web(), runId)).toBe('ok');
+
+    // The old process, unaware, ends the run as it would have: failed, then completed.
+    for (const status of ['failed', 'completed']) {
+      await r.rewriteRun(() => ({ ...legacy, status, finished_at: new Date().toISOString() }));
+      const read = (await r.web().run())!;
+      expect(read.id).toBe(runId);
+      expect(read.status).toBe('cancelled');
+      expect(read.failure).toBe('cancelled');
+      expect(await cancel(r.web(), runId)).toBe('not-running');
+    }
+
+    // A new run of this build completes: it reads completed, never cancelled.
+    r.text('Done');
+    expect(await r.turn('send', 'Next question')).toBeNull();
+    const completed = (await r.web().run())!;
+    expect(completed.id).not.toBe(runId);
+    expect(completed.status).toBe('completed');
+    expect(completed.failure ?? null).not.toBe('cancelled');
+
+    // A new run of this build that genuinely fails reads failed.
+    r.queue.length = 0;
+    expect(await r.turn('send', 'And another')).not.toBeNull();
+    const failed = (await r.web().run())!;
+    expect(failed.id).not.toBe(completed.id);
+    expect(failed.status).toBe('failed');
+    expect(failed.failure).not.toBe('cancelled');
+    expect(r.ran.weather).toBe(0);
+  });
+
+  // The hostile half of ruling 3: a run of THIS build still executing, even
+  // with its thread ending on approvals it just asked for, is never settled
+  // as parked by a cancel: it stops at its own next check and announces its
+  // own end, once.
+  it('never settles a run of this build that is still executing as parked', async () => {
+    const r = await Rig.make({ requiresApproval: ['weather'] });
+    let outcome: string | null = null;
+    // weather is gated; search runs after the step asked for weather's approval.
+    r.during.search = async () => { outcome = await cancel(r.web(), await r.runId()); };
+    r.calls([['weather', { city: 'Detroit' }], ['search', { query: 'tigers' }]]);
+
+    expect(code(await r.turn('send'))).toBe('run_cancelled');
+    expect(outcome).toBe('ok');
+    expect(r.names()).toEqual(['run.cancel_requested', 'run.cancelled']);
+    expect(field(r.events[0], 'state')).toBe('running');
+  });
+
+  // Ruling 4 (2026-12-16): a malformed or foreign-format id has PHP's refusal
+  // shape: `refused`, no event, nothing written anywhere.
+  it('refuses a malformed id, a reference-format id included, with no event and nothing written', async () => {
+    const r = await Rig.make({ requiresApproval: ['weather'] });
+    r.calls([['search', { query: 'tigers' }], ['weather', { city: 'Detroit' }]]);
+    const pending = (await r.runtime.send(r.worker(), 'go')).pendingApprovals[0]!;
+    const real = await r.runId();
+    r.events = [];
+    const before = await r.snapshot();
+
+    const outcome: string[] = [];
+    for (const id of [`run_${randomBytes(12).toString('hex')}`, `run_${'0'.repeat(24)}`, real.toUpperCase(), `${real}\n`, ` ${real}`, `${real}\u0000`, '']) {
+      outcome.push(await cancel(r.web(), id));
+    }
+
+    expect([...new Set(outcome)]).toEqual(['refused']);
+    expect(r.events).toEqual([]);
+    expect(await r.snapshot()).toEqual(before);
+    expect(await approvalStatus(r.web(), pending.id)).toBe('pending');
+    expect(await cancelRequestedFor(r.web(), real)).toBe(false);
   });
 });
