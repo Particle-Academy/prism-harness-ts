@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { AgentRuntime, MemorySessionStore, ModeRegistry, PrismHarness, ToolRegistry,
+import { AgentRuntime, MemorySessionStore, ModeRegistry, PrismHarness, ToolRegistry, recordDecisions,
   type Durability, type JsonObject, type LlmRequest, type LlmResponse, type Session } from '../src/index.js';
 import type { ChildRefs, ChildStart } from '../src/session.js';
 import { recordingInRun } from '../src/thread.js';
@@ -21,6 +21,12 @@ class ExpiringStore extends MemorySessionStore {
   afterPut: ((key: string, payload: JsonObject) => Promise<void>) | null = null;
   beforePut: ((key: string, payload: JsonObject) => Promise<void>) | null = null;
   beforeLock: ((key: string) => Promise<void>) | null = null;
+  onGet: ((key: string) => Promise<void>) | null = null;
+  override async get(key: string): Promise<JsonObject | null> {
+    const hook = this.onGet;
+    if (hook !== null) await hook(key);
+    return super.get(key);
+  }
   constructor(private readonly clock: { now: number }, private readonly kind: Durability) { super(); }
   override durability(): Durability { return this.kind; }
   override async put(key: string, payload: JsonObject, ttl?: number | null): Promise<void> {
@@ -191,5 +197,42 @@ describe('G-472 review F5: a child start\'s mode writes are decided inside the w
     w.ephemeral.beforeLock = null;
     expect(fired).toBe(true);
     expect((await w.b.session().state()).mode).toBe('safe');
+  });
+});
+
+describe('G-472 (PHP review shape 2): a decision is written only while its writer still holds the session lock', () => {
+  it("a lapsed holder's denial, after another worker recorded an approval, writes nothing: exactly one decision is recorded", async () => {
+    const w = rig(['slow']);
+    w.a.queue.push({ text: '', finishReason: 'tool_calls', toolCalls: [{ id: 'c1', name: 'slow', arguments: { n: 1 } }] });
+    const parked = await w.a.runtime.send(w.a.session(), 'go');
+    const approval = parked.pendingApprovals[0]!.id;
+    const thread = `${w.a.session().key()}:thread`;
+    let fired = false;
+    // Inside A's decision, after it took the session lock and before it
+    // writes: its lock lapses and B records the other decision, whole.
+    w.durable.onGet = async (key) => {
+      if (fired || key !== thread) return;
+      fired = true;
+      w.durable.onGet = null;
+      w.clock.now += 3600;
+      await recordDecisions(w.b.session(), [{ approvalId: approval, approved: true }]);
+    };
+    const a = await code(recordDecisions(w.a.session(), [{ approvalId: approval, approved: false }]));
+    expect(fired).toBe(true);
+    expect(a).toBe('session_lock_lost');
+    const decisions = (await rows(w.b.session())).flatMap((row) => (row.type === 'tool_result' ? row.tool_approval_responses as JsonObject[] : []))
+      .filter((response) => response.approval_id === approval);
+    expect(decisions.map((response) => response.approved)).toEqual([true]);
+  });
+
+  it('denial wins under a valid lock: an approval and then a denial before the call runs revokes it, and the call never runs', async () => {
+    const w = rig(['slow']);
+    w.a.queue.push({ text: '', finishReason: 'tool_calls', toolCalls: [{ id: 'c1', name: 'slow', arguments: { n: 1 } }] });
+    const parked = await w.a.runtime.send(w.a.session(), 'go');
+    const approval = parked.pendingApprovals[0]!.id;
+    await recordDecisions(w.a.session(), [{ approvalId: approval, approved: true }]);
+    await recordDecisions(w.b.session(), [{ approvalId: approval, approved: false }]);
+    await w.a.runtime.send(w.a.session(), '');
+    expect(w.ran).toEqual([]);
   });
 });
