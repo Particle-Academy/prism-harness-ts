@@ -303,11 +303,11 @@ describe('provider tools on a mode', () => {
 describe('the refused name', () => {
   it.each([
     ['a newline', 'web_fetch\nINFO forged', 'web_fetch\\u000aINFO forged'],
-    ['a bidi override', 'web_fetch‮hcte', 'web_fetch\\u202ehcte'],
-    ['DEL, C1, separators, isolates and a BOM', 'a\u007fb\u0085c d e⁦f‏g﻿h', 'a\\u007fb\\u0085c\\u2028d\\u2029e\\u2066f\\u200fg\\ufeffh'],
+    ['a bidi override', 'web_fetch\u202ehcte', 'web_fetch\\u202ehcte'],
+    ['DEL, C1, separators, isolates and a BOM', 'a\u007fb\u0085c\u2028d\u2029e\u2066f\u200fg\ufeffh', 'a\\u007fb\\u0085c\\u2028d\\u2029e\\u2066f\\u200fg\\ufeffh'],
     ['a 10 KB name', 'a'.repeat(10240), 'a'.repeat(128)],
     ['capped before it is escaped', `${'a'.repeat(127)}\n${'b'.repeat(10)}`, `${'a'.repeat(127)}\\u000a`],
-    ['counted in characters, not code units', 'é'.repeat(200), 'é'.repeat(128)],
+    ['counted in characters, not code units', '\u00e9'.repeat(200), '\u00e9'.repeat(128)],
     ['astral characters count once', '\u{1F600}'.repeat(200), '\u{1F600}'.repeat(128)],
   ])('is capped at 128 characters with its control characters escaped: %s', async (_label, name, shown) => {
     const { runtime, session } = rig({ provider_tools: [WEB_FETCH] });

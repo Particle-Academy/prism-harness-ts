@@ -30,7 +30,25 @@ const MAX_DEPTH = 32;
 
 /** The same two refusals, in the same words, in every language. */
 export const providerToolUndeclared = (name: string): HarnessError => new HarnessError('provider_tool_undeclared',
-  `The provider tool [${name}] is not declared by this mode. A run may narrow its mode's provider tools, never add one.`);
+  `The provider tool [${shownName(name)}] is not declared by this mode. A run may narrow its mode's provider tools, never add one.`);
+
+/** The most characters of a refused name the message repeats. */
+export const SHOWN_NAME_LIMIT = 128;
+
+/**
+ * The name as the message repeats it. The host chose it, so it is capped at
+ * 128 characters (code points, not UTF-16 units), then every C0 and C1
+ * control, DEL, line and paragraph separator, bidi control and BOM, and any
+ * lone surrogate, is written as `\uXXXX` (lowercase hex): a name can neither
+ * forge a log line nor reorder the text around it. The same rule, in the
+ * same order, in every language.
+ */
+function shownName(name: string): string {
+  return Array.from(name).slice(0, SHOWN_NAME_LIMIT).join('').replace(
+    /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069\ufeff]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g,
+    (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`,
+  );
+}
 const malformedOverride = (): HarnessError => new HarnessError('provider_tool_undeclared',
   'A run names the provider tools it keeps as a list of declared tool names.');
 
