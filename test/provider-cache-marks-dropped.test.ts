@@ -215,6 +215,58 @@ describe('what core drops from a request reaches the host', () => {
     expect(JSON.stringify(r.heard)).not.toContain('SECRET-OUTPUT');
   });
 
+  it.each(SHAPES)('%s: a value that is not a code never reaches a listener', async (shape) => {
+    // type, id and location come from a replayed row, so anything that is not
+    // a code (letters, digits, `_ . : -`, 1 to 128 of them) is null; a mark
+    // whose origin or reason is not a code is left out, as the reference does.
+    const long = 'a'.repeat(10 * 1024);
+    const r = await rig(`dropped-codes-${shape}`, { drops: () => [
+      { origin: 'tool_output', reason: 'tool_output', type: 'tool_result', id: 'toolu_1\nSECRET-OUTPUT', step: 0 },
+      { origin: 'tool_output', reason: 'tool_output', type: 'tool result', id: long, step: 0 },
+      { origin: 'tool_output', reason: 'tool_output', type: 'tool_result', id: 'a'.repeat(128), step: 0 },
+      { origin: 'tool_output', reason: 'tool_output', type: 'tool_result', id: 'a'.repeat(129), step: 0 },
+      { origin: 'tool_output', reason: 'tool_output', step: 0 },
+      { origin: 'derived', location: 'messages.3\nSECRET-OUTPUT', reason: 'breakpoint_limit', step: 0 },
+      { origin: 'derived', location: '', reason: 'breakpoint_limit', step: 0 },
+      { origin: 'tool_output', reason: 'not a code: SECRET-OUTPUT', type: 'tool_result', id: 'toolu_2', step: 0 },
+      { origin: 'tool output', reason: 'tool_output', type: 'tool_result', id: 'toolu_3', step: 0 },
+      { origin: 'derived', location: 'messages.1', reason: 'x'.repeat(129), step: 0 },
+      { origin: 'derived', location: 'messages.1', reason: 'breakpoint_limit\n', step: 0 },
+    ] });
+
+    await run(shape, r.runtime, r.session);
+
+    expect(r.sent).toHaveLength(1);
+    expect(r.heard).toHaveLength(1);
+    expect((r.heard[0] as unknown as { marks: unknown }).marks).toEqual([
+      { origin: 'tool_output', reason: 'tool_output', type: 'tool_result', id: null, step: 0 },
+      { origin: 'tool_output', reason: 'tool_output', type: null, id: null, step: 0 },
+      { origin: 'tool_output', reason: 'tool_output', type: 'tool_result', id: 'a'.repeat(128), step: 0 },
+      { origin: 'tool_output', reason: 'tool_output', type: 'tool_result', id: null, step: 0 },
+      { origin: 'tool_output', reason: 'tool_output', type: null, id: null, step: 0 },
+      { origin: 'derived', location: null, reason: 'breakpoint_limit', step: 0 },
+      { origin: 'derived', location: null, reason: 'breakpoint_limit', step: 0 },
+    ]);
+    expect(JSON.stringify(r.heard)).not.toContain('SECRET-OUTPUT');
+    expect(JSON.stringify(r.heard)).not.toContain(long);
+  });
+
+  it.each(SHAPES)('%s: the event step is the lowest step of the marks it carries', async (shape) => {
+    // One report can hold marks from several requests of a tool loop; the
+    // event names the first of them, whatever order core lists them in.
+    const r = await rig(`dropped-minstep-${shape}`, { drops: () => [
+      { origin: 'tool_output', reason: 'tool_output', type: 'tool_result', id: 'toolu_1', step: 2 },
+      { origin: 'derived', location: 'messages.1', reason: 'breakpoint_limit', step: 0 },
+      { origin: 'tool_output', reason: 'tool_output', type: 'tool_result', id: 'toolu_9', step: -1 },
+    ] });
+
+    await run(shape, r.runtime, r.session);
+
+    expect(r.heard).toHaveLength(1);
+    expect((r.heard[0] as unknown as { step: number }).step).toBe(0);
+    expect((r.heard[0] as unknown as { marks: Array<{ step: number }> }).marks.map((mark) => mark.step)).toEqual([2, 0]);
+  });
+
   const throwingGetter = (): object => {
     const mark = { reason: 'tool_output', type: 'tool_result', id: 'toolu_1', step: 0 };
     Object.defineProperty(mark, 'origin', { enumerable: true, get: () => { throw new Error('getter failed'); } });
