@@ -299,3 +299,35 @@ describe('a provider tool call entry is replayed without marks, its call input k
     expect(stored).not.toContain('ephemeral');
   });
 });
+
+describe('a provider tool call entry holds no mark at any depth, as a provider tool result does', () => {
+  // The whole entry is the provider's, its `data` and every other field
+  // alike: only a `*_use` block's `input` is kept as the call ran.
+  const step = (): JsonObject => ({ type: 'assistant', content: 'Read it.', tool_calls: [], tool_approval_requests: [], additional_content: {
+    provider_tool_calls: [
+      { id: 'srv_1', type: 'server_tool_use', status: 'in_progress', meta: { x: { cache_control: MARK } },
+        data: { type: 'server_tool_use', id: 'srv_1', name: 'web_fetch', input: { cache_control: 'kept' }, meta: { x: { CACHE_CONTROL: MARK } } } },
+      { id: 'srv_1', type: 'web_fetch_tool_result', status: 'result_received', data: { Cache_Control: MARK } },
+    ],
+  } });
+  const expected: JsonObject = {
+    provider_tool_calls: [
+      { id: 'srv_1', type: 'server_tool_use', status: 'in_progress', meta: { x: {} },
+        data: { type: 'server_tool_use', id: 'srv_1', name: 'web_fetch', input: { cache_control: 'kept' }, meta: { x: {} } } },
+      { id: 'srv_1', type: 'web_fetch_tool_result', status: 'result_received', data: {} },
+    ],
+  };
+
+  it('provider_tool_calls at any depth: stripped on write and on read, the use input kept', async () => {
+    const { session, durable } = rig(() => ({ text: 'Done.', finishReason: 'stop' }));
+    await session.thread().record([{ type: 'user', content: 'Hi' }, step()]);
+    const raw = (await durable.get(`${session.key()}:thread`)) as { messages: Array<{ message: JsonObject }> };
+    expect(JSON.stringify(raw.messages[1]!.message.additional_content)).toBe(JSON.stringify(expected));
+
+    await durable.put(`${session.key()}:thread`, { messages: [
+      { position: 1, message: { type: 'user', content: 'Hi' }, run_id: null, recorded_at: '2026-01-01T00:00:00.000Z' },
+      { position: 2, message: step(), run_id: 'run-old', recorded_at: '2026-01-01T00:00:00.000Z', harness: true },
+    ] });
+    expect(JSON.stringify((await session.thread().messages())[1]!.message.additional_content)).toBe(JSON.stringify(expected));
+  });
+});
