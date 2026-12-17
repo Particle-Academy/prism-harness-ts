@@ -97,7 +97,7 @@ function rig(config: Config) {
   const runtime = new AgentRuntime({
     modes,
     tools,
-    client: async (request: { messages: JsonObject[] }) => {
+    client: async (request: { messages: readonly JsonObject[] }) => {
       requests.push(JSON.parse(JSON.stringify(request.messages)) as JsonObject[]);
       return queue.shift() ?? { text: 'Done.', finishReason: 'stop' };
     },

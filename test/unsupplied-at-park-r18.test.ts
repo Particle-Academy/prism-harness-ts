@@ -20,7 +20,7 @@ import { PROVIDERS, body, unanswered } from './support/sent-requests.js';
 // G-493 (round 18, fail closed; the reference's CarryHostStepWithoutOfferTest
 // G-493 cases and ReviewRound18Test G-493 (b)): whether each call of a step
 // that parks has a tool some source supplies is decided by the HARNESS at the
-// park write and stored on that row (`harness_unsupplied`: the positions of
+// park write and stored on that row (`harness_unsupplied`: the identities of
 // the calls none supplies), inside the same leased write. A call it lists
 // never runs: a resume answers it "not offered" and runs no handler, even once
 // a person approved it and the tool was registered before the resume. A new
@@ -217,6 +217,21 @@ describe('G-493: a call whose tool no source supplied when its step parked never
       expect(await outcomes(r.session(), 'h1')).toEqual([registered ? 'boo' : NOT_OFFERED]);
     });
   }
+
+  it('an entry of tool_calls that is no call (a string, null, a number) is named by no flag: a served call sharing its empty id is not unsupplied', async () => {
+    const r = rig();
+    await r.session().thread().record([{ type: 'user', content: 'Weather?' }, hostStep({
+      tool_calls: ['x', { id: '', name: 'echo', arguments: { n: 1 } }, null, 3, { id: 'h1', name: 'phantom', arguments: { city: 'Rome' } }],
+    })]);
+    const step = (await r.session().thread().messages()).map(({ message }) => message).find((message) => message.type === 'assistant')!;
+    expect(step[FLAG]).toEqual([{ tool_call_id: 'h1', approval_id: 'apr_h' }]);
+
+    await recordApproval(r.session(), 'apr_h', true);
+    await r.runtime.send(r.session(), '');
+    expect(r.ran).toEqual([]);
+    expect(await outcomes(r.session(), '')).toEqual(['No approval response provided']);
+    expect(await outcomes(r.session(), 'h1')).toEqual([NOT_OFFERED]);
+  });
 
   it('a flag that is not a list of call identities (a position, here) fails closed: every call of the step reads unsupplied', async () => {
     const r = rig();
