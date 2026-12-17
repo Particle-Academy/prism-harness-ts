@@ -138,7 +138,12 @@ function plain(value: unknown, depth: number, malformed: () => HarnessError): Js
   }
   if (isPlainMap(value)) {
     const copy: JsonObject = {};
-    for (const [key, child] of Object.entries(value)) copy[key] = plain(child, depth + 1, malformed);
+    for (const [key, child] of Object.entries(value)) {
+      // Assigning `__proto__` would set the copy's prototype instead of a
+      // key: an inherited `cache_control` or `name` nobody sees on the wire.
+      if (key === '__proto__') throw malformed();
+      copy[key] = plain(child, depth + 1, malformed);
+    }
 
     return copy;
   }

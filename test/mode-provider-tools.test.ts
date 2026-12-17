@@ -192,6 +192,9 @@ describe('provider tools on a mode', () => {
     ['a function in the options', [{ type: 'web_fetch_20250910', name: 'web_fetch', options: { max_uses: () => 3 } }]],
     ['a non-finite number', [{ type: 'web_fetch_20250910', name: 'web_fetch', options: { max_uses: Number.POSITIVE_INFINITY } }]],
     ['the same name twice', [WEB_FETCH, { type: 'web_fetch_20260209', name: 'web_fetch' }]],
+    // Parsed from JSON, `__proto__` is an own key; copied by assignment it
+    // would become the copy's prototype.
+    ['a __proto__ key in the options', [{ type: 'web_fetch_20250910', name: 'web_fetch', options: JSON.parse('{"__proto__":{"cache_control":{"type":"ephemeral"}}}') as unknown }]],
   ])('refuses a malformed provider_tools declaration rather than running without it: %s', (_label, declared) => {
     const { modes } = rig({ provider_tools: declared });
 
