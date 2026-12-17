@@ -1,0 +1,101 @@
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { AgentRuntime, MemorySessionStore, ModeRegistry, PrismHarness, SkillRegistry, ToolRegistry, recordApproval,
+  type Durability, type JsonObject, type LlmRequest, type Session } from '../src/index.js';
+import { pendingApprovalIds } from '../src/thread-rows.js';
+
+// Held-back tools (a mode skill's declared tools, offered once a skill_read
+// releases them) and the record of what a parked step was offered. One
+// answer serves the runtime's own park, a host's park and the runtime that
+// answers for the session: a held-back tool counts as offered only when a
+// skill_read in the PARKING run released it. Oracle: which handlers ran.
+// Offline; every store is in memory.
+const network = vi.fn(() => { throw new Error('net'); });
+beforeEach(() => { vi.stubGlobal('fetch', network); });
+afterEach(() => { expect(network).not.toHaveBeenCalled(); vi.unstubAllGlobals(); });
+class Mem extends MemorySessionStore { constructor(private readonly kind: Durability) { super(); } override durability(): Durability { return this.kind; } }
+const SKILLS = join(fileURLToPath(new URL('.', import.meta.url)), 'fixtures', 'g391-skills');
+const code = (e: unknown) => String((e as { code?: string }).code ?? (e as Error).message);
+type Reply = { text: string; finishReason: string; toolCalls?: { id: string; name: string; arguments: JsonObject }[] };
+
+function world(opts: { r1Skills: string[]; r2Skills?: string[]; register: boolean }) {
+  const ran: Record<string, number> = { search: 0, weather: 0, booking: 0 };
+  const tools = new ToolRegistry();
+  for (const name of Object.keys(ran)) tools.register({ name, handle: async () => { ran[name]! += 1; return `${name} done`; } });
+  const offers: string[][] = [];
+  const queue: Reply[] = [];
+  const client = async (req: LlmRequest) => { offers.push(req.tools.map((t) => t.name)); return queue.shift() ?? { text: 'Done.', finishReason: 'stop' }; };
+  const mk = (skills: string[]) => new AgentRuntime({ client: client as never, tools, skills: new SkillRegistry(SKILLS),
+    modes: new ModeRegistry({ default: 'w', modes: { w: { system_prompt: 'W.', tools: ['search', 'weather', 'booking'], requires_approval: ['booking', 'weather'], skills, max_steps: 6 } } }) } as never);
+  const R1 = mk(opts.r1Skills);
+  const R2 = mk(opts.r2Skills ?? opts.r1Skills);
+  const harness = new PrismHarness({ drivers: { e: () => new Mem('volatile'), d: () => new Mem('durable') }, stores: { ephemeral: 'e', durable: 'd' }, ...(opts.register ? { runtime: R1 } : {}) });
+  const session = (): Session => harness.for({ type: 'User', id: 1 }).session('h') as unknown as Session;
+  let n = 0;
+  const calls = (...list: [string, JsonObject][]) => queue.push({ text: '', finishReason: 'tool_calls', toolCalls: list.map(([name, args]) => ({ id: `c${++n}`, name, arguments: args })) });
+  const text = (t: string) => queue.push({ text: t, finishReason: 'stop' });
+  const park = async () => (await session().thread().messages()).map((m) => m.message).filter((m) => m.type === 'assistant' && Array.isArray(m.tool_approval_requests) && (m.tool_approval_requests as unknown[]).length > 0).at(-1);
+  const approveAll = async () => { const ids = pendingApprovalIds(await session().thread().readerRows()); for (const id of ids) await recordApproval(session(), id, true).catch(() => undefined); return ids; };
+  return { ran, offers, R1, R2, session, calls, text, park, approveAll };
+}
+const send = (rt: AgentRuntime, s: Session, p: string) => rt.send(s, p).then((x) => (x as { finishReason?: string }).finishReason, code);
+
+describe('runtime-own parks, one registered runtime', () => {
+  it('P1 held-back booking called BEFORE travel is read: parks unsupplied, never runs after approval', async () => {
+    const w = world({ r1Skills: ['travel'], register: true });
+    w.calls(['booking', { q: 'Paris' }]); w.text('x');
+    const first = await send(w.R1, w.session(), 'go');
+    const p = await w.park();
+    await w.approveAll();
+    w.calls(['booking', { q: 'again' }]); w.text('y');
+    const resume = await send(w.R1, w.session(), '');
+    expect(w.ran.booking).toBe(0);
+  });
+  it('P2 travel read, then booking (activated): parks with booking in the stored offer; approved -> runs once (control)', async () => {
+    const w = world({ r1Skills: ['travel', 'research'], register: true });
+    w.calls(['skill_read', { skill: 'travel', path: 'NOTES.md' }]); w.calls(['booking', { q: 'Paris' }]);
+    const first = await send(w.R1, w.session(), 'go');
+    const p = await w.park();
+    await w.approveAll();
+    // After the resume the model calls weather (held back by research, never read): must not run.
+    w.calls(['weather', { q: 'Paris' }]); w.text('z');
+    const resume = await send(w.R1, w.session(), '');
+    const p2 = await w.park();
+    const ids2 = await w.approveAll();
+    const resume2 = await send(w.R1, w.session(), '');
+    expect(w.ran.booking).toBe(1);
+    expect(w.ran.weather).toBe(0);
+  });
+});
+
+describe('host parks and non-registered senders against held-back tools', () => {
+  it('P3 HOST park of a held-back booking call (no skill read anywhere); approve; resume via R1', async () => {
+    const w = world({ r1Skills: ['travel'], register: true });
+    const rec = await w.session().thread().record([{ type: 'user', content: 'q' }, { type: 'assistant', content: '', tool_calls: [{ id: 'hb', name: 'booking', arguments: { q: 1 } }], tool_approval_requests: [{ approval_id: 'apr_hb', tool_call_id: 'hb' }] }] as JsonObject[]).then(() => 'ok', code);
+    const p = await w.park();
+    await w.approveAll();
+    const resume = await send(w.R1, w.session(), '');
+    expect(w.ran.booking).toBe(0);
+  });
+  it('P4 R1 registered holds booking back (travel); R2 (no skills) sends and parks on booking; approve; resume via R2, then R1', async () => {
+    const w = world({ r1Skills: ['travel'], r2Skills: [], register: true });
+    w.calls(['booking', { q: 'Paris' }]);
+    const first = await send(w.R2, w.session(), 'go');
+    const p = await w.park();
+    await w.approveAll();
+    const r2 = await send(w.R2, w.session(), '');
+    const r1 = await send(w.R1, w.session(), '');
+    expect(w.ran.booking).toBe(0);
+  });
+  it('P5 R1 registered (travel); R2 (travel) reads travel and parks on booking; approve; resume via R1 (which never read travel)', async () => {
+    const w = world({ r1Skills: ['travel'], register: true });
+    w.calls(['skill_read', { skill: 'travel', path: 'NOTES.md' }]); w.calls(['booking', { q: 'Paris' }]);
+    const first = await send(w.R2, w.session(), 'go');
+    const p = await w.park();
+    await w.approveAll();
+    const r1 = await send(w.R1, w.session(), '');
+    expect(r1).not.toBe('awaiting_approval');
+    expect(w.ran.booking).toBe(1);
+  });
+});
