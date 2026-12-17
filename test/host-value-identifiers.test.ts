@@ -117,3 +117,86 @@ describe('a decision approval id that is not a primitive string', () => {
     expect(r.ran).toEqual([]);
   });
 });
+
+// Not an object, and still not a string: a Symbol has no JSON form (it is
+// left out of the form, so it would read as absent), and a number or a
+// boolean serialises as itself. Each is refused like an object, before the
+// assistant row is written.
+/** A String object whose toString() and valueOf() say something other than its JSON form. */
+const twoFaced = (json: string, other: string): unknown => {
+  // eslint-disable-next-line no-new-wrappers
+  const wrapper = new String(json);
+  Object.defineProperty(wrapper, 'toString', { value: () => other });
+  Object.defineProperty(wrapper, 'valueOf', { value: () => other });
+  return wrapper;
+};
+
+const primitiveShapes: [string, Record<string, unknown>][] = [
+  ['a Symbol id', { id: Symbol('c1') }],
+  ['a number id', { id: 7 }],
+  ['a boolean id', { id: true }],
+  ['a Symbol name', { name: Symbol('free') }],
+  ['a number name', { name: 7 }],
+  ['a number resultId', { resultId: 7 }],
+  ['an object reasoningId', { reasoningId: lie('rs1', 'rs2') }],
+  ['a String object reasoningId', { reasoningId: boxed('rs1') }],
+  ['a Symbol reasoningId', { reasoningId: Symbol('rs1') }],
+  ['a String object id whose toString and valueOf say another id', { id: twoFaced('c1', 'c2') }],
+  ['a String object name whose toString and valueOf say another name', { name: twoFaced('free', 'other') }],
+];
+
+describe("a model client's tool call identifier that is a non-string primitive, or an object reasoningId", () => {
+  for (const gated of [false, true]) {
+    for (const [label, call] of primitiveShapes) {
+      it(`is refused with inconsistent_host_value, nothing runs or is written: ${label}, ${gated ? 'gated' : 'ungated'}`, async () => {
+        const r = rig(call, gated);
+        await expect(r.runtime.send(r.session(), 'go')).rejects.toMatchObject({ code: 'inconsistent_host_value' });
+        expect(r.ran).toEqual([]);
+        const stored = (await r.session().thread().messages()).map((entry) => entry.message);
+        expect(stored.some((row) => row.type === 'assistant')).toBe(false);
+      });
+    }
+  }
+
+  it('control: a null resultId and reasoningId run', async () => {
+    const r = rig({ resultId: null, reasoningId: null }, false);
+    await r.runtime.send(r.session(), 'go');
+    expect(r.ran).toEqual(['free']);
+  });
+});
+
+const primitiveRowShapes: [string, () => JsonObject][] = [
+  ['a number tool call id', () => assistant({ id: 7 })],
+  ['a boolean tool call name', () => assistant({ name: true })],
+  ['an object tool call reasoning_id', () => assistant({ reasoning_id: lie('rs1', 'rs2') })],
+  ['a number approval_id', () => assistant({}, { approval_id: 7 })],
+  ['a number tool result tool_call_id', () => ({ type: 'tool_result', tool_results: [{ tool_call_id: 7, tool_name: 'free', args: {}, result: 'x', tool_call_result_id: null, artifacts: [] }], tool_approval_responses: [] }) as JsonObject],
+  ['an object tool_call_result_id', () => ({ type: 'tool_result', tool_results: [{ tool_call_id: 'c1', tool_name: 'free', args: {}, result: 'x', tool_call_result_id: boxed('r1'), artifacts: [] }], tool_approval_responses: [] }) as JsonObject],
+  ['a String object tool call id whose toString and valueOf say another id', () => assistant({ id: twoFaced('c1', 'c2') })],
+  ['a String object approval_id whose toString and valueOf say another id', () => assistant({}, { approval_id: twoFaced('apr_1', 'apr_2') })],
+  ['a boolean decision approval_id', () => ({ type: 'tool_result', tool_results: [], tool_approval_responses: [{ approval_id: true, approved: true, reason: null }] }) as JsonObject],
+];
+
+describe('a recorded row identifier that is a non-string primitive, or an object reasoning_id', () => {
+  for (const [label, row] of primitiveRowShapes) {
+    it(`is refused with inconsistent_host_value, and nothing is written: ${label}`, async () => {
+      const r = rig({}, true);
+      await r.session().thread().record([{ type: 'user', content: 'before' }]);
+      const before = await r.session().thread().messages();
+      await expect(r.session().thread().record([row()])).rejects.toMatchObject({ code: 'inconsistent_host_value' });
+      expect(await r.session().thread().messages()).toEqual(before);
+    });
+  }
+});
+
+describe('a decision approval id that is a non-string primitive', () => {
+  for (const [label, id] of [['a number', 7], ['a Symbol', Symbol('apr')], ['a String object whose toString and valueOf say another id', twoFaced('apr_x', 'apr_y')]] as const) {
+    it(`is refused with inconsistent_host_value, and nothing runs: ${label}`, async () => {
+      const r = rig({}, true);
+      await r.runtime.send(r.session(), 'go');
+      await expect(recordApproval(r.session(), id as unknown as string, true)).rejects.toMatchObject({ code: 'inconsistent_host_value' });
+      await r.runtime.send(r.session(), '').catch(() => undefined);
+      expect(r.ran).toEqual([]);
+    });
+  }
+});
