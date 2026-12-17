@@ -547,15 +547,24 @@ export class AgentRuntime {
     // Nothing held: nothing to cancel, and no lock is taken.
     if ((await session.pendingToolRecord()) === null) return false;
     if (state === 'ended_holding') return this.#cancelHeldTools(session, current.id);
-    const tag = await session.changePendingTools<CancelTag | null>(async (record) => {
+    // The classification above was an unlocked read: under the flag's lock
+    // the run is read again, past any cached state. One that has ended since
+    // is cancelled as ended_holding, under the session lock.
+    const flagged = await session.changePendingTools<{ tag: CancelTag; state: 'awaiting_tool' | 'running' } | 'ended' | null>(async (record) => {
       if (record === null || record.cancelled === true || record.cancel_requested === true || record.run_id !== current.id) return { record: undefined, value: null };
+      const fresh = await session.freshRun();
+      if (fresh === null || fresh.id !== current.id) return { record: undefined, value: null };
+      if (fresh.status === 'failed' || fresh.status === 'completed') return { record: undefined, value: 'ended' };
+      if (fresh.status !== 'awaiting_tool' && fresh.status !== 'running') return { record: undefined, value: null };
       record.cancel_requested = true;
 
-      return { record, value: cancelTag(record, current.id) };
+      return { record, value: { tag: cancelTag(record, current.id), state: fresh.status } };
     });
-    if (tag === null) return false;
+    if (flagged === null) return false;
+    if (flagged === 'ended') return this.#cancelHeldTools(session, current.id);
+    const { tag } = flagged;
     this.#events?.emit({
-      type: 'run.cancel_requested', sessionKey: session.key(), ...tag, state, at: new Date().toISOString(),
+      type: 'run.cancel_requested', sessionKey: session.key(), ...tag, state: flagged.state, at: new Date().toISOString(),
       ...(session.agent === null ? {} : { harnessAgent: session.agent }),
     });
     try {
@@ -579,9 +588,10 @@ export class AgentRuntime {
    * (G-391.6 review round 4). Decided under the session lock, then the
    * cancel (pending-tools) lock, in that order, re-reading both: a
    * completion or a new turn that came first wins, and nothing is written
-   * and nothing emitted. Otherwise the mark is written, `run.cancel_requested`
-   * (`ended_holding`) is emitted, and the calls are settled in the same lock,
-   * so `run.held_tools_cancelled` always closes the pair. A busy session
+   * and nothing emitted. Otherwise the calls are settled in the same lock;
+   * once the step is written, `run.cancel_requested` (`ended_holding`) is
+   * emitted, the mark is written and `run.held_tools_cancelled` closes the
+   * pair. A settle that fails writes and emits nothing. A busy session
    * throws `session_locked` with nothing written: cancel again.
    */
   async #cancelHeldTools(session: Session, runId: string): Promise<boolean> {
@@ -595,14 +605,16 @@ export class AgentRuntime {
       return live.changePendingTools<boolean>(async (record) => {
         if (record === null || record.cancelled === true || record.cancel_requested === true || record.run_id !== runId
           || typeof record.step_position !== 'number' || recordCalls(record).every(callSettled)) return { record: undefined, value: false };
-        await live.markHeldCancelled(runId);
         record.cancel_requested = true;
-        this.#events?.emit({
-          type: 'run.cancel_requested', sessionKey: live.key(), ...cancelTag(record, runId), state: 'ended_holding', at: new Date().toISOString(),
-          ...(live.agent === null ? {} : { harnessAgent: live.agent }),
-        });
         dueCalls(record, this.pendingNow());
-        const settledNow = await settleIfDone(live, record, () => this.pendingNow(), this.pendingCancelled(live));
+        // The mark and both events come only once the step is written: a
+        // settle that fails leaves no mark, no flag and no unpaired event.
+        const settledNow = await settleIfDone(live, record, () => this.pendingNow(), this.pendingCancelled(live), () => {
+          this.#events?.emit({
+            type: 'run.cancel_requested', sessionKey: live.key(), ...cancelTag(record, runId), state: 'ended_holding', at: new Date().toISOString(),
+            ...(live.agent === null ? {} : { harnessAgent: live.agent }),
+          });
+        });
 
         return { record: settledNow.record, value: true };
       });
@@ -2981,7 +2993,7 @@ function dueCalls(record: JsonObject, now: number): number {
  * `already_done`; it never resumes. Otherwise the record goes, and the run
  * resumes when its step asked no person and its context was stored whole.
  */
-async function settleIfDone(session: Session, record: JsonObject, now: () => number, cancelled?: CancelledListener): Promise<{ record: JsonObject | null; resume: ResumeTarget | null }> {
+async function settleIfDone(session: Session, record: JsonObject, now: () => number, cancelled?: CancelledListener, opened?: () => void): Promise<{ record: JsonObject | null; resume: ResumeTarget | null }> {
   if (!recordCalls(record).every(callSettled) || typeof record.step_position !== 'number') return { record, resume: null };
   const resumes = await settleRecord(session, record, now);
   if (record.cancel_requested === true) {
@@ -2990,14 +3002,19 @@ async function settleIfDone(session: Session, record: JsonObject, now: () => num
     if (runId !== null && current?.id === runId && current.status === 'awaiting_tool') {
       // A run waiting on its tools: the RUN is cancelled, which closes the pair.
       await session.cancelRun(runId);
+      opened?.();
       cancelled?.(cancelTag(record, runId), 'run', []);
     } else if (runId !== null) {
       // A run that had already ended (failed, completed) while holding: its
       // end stands, and was announced. What is cancelled is its HELD TOOLS:
-      // a mark on the run row, never its status, never run.cancelled.
+      // a mark in its own durable key (never the run row, never its status),
+      // never run.cancelled.
       if (current?.id === runId && (current.status === 'failed' || current.status === 'completed')) await session.markHeldCancelled(runId);
       // The calls the cancel settled (those still pending when it came).
       const ids = recordCalls(record).filter((call) => call.status === 'cancelled').map((call) => call.tool_call_id).filter((id): id is string => typeof id === 'string');
+      // A cancel that opens here is announced only now that the step and the
+      // mark are written, then closed at once.
+      opened?.();
       cancelled?.(cancelTag(record, runId), 'held_tools', ids);
     }
 

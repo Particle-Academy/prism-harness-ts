@@ -880,6 +880,13 @@ export class Session {
     return run;
   }
 
+  /** @internal The current run, read past this instance's cached state. */
+  async freshRun(): Promise<RunState | null> {
+    this.#cachedState = null;
+
+    return this.run();
+  }
+
   async #currentRun(): Promise<RunState | null> {
     const run = (await this.state()).run;
     if (!isJsonObject(run) || typeof run.id !== 'string') return null;
@@ -903,6 +910,8 @@ export class Session {
     // A runner start's run (G-387 round 9) is provisional until its task
     // row: it keeps the run the session had, which run() reads until then.
     const prior = provisional ? await this.run() : null;
+    // A reused run id never inherits an earlier run's held-cancel mark.
+    if (!provisional) await this.#forgetHeldCancel(id);
     if (tree !== undefined) await this.#rememberRunTree(id, typeof tree === 'object' ? { session: tree.session, run: tree.run } : tree, depth ?? 0, provisional);
 
     return this.#write('run', {
@@ -980,6 +989,19 @@ export class Session {
     const stored = await this.#durable.get(this.#heldCancelKey());
 
     return isJsonObject(stored?.runs) && Object.hasOwn(stored.runs, id);
+  }
+
+  async #forgetHeldCancel(id: string): Promise<void> {
+    const name = this.#heldCancelKey();
+    const peek = await this.#durable.get(name);
+    if (!isJsonObject(peek?.runs) || !Object.hasOwn(peek.runs, id)) return;
+    await this.#durable.withLock(name, async () => {
+      const stored = await this.#durable.get(name);
+      if (!isJsonObject(stored?.runs) || !Object.hasOwn(stored.runs, id)) return;
+      const runs = { ...stored.runs };
+      delete runs[id];
+      await this.#durable.put(name, { runs });
+    }, 10, 5);
   }
 
   #heldCancelKey(): string {

@@ -279,8 +279,9 @@ export interface RunCancelled extends HarnessAgentTag {
 
 /**
  * A run that had ALREADY ENDED (failed or completed) while its step was held
- * had its held tools cancelled (G-391.6 A): their calls are settled and the
- * run row carries `held_cancelled: true`. The run's own status and end stand,
+ * had its held tools cancelled (G-391.6 A): their calls are settled and
+ * `session.run()` reads `held_cancelled: true` (its own durable key, never
+ * the run row). The run's own status and end stand,
  * so this is never `run.cancelled`. Closes `run.cancel_requested`
  * (`ended_holding`). `toolCallIds`: the calls the cancel settled (those still
  * pending when it came).

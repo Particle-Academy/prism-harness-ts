@@ -50,6 +50,8 @@ class Store extends MemorySessionStore {
   failHolds = false;
   /** Called after the pending record is written (a cancel landing between the write and the start). */
   afterPendingWrite: (() => void) | null = null;
+  /** Refuse the next thread write (a store failing while a step is settled). */
+  failThreadOnce = false;
   /** Called once, after the next read of the pending record (another process interleaving there). */
   afterPendingRead: (() => Promise<void>) | null = null;
   override async get(key: string): Promise<JsonObject | null> {
@@ -67,6 +69,10 @@ class Store extends MemorySessionStore {
       this.afterPendingWrite();
       this.written.push(`${key}=${JSON.stringify(payload)}`);
       return;
+    }
+    if (this.failThreadOnce && key.includes(':thread')) {
+      this.failThreadOnce = false;
+      throw new Error('thread write failed');
     }
     if (this.failHolds && key.endsWith(':tasks') && JSON.stringify(payload).includes('"state":"held"')) throw new Error('store write failed');
     this.written.push(`${key}=${JSON.stringify(payload)}`);
@@ -927,6 +933,55 @@ describe('G-391.6 A: tools that outlast their turn', () => {
       expect(run.status).toBe('failed');
       expect(Object.hasOwn(run, 'held_cancelled')).toBe(false);
       expect(await r.storedResults('call_a')).toEqual(['doc written']);
+    });
+
+    it('a settle whose thread write fails leaves no mark and no unpaired event; a later completion leaves held_cancelled absent', async () => {
+      const r = new Rig();
+      r.queue.push(r.calls(['write_doc', 'call_a']));
+      const x = await r.runtime.send(r.session(), 'go');
+      await r.session().failRun(x.runId, 'listener');
+      r.durable.failThreadOnce = true;
+
+      await expect(r.session().cancelPendingTools()).rejects.toThrow('thread write failed');
+
+      expect(r.events.filter((event) => closing.has(event.type))).toEqual([]);
+      expect(await r.durable.get(`${r.session().key()}:held-cancel`)).toBeNull();
+      expect(Object.hasOwn((await r.session().pendingToolRecord())!, 'cancel_requested')).toBe(false);
+      expect(await r.session().completeTool(r.capabilities[0]!, 'doc written')).toBe('ok');
+      expect(Object.hasOwn((await r.session().run())!, 'held_cancelled')).toBe(false);
+      expect(await r.storedResults('call_a')).toEqual(['doc written']);
+    });
+
+    it('a run that ends between the cancel classifying it and the flag is cancelled as ended_holding', async () => {
+      const r = new Rig();
+      r.queue.push(r.calls(['write_doc', 'call_a']));
+      const x = await r.runtime.send(r.session(), 'go');
+      expect((await r.session().run())!.status).toBe('awaiting_tool');
+      const cancelling = r.session();
+      await cancelling.run();
+      r.durable.afterPendingRead = async () => { await r.session().failRun(x.runId, 'listener'); };
+
+      expect(await cancelling.cancelPendingTools()).toBe(true);
+
+      expect(r.events.filter((event) => closing.has(event.type)).map((event) => (event.type === 'run.cancel_requested' ? `requested:${event.state}` : event.type)))
+        .toEqual(['requested:ended_holding', 'run.held_tools_cancelled']);
+      const run = (await r.session().run())!;
+      expect(run.status).toBe('failed');
+      expect(run.held_cancelled).toBe(true);
+    });
+
+    it("a reused run id never inherits an earlier run's held-cancel mark", async () => {
+      const r = new Rig();
+      r.queue.push(r.calls(['write_doc', 'call_a']));
+      const x = await r.runtime.send(r.session(), 'go');
+      await r.session().failRun(x.runId, 'listener');
+      expect(await r.session().cancelPendingTools()).toBe(true);
+      expect((await r.session().run())!.held_cancelled).toBe(true);
+
+      await r.session().beginRun(x.runId, 'chat', 'anthropic', 'claude-a');
+      await r.session().failRun(x.runId, 'again');
+
+      expect(Object.hasOwn((await r.session().run())!, 'held_cancelled')).toBe(false);
     });
 
     it('a busy session lock refuses the cancel with session_locked, and nothing is written', async () => {
