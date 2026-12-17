@@ -215,6 +215,42 @@ describe('what core drops from a request reaches the host', () => {
     expect(JSON.stringify(r.heard)).not.toContain('SECRET-OUTPUT');
   });
 
+  const throwingGetter = (): object => {
+    const mark = { reason: 'tool_output', type: 'tool_result', id: 'toolu_1', step: 0 };
+    Object.defineProperty(mark, 'origin', { enumerable: true, get: () => { throw new Error('getter failed'); } });
+    return mark;
+  };
+  const HOSTILE: ReadonlyArray<readonly [string, () => unknown]> = [
+    ['a null mark', () => null],
+    ['a mark with a throwing getter', throwingGetter],
+    ['a mark with step -1', () => ({ origin: 'tool_output', reason: 'tool_output', type: 'tool_result', id: 'toolu_1', step: -1 })],
+  ];
+
+  it.each(SHAPES.flatMap((shape) => HOSTILE.map(([name, mark]) => [shape, name, mark] as const)))('%s: %s is no event, nothing throws, and the request is still sent', async (shape, _name, mark) => {
+    // The client calls the hook inside its own call: a throw would reject the
+    // turn, so a turn that completes is a hook that did not throw.
+    const r = await rig(`dropped-hostile-${shape}-${_name.replaceAll(' ', '-')}`, { drops: () => [mark()] });
+
+    await expect(run(shape, r.runtime, r.session)).resolves.toEqual(expect.any(String));
+
+    expect(r.sent).toHaveLength(1);
+    expect(r.heard).toEqual([]);
+  });
+
+  it.each(SHAPES)('%s: the hook kept past its call reports nothing', async (shape) => {
+    // A client that keeps the hook and calls it after the call has settled
+    // cannot put an event on a run that has moved on.
+    let kept: LlmRequest['onCacheMarksDropped'];
+    const r = await rig(`dropped-late-${shape}`, { drops: (request) => { kept = request.onCacheMarksDropped; return []; } });
+
+    await run(shape, r.runtime, r.session);
+    expect(typeof kept).toBe('function');
+    expect(() => kept!([{ origin: 'tool_output', reason: 'tool_output', type: 'tool_result', id: 'toolu_1', step: 0 }])).not.toThrow();
+
+    expect(r.sent).toHaveLength(1);
+    expect(r.heard).toEqual([]);
+  });
+
   it.each(SHAPES)('%s: a named agent\'s event carries its harnessAgent; a legacy one has none', async (shape) => {
     const named = await rig(`dropped-named-${shape}`, { agent: 'planner' });
     await seedMarkedOutput(named.session);
