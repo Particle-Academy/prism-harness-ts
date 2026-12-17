@@ -44,13 +44,26 @@ describe('ToolRegistry', () => {
     expect([...(await registry.resolve(['*'])).keys()].sort()).toEqual(['a', 'b']);
   });
 
-  it('REFUSES a name it cannot produce rather than dropping it', async () => {
-    // A mode that lists a tool it cannot get is a misconfiguration, and
-    // dropping it quietly would leave a run wondering why the model never
-    // called it.
+  it('drops a name nothing supplies, and grants nothing for it (the PHP reference default)', async () => {
+    // The public default is the reference's: an unsupplied name is left
+    // out of the result, never granted. (The runtime's offer reads the same
+    // way: a tool the mode lists that nothing supplies is not offered.)
     const registry = new ToolRegistry().register(tool('search'));
 
-    await expect(registry.resolve(['ghost'])).rejects.toMatchObject({ code: 'tool_not_available' });
+    expect([...(await registry.resolve(['ghost'])).keys()]).toEqual([]);
+    expect([...(await registry.resolve(['search', 'ghost'])).keys()]).toEqual(['search']);
+    expect([...(await registry.resolveDetailed(['ghost', 'search'], await aSession())).keys()]).toEqual(['search']);
+  });
+
+  it("an agent namespace refuses a name it does not register (the reference's strict names)", async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'prism-harness-tools-'));
+    const harness = new PrismHarness({ drivers: { memory: () => new MemorySessionStore(), files: () => new FileSessionStore(directory) }, stores: { ephemeral: 'memory', durable: 'files' } });
+    const session = harness.forAgent('support').for({ type: 'User', id: 1 }).session('s');
+    const registry = new ToolRegistry();
+    registry.forAgent('support').register(tool('search'), 'support');
+
+    await expect(registry.resolve(['search', 'ghost'], session)).rejects.toMatchObject({ code: 'tool_not_available' });
+    expect([...(await registry.resolve(['search'], session)).keys()]).toEqual(['search']);
   });
 
   it('builds a factory tool with the session', async () => {
