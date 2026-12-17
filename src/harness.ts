@@ -10,6 +10,9 @@ import { StoreTaskSource } from './store-task-source.js';
 import { Thread } from './thread.js';
 import type { AgentRuntime, EffectiveTool } from './runtime.js';
 import type { Plans } from './plans/plans.js';
+import type { HarnessEvents } from './events.js';
+import type { Clock } from './store-task-source.js';
+import { RunOwners, RunReaper, StoreWorkerRegistry, hostName, type ProcessIdentity, type RunProbe, type WorkerRegistry } from './runs.js';
 
 export interface AgentHarnessConfig {
   ttlSeconds?: number | null;
@@ -34,6 +37,25 @@ export interface HarnessOptions extends Partial<StoreManagerOptions> {
    * one of its own.
    */
   plans?: Plans;
+  /**
+   * The run reaper (G-391.5). Off until `installationId` is set: a stable id
+   * for THIS deployment, different from every other deployment sharing the
+   * store. Runs record their owner either way; only an installation that
+   * reaps indexes them. `now` is whole Unix seconds (injectable for tests).
+   */
+  runs?: RunsConfig;
+}
+
+export interface RunsConfig {
+  installationId?: string | null;
+  workerId?: string | null;
+  /** Seconds past a run's lease before it is considered (default 30). */
+  skewMargin?: number;
+  /** A host's heartbeat lifetime in the registry (default 90). */
+  hostBeatTtl?: number;
+  now?: Clock;
+  /** This process, as owners record it. Default: the real host, pid and start identity. */
+  process?: ProcessIdentity;
 }
 
 /**
@@ -67,6 +89,8 @@ export class PrismHarness {
   readonly #defaultScope: string;
   readonly #defaultTaskList: string;
   readonly #plans?: Plans;
+  readonly #runs: RunsConfig;
+  readonly #runOwners: RunOwners;
 
   constructor(options: HarnessOptions = {}) {
     this.#runtime = options.runtime;
@@ -85,6 +109,34 @@ export class PrismHarness {
     });
     this.#plans = options.plans;
     this.#plans?.useIndexStore(() => this.#stores.durable());
+    this.#runs = { ...(options.runs ?? {}) };
+    for (const key of ['skewMargin', 'hostBeatTtl'] as const) {
+      const value = this.#runs[key];
+      if (value !== undefined && (!Number.isSafeInteger(value) || value < 0)) throw new TypeError('Run reaper settings must be nonnegative whole seconds.');
+    }
+    this.#runOwners = new RunOwners({ now: this.#runs.now, installationId: this.#runs.installationId, workerId: this.#runs.workerId, process: this.#runs.process });
+  }
+
+  /** The registry worker hosts beat into (G-391.5): the durable store unless one is given. */
+  workerRegistry(): WorkerRegistry {
+    return new StoreWorkerRegistry(this.#stores.durable(), this.#runs.hostBeatTtl ?? 90);
+  }
+
+  /** Write THIS host's heartbeat (run it on every worker host, as its own scheduled process). */
+  async beatWorkers(host = hostName()): Promise<void> {
+    const installation = this.#runOwners.installationId();
+    if (installation === null) throw new Error('The run reaper is off: set runs.installationId.');
+    await this.workerRegistry().beat(installation, host);
+  }
+
+  /** The run reaper over this harness's stores (G-391.5). Settles records only; never signals a process. */
+  runReaper(options: { probe?: RunProbe; registry?: WorkerRegistry; events?: HarnessEvents; host?: string; now?: Clock } = {}): RunReaper {
+    return new RunReaper({
+      ephemeral: this.#stores.ephemeral(), durable: this.#stores.durable(),
+      installationId: this.#runOwners.installationId(),
+      now: options.now ?? this.#runs.now, probe: options.probe, registry: options.registry ?? this.workerRegistry(),
+      host: options.host, skewMargin: this.#runs.skewMargin, ttlSeconds: this.#ttlSeconds, events: options.events,
+    });
   }
 
   /** Bind to a participant. Returns a builder, because the scope comes next. */
@@ -106,7 +158,7 @@ export class PrismHarness {
     validateAgent(agent);
     const config = agent === null ? undefined : this.#agents[agent];
     const ttl = config?.ttlSeconds === undefined ? this.#ttlSeconds : config.ttlSeconds;
-    return new PendingSession(participant, this.#stores, ttl, agent, actor, this.#participants, this.#maxAddresses, config?.defaultScope ?? this.#defaultScope, this.#plans, this.#runtime);
+    return new PendingSession(participant, this.#stores, ttl, agent, actor, this.#participants, this.#maxAddresses, config?.defaultScope ?? this.#defaultScope, this.#plans, this.#runtime, this.#runOwners);
   }
 
   tasks(list?: string, agent: string | null = null): StoreTaskSource {
@@ -148,11 +200,12 @@ export class PendingSession {
     private readonly defaultScope = 'default',
     private readonly plans?: Plans,
     private readonly runtime?: AgentRuntime,
+    private readonly runOwners?: RunOwners,
   ) {}
 
   asActor(actor: object): PendingSession {
     if (this.participant instanceof ParticipantRef) throw new Error('Typed participants require a registered actor adapter.');
-    return new PendingSession(this.participant, this.stores, this.ttlSeconds, this.agent, actor, this.participants, this.maxAddresses, this.defaultScope, this.plans, this.runtime);
+    return new PendingSession(this.participant, this.stores, this.ttlSeconds, this.agent, actor, this.participants, this.maxAddresses, this.defaultScope, this.plans, this.runtime, this.runOwners);
   }
 
   /**
@@ -176,6 +229,7 @@ export class PendingSession {
       addressIndex: this.agent !== null || this.participant instanceof ParticipantRef ? new StoreAddressIndex(durable, this.maxAddresses) : undefined,
       plans: this.plans,
       runtime: this.runtime,
+      runOwners: this.runOwners,
     });
   }
 }
