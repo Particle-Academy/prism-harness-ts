@@ -26,6 +26,11 @@
 - New events `run.cancel_requested` and `run.cancelled` (instead of
   `run.finished` / `run.failed`), new error code `run_cancelled`, run status
   `cancelled`.
+- Upgrading: drain every TS harness ≤0.11.3 process before relying on cancel.
+  During a mixed deploy an old process can write a terminal state after
+  `cancelled`. `session.run()` keeps reading `cancelled` for that run, because
+  the cancel was recorded first; listeners should treat the first terminal
+  event for a run id as final.
 
 ### Fixed: every request a provider is sent answers every call, in its own step (G-387 round 17)
 

@@ -645,6 +645,14 @@ const outcome = await session.cancel(runId); // 'ok' | 'not-running' | 'no-turn'
   instead of `run.finished` or `run.failed`. Both carry the run's `runId`,
   `sessionKey`, `parentRunId`, `rootRunId` and `harnessAgent`, and `turnId`
   when the run serves an ACP turn.
+- **The first terminal event is final.** `run.finished`, `run.failed` and
+  `run.cancelled` each end a run. A listener should treat the first one it
+  receives for a `runId` as final and ignore any later one for the same id.
+  During a deploy that mixes this release with TS harness ≤0.11.3, an old
+  process does not read the cancel flag and can write and announce its own end
+  after `cancelled`; `session.run()` keeps reading `cancelled` for that run,
+  because the cancel was recorded first. Drain every ≤0.11.3 process before
+  relying on cancel.
 - **A run parked on an approval** is cancelled at once. Its approvals read
   `await session.approvalStatus(id) === 'cancelled'`, never `pending`, and
   `recordApproval()`, `recordDecisions()`, `runtime.decide()` and

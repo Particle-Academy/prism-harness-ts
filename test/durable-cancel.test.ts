@@ -1040,6 +1040,53 @@ describe('durable cross-process cancel (G-285)', () => {
     expect(r.ran.weather).toBe(0);
   });
 
+  // The accepted rolling-deploy residual (G-285, decision D): a TS <= 0.11.3
+  // send() holds no turn lock, so after cancel() settled its parked run, the
+  // old process can still write its own terminal state over the slot. The
+  // cancel was recorded first, durably, so new-build reads keep `cancelled`.
+  // A run of this build that ends on its own, with no cancel recorded for it,
+  // reads exactly what it wrote: the rule cannot hide a genuine outcome.
+  it('keeps cancelled when an earlier build writes a terminal state after cancel, and leaves a new run\'s own end alone', async () => {
+    const r = await Rig.make({ requiresApproval: ['weather'] });
+    r.calls([['search', { query: 'tigers' }], ['weather', { city: 'Detroit' }]]);
+    await r.runtime.send(r.worker(), 'go');
+    const runId = await r.runId();
+    let legacy: JsonObject = {};
+    await r.rewriteRun((run) => {
+      const { parked_at: _p, parent_run_id: _a, root_run_id: _b, turn_id: _c, ...old } = run;
+      legacy = old;
+      return old;
+    });
+    expect(await cancel(r.web(), runId)).toBe('ok');
+
+    // The old process, unaware, ends the run as it would have: failed, then completed.
+    for (const status of ['failed', 'completed']) {
+      await r.rewriteRun(() => ({ ...legacy, status, finished_at: new Date().toISOString() }));
+      const read = (await r.web().run())!;
+      expect(read.id).toBe(runId);
+      expect(read.status).toBe('cancelled');
+      expect(read.failure).toBe('cancelled');
+      expect(await cancel(r.web(), runId)).toBe('not-running');
+    }
+
+    // A new run of this build completes: it reads completed, never cancelled.
+    r.text('Done');
+    expect(await r.turn('send', 'Next question')).toBeNull();
+    const completed = (await r.web().run())!;
+    expect(completed.id).not.toBe(runId);
+    expect(completed.status).toBe('completed');
+    expect(completed.failure ?? null).not.toBe('cancelled');
+
+    // A new run of this build that genuinely fails reads failed.
+    r.queue.length = 0;
+    expect(await r.turn('send', 'And another')).not.toBeNull();
+    const failed = (await r.web().run())!;
+    expect(failed.id).not.toBe(completed.id);
+    expect(failed.status).toBe('failed');
+    expect(failed.failure).not.toBe('cancelled');
+    expect(r.ran.weather).toBe(0);
+  });
+
   // The hostile half of ruling 3: a run of THIS build still executing, even
   // with its thread ending on approvals it just asked for, is never settled
   // as parked by a cancel: it stops at its own next check and announces its
