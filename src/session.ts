@@ -17,6 +17,7 @@ import { RunIndex, RunOwners } from './runs.js';
 import type { ModelBinding } from './subagents.js';
 import type { AgentRuntime } from './runtime.js';
 import { PlansDisabled } from './plans/refusal.js';
+import { InjectedInput, type InjectableMessage } from './injected-input.js';
 import type { PlanHandle, Plans } from './plans/plans.js';
 
 /**
@@ -91,6 +92,31 @@ export interface RunTags {
  *   made up, or another session's. Nothing changed.
  */
 export type CancelOutcome = 'ok' | 'not-running' | 'no-turn' | 'unsupported' | 'refused';
+
+/**
+ * What `Session.inject()` did (G-391.4). The same wire strings in every port.
+ *
+ * - `queued`: the message is in the session's durable inbox: the run delivers
+ *   it at its next step boundary, or the next turn opens with it.
+ * - `not-running`: the run is this session's but is not running: it ended,
+ *   was cancelled, or is parked on an approval (decide it instead).
+ * - `refused`: the run id is not one of this session's runs, or the message is
+ *   not plain text within the size cap.
+ * - `full`: the inbox already holds as many undelivered messages as it may.
+ * - `unsupported`: this session's stores cannot hold an inbox another process
+ *   can see.
+ *
+ * Nothing changed, for every outcome but `queued`.
+ */
+export type InjectOutcome = 'queued' | 'not-running' | 'refused' | 'full' | 'unsupported';
+
+/** One undelivered injected message (G-391.4), as the inbox keeps it. */
+export interface InjectionEntry {
+  id: string;
+  run_id: string;
+  text: string;
+  injected_at: string;
+}
 
 /** Where an approval stands (G-285). See `Session.approvalStatus()`. */
 export type ApprovalStatus = 'pending' | 'approved' | 'denied' | 'cancelled' | 'superseded' | 'unknown';
@@ -1143,6 +1169,129 @@ export class Session {
     for (const event of events) runtime.announce(event);
 
     return outcome;
+  }
+
+  /**
+   * Give this session's running run a person's message, delivered at its
+   * next step boundary (G-391.4), from any process.
+   *
+   * The message is written to a DURABLE, ordered inbox under the same lock a
+   * cancel takes, so a worker running the run sees it at its next boundary:
+   * after the step's tool results, before the next provider request. It is
+   * recorded in the thread as the PERSON'S words, never as a row the harness
+   * wrote, before the request that carries it is sent. A message the turn
+   * ends before delivering is not lost: the next turn opens with it (or, with
+   * `injection.on_turn_end` = `continue`, the run takes one more step for it).
+   *
+   * CONTENT, NEVER CONTROL. A message changes nothing but what the model
+   * reads: the run's mode, tool offer, approvals, tool policy and budgets stay
+   * those it started with. "Stop" typed here is text; stopping is `cancel()`.
+   * A run parked on an approval is `not-running`: the decision API is the
+   * only way past an approval, never chat.
+   *
+   * A HOST API, NEVER A TOOL. No tool, subagent or model output can reach it,
+   * so no prompt-injected model can forge "the person said".
+   *
+   * WHO MAY INJECT IS THE APPLICATION'S DECISION, as with `cancel()`: the
+   * principal that may prompt this session. Authorize before calling.
+   */
+  async inject(runId: string, message: string | InjectableMessage): Promise<InjectOutcome> {
+    this.#assertWritable();
+    const runtime = this.#runtime;
+    if (runtime === null || this.#lockStore.lockScope?.() === 'unsupported') return 'unsupported';
+    if (typeof runId !== 'string' || !RUN_ID.test(runId)) return 'refused';
+    const text = InjectedInput.textOf(message, InjectedInput.maxBytes(runtime.injectionConfig()));
+    if (text === null) return 'refused';
+
+    return this.#underCancelLock(async (): Promise<InjectOutcome> => {
+      // Read fresh: the run is written by whichever process executes it.
+      this.#cachedState = null;
+      const state = await this.state();
+      const run = await this.#currentRun();
+      if (run === null || run.id !== runId) {
+        // An id this session never issued is refused, whoever's it is.
+        const history = Array.isArray(state.run_history) ? state.run_history : [];
+
+        return history.includes(runId) ? 'not-running' : 'refused';
+      }
+      if (run.status !== 'running' || typeof run.parked_at === 'string' || await this.cancelRequestedFor(runId) || await this.#parkedOn(runId)) return 'not-running';
+      const entries = await this.#injectionEntries();
+      if (entries.length >= InjectedInput.maxPending(runtime.injectionConfig())) return 'full';
+      entries.push({ id: `inj_${randomBytes(12).toString('hex')}`, run_id: runId, text, injected_at: new Date().toISOString() });
+      await this.#durable.put(this.#injectKey(), { entries: entries as unknown as JsonValue[] });
+
+      return 'queued';
+    });
+  }
+
+  /**
+   * The undelivered injected messages, oldest first (G-391.4). Read from the
+   * durable store every time.
+   *
+   * @internal Read by the runtime at a step boundary and when a run ends.
+   */
+  async pendingInjections(): Promise<InjectionEntry[]> {
+    return this.#injectionEntries();
+  }
+
+  /**
+   * Deliver the inbox EFFECTIVELY ONCE (G-391.4), under the cancel lock:
+   * entries a delivery already recorded in the thread (a worker died before
+   * clearing them) are removed, never delivered again; the rest are handed
+   * to `deliver`, which records them, and removed once it returns true.
+   * False: not now (they stay queued). Returns what was delivered now.
+   *
+   * @internal Called by the runtime at a step boundary.
+   */
+  async deliverInjections(deliver: (fresh: InjectionEntry[]) => Promise<boolean>): Promise<InjectionEntry[]> {
+    return this.#underCancelLock(async (): Promise<InjectionEntry[]> => {
+      const entries = await this.#injectionEntries();
+      if (entries.length === 0) return [];
+      const ids = new Set(entries.map((entry) => entry.id));
+      // The user rows with a run id that name one of these ids, as
+      // alreadyRecorded() reads them.
+      const rows = (await this.#threadOf().messages()).flatMap((stored) => {
+        const injected = stored.message[InjectedInput.ROW_KEY];
+        return stored.message.type === 'user' && stored.runId !== null && isJsonObject(injected) && typeof injected.id === 'string' && ids.has(injected.id)
+          ? [{ type: 'user', run_id: stored.runId, payload: stored.message }] : [];
+      });
+      const recorded = InjectedInput.alreadyRecorded(entries, rows);
+      const fresh = entries.filter((entry) => !recorded.includes(entry.id));
+      const delivered = fresh.length > 0 && await deliver(fresh);
+      await this.#removeInjections([...recorded, ...(delivered ? fresh.map((entry) => entry.id) : [])]);
+
+      return delivered ? fresh : [];
+    });
+  }
+
+  /** Remove these ids from the inbox; forget it when empty. Under the cancel lock. */
+  async #removeInjections(ids: readonly string[]): Promise<void> {
+    if (ids.length === 0) return;
+    const kept = (await this.#injectionEntries()).filter((entry) => !ids.includes(entry.id));
+    if (kept.length === 0) {
+      await this.#durable.forget(this.#injectKey());
+
+      return;
+    }
+    await this.#durable.put(this.#injectKey(), { entries: kept as unknown as JsonValue[] });
+  }
+
+  /** The inbox, malformed entries skipped. */
+  async #injectionEntries(): Promise<InjectionEntry[]> {
+    const record = await this.#durable.get(this.#injectKey());
+    const entries: InjectionEntry[] = [];
+    for (const entry of Array.isArray(record?.entries) ? record.entries : []) {
+      if (isJsonObject(entry) && typeof entry.id === 'string' && typeof entry.run_id === 'string'
+        && typeof entry.text === 'string' && typeof entry.injected_at === 'string') {
+        entries.push({ id: entry.id, run_id: entry.run_id, text: entry.text, injected_at: entry.injected_at });
+      }
+    }
+
+    return entries;
+  }
+
+  #injectKey(): string {
+    return `${this.key()}:inject`;
   }
 
   /**

@@ -38,7 +38,9 @@ export type HarnessEvent =
   | ToolDenied
   | ToolApprovalExpired
   | PlanUpdated
-  | PlanBudgetExhausted;
+  | PlanBudgetExhausted
+  | ToolsActivated
+  | RunInputInjected;
 
 /**
  * One decision about a call to a tool that needs approval (G-326).
@@ -159,6 +161,8 @@ export interface RunFinished extends HarnessAgentTag {
   steps: number;
   costUsd: number | null;
   at: string;
+  /** Injected messages (G-391.4) still undelivered when the run ended; the next turn opens with them. */
+  injectionsCarried: number;
 }
 
 /**
@@ -298,6 +302,44 @@ export interface PlanBudgetExhausted extends HarnessAgentTag {
   steps: number;
   costUsd: number;
   at: string;
+}
+
+/**
+ * A skill the run read brought tools into its offer mid-turn (G-391.4).
+ *
+ * Only ever tools the run was authorised to offer when it started: the
+ * skill's declared tools that went through the same resolution, approval
+ * gating and authorisation as the rest of the offer, and were held back
+ * until the skill was read. Emitted when the next provider request offers
+ * them. Names only, in declared order.
+ */
+export interface ToolsActivated extends HarnessAgentTag {
+  type: 'tools.activated';
+  sessionKey: string;
+  runId: string;
+  skill: string;
+  names: readonly string[];
+  parentRunId: string | null;
+  rootRunId: string;
+}
+
+/**
+ * A person's message, injected while the run was working, was delivered to
+ * the model at a step boundary (G-391.4).
+ *
+ * Emitted once per message, AFTER the message is recorded in the thread and
+ * before the provider request that carries it. It names the step the message
+ * followed and nothing else: never the text, which is the person's content
+ * and is in the thread for anyone allowed to read it.
+ */
+export interface RunInputInjected extends HarnessAgentTag {
+  type: 'run.input_injected';
+  sessionKey: string;
+  runId: string;
+  /** The number of model steps the run had taken when the message was delivered. */
+  step: number;
+  parentRunId: string | null;
+  rootRunId: string;
 }
 
 export type HarnessListener = (event: HarnessEvent) => void;

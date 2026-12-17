@@ -15,7 +15,7 @@ export { SessionStoreManager, SLOT_DURABLE, SLOT_EPHEMERAL } from './stores/stor
 export type { StoreFactory, StoreManagerOptions } from './stores/store-manager.js';
 
 export { Session } from './session.js';
-export type { ApprovalStatus, CancelOutcome, Participant, RunState, SessionOptions } from './session.js';
+export type { ApprovalStatus, CancelOutcome, InjectOutcome, InjectionEntry, Participant, RunState, SessionOptions } from './session.js';
 
 export { Thread } from './thread.js';
 export type { ThreadMessage } from './thread.js';
@@ -68,6 +68,8 @@ export type {
   ToolDenied,
   PlanBudgetExhausted,
   PlanUpdated,
+  ToolsActivated,
+  RunInputInjected,
 } from './events.js';
 
 export {
@@ -160,6 +162,7 @@ export { agentCompletionTool } from './task-tools.js';
 export type { CompletionToolOptions } from './task-tools.js';
 
 export { SkillRegistry } from './skills.js';
+export { InjectedInput, type InjectableMessage, type InjectionConfig } from './injected-input.js';
 
 export { SubagentRunner } from './subagent-runner.js';
 export type { SubagentOutcome, SubagentResult } from './subagent-runner.js';
