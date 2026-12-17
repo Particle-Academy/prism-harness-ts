@@ -29,7 +29,10 @@
   `cache_control`, every one at any depth in a block's `content` (a list or an
   object), every one anywhere in a tool result and in every
   `provider_tool_results` entry, and the same in a nested list of blocks, is
-  removed when the row is written and whenever a row is read. The key in any
+  removed when the row is written and whenever a row is read. Every cache
+  mark at any depth across a replayed provider tool call or result entry
+  (`provider_tool_calls`, `provider_tool_results`) is removed; a `*_use`
+  block's `input` is kept as sent. The key in any
   ASCII letter case (`Cache_Control`) is a mark too; lookalikes are data and
   are kept. A tool call's `input`, a thinking `signature` and a citation are
   kept byte for byte.

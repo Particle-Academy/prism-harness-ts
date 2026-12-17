@@ -551,7 +551,10 @@ written, and whenever one is read, the harness removes: each block's own
 object); every one anywhere in a tool result (a block carrying `tool_use_id`,
 or whose type is `tool_result` or ends in `_tool_result`) and in every
 `provider_tool_results` entry, whatever it is called; and the same in a list
-of blocks nested in either list. A `cache_control` key in any ASCII letter
+of blocks nested in either list. Every cache mark at any depth across a
+replayed provider tool call or result entry (`provider_tool_calls`,
+`provider_tool_results`) is removed; a `*_use` block's `input` is kept as
+sent. A `cache_control` key in any ASCII letter
 case (`Cache_Control`, `CACHE_CONTROL`) is stripped the same way and never
 sent, because a decoder that ignores case reads it as the mark. Lookalikes are
 data and are kept: a key spelled with a Greek omicron or a fullwidth letter,
