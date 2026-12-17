@@ -750,3 +750,24 @@ describe('G-391.4 B: skills bring authorised tools mid-turn', () => {
     expect(w.activated()).toEqual([]);
   });
 });
+
+describe('G-391.4 B with the record of what a parked step was offered', () => {
+  it('a gated held-back tool called before its skill was read parks as not offered, and never runs after approval', async () => {
+    const w = world({ tools: ['search', 'weather', 'booking'], requiresApproval: ['booking'], skills: ['research', 'travel'] });
+    w.calls(['booking', { query: 'Paris' }]);
+    w.text('Not booked.');
+
+    const parked = await w.turn('send');
+
+    expect(w.offers[0]).not.toContain('booking');
+    const live = await w.session();
+    const step = (await live.thread().messages()).map((row) => row.message).filter((row) => row.type === 'assistant').at(-1)!;
+    expect(step.harness_tool_names).not.toContain('booking');
+    // The parked call is recorded as not offered (by call id and approval id).
+    expect(step.harness_unsupplied).toEqual([{ tool_call_id: (step.tool_calls as JsonObject[])[0]!.id, approval_id: parked.pendingApprovals[0]!.id }]);
+    for (const pending of parked.pendingApprovals ?? []) await recordApproval(live, pending.id, true);
+    await w.runtime().send(await w.session(), '').catch(() => undefined);
+
+    expect(w.ran.booking).toBe(0);
+  });
+});
