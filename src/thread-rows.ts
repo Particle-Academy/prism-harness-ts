@@ -454,7 +454,7 @@ export function threadView(rows: readonly JsonObject[]): JsonObject[] {
     const merged = step === null
       ? unreplayed(run.reduce((earlier, later) => fold(earlier, later)), replayed, decided)
       : answeringRows(run, step, answered, sent, decided);
-    if (merged !== null) view.push(merged);
+    if (merged !== null) view.push(step === null ? merged : inCallOrder(merged, step));
     run = [];
   };
 
@@ -487,6 +487,60 @@ export function threadView(rows: readonly JsonObject[]): JsonObject[] {
   flush();
 
   return view;
+}
+
+/** By answering row, each result's tool name as stored, in row order. */
+const STORED_RESULT_NAMES = new WeakMap<ToolResultRow, readonly string[]>();
+
+/**
+ * A step's results in the order of its calls (G-540), when its call ids
+ * repeat and every result can be placed; the same rule in every language.
+ *
+ * A result is placed at the step's ONLY call with its id; where the id
+ * repeats, at the ONLY call with that id and the tool name the result was
+ * STORED with (the readers' fold gives each result its assigned call's
+ * name, and that assignment may use arguments; arguments never decide the
+ * order). If any result cannot be placed (no name, several same-id calls
+ * with its name, no call with its id, or a call another result already
+ * took), the whole step keeps its row order. A step whose call ids are all
+ * distinct is never reordered. The sort is stable. The wire pairing then
+ * pairs in order and refuses any contradiction (wire-ids.ts).
+ */
+function inCallOrder(row: ToolResultRow, step: AssistantRow, stored: readonly string[] | undefined = STORED_RESULT_NAMES.get(row)): ToolResultRow {
+  const calls = step.tool_calls;
+  if (new Set(calls.map((call) => call.id)).size === calls.length) return row;
+  if (stored === undefined) return row;
+  const taken = new Set<number>();
+  const places: number[] = [];
+  for (const [k, entry] of row.tool_results.entries()) {
+    const withId = calls.flatMap((call, at) => (call.id === entry.tool_call_id ? [at] : []));
+    const name = stored[k] ?? '';
+    const named = withId.length === 1 ? withId : name === '' ? [] : withId.filter((at) => calls[at]!.name === name);
+    if (named.length !== 1 || taken.has(named[0]!)) return row;
+    taken.add(named[0]!);
+    places.push(named[0]!);
+  }
+  const order = places.map((place, k) => [place, k] as const).sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  if (order.every(([, k], at) => k === at)) return row;
+  return { ...row, tool_results: order.map(([, k]) => row.tool_results[k]!) };
+}
+
+/**
+ * The reorder alone (inCallOrder()) over rows as given, each tool-result row
+ * against the latest step with calls before it, by the names the rows carry:
+ * what the shared wire-id vectors pin, before the wire ids.
+ *
+ * @internal
+ */
+export function resultsInCallOrder(rows: readonly JsonObject[]): JsonObject[] {
+  let step: AssistantRow | null = null;
+  return rows.map((row) => {
+    if (row.type === 'assistant' && Array.isArray(row.tool_calls) && row.tool_calls.length > 0) step = row as unknown as AssistantRow;
+    if (row.type !== 'tool_result' || step === null || !Array.isArray(row.tool_results)) return row;
+    const results = row.tool_results as unknown as ToolResultEntry[];
+    const names = results.map((entry) => (typeof entry.tool_name === 'string' ? entry.tool_name : ''));
+    return inCallOrder(row as unknown as ToolResultRow, step, names) as unknown as JsonObject;
+  });
 }
 
 /**
@@ -917,6 +971,8 @@ function answeringRows(run: readonly ToolResultRow[], step: AssistantRow, answer
   // arguments as {}: one canonicaliser for the readers and what is sent.
   const args = STORED_ARGUMENT_KEYS.get(step) ?? step.tool_calls.map((call) => argumentsKey(call.arguments as JsonValue));
   const results: ToolResultEntry[] = [];
+  // Each sent result's tool name as stored (inCallOrder()).
+  const storedNames: string[] = [];
   const decisions = new Map<string, ApprovalDecisionEntry>();
   let held = false;
   for (const row of run) {
@@ -932,6 +988,7 @@ function answeringRows(run: readonly ToolResultRow[], step: AssistantRow, answer
       // Sent with the call's ids AND its tool name (round 18, A11): a result
       // the id-only last resort paired is that call's, for the readers and
       // for a provider that pairs by name.
+      storedNames.push(entry.tool_name);
       results.push(entry.tool_call_id === call.id && entry.tool_call_result_id === call.result_id && entry.tool_name === call.name ? entry
         : { ...entry, tool_call_id: call.id, tool_name: call.name, tool_call_result_id: call.result_id });
     });
@@ -943,7 +1000,9 @@ function answeringRows(run: readonly ToolResultRow[], step: AssistantRow, answer
   for (const id of decisions.keys()) decided.add(id);
   if (held && results.length === 0 && decisions.size === 0) return null;
 
-  return toolResultRow(results, [...decisions.values()]);
+  const answering = toolResultRow(results, [...decisions.values()]);
+  STORED_RESULT_NAMES.set(answering, storedNames);
+  return answering;
 }
 
 /**
