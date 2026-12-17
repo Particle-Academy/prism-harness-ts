@@ -101,9 +101,11 @@ export function assertRowAgrees(row: unknown, form: JsonObject): void {
 
 /**
  * A model client's tool call: its fields read once, checked against the
- * call's JSON form when it has one. A call with no JSON form at all (its
- * arguments hold a BigInt, say) is not compared: its arguments are then
- * unusable, and it is recorded as such and never run.
+ * call's JSON form (fail closed). A call with no JSON form is refused, with
+ * ONE exception: a plain call (no toJSON) whose only field with no JSON form
+ * is its ARGUMENTS. Those are unusable arguments, recorded as such and never
+ * run (tool-arguments.ts), so the call is checked against its JSON form
+ * with them left out, and every other field must still agree.
  */
 export function readToolCall(call: object): Record<string, unknown> {
   const read = readFields(call, CALL_FIELDS);
@@ -111,6 +113,22 @@ export function readToolCall(call: object): Record<string, unknown> {
   try {
     form = jsonForm(call);
   } catch {
+    if (typeof (call as { toJSON?: unknown }).toJSON === 'function') throw HarnessError.inconsistentHostValue('tool call');
+    let argumentsHaveForm = true;
+    try {
+      jsonForm(read.arguments);
+    } catch {
+      argumentsHaveForm = false;
+    }
+    if (argumentsHaveForm) throw HarnessError.inconsistentHostValue('tool call');
+    let rest: JsonValue | undefined;
+    try {
+      rest = jsonForm({ ...call, arguments: null });
+    } catch {
+      throw HarnessError.inconsistentHostValue('tool call');
+    }
+    const { arguments: _unusable, ...others } = read;
+    assertAgrees('tool call', others, rest);
     return read;
   }
   assertAgrees('tool call', read, form);

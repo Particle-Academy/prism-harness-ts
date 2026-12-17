@@ -50,6 +50,7 @@ import {
   NOT_OFFERED_RESULT,
   notOfferedEntry,
   unsuppliedAtPark,
+  UNSUPPLIED_AT_PARK_KEY,
   ownRequests,
   revocableApprovalIds,
   stepResultsByPosition as answeredCalls,
@@ -2100,6 +2101,19 @@ export class AgentRuntime {
         return offered;
       }
 
+      // NO RECORD of the step's unsupplied calls: what was offered at the park
+      // is read ONLY from the step itself, never from the runtime resuming
+      // it. A row the harness wrote with its recorded offer (harness_tool_names)
+      // resumes within those names (the bounded offer below). With no
+      // recorded offer (a host's step, or one whose record is gone), an
+      // approved call has no offer it could be checked against: the resume is
+      // refused (offer_probe_required), before anything runs or is written.
+      // Denials and unanswered calls need no offer, and are answered as before.
+      if (!work.recorded && work.scope?.legacy !== false
+        && work.approvalIds.some((id) => id !== undefined && work.decisions.get(id)?.approved === true)) {
+        throw HarnessError.offerProbeRequired();
+      }
+
       // Work can change while waiting. Its calls, decisions AND scope must
       // come from the same locked snapshot, and bound the continuation too.
       if (work.scope?.legacy && !legacyDiagnosticEmitted) console.warn('Pending approval has no valid stored tool scope; offering the requested tools only.');
@@ -2318,6 +2332,7 @@ export class AgentRuntime {
     unbound: Set<number>;
     /** Indices (among the step's calls) of calls whose tool no source supplied when the step parked (G-493). */
     unsupplied: Set<number>;
+    recorded: boolean;
   } | null> {
     // The rows as the readers take them: only the harness's own marks count.
     const rows = await session.thread().readerRows();
@@ -2387,7 +2402,9 @@ export class AgentRuntime {
     // The row at index i is at thread position i + 1 (Thread assigns them so).
     return calls.length === 0 ? null : { calls, results, decisions, approvalIds, repeated: pairing.repeated, scope: approvalToolScope(rows), unusable: unusableStoredCalls(rows), ambiguous: ambiguousCalls(assistant), position: stored + 1, indices, unbound,
       // By identity, never by position: the view drops a host's copied calls (G-493).
-      unsupplied: new Set(open.filter(({ call, approvalId }) => unsupplied(call.id, approvalId)).map(({ index }) => index)) };
+      unsupplied: new Set(open.filter(({ call, approvalId }) => unsupplied(call.id, approvalId)).map(({ index }) => index)),
+      // Whether the step carries the record of its unsupplied calls (G-493).
+      recorded: Object.hasOwn(rows[stored]!, UNSUPPLIED_AT_PARK_KEY) };
   }
 
   /**
@@ -2440,9 +2457,26 @@ export class AgentRuntime {
 
     if (settled.ok) {
       const result = settled.value;
+      // Serialised ONCE, and only that text is stored and sent. A value with
+      // no JSON form (a BigInt, a cycle, a toJSON that throws or returns
+      // nothing) is known only now, after the handler ran: the call's one
+      // outcome is the tool failing, with a fixed text. Nothing of the value,
+      // and no error text (it can hold values), is stored; never interrupted.
+      let text: string | undefined;
+      try {
+        text = typeof result === 'string' ? result : JSON.stringify(result ?? null);
+      } catch {
+        text = undefined;
+      }
+      if (text === undefined) {
+        return {
+          entry: toolResultEntry(call, `The tool failed: ${RESULT_NOT_SERIALISABLE}`),
+          outcome: settled.refused ? REFUSED_CALL : { ok: false, code: 'tool_failed', refused: false },
+        };
+      }
 
       return {
-        entry: toolResultEntry(call, typeof result === 'string' ? result : JSON.stringify(result ?? null)),
+        entry: toolResultEntry(call, text),
         outcome: settled.refused ? REFUSED_CALL : { ok: true },
       };
     }
@@ -2795,6 +2829,9 @@ export function stopCodeOf(response: AgentResponse): RunStop | null {
  * convert, or a throwing message getter, reads as its class by the
  * named-class rule; it never turns a tool's failure into a broken run.
  */
+/** The fixed text a tool result with no JSON form is recorded with (the same in every language). */
+const RESULT_NOT_SERIALISABLE = "The tool's result could not be serialised, so it was not recorded.";
+
 function toolFailureText(error: unknown): string {
   // A lock refusal's text names the session's internal key: the model is
   // told only that the tool could not get the session (round 15, Py run19 F2).

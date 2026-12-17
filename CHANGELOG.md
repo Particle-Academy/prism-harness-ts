@@ -11,7 +11,11 @@
   registered with the harness (or the one the session was bound to by the
   runtime that first served it), at the park and again at the resume. A
   runtime that only sends on the session can narrow that answer, never widen
-  it.
+  it. A parked step with no record of its unsupplied calls resumes within
+  the offer the harness recorded on it, and the resuming runtime's offer is
+  never used in its place.
+- An approved call on a paused step that carries no recorded tool offer now
+  refuses with `offer_probe_required`; denying it still clears the step.
 - The record of a host step is made against the step as it is read, without
   the copies of earlier calls it carries.
 - Host-supplied values are copied once, as plain data, where they enter: a
@@ -25,7 +29,13 @@
   a decision, an approval response in a row included) whose fields disagree
   with its own JSON form, on the fields the harness reads, is refused with
   the new code `inconsistent_host_value` before anything is recorded, run or
-  evented. Fields the harness does not read are not compared.
+  evented. Fields the harness does not read are not compared. A model
+  client's tool call with no JSON form is refused the same way, unless only
+  its arguments have none (those are recorded as unusable and never run).
+- A tool result with no JSON form (a BigInt, a cycle, a `toJSON()` that
+  throws) is recorded as the tool failing, with the fixed text "The tool's
+  result could not be serialised, so it was not recorded.", and the run
+  continues. Nothing of the value is stored.
 - When a provider response item's identifiers name both a usable and a
   refused call, both calls are refused. A step is sealed once, as it is
   written, and sealing its own output again changes nothing.

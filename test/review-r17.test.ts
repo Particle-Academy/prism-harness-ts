@@ -276,7 +276,11 @@ describe('item 2: run-state keys on a host step are read as absent', () => {
           const step: JsonObject = { type: 'assistant', content: '', tool_calls: [{ id: 'h1', name: 'echo', arguments: { n: 4 } }], additional_content: {},
             tool_approval_requests: [{ approval_id: 'apr_h', tool_call_id: 'h1', arguments_format: 1 }], ...forged };
           if (channel === 'record') await r.session().thread().record([step], runId);
-          else await r.durable.raw(r.threadKey(), [step], runId);
+          // Raw, as a store holds it: with the record of its unsupplied calls
+          // (none) that Thread.record() writes on a park. A step stored with
+          // no record and no recorded offer is refused at the resume
+          // (offer_probe_required: unsupplied-record-missing.test.ts).
+          else await r.durable.raw(r.threadKey(), [{ ...step, harness_unsupplied: [] }], runId);
           const state = pausedRunState(await r.rows());
           expect(state).not.toBeNull();
           expect({ binding: state!.binding, tree: state!.tree, planLedger: state!.planLedger, agentSpend: state!.agentSpend }).toEqual({ binding: null, tree: null, planLedger: null, agentSpend: null });

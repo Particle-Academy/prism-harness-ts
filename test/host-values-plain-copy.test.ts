@@ -108,6 +108,30 @@ describe('a model client\'s tool calls are read once', () => {
     expect(r.ran).toEqual([]);
   });
 
+  // A call with no JSON form at all is refused, unless only its ARGUMENTS
+  // have none (those are unusable arguments: recorded as such, never run).
+  for (const [label, make] of [
+    ['an extra field holding a BigInt', () => ({ id: 'c1', name: 'free', arguments: { a: 1 }, extra: 10n })],
+    ['a toJSON that throws', () => ({ id: 'c1', name: 'free', arguments: { a: 1 }, toJSON: () => { throw new Error('no form'); } })],
+  ] as [string, () => unknown][]) {
+    it(`a call with no JSON form (${label}): refused, nothing recorded, no handler`, async () => {
+      let n = 0;
+      const r = rig(async () => (n++ > 0 ? { text: 'Done.', finishReason: 'stop' } : { text: '', finishReason: 'tool_calls', toolCalls: [make() as never] }));
+      expect(await r.runtime.send(r.session(), 'go').then(() => 'ok', errCode)).toBe('inconsistent_host_value');
+      expect(await r.assistantRows()).toEqual([]);
+      expect(r.ran).toEqual([]);
+    });
+  }
+
+  it('a call whose ARGUMENTS alone have no JSON form is recorded with unusable arguments, and never runs', async () => {
+    let n = 0;
+    const r = rig(async () => (n++ > 0 ? { text: 'Done.', finishReason: 'stop' } : { text: '', finishReason: 'tool_calls', toolCalls: [{ id: 'c1', name: 'free', arguments: { a: 10n } } as never] }));
+    expect(await r.runtime.send(r.session(), 'go').then(() => 'ok', errCode)).toBe('ok');
+    expect(r.ran).toEqual([]);
+    const calls = (await r.assistantRows()).flatMap((row) => row.tool_calls as JsonObject[]);
+    expect(calls.map((call) => call.arguments_malformed)).toEqual([true]);
+  });
+
   it('control: an honest call with extra fields of its own runs once', async () => {
     let n = 0;
     const r = rig(async () => (n++ > 0 ? { text: 'Done.', finishReason: 'stop' }
@@ -149,4 +173,35 @@ describe('a row a host records is checked against its own JSON form', () => {
     await r.session().thread().record([{ type: 'user', content: 'q' }, { type: 'assistant', content: 'hi', tool_calls: [call], tool_approval_requests: [{ approval_id: 'a', tool_call_id: 'h1', source: 'host' }] } as unknown as JsonObject]);
     expect((await r.session().thread().messages()).length).toBe(2);
   });
+});
+
+describe('a tool result with no JSON form', () => {
+  // Detected only after the handler ran: the call's ONE outcome is the tool
+  // failing, with a fixed text (nothing of the value, and no error text, is
+  // stored), never "interrupted"; the run goes on as after any failure.
+  const FAILED = "The tool failed: The tool's result could not be serialised, so it was not recorded.";
+  const cyclic = (): unknown => { const o: Record<string, unknown> = {}; o.self = o; return o; };
+  for (const [label, value] of [
+    ['a BigInt', () => 10n],
+    ['a cycle', cyclic],
+    ['a toJSON that throws', () => ({ toJSON: () => { throw new Error('secret 42'); } })],
+  ] as [string, () => unknown][]) {
+    it(`${label}: the call is recorded as the tool failing, and the run continues`, async () => {
+      let n = 0;
+      const sent: LlmRequest[] = [];
+      const tools = new ToolRegistry().register({ name: 'free', handle: async () => value() as string });
+      const runtime = new AgentRuntime({
+        modes: new ModeRegistry({ default: 'w', modes: { w: { system_prompt: 'W.', tools: ['free'], max_steps: 4 } } }),
+        tools,
+        client: async (request) => { sent.push(request); return n++ > 0 ? { text: 'Done.', finishReason: 'stop' } : { text: '', finishReason: 'tool_calls', toolCalls: [{ id: 'c1', name: 'free', arguments: { a: 1 } }] }; },
+      });
+      const harness = new PrismHarness({ drivers: { e: () => new Store('volatile'), d: () => new Store('durable') }, stores: { ephemeral: 'e', durable: 'd' }, runtime });
+      const session = harness.for({ type: 'User', id: 1 }).session('r') as unknown as Session;
+      const response = await runtime.send(session, 'go');
+      expect(response.text).toBe('Done.');
+      const results = (await session.thread().messages()).flatMap(({ message }) => (message.type === 'tool_result' ? message.tool_results as JsonObject[] : []));
+      expect(results.map((entry) => entry.result)).toEqual([FAILED]);
+      expect(JSON.stringify(await session.thread().messages())).not.toContain('secret 42');
+    });
+  }
 });
