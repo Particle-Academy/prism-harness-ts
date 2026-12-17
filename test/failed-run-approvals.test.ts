@@ -3,7 +3,8 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {describe, expect, it} from 'vitest';
 import {AgentRuntime, FileSessionStore, HarnessEvents, MemorySessionStore, ModeRegistry, PrismHarness, RunBudget, RunContext,
-  SubagentRunner, ToolAuthorizer, ToolRegistry, recordApproval, type HarnessEvent, type JsonObject, type LlmResponse, type Session} from '../src/index.js';
+  SubagentRunner, ToolAuthorizer, ToolRegistry, recordApproval, type HarnessEvent, type JsonObject, type JsonValue, type LlmResponse, type Session} from '../src/index.js';
+import {assistantRow, pendingApprovalIds} from '../src/thread-rows.js';
 
 /*
  * G-500, the reference's final design (PHP #181): an approval decided into a
@@ -138,6 +139,28 @@ async function failed(r: Rig, resumes = 0, beforeDecide?: (asked: string) => Pro
 
 type Rig = Awaited<ReturnType<typeof rig>>;
 
+/** Edit the stored payload of the paused step row in place. */
+async function editStep(r: Rig, edit: (message: JsonObject) => JsonObject, session: Session = r.session()): Promise<void> {
+  const key = (session.thread() as unknown as {key: string}).key;
+  const log = (await r.store.readLog(key)) ?? [];
+  let at = log.length - 1;
+  while (at >= 0 && !(Array.isArray((log[at]!.message as JsonObject).tool_approval_requests) && ((log[at]!.message as JsonObject).tool_approval_requests as JsonValue[]).length > 0)) at -= 1;
+  if (at < 0) throw new Error('No parked step row.');
+  log[at] = {...log[at]!, message: edit(structuredClone(log[at]!.message as JsonObject))};
+  await r.store.clearLog(key);
+  await r.store.appendLog(key, log);
+}
+
+/** A step written before the park mark and its stamp existed. */
+function legacy(message: JsonObject): JsonObject {
+  delete message[PARK_MARK];
+  delete message[UNSUPPLIED];
+  return message;
+}
+
+const PARK_MARK = 'harness_park_mark';
+const UNSUPPLIED = 'harness_unsupplied';
+
 /** The last result each tool's call reads. */
 async function lastResults(r: Rig): Promise<Record<string, string>> {
   const out: Record<string, string> = {};
@@ -200,9 +223,9 @@ describe('G-500: approvals decided into a failed run (PHP #181 ChildCallRevocati
   it('never runs an approval once the failed run id is begun again (Q3)', async () => {
     const r = await rig();
     const ids = await failed(r);
-    await r.session().beginRun(ids.failed, 'work', 'anthropic', 'm', 'none', 0);
-
-    // The entry is merged, never replaced: its marks survive.
+    // A stored step names the failed run: its id is never begun again, so its
+    // record keeps its marks.
+    await expect(r.session().beginRun(ids.failed, 'work', 'anthropic', 'm', 'none', 0)).rejects.toMatchObject({code: 'run_id_taken'});
     expect((await r.records())[ids.failed]).toMatchObject({ended: 'failed'});
     await continued(r);
 
@@ -210,10 +233,11 @@ describe('G-500: approvals decided into a failed run (PHP #181 ChildCallRevocati
   });
 
   for (const dropAll of [false, true]) {
-    it(`still resumes the current parked run when it never had a run record (${dropAll ? 'no record at all' : 'its own entry missing'})`, async () => {
+    it(`still resumes a legacy parked run that never had a run record (${dropAll ? 'no record at all' : 'its own entry missing'})`, async () => {
       const r = await rig({revoked: null});
       const asked = (await r.session().run())!.id;
-      // Written before the run record existed.
+      // Written before the run record and the park mark existed.
+      await editStep(r, legacy);
       await editRecord(r, s => { if (dropAll) return null; delete runsOf(s)[asked]; return s; });
       await r.approveAll();
 
@@ -224,7 +248,11 @@ describe('G-500: approvals decided into a failed run (PHP #181 ChildCallRevocati
 
   it('refuses a parked run that never had a run record once the run resuming it does not continue it', async () => {
     const r = await rig();
-    const ids = await failed(r, 0, async asked => editRecord(r, s => { delete runsOf(s)[asked]; return s; }));
+    const ids = await failed(r, 0, async asked => {
+      // A legacy step: written before the park mark existed.
+      await editStep(r, legacy);
+      await editRecord(r, s => { delete runsOf(s)[asked]; return s; });
+    });
     await editRecord(r, s => { delete runsOf(s)[ids.asked]; delete runsOf(s)[ids.failed]; return s; });
     await continued(r);
 
@@ -290,4 +318,196 @@ describe('G-500: approvals decided into a failed run (PHP #181 ChildCallRevocati
     expect(r.handlers).toEqual({alpha: 1, bravo: 0, charlie: 0});
     expect((await lastResults(r)).charlie).toBe(FAILED);
   });
+  // The park mark. The run's own park carries a fresh mark in its step row
+  // and in the parking run's durable record. A step this build parked resumes
+  // only when the asking run's record carries the same mark.
+
+  it('R5b: never runs a consumed approval after the record is lost and the asking run id is begun again', async () => {
+    const r = await rig();
+    const ids = await failed(r);
+    await editRecord(r, () => null);
+
+    // A run id a stored step names is never begun again.
+    await expect(r.session().beginRun(ids.asked, 'work', 'anthropic', 'm', 'none', 0)).rejects.toMatchObject({code: 'run_id_taken'});
+    await continued(r);
+
+    expect(r.handlers).toEqual({alpha: 1, bravo: 0, charlie: 0});
+  });
+
+  for (const [name, entry] of [
+    ['bare entry', {tree: 'none', depth: 0, seq: 1}],
+    ['another mark', {tree: 'none', depth: 0, seq: 1, park_mark: '0'.repeat(32)}],
+  ] as [string, JsonObject][]) {
+    it(`R5b: never runs a consumed approval from an asking-run record recreated without its park mark (${name})`, async () => {
+      const r = await rig();
+      const ids = await failed(r);
+      // The store loses the record, and something writes the asking run's
+      // entry back without the step's mark.
+      await editRecord(r, () => ({seq: 1, runs: {[ids.asked]: entry}}));
+      await continued(r);
+
+      expect(r.handlers).toEqual({alpha: 1, bravo: 0, charlie: 0});
+      expect((await lastResults(r)).charlie).toBe(UNACCOUNTED);
+    });
+  }
+
+  it('R5b: never recreates a lost asking-run record from the step mark', async () => {
+    const r = await rig();
+    const ids = await failed(r);
+    const mark = (await stepRow(r.session())).message[PARK_MARK];
+    expect(typeof mark).toBe('string');
+    await editRecord(r, () => null);
+
+    await (r.session() as unknown as {rememberParkMark(runId: string, mark: string): Promise<void>}).rememberParkMark(ids.asked, mark as string);
+    expect(Object.keys(await r.records())).not.toContain(ids.asked);
+    await continued(r);
+
+    expect(r.handlers).toEqual({alpha: 1, bravo: 0, charlie: 0});
+  });
+
+  it('refuses a step this build parked whose mark was removed, even with its record intact', async () => {
+    const r = await rig({revoked: null});
+    await editStep(r, (message) => { delete message[PARK_MARK]; return message; });
+    await r.approveAll();
+    await r.resume();
+
+    // Stamped by this build but unmarked: never read as legacy.
+    expect(r.handlers).toEqual({alpha: 0, bravo: 0, charlie: 0});
+    expect((await lastResults(r)).alpha).toBe(UNACCOUNTED);
+  });
+
+  it('refuses a step this build parked once the asking run lost its record, even when the resume continues it', async () => {
+    const r = await rig({revoked: null});
+    const asked = (await r.session().run())!.id;
+    await editRecord(r, s => { delete runsOf(s)[asked]; return s; });
+    await r.approveAll();
+    await r.resume();
+
+    expect(r.handlers).toEqual({alpha: 0, bravo: 0, charlie: 0});
+    expect((await lastResults(r)).alpha).toBe(UNACCOUNTED);
+  });
+
+  it('refuses a marked step that lost its stamp as tampered (offer_probe_required), never as legacy', async () => {
+    const r = await rig({revoked: null});
+    await editStep(r, (message) => { delete message[UNSUPPLIED]; return message; });
+    await r.approveAll();
+
+    expect(await r.resume()).toMatchObject({code: 'offer_probe_required'});
+    expect(r.handlers).toEqual({alpha: 0, bravo: 0, charlie: 0});
+  });
+
+  it('refuses a marked step whose stamp was edited to name no unsupplied call (offer_probe_required)', async () => {
+    const r = await rig({revoked: null});
+    // A parked call no source supplied, edited out of the stamp, the mark kept.
+    await editStep(r, (message) => ({...message, [UNSUPPLIED]: [{tool_call_id: 'c-bravo'}]}));
+    await r.approveAll();
+    expect(await r.resume()).toMatchObject({code: 'offer_probe_required'});
+    expect(r.handlers).toEqual({alpha: 0, bravo: 0, charlie: 0});
+  });
+
+  it('refuses a marked step whose stored tool names were edited (offer_probe_required)', async () => {
+    const r = await rig({revoked: null});
+    await editStep(r, (message) => ({...message, harness_tool_names: ['alpha']}));
+    await r.approveAll();
+    expect(await r.resume()).toMatchObject({code: 'offer_probe_required'});
+    expect(r.handlers).toEqual({alpha: 0, bravo: 0, charlie: 0});
+  });
+
+  // Invariant: EVERY park the runtime writes carries the mark, in the step row
+  // and in the parking run's record. If one path did not, "no mark" would
+  // become normal.
+  for (const path of ['runtime park', 'host-step park', 'subagent child', 're-park after partial decisions'] as const) {
+    it(`writes the park mark on every park path (${path})`, async () => {
+      if (path === 'subagent child') {
+        const r = await rig({revoked: null});
+        await assertMarked(r.store, r.session());
+        return;
+      }
+      const t = await topRig(path === 'host-step park' ? () => ['alpha'] : (n) => (n === 1 ? ['alpha', 'bravo'] : ['bravo']));
+      if (path === 'host-step park') {
+        // A host step with a pending approval: the runtime's resume parks again.
+        await t.session.thread().record([
+          {type: 'user', content: 'hi'},
+          assistantRow('', [{id: 'call_h', name: 'alpha', arguments: {}}], {}, [{approval_id: 'apr_h', tool_call_id: 'call_h', arguments_format: 1}]) as unknown as JsonObject,
+        ]);
+        await recordApproval(t.session, 'apr_h', true);
+        await t.runtime.send(t.session, '');
+        expect(await pending(t.session)).toHaveLength(1);
+        await assertMarked(t.store, t.session);
+        return;
+      }
+      await t.runtime.send(t.session, 'go');
+      await assertMarked(t.store, t.session);
+      if (path === 're-park after partial decisions') {
+        const [first] = await pending(t.session);
+        // One of the two decided: the resume answers the other, and its own
+        // model step parks again, under the resuming run.
+        await recordApproval(t.session, first!, true);
+        await t.runtime.send(t.session, '');
+        expect(await pending(t.session)).toHaveLength(1);
+        await assertMarked(t.store, t.session);
+      }
+    });
+  }
+
+  it('a host-written step carries no park mark, and a host cannot give it one', async () => {
+    const t = await topRig(() => []);
+    await t.session.thread().record([
+      {type: 'user', content: 'hi'},
+      {...assistantRow('', [{id: 'call_h', name: 'alpha', arguments: {}}], {}, [{approval_id: 'apr_h', tool_call_id: 'call_h', arguments_format: 1}]), [PARK_MARK]: 'f'.repeat(32)} as unknown as JsonObject,
+    ], 'run_' + '1'.repeat(24));
+
+    const step = await stepRow(t.session);
+    expect(step.harness).toBe(false);
+    expect(step.message[PARK_MARK]).toBeUndefined();
+  });
 });
+
+/** The paused step's stored row: its message, run id, and whether the runtime wrote it. */
+async function stepRow(session: Session): Promise<{message: JsonObject; runId: string | null; harness: boolean}> {
+  const entries = await session.thread().messages();
+  const rows = await session.thread().readerRows();
+  for (let at = entries.length - 1; at >= 0; at--) {
+    const message = entries[at]!.message;
+    if (Array.isArray(message.tool_approval_requests) && message.tool_approval_requests.length > 0) {
+      return {message, runId: entries[at]!.runId, harness: rows[at]?.harness === true};
+    }
+  }
+  throw new Error('No parked step row.');
+}
+
+/** That a session's paused step carries a mark, and its parking run's record the same one. */
+async function assertMarked(store: FileSessionStore, session: Session): Promise<void> {
+  const step = await stepRow(session);
+  const mark = step.message[PARK_MARK];
+  const runs = ((await store.get(`${session.key()}:run-trees`))?.runs ?? {}) as Record<string, JsonObject>;
+
+  expect(step.harness).toBe(true);
+  expect(mark).toMatch(/^[0-9a-f]{32}$/);
+  expect(runs[step.runId!]?.park_mark).toBe(mark);
+}
+
+async function pending(session: Session): Promise<string[]> {
+  return pendingApprovalIds((await session.thread().messages()).map((entry) => entry.message));
+}
+
+/** A top-level session in mode `top` (alpha and bravo gated); request n asks for `calls(n)`. */
+async function topRig(calls: (n: number) => string[]) {
+  let n = 0;
+  const client = async (): Promise<LlmResponse> => {
+    n += 1;
+    const names = calls(n);
+    return names.length === 0 ? {text: 'done', finishReason: 'stop', costUsd: 0}
+      : {text: '', finishReason: 'tool_calls', costUsd: 0, toolCalls: names.map((name) => ({id: `${name}_${n}`, name, arguments: {}}))};
+  };
+  const modes = new ModeRegistry({default: 'top', modes: {top: {system_prompt: 'Top.', tools: ['alpha', 'bravo'], max_steps: 30, requires_approval: ['alpha', 'bravo']}}});
+  const tools = new ToolRegistry();
+  for (const name of ['alpha', 'bravo']) tools.register({name, handle: () => `ran:${name}`});
+  const runtime = new AgentRuntime({client, modes, tools});
+  const store = new FileSessionStore(await mkdtemp(join(tmpdir(), 'g500pm-')));
+  const harness = new PrismHarness({drivers: {memory: () => new MemorySessionStore(), files: () => store}, stores: {ephemeral: 'files', durable: 'files'}, runtime});
+  const session = harness.for({type: 'User', id: 2}).session('top');
+  await session.usingMode('top');
+
+  return {runtime, store, session};
+}
