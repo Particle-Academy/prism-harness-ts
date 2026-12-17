@@ -157,6 +157,41 @@ describe('only structural marks are removed: tool arguments and every other fiel
   });
 });
 
+describe('a mark inside any replayed result is removed, whatever the result type is called', () => {
+  // The boundary is the position (a block's own content list), not the type
+  // string: a plain tool_result, an unknown odd_result, and any entry of
+  // provider_tool_results. A tool call's input is still never touched.
+  const step = (): JsonObject => ({ type: 'assistant', content: 'Noted.', tool_calls: [], tool_approval_requests: [], additional_content: {
+    content_blocks: [
+      { type: 'tool_result', tool_use_id: 'a', content: [{ type: 'text', text: 'r', cache_control: MARK }] },
+      { type: 'odd_result', tool_use_id: 'b', cache_control: MARK, content: [{ type: 'text', text: 'o', cache_control: MARK }] },
+      { type: 'tool_use', id: 'tu', name: 'remember', input: { content: [{ cache_control: 'kept' }] } },
+    ],
+    provider_tool_results: [{ type: 'odd', content: [{ type: 'document', cache_control: MARK }] }],
+  } });
+  const expected: JsonObject = {
+    content_blocks: [
+      { type: 'tool_result', tool_use_id: 'a', content: [{ type: 'text', text: 'r' }] },
+      { type: 'odd_result', tool_use_id: 'b', content: [{ type: 'text', text: 'o' }] },
+      { type: 'tool_use', id: 'tu', name: 'remember', input: { content: [{ cache_control: 'kept' }] } },
+    ],
+    provider_tool_results: [{ type: 'odd', content: [{ type: 'document' }] }],
+  };
+
+  it('odd_result: stripped on write and on read, the input kept', async () => {
+    const { session, durable } = rig(() => ({ text: 'Done.', finishReason: 'stop' }));
+    await session.thread().record([{ type: 'user', content: 'Hi' }, step()]);
+    const raw = (await durable.get(`${session.key()}:thread`)) as { messages: Array<{ message: JsonObject }> };
+    expect(JSON.stringify(raw.messages[1]!.message.additional_content)).toBe(JSON.stringify(expected));
+
+    await durable.put(`${session.key()}:thread`, { messages: [
+      { position: 1, message: { type: 'user', content: 'Hi' }, run_id: null, recorded_at: '2026-01-01T00:00:00.000Z' },
+      { position: 2, message: step(), run_id: 'run-old', recorded_at: '2026-01-01T00:00:00.000Z', harness: true },
+    ] });
+    expect(JSON.stringify((await session.thread().messages())[1]!.message.additional_content)).toBe(JSON.stringify(expected));
+  });
+});
+
 function isObject(value: unknown): value is JsonObject {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
