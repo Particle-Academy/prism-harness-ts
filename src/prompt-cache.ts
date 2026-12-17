@@ -174,22 +174,43 @@ export function hostMarksFromOptions(options: Readonly<JsonObject>): HostMark[] 
   const marks: HostMark[] = [];
   const toolResult = options.tool_result_cache_type;
   if (typeof toolResult === 'string' && toolResult !== '') marks.push({ at: 'messages', ttl: '5m' });
-  const automatic = options.cache_control;
-  if (typeof automatic === 'object' && automatic !== null && !Array.isArray(automatic) && Object.keys(automatic).length > 0) {
-    marks.push({ at: 'auto', ttl: (automatic as JsonObject).ttl === '1h' ? '1h' : '5m' });
-  }
+  const automatic: unknown = options.cache_control;
+  if (isHostMark(automatic)) marks.push({ at: 'auto', ttl: ttlOf(automatic) === '1h' ? '1h' : '5m' });
 
   return marks;
+}
+
+/**
+ * Whether a host's `cache_control` option holds a mark, read by its shape and
+ * never by its value type: a plain object with any key, a Map with any entry,
+ * and any other object (a class instance or a wrapper, whatever it exposes),
+ * since a client that serialises it may send a mark. A list or a scalar holds
+ * none.
+ */
+function isHostMark(value: unknown): value is object {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  if (value instanceof Map) return value.size > 0;
+  const prototype: unknown = Object.getPrototypeOf(value);
+  if (prototype === Object.prototype || prototype === null) return Object.keys(value).length > 0;
+  return true;
+}
+
+/** A mark's `ttl`, read from a Map entry or an own data property: never through a getter. */
+function ttlOf(mark: object): unknown {
+  if (mark instanceof Map) return mark.get('ttl');
+  return Object.getOwnPropertyDescriptor(mark, 'ttl')?.value;
 }
 
 /**
  * A sensitive mode's context and conversation never sit before a cache mark.
  * The harness places none after the mode prompt (its conversation mark is
  * off), so a host's mark after it would cache them: refused with
- * `cache_policy_widened`. Only providers the harness marks.
+ * `cache_policy_widened`. Read from the request's shape for every provider,
+ * never from the provider's name: a provider registered under any name may
+ * send the mark.
  */
-export function refuseSensitiveMarks(providerName: string, sensitive: boolean, host: readonly HostMark[]): void {
-  if (!sensitive || !MARK_PROVIDERS.includes(asciiLower(providerName))) return;
+export function refuseSensitiveMarks(_providerName: string, sensitive: boolean, host: readonly HostMark[]): void {
+  if (!sensitive) return;
   if (host.some((mark) => mark.at !== 'tools')) {
     throw new HarnessError('cache_policy_widened', "A sensitive mode's context and conversation may not sit before a cache mark; remove the host's cache marks after the system prompt from this mode.");
   }
