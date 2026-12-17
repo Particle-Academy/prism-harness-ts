@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Changed: the public tool registry drops a name nothing supplies
+
+- `ToolRegistry.resolve()` and `resolveDetailed()` leave a name nothing
+  supplies out of the result, never granting anything for it, as the PHP
+  reference does; they no longer throw `tool_not_available` for it. An agent
+  namespace's registry (`forAgent(name)`) still refuses a name it does not
+  register, as the reference's does. A turn is unchanged: a tool the mode
+  lists that nothing supplies is not offered, and a name the caller adds
+  that the mode does not list is still refused with `tool_not_available`.
+
 ### Fixed: a host row that keeps non-object entries beside a copied call
 
 - A host assistant row whose `tool_calls` hold an exact copy of an earlier

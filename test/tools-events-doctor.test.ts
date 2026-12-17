@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { describe, expect, it } from 'vitest';
 import {
+  AgentRuntime,
   FileSessionStore,
   HarnessEvents,
   MemorySessionStore,
@@ -80,6 +81,30 @@ describe('ToolRegistry', () => {
     const registry = new ToolRegistry().registerProvider(() => [tool('mcp:read')]);
 
     expect([...(await registry.resolve(['*'], await aSession())).keys()]).toEqual(['mcp:read']);
+  });
+});
+
+describe('a turn over the public registry default', () => {
+  const rig = (modeTools: string[]) => {
+    const offered: string[][] = [];
+    const runtime = new AgentRuntime({
+      modes: new ModeRegistry({ default: 'm', modes: { m: { system_prompt: 'M.', tools: modeTools } } }),
+      tools: new ToolRegistry().register(tool('search')),
+      client: async (request) => { offered.push(request.tools.map((entry) => entry.name)); return { text: 'done', finishReason: 'stop' }; },
+    });
+    return { runtime, offered };
+  };
+
+  it('a tool the mode lists that nothing supplies is not offered, and the turn runs', async () => {
+    const r = rig(['search', 'ghost']);
+    await r.runtime.send(await aSession(), 'go');
+    expect(r.offered).toEqual([['search']]);
+  });
+
+  it('a name the caller adds that nothing supplies, under a wildcard mode, is still refused', async () => {
+    const r = rig(['*']);
+    await expect(r.runtime.send(await aSession(), 'go', ['search', 'ghost'])).rejects.toMatchObject({ code: 'tool_not_available' });
+    expect(r.offered).toEqual([]);
   });
 });
 
