@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   AgentRuntime,
+  HarnessError,
   MemorySessionStore,
   ModeRegistry,
   PrismHarness,
@@ -1446,8 +1447,25 @@ async function failure(c: Case): Promise<string | null> {
     await runCase(c);
     return null;
   } catch (error) {
+    // G-540 (ruling (i), reorder rule v2): a result a HOST recorded (the
+    // forged insert) sits where the harness would not have written it. Where
+    // its call's id repeats and the stored order cannot be put right by tool
+    // name alone, it is sent in order against a call whose arguments it
+    // contradicts, and the request is refused before anything is sent.
+    // Arguments never place a result, so that refusal is the expected
+    // outcome. Read from the input only: a host-recorded result whose id two
+    // calls of a step share.
+    if (error instanceof HarnessError && error.code === 'duplicate_tool_call_id' && forgedIntoRepeatedId(c)) return null;
     return error instanceof Error ? `${error.constructor.name}: ${error.message}` : String(error);
   }
+}
+
+/** A host-recorded result whose id two calls of the step it lands in, or of the later step, share. */
+function forgedIntoRepeatedId(c: Case): boolean {
+  if (c.insert?.kind !== 'tool_result') return false;
+  const named = insertCalls(c)[c.insert.call]!;
+  const shared = (calls: readonly { id: string }[]): boolean => calls.filter((call) => call.id === named.id).length > 1;
+  return shared(c.calls) || (c.later !== null && shared(c.later.calls));
 }
 
 /** The invariant a failure names: its text up to the detail. */
@@ -1511,7 +1529,8 @@ describe('G-392 property: approval pairing invariants over generated steps', () 
   // (a) a gated call got no outcome, (b) a call got an extra repeated-id
   // denial, (c) a request paired with an ungated call.
   // 2483776628: the round-13 TS review's replay seed (G-403: a result dropped from the replay).
-  it.each([2034523272, 232174035, 2060958372, 2483776628])('regression seed %i', async (seed) => {
+  // 2502205312, 3684876195, 20341875: G-540 reorder rule v2 (a step the harness writes, sent; host-recorded results out of order, refused).
+  it.each([2034523272, 232174035, 2060958372, 2483776628, 2502205312, 3684876195, 20341875])('regression seed %i', async (seed) => {
     const why = await failure(generate(seed));
     expect(why).toBeNull();
   });
