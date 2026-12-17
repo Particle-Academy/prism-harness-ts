@@ -819,17 +819,26 @@ export class AgentRuntime {
   /**
    * Which of `names` are in this session's offer now (G-493): what a step's
    * park write records for each of its calls. Read as a resume reads it (a
-   * listed tool no source supplies is not offered), the plan tools included;
-   * an offer that cannot be read serves nothing (fail closed).
+   * listed tool no source supplies is not offered), the plan tools included,
+   * with this runtime's holds applied (G-391.4): a tool its mode's skills
+   * declare is offered only when it is in `released`, the held-back names a
+   * skill_read in the PARKING run released. A host's park has no such run,
+   * so it releases nothing. An offer that cannot be read serves nothing
+   * (fail closed).
    * @internal Asked by the thread the session hands out, as it parks a step.
    */
-  async offersNow(session: Session, names: readonly string[]): Promise<Set<string>> {
+  async offersNow(session: Session, names: readonly string[], released: ReadonlySet<string> = new Set()): Promise<Set<string>> {
     try {
       const mode = this.#modes.forAgent(session.agent).resolve(await session.mode());
       const plans = session.planService();
       const planTools = plans === null ? [] : await plans.tools(session, mode.name);
-      const offered = new Set((await this.#offer(session, mode, undefined, planTools, true)).tools.map((tool) => tool.name));
-      return new Set(names.filter((name) => offered.has(name)));
+      const resolved = (await this.#offer(session, mode, undefined, planTools, true)).tools;
+      // The same holds as the run's own offer (ToolOffer.settle).
+      const offer = new ToolOffer();
+      offer.settle(resolved, this.#declared(mode), false);
+      const all = new Set(resolved.map((tool) => tool.name));
+      const current = new Set(offer.current().map((tool) => tool.name));
+      return new Set(names.filter((name) => current.has(name) || (all.has(name) && released.has(name))));
     } catch {
       return new Set();
     }
@@ -845,11 +854,13 @@ export class AgentRuntime {
    * runtime that merely sends never widens it, so a tool only it offers is
    * recorded as not supplied, and never runs, whoever resumes.
    */
-  async #offeredAtPark(session: Session, offered: readonly HarnessTool[], names: readonly string[]): Promise<string[]> {
+  async #offeredAtPark(session: Session, offered: readonly HarnessTool[], released: ReadonlySet<string>): Promise<string[]> {
     const own = offered.map((tool) => tool.name);
-    const answering = session.planRuntime();
-    if (answering === null || answering === this) return own;
-    const served = await answering.offersNow(session, [...new Set(names)]);
+    // ONE answer for every park (offersNow): this runtime's own when it
+    // answers for the session, the answering runtime's otherwise, each with
+    // its holds applied and only this run's releases.
+    const answering = session.planRuntime() ?? this;
+    const served = await answering.offersNow(session, own, released);
     return own.filter((name) => served.has(name));
   }
 
@@ -860,10 +871,10 @@ export class AgentRuntime {
    * resume by a runtime that merely sends never runs what the answering
    * runtime does not offer, whatever the step's record says.
    */
-  async #answeringOffer(session: Session, names: readonly string[]): Promise<ReadonlySet<string> | null> {
+  async #answeringOffer(session: Session, names: readonly string[], released: ReadonlySet<string>): Promise<ReadonlySet<string> | null> {
     const answering = session.planRuntime();
     if (answering === null || answering === this) return null;
-    return answering.offersNow(session, [...new Set(names)]);
+    return answering.offersNow(session, [...new Set(names)], released);
   }
 
   /** Inspect the offer without a run/handler or logical mutation; reads may purge expired entries. */
@@ -2090,7 +2101,7 @@ export class AgentRuntime {
       // step is the last row appended, the one assistant row of the write.
       // What was offered is answered by the runtime that answers for the
       // session, never by one that merely sent (#offeredAtPark).
-      const offeredAtPark = requests.length > 0 ? await this.#offeredAtPark(session, offered, gated.map((call) => call.name)) : offered.map((tool) => tool.name);
+      const offeredAtPark = requests.length > 0 ? await this.#offeredAtPark(session, offered, toolOffer?.released() ?? new Set()) : offered.map((tool) => tool.name);
       const recordedStep = (await recordingInRun(runId, () => thread.record([row], runId, { offered: offeredAtPark }))).filter((entry) => entry.message.type === 'assistant').at(-1);
       // Every result row the harness writes for this step names it (round
       // 15): a tool-call step another writer records while a call runs never
@@ -2454,7 +2465,7 @@ export class AgentRuntime {
       const resolved: { entry: ToolResultEntry; at: number; started: boolean }[] = [];
       // At the resume too, only the answering runtime says what is offered:
       // a call it does not offer is not offered here, whichever runtime resumes.
-      const answering = await this.#answeringOffer(live, work.calls.map((call) => call.name));
+      const answering = await this.#answeringOffer(live, work.calls.map((call) => call.name), toolOffer?.released() ?? new Set());
 
       for (const [index, call] of work.calls.entries()) {
         const input = { id: call.id, name: call.name, arguments: call.arguments, resultId: call.result_id };

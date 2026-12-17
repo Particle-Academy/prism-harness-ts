@@ -85,6 +85,11 @@ export class ToolOffer {
     return activated;
   }
 
+  /** The held-back names a skill read (or the resumed step's stored offer) released in this run. */
+  released(): ReadonlySet<string> {
+    return new Set(this.#applied);
+  }
+
   /** What the run offers now: the resolved offer without the held-back tools no skill read has activated. */
   current(): HarnessTool[] {
     return this.#all.filter((tool) => !this.#held.has(tool.name) || this.#applied.has(tool.name));
