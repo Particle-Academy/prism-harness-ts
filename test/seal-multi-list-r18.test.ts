@@ -6,8 +6,8 @@ import { MemorySessionStore, PrismHarness, type Durability, type JsonObject, typ
 // or a streamed block beside its final one) leaves raw text in NO item: once
 // every call naming an identity is taken, an item takes the first of them.
 // IDENTITY BEATS THE LABEL for a refused call: an item in those three lists
-// whose call_id names its result id, or whose id names its id (never
-// crossed), is sealed whatever its type says; on a call item every argument
+// whose call_id or id equals its id or its result id (crossed too; a usable
+// call is owned only uncrossed) is sealed whatever its type says; on a call item every argument
 // field is sealed. A custom tool item naming no refused call, a null field,
 // and any list other than the three are kept as written. Offline.
 
@@ -90,7 +90,10 @@ describe('one call in several lists, and identity before the label (G-472, G-494
     expect(content.content_blocks).toEqual([{ type: 'tool_use', id: 'c2', input: null, partial_json: '{"city":"Paris"}', arguments: '{"city":"Paris"}' }]);
   });
 
-  it('identities are never crossed (call_id to a result id, id to an id), and only the three lists are read', async () => {
+  it('a refused call is sealed under EITHER of its identities, crossed too, whatever the label; only the three lists are read', async () => {
+    // G-503 (Py review): any item whose call_id or id equals a refused call's
+    // id or result id is sealed. (This row first pinned the crossed items as
+    // kept; a crossed name still names the refused call, so they are sealed.)
     const content = await stored([call('x1', 'r1', RAW)], {
       output_items: [
         { type: 'mystery', id: 'r1', input: FREE },
@@ -99,8 +102,32 @@ describe('one call in several lists, and identity before the label (G-472, G-494
       other_items: [{ type: 'function_call', id: 'x1', call_id: 'r1', arguments: FREE }],
     });
     expect(content).toEqual({
-      output_items: [{ type: 'mystery', id: 'r1', input: FREE }, { type: 'mystery', call_id: 'x1', input: FREE }],
+      output_items: [{ type: 'mystery', id: 'r1', input: ']' }, { type: 'mystery', call_id: 'x1', input: ']' }],
       other_items: [{ type: 'function_call', id: 'x1', call_id: 'r1', arguments: FREE }],
+    });
+  });
+
+  it('the three crossed call-item shapes naming a refused call are sealed: a tool_use and a function entry whose id is its result id, a function_call whose call_id is its id', async () => {
+    const content = await stored([call('x1', 'r1', RAW)], {
+      content_blocks: [{ type: 'tool_use', id: 'r1', name: 'echo', input: { city: 'Paris' } }],
+      tool_calls: [{ id: 'r1', type: 'function', function: { name: 'echo', arguments: USABLE } }],
+      output_items: [{ type: 'function_call', id: 'fc_other', call_id: 'x1', name: 'echo', arguments: USABLE }],
+    });
+    expect(content).toEqual({
+      content_blocks: [{ type: 'tool_use', id: 'r1', name: 'echo', input: ']' }],
+      tool_calls: [{ id: 'r1', type: 'function', function: { name: 'echo', arguments: ']' } }],
+      output_items: [{ type: 'function_call', id: 'fc_other', call_id: 'x1', name: 'echo', arguments: ']' }],
+    });
+  });
+
+  it('a usable call is never owned through a crossed identity: an item naming it crossed is sealed on its own value', async () => {
+    const content = await stored([call('x1', 'r1', USABLE)], {
+      output_items: [{ type: 'function_call', id: 'fc_other', call_id: 'x1', name: 'echo', arguments: '{"a":   2}' }],
+      content_blocks: [{ type: 'tool_use', id: 'r1', name: 'echo', input: '{"b":   3}' }],
+    });
+    expect(content).toEqual({
+      output_items: [{ type: 'function_call', id: 'fc_other', call_id: 'x1', name: 'echo', arguments: '{"a":2}' }],
+      content_blocks: [{ type: 'tool_use', id: 'r1', name: 'echo', input: '{"b":3}' }],
     });
   });
 
