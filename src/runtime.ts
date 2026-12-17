@@ -1319,8 +1319,9 @@ export class AgentRuntime {
       }
       const failure = documentCode(error) ?? runFailure(error);
       // A run that lost its session (the reaper ended it, G-391.5) writes no
-      // end and announces none: its end is the one already written.
-      const lost = error instanceof HarnessError && error.code === 'session_lock_lost';
+      // end and announces none: its end is the one already written. Its code
+      // is read guarded: a getter that throws is not a lost run.
+      const lost = errorCode(error) === 'session_lock_lost';
 
       try {
         if (!lost) await session.failRun(runId, failure);
