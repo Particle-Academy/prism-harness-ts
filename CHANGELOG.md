@@ -96,8 +96,9 @@
 - What a parked step records as offered applies the same holds, through one
   answer for the runtime's own park, a host's park and a park by a runtime
   that does not answer for the session: a held-back tool counts as offered
-  only when a `skill_read` in the parking run released it. A host's park
-  releases nothing.
+  only when a `skill_read` in the parking run released it, through a skill
+  the runtime that runs it holds that tool behind. A host's park releases
+  nothing.
 
 ### Added: durable cross-process cancel (G-285)
 

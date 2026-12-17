@@ -29,6 +29,8 @@ export class ToolOffer {
   readonly #held = new Set<string>();
   /** Held-back names the run offers now. */
   readonly #applied = new Set<string>();
+  /** By held-back name the run offers now: the skills that released it. */
+  readonly #releasedBy = new Map<string, Set<string>>();
   /** Skills read since the last boundary, in read order. */
   readonly #read = new Set<string>();
 
@@ -49,7 +51,7 @@ export class ToolOffer {
       this.#bySkill.set(skill, kept);
       for (const name of kept) {
         this.#held.add(name);
-        if (resumed) this.#applied.add(name);
+        if (resumed) this.#release(name, skill);
       }
     }
 
@@ -76,8 +78,9 @@ export class ToolOffer {
   apply(): Map<string, string[]> {
     const activated = new Map<string, string[]>();
     for (const skill of this.#read) {
-      const fresh = this.#bySkill.get(skill)!.filter((name) => !this.#applied.has(name));
-      for (const name of fresh) this.#applied.add(name);
+      const names = this.#bySkill.get(skill)!;
+      const fresh = names.filter((name) => !this.#applied.has(name));
+      for (const name of names) this.#release(name, skill);
       if (fresh.length > 0) activated.set(skill, fresh);
     }
     this.#read.clear();
@@ -85,9 +88,19 @@ export class ToolOffer {
     return activated;
   }
 
-  /** The held-back names a skill read (or the resumed step's stored offer) released in this run. */
-  released(): ReadonlySet<string> {
-    return new Set(this.#applied);
+  #release(name: string, skill: string): void {
+    this.#applied.add(name);
+    const by = this.#releasedBy.get(name) ?? new Set<string>();
+    by.add(skill);
+    this.#releasedBy.set(name, by);
+  }
+
+  /**
+   * The held-back names released in this run (by a skill read, or by the
+   * resumed step's stored offer), each with the skills that released it.
+   */
+  released(): ReadonlyMap<string, ReadonlySet<string>> {
+    return new Map([...this.#releasedBy].map(([name, skills]) => [name, new Set(skills)]));
   }
 
   /** What the run offers now: the resolved offer without the held-back tools no skill read has activated. */
