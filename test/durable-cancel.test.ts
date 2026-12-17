@@ -620,14 +620,44 @@ describe('durable cross-process cancel (G-285)', () => {
     const pending = await r.pending(child);
     expect(pending).toHaveLength(1);
     expect(await approvalStatus(child, pending[0]!)).toBe('cancelled');
+    // The child's own run reads cancelled, from another process too, and
+    // says why (R5): the tree's cancel reached a run no process was running.
+    const childRunId = (await child.run())?.id;
+    expect(typeof childRunId).toBe('string');
+    const read = (await r.web('Ada', true, 'chat::sub::run_op').run())!;
+    expect(read.id).toBe(childRunId);
+    expect(read.status).toBe('cancelled');
+    expect(read.failure).toBe('cancelled');
 
     const requests = r.requests.length;
+    const ran = { ...r.ran };
     r.text('A cancelled child must never be asked for.');
     expect(code(await recordApproval(child, pending[0]!, true).then(() => null, (error: unknown) => error))).toBe('approval_not_pending');
     expect(code(await r.runtime.send(child, '').then(() => null, (error: unknown) => error))).toBe('run_cancelled');
     expect(code(await r.runtime.send(child, 'Carry on').then(() => null, (error: unknown) => error))).toBe('run_cancelled');
     expect(r.requests).toHaveLength(requests);
+    // No tool of the tree runs again: none at all after the cancel.
+    expect(r.ran).toEqual(ran);
     expect(r.ran.weather).toBe(0);
+    expect((await r.web('Ada', true, 'chat::sub::run_op').run())?.status).toBe('cancelled');
+  });
+
+  // G-502 (open): a run-tree cancel does not yet announce run.cancelled for a
+  // member run parked in ANOTHER session that nothing touches afterwards. Its
+  // status reads cancelled (above); the event is the gap. Kept here, skipped,
+  // so the gap stays visible until G-502 lands and this is unskipped.
+  it.skip('G-502: a run-tree cancel does not yet emit run.cancelled for member runs in other sessions that nothing touches; their status reads cancelled', async () => {
+    const r = await Rig.make({ modes: delegating({ tools: ['search', 'run_op'] }, { tools: ['weather'], requires_approval: ['weather'] }) });
+    r.during.search = async () => { await cancel(r.web(), await r.runId()); };
+    r.calls([['run_op', { task: 'Run the billing Op' }]]);
+    r.calls([['weather', { city: 'Detroit' }]]);
+    r.calls([['search', { query: 'billing' }]]);
+    r.text('Never asked for.');
+    await r.turn('send');
+
+    const childRunId = (await r.web('Ada', true, 'chat::sub::run_op').run())?.id;
+    const cancelled = r.events.filter((event) => event.type === 'run.cancelled' && field(event, 'runId') === childRunId);
+    expect(cancelled).toHaveLength(1);
   });
 
   // A plan step held on an approval whose run a person then cancels is
