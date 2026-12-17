@@ -87,14 +87,15 @@ describe('a result whose JSON form drops or nulls part of it', () => {
     ['a top-level Symbol', () => Symbol('s')],
     ['a function nested in an object', () => ({ a: () => 1, b: 2 })],
     ['a Symbol nested in an object', () => ({ a: Symbol('x'), b: 2 })],
-    ['undefined nested in an object', () => ({ a: undefined, b: 2 })],
     ['a function and a Symbol in an array', () => [1, () => 2, Symbol('x')]],
     ['undefined in an array', () => [1, undefined]],
     ['a hole in an array', () => [1, , 3]], // eslint-disable-line no-sparse-arrays
     ['a function two levels deep', () => ({ outer: { inner: () => 1 }, keep: 'x' })],
     ['a Symbol two levels deep, inside an array', () => ({ outer: [{ inner: Symbol('x') }] })],
-    ['undefined two levels deep', () => [{ list: [1, undefined] }]],
-    ['a toJSON that returns undefined', () => ({ toJSON: () => undefined })],
+    ['undefined two levels deep, in an array slot', () => [{ list: [1, undefined] }]],
+    ['undefined in an array a toJSON returns', () => ({ a: { toJSON: () => [undefined] } })],
+    ['a function as an object property', () => ({ a: { b: () => 1 } })],
+    ['a top-level toJSON that returns undefined', () => ({ toJSON: () => undefined })],
     ['a nested toJSON that returns a function', () => ({ a: { toJSON: () => () => 1 } })],
     ['NaN', () => ({ n: Number.NaN })],
     ['Infinity', () => [Number.POSITIVE_INFINITY]],
@@ -126,6 +127,12 @@ describe('results with a faithful JSON form are unchanged', () => {
     ['a Date (toJSON)', () => ({ at: new Date(0) }), '{"at":"1970-01-01T00:00:00.000Z"}'],
     ['a class instance', () => new (class { a = 1; })(), '{"a":1}'],
     ['the same object twice (not a cycle)', () => { const shared = { v: 1 }; return [shared, shared]; }, '[{"v":1},{"v":1}]'],
+    // An object property whose value is undefined is left out, as JSON.stringify writes it.
+    ['an undefined object property', () => ({ name: 'n', note: undefined }), '{"name":"n"}'],
+    ['an undefined property two levels deep', () => ({ a: { b: undefined, c: 1 } }), '{"a":{"c":1}}'],
+    ['an undefined property inside an array', () => [{ b: undefined, c: 1 }], '[{"c":1}]'],
+    ['an undefined property of what a toJSON returns', () => ({ a: { toJSON: () => ({ x: undefined, y: 2 }) } }), '{"a":{"y":2}}'],
+    ['a property whose toJSON returns undefined', () => ({ a: { toJSON: () => undefined }, b: 1 }), '{"b":1}'],
   ] as [string, () => unknown, string][]) {
     it(`${label}: recorded as its JSON text, ok`, async () => {
       const r = rig([], { B: make }, calls('B'));
@@ -140,6 +147,8 @@ describe('results with a faithful JSON form are unchanged', () => {
   it('the serialiser itself: one text, or nothing', () => {
     expect(resultText('s')).toBe('s');
     expect(resultText(undefined)).toBe('null');
+    expect(resultText({ '': undefined, a: 1 })).toBe('{"a":1}');
+    expect(resultText([undefined])).toBeUndefined();
     expect(resultText({ a: [1, { b: 'c' }] })).toBe('{"a":[1,{"b":"c"}]}');
     expect(resultText({ a: [1, { b: () => 1 }] })).toBeUndefined();
     expect(resultText(10n)).toBeUndefined();
