@@ -13,8 +13,12 @@
   step settles, the release of a start's holds). A run that lost its lease
   writes nothing and is refused `session_lock_lost`. Holds a run takes are not
   fenced. A host's own writes are not fenced.
-- A tool call during which the calling run lost its lease ends the run with
-  `session_lock_lost` instead of becoming a tool result.
+- A subagent start refused because the calling run lost its lease ends that
+  run with `session_lock_lost` instead of becoming a tool result. A plan tool
+  whose write is refused returns the refusal as its result.
+- A subagent's lease is nested under its parent's, up to the root: the child's
+  own writes land only while its lease and every lease above it are held,
+  checked under each ancestor's lease lock in the same step as the write.
 - A child start that fails and cannot be undone because the parent's lease no
   longer holds fails with `session_lock_lost`; the start's own failure is kept
   as the error's `cause`. `HarnessError.sessionLockLost()` takes an optional
@@ -28,8 +32,8 @@
 - A renewal extends a lease only while it is still the run's own and
   unexpired; a lapsed lease is never brought back. Runs now also renew before
   an approved call starts.
-- A subagent's renewals renew the runs above it first, so a parent waiting on
-  a child keeps its session.
+- A run renews bottom-up, its own lease first and then each lease above it to
+  the root, so a parent waiting on a child keeps its session.
 - `Session.forget()` now takes the state's lock, so a forget and a run's state
   write apply one after the other.
 - A run settles its budget holds before it releases its lease.

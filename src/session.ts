@@ -178,7 +178,7 @@ export class Session {
    * F1/F2): its thread rows and its run state are written only while the
    * stored lease still holds it.
    */
-  readonly #runLeases = new Map<string, { token: string; clock: () => number }>();
+  readonly #runLeases = new Map<string, { token: string; clock: () => number; parent: RunWriteFence | null }>();
   /**
    * The runner start THIS Session object is running (G-387 round 11), from
    * its commit (b) until its run ends: the start's own reads see what it
@@ -1423,7 +1423,7 @@ export class Session {
    * after a reaper's bump) the next run takes a NEW token, so every run still
    * holding the old one finds its writes refused.
    */
-  async takeRunLease(runId: string, seconds: number, now: number, resume: boolean, clock: () => number = systemSeconds): Promise<string> {
+  async takeRunLease(runId: string, seconds: number, now: number, resume: boolean, clock: () => number = systemSeconds, parent: RunWriteFence | null = null): Promise<string> {
     // Under the THREAD lock too: a run's own write checks its fence inside
     // that lock, so a takeover (a new token) waits for a write already past
     // its fence, and the lease never changes hands in the middle of one.
@@ -1436,7 +1436,10 @@ export class Session {
       await this.#mirrorLease(token);
       return { record: leaseRecord(token, { ...live, [runId]: now + seconds }), value: token };
     }));
-    this.#runLeases.set(runId, { token, clock });
+    // A subagent child's lease is nested under its parent's (`parent`, the
+    // fence of the run that started it): it is held only while every lease
+    // above it is too.
+    this.#runLeases.set(runId, { token, clock, parent });
     return token;
   }
 
@@ -1473,7 +1476,7 @@ export class Session {
    */
   runFence(runId: string): RunWriteFence | null {
     const held = this.#runLeases.get(runId);
-    return held === undefined ? null : { session: this, token: held.token, runId, clock: held.clock };
+    return held === undefined ? null : { session: this, token: held.token, runId, clock: held.clock, parent: held.parent };
   }
 
   /**
@@ -1583,10 +1586,32 @@ export class Session {
    */
   async holdsRunLease(token: string, runId: string, now: number): Promise<boolean> {
     const record = parseLease(await this.#lockStore.get(this.#leaseKey()));
-    return record !== null && ownsUnexpired(record, token, runId, now);
+    if (record === null || !ownsUnexpired(record, token, runId, now)) return false;
+    // A nested lease holds only while every lease above it does, each on its
+    // own clock.
+    const held = this.#runLeases.get(runId);
+    const parent = held !== undefined && held.token === token ? held.parent : null;
+    return parent === null || await parent.session.holdsRunLease(parent.token, parent.runId, parent.clock());
   }
 
   /** End `runId`'s entry when the turn ends, if the lease is still the one it took. @internal */
+  /**
+   * Run `work` under this session's lease lock, the lock every take, renewal,
+   * retake and release of the lease is made under, once `runId`'s entry is
+   * found to be `token`'s and unexpired on `clock`; else throw
+   * session_lock_lost and run nothing. A write `work` makes therefore lands
+   * only while that lease is held, with no retake possible in between.
+   * @internal
+   */
+  async holdingRunLease<T>(token: string, runId: string, clock: () => number, work: () => Promise<T>): Promise<T> {
+    const key = this.#leaseKey();
+    return this.#lockStore.withLock(`${key}-lock`, async () => {
+      const record = parseLease(await this.#lockStore.get(key));
+      if (record === null || !ownsUnexpired(record, token, runId, clock())) throw HarnessError.sessionLockLost();
+      return work();
+    }, 10, 5);
+  }
+
   async releaseRunLease(runId: string, token: string): Promise<void> {
     if (this.#runLeases.get(runId)?.token === token) this.#runLeases.delete(runId);
     await this.#withLease(async (record) => {

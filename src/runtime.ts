@@ -68,7 +68,7 @@ import type { HarnessEvent, HarnessEvents, ToolDecisionEvent } from './events.js
 import { ToolPolicy, argsDigest } from './tool-policy.js';
 import type { AgentMode, ModeRegistry } from './modes.js';
 import { inOwnTurnScope, type ChildRefs, type Session } from './session.js';
-import type { RunWriteFence } from './lease-write.js';
+import { underAncestors, type RunWriteFence } from './lease-write.js';
 import { schemaName, schemaProblems } from './structured.js';
 import { MAX_DEPTH, RunBudget, RunContext, RunLedger, bindingRoute, type ModelBinding, type RunStop } from './subagents.js';
 import { RunTrees, type RunTreeRef, type TreeMembership } from './run-trees.js';
@@ -1224,30 +1224,32 @@ export class AgentRuntime {
       // Inside this try (round 13): a start that committed (b) and fails
       // here, before its run began, ends its own view and is undone too.
       const clock = this.#clock;
-      const taken = await session.takeRunLease(runId, holdTtl, clock(), prompt === '' && started === null, clock);
+      // A runner start's child lease is nested under the lease of the run
+      // that started it (and so on to the root).
+      const parentFence = start?.fence ?? null;
+      const taken = await session.takeRunLease(runId, holdTtl, clock(), prompt === '' && started === null, clock, parentFence);
       lease = taken;
-      runFence = { session, token: taken, runId, clock };
+      const ownFence: RunWriteFence = { session, token: taken, runId, clock, parent: parentFence };
+      runFence = ownFence;
       // The fence asserts the run's own entry is unexpired on the runtime's
       // clock, as the lease was written with it, just before every
       // conditioned write; the store's conditioned write catches a takeover.
-      unfence = fenceRun(runId, async () => { if (!(await session.holdsRunLease(taken, runId, clock()))) throw HarnessError.sessionLockLost(); }, session.runLeaseCondition(taken));
-      // A runner start's child renews its ancestors first, walking up: the
-      // run that started it, then that run's parent, to the root; then its
-      // own. Each link is the same conditional renewal. A parent waiting on
-      // a child keeps its session, and a refusal anywhere stops the chain
-      // there (no later ancestor and not the child is renewed) and the child
-      // with it.
+      unfence = fenceRun(runId, async () => { if (!(await session.holdsRunLease(taken, runId, clock()))) throw HarnessError.sessionLockLost(); }, session.runLeaseCondition(taken),
+        parentFence === null ? undefined : (work) => underAncestors(ownFence, work));
+      // A run renews bottom-up: its own lease first, then the run that
+      // started it, then that run's parent, to the root. Each link is the
+      // same conditional renewal. A parent waiting on a child keeps its
+      // session, and a refusal anywhere stops the chain there with
+      // session_lock_lost: no lease above it is renewed, and the child stops.
       const ancestors = start?.renew ?? null;
       const own = async (): Promise<void> => { await session.renewRunLease(runId, taken, holdTtl, clock()); };
       // What a child of this run calls: this run's own renewal, then its ancestors'.
-      renewLease = async () => {
+      const renew = async (): Promise<void> => {
         await own();
         if (ancestors !== null) await ancestors();
       };
-      this.#leases.set(runId, async () => {
-        if (ancestors !== null) await ancestors();
-        await own();
-      });
+      renewLease = renew;
+      this.#leases.set(runId, renew);
       if (steps !== undefined && stepping?.watchPlan === true) unwatchPlan = await this.#watchPlan(session, steps);
       // A runner start wrote the child's mode with its records (b).
       // A runner start's run is provisional until its task row (round 9).
@@ -2530,9 +2532,10 @@ export class AgentRuntime {
     // recover, and losing the whole turn to one bad call is worse. A refused
     // call is different and is left to propagate — see `authorizedTool`.
     if (error instanceof HarnessError && error.code === 'call_not_authorized') throw error;
-    // A call during which this run lost its lease ends the run with that
-    // error (and its cause): the result could never be recorded anyway.
-    if (await turnLostItsLease(error)) throw error;
+    // A subagent start refused because this run lost its lease ends the run
+    // with that error, and with the child's own failure as its cause. Any
+    // other tool's refusal (a plan tool's included) is the call's result.
+    if (HarnessError.endsCallingRun(error)) throw error;
 
     return {
       entry: toolResultEntry(call, `The tool failed: ${toolFailureText(error)}`),
@@ -2945,9 +2948,8 @@ export function activeTurn(sessionKey: string): { runId: string; run: RunContext
 
 /**
  * Whether `error` is the harness's own lease loss AND the turn whose tool is
- * executing now no longer holds its lease: the run itself lost its session,
- * so the call ends the run with that error rather than becoming a tool
- * result. A lease loss of some other run (a child's own) is not. @internal
+ * executing now no longer holds its lease: the run itself lost its session.
+ * A lease loss of some other run (a child's own) is not. @internal
  */
 export async function turnLostItsLease(error: unknown): Promise<boolean> {
   if (!HarnessError.isLeaseLost(error)) return false;

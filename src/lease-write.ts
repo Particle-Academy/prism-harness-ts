@@ -18,6 +18,36 @@ export interface RunWriteFence {
   runId: string;
   /** The clock that lease was written with. */
   clock: () => number;
+  /**
+   * The lease this one is nested under: for a subagent child's run, the
+   * fence of the run that started it (which carries its own parent, up to
+   * the root). Null or absent for a root run.
+   */
+  parent?: RunWriteFence | null;
+}
+
+/**
+ * Run `work` while every lease ABOVE `fence` is held: each ancestor's lease
+ * lock is taken, root first and down to the run's parent, and inside it that
+ * ancestor's entry is checked (its token, unexpired on its clock). A lease is
+ * only ever taken, renewed or retaken under that same lock, so no ancestor
+ * can change hands between the check and the write `work` makes. A refused
+ * ancestor throws session_lock_lost and `work` never runs.
+ *
+ * The run's own lease is not locked here: its write's conditioned store call
+ * checks it in the same step as the write.
+ *
+ * @internal
+ */
+export async function underAncestors<T>(fence: RunWriteFence, work: () => Promise<T>): Promise<T> {
+  const chain: RunWriteFence[] = [];
+  for (let above = fence.parent ?? null; above !== null; above = above.parent ?? null) chain.unshift(above);
+  const hold = (index: number): Promise<T> => {
+    if (index === chain.length) return work();
+    const ancestor = chain[index]!;
+    return ancestor.session.holdingRunLease(ancestor.token, ancestor.runId, ancestor.clock, () => hold(index + 1));
+  };
+  return hold(0);
 }
 
 /**
@@ -54,20 +84,23 @@ export async function writeAsRun(store: SessionStore, key: string, write: JsonOb
   }
   if (!(await fence.session.holdsRunLease(fence.token, fence.runId, fence.clock()))) throw HarnessError.sessionLockLost();
   const condition = fence.session.leaseConditionIn(store);
-  if (condition !== null && write === 'forget') {
-    const forgotten = await store.withLock(`${condition}-lock`, async () => {
-      if ((await store.get(condition))?.token !== fence.token) return false;
-      await store.forget(key);
-      return true;
-    }, 10, 5);
-    if (!forgotten) throw HarnessError.sessionLockLost();
-    return;
-  }
-  if (condition !== null && write !== 'forget' && store.putIfLease !== undefined) {
-    if (!(await store.putIfLease(key, write, condition, fence.token, ttlSeconds))) throw HarnessError.sessionLockLost();
-    return;
-  }
-  warnUnconditioned(store);
-  if (write === 'forget') await store.forget(key);
-  else await store.put(key, write, ttlSeconds);
+  await underAncestors(fence, async () => {
+    if (condition !== null && write === 'forget') {
+      const forgotten = await store.withLock(`${condition}-lock`, async () => {
+        if ((await store.get(condition))?.token !== fence.token) return false;
+        await store.forget(key);
+        return true;
+      }, 10, 5);
+      if (!forgotten) throw HarnessError.sessionLockLost();
+      return;
+    }
+    if (condition !== null && write !== 'forget' && store.putIfLease !== undefined) {
+      if (!(await store.putIfLease(key, write, condition, fence.token, ttlSeconds))) throw HarnessError.sessionLockLost();
+      return;
+    }
+    warnUnconditioned(store);
+    if (!(await fence.session.holdsRunLease(fence.token, fence.runId, fence.clock()))) throw HarnessError.sessionLockLost();
+    if (write === 'forget') await store.forget(key);
+    else await store.put(key, write, ttlSeconds);
+  });
 }

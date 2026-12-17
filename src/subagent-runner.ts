@@ -81,7 +81,7 @@ export class SubagentRunner {
           result = await this.#run(subagent, parent, turn === null ? context : narrowedTo(turn.run, context), turn?.runId ?? parentRunId, task, turn === null ? null : context);
         } catch (error) {
           // The calling run's own lease loss is not the child's failure.
-          if (HarnessError.isLeaseLost(error)) throw error;
+          if (HarnessError.endsCallingRun(error)) throw error;
           result = refused(subagent.name, `run_${Math.random().toString(16).slice(2, 14)}`, turn?.runId ?? parentRunId, 'failed', `it failed (${failureName(error)})`);
         }
 
@@ -127,7 +127,7 @@ export class SubagentRunner {
       // The calling run lost its lease (a write the start made as that run
       // was refused): that is the caller's failure, not the child's, and it
       // reaches the caller with the child's own failure as its cause.
-      if (await turnLostItsLease(error)) throw error;
+      if (error instanceof HarnessError && await turnLostItsLease(error)) throw HarnessError.endingCallingRun(error);
       // Only harness-written words, chosen by code (G-387 round 8): the
       // gate's reasons, the fixed stops below, and for anything else the
       // class name and harness code. Never an error's message, and never an

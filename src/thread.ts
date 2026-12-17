@@ -250,14 +250,18 @@ export class Thread {
       if (fence === undefined) return plain();
       // The lease is asserted (its run's entry unexpired, for a run's fence)
       // immediately before the store's conditioned write, which then catches
-      // a takeover atomically through the token.
-      await fence.check();
-      if (conditioned !== undefined) {
-        if (!(await conditioned(fence.lease.key, fence.lease.token))) throw HarnessError.sessionLockLost();
-        return;
-      }
-      warnUnconditioned(store);
-      await plain();
+      // a takeover atomically through the token. A subagent child's write is
+      // made while every lease above its own is held (`hold`).
+      const write = async (): Promise<void> => {
+        await fence.check();
+        if (conditioned !== undefined) {
+          if (!(await conditioned(fence.lease.key, fence.lease.token))) throw HarnessError.sessionLockLost();
+          return;
+        }
+        warnUnconditioned(store);
+        await plain();
+      };
+      await (fence.hold === undefined ? write() : fence.hold(write));
     };
     const forced = inRun !== null && options.supersede === true;
     const build = inRun !== null ? options.build : undefined;
@@ -540,6 +544,8 @@ export function recordingInRun<T>(runId: string, record: () => T): T {
 interface RunFence {
   check: () => Promise<void>;
   lease: { key: string; token: string };
+  /** Runs the check and the write while every lease above the run's is held (a subagent child's). */
+  hold?: <T>(work: () => Promise<T>) => Promise<T>;
 }
 
 const runFences = new Map<string, RunFence>();
@@ -550,8 +556,8 @@ const runFences = new Map<string, RunFence>();
  * called. @internal Called by the runtime for each turn, with the run lease
  * it took.
  */
-export function fenceRun(runId: string, check: () => Promise<void>, lease: { key: string; token: string }): () => void {
-  const fence: RunFence = { check, lease };
+export function fenceRun(runId: string, check: () => Promise<void>, lease: { key: string; token: string }, hold?: <T>(work: () => Promise<T>) => Promise<T>): () => void {
+  const fence: RunFence = hold === undefined ? { check, lease } : { check, lease, hold };
   const key = fenceKey(runId, lease.token);
   runFences.set(key, fence);
   return () => { if (runFences.get(key) === fence) runFences.delete(key); };

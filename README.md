@@ -709,11 +709,24 @@ interrupted, it may have run".
   an approved call starts. A renewal extends the run's lease only while that
   lease is still the run's own and has not expired. A lease that lapsed is
   never brought back, whether or not another worker took the session since.
-- A subagent's run renews the runs above it first: the run that started it,
-  then that run's parent, up to the root, then its own. A parent waiting on a
-  child of many short steps therefore keeps its session. If any of those
-  leases has lapsed or been taken, the child stops before its next step with
+- A subagent's lease is nested under the lease of the run that started it,
+  and so on up to the root: the child holds its session only while its own
+  lease AND every lease above it are held (each with its token, unexpired on
+  the runtime's `clock`). Every write the child makes as its own (its rows,
+  its run state, its tasks, its plan, the budget it gives back) is made while
+  each lease above it is locked and checked, root first, the lock every take
+  and retake of that lease is made under, so none of them can change hands
+  between the check and the write. A child whose parent's lease is retaken
+  writes nothing more and asks the provider nothing more.
+- A run renews bottom-up: its own lease first, then the run that started it,
+  then that run's parent, up to the root. A parent waiting on a child of many
+  short steps therefore keeps its session. If any of those leases has lapsed
+  or been taken, the child stops before its next step with
   `session_lock_lost`, and nothing above that point is renewed.
+- That nesting is exactly as strong as the lock store's `withLock`: an
+  exclusive lock across every worker that shares the session (see
+  `lockScope()`; the memory store's lock covers one process, the file store's
+  one host).
 - A single model call or tool call longer than `lock_ttl` is refused: the run
   writes nothing after it, even when no other worker took the session. Set
   `lock_ttl` above your longest single call, and use held or long tools for
@@ -740,13 +753,13 @@ undo), the model's `complete_task` tool, its plan records (the plan, the
 live-plans index, and what the plan tools, the turn's plan context and its
 end-of-turn bookkeeping write), and the budget it gives back when it
 ends (a run tree's or a delegation's settle, a plan step's settle, the release
-of a start's holds). A plan tool call whose write is refused ends the run with
-`session_lock_lost`. A child start that fails and cannot be undone because the
+of a start's holds). A plan tool whose write is refused returns that refusal as
+its result, and the run's next write is refused. A child start that fails and cannot be undone because the
 parent's lease no longer holds fails with `session_lock_lost`, and the start's
 own failure is its `cause`. A subagent's records are written by the run that started
 it, so they are fenced by that run's lease. A write of budget a run takes
-(a hold) is not fenced: a hold counts against the budget until it is settled
-or expires. A refused write writes nothing; a refused
+(a hold, a plan or run-tree budget debit) is not fenced: a run that has lost
+its lease can still be charged for a step it started, never credited. A refused write writes nothing; a refused
 budget release is not reported as a failure. Writes you make yourself (your own
 `thread().record()`, `tasks().release()`, `usingModel()`) are never fenced.
 
