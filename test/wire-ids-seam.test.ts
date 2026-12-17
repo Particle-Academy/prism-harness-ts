@@ -223,12 +223,30 @@ describe('one turn per run of call rows', () => {
       expect((sent[1]!.tool_results as JsonObject[]).map((entry) => [entry.tool_call_id, entry.tool_name, entry.result])).toEqual([['dup', 'echo', 'echo-1'], ['dup_1', 'free', 'free-2']]);
     });
 
-    it('only that id\u2019s results move: a result with another id keeps its place in the row', () => {
-      const step = { ...mixed([['echo', '1'], ['free', '2']]) };
+    const withSolo = (): JsonObject => {
+      const step = mixed([['echo', '1'], ['free', '2']]);
       (step.tool_calls as JsonObject[]).push({ id: 'solo', name: 'echo', arguments: { n: '3' }, result_id: null, reasoning_id: null, reasoning_summary: null });
+      return step;
+    };
+    const soloResult = { tool_call_id: 'solo', tool_name: 'echo', args: { n: '3' }, result: 'solo', tool_call_result_id: null, artifacts: [] };
+
+    it('every result of the step is placed: one by the only call with its id, the others by the only same-id call with their tool name; sorted stably by call', () => {
       const row = answers([['free', '2'], ['echo', '1']]);
-      (row.tool_results as JsonObject[]).unshift({ tool_call_id: 'solo', tool_name: 'echo', args: { n: '3' }, result: 'solo', tool_call_result_id: null, artifacts: [] });
-      expect((threadView([step, row])[1]!.tool_results as JsonObject[]).map((entry) => [entry.tool_call_id, entry.tool_name])).toEqual([['solo', 'echo'], ['dup', 'echo'], ['dup', 'free']]);
+      (row.tool_results as JsonObject[]).unshift({ ...soloResult });
+      expect((threadView([withSolo(), row])[1]!.tool_results as JsonObject[]).map((entry) => [entry.tool_call_id, entry.tool_name])).toEqual([['dup', 'echo'], ['dup', 'free'], ['solo', 'echo']]);
+    });
+
+    it('one result that cannot be placed keeps the whole step in row order', () => {
+      // The second result names the tool whose call the first already took.
+      const taken = answers([['free', '2'], ['free', '1']]);
+      (taken.tool_results as JsonObject[]).unshift({ ...soloResult });
+      expect((threadView([withSolo(), taken])[1]!.tool_results as JsonObject[]).map((entry) => entry.result)).toEqual(['solo', 'free-2', 'free-1']);
+    });
+
+    it('a step whose call ids are all distinct is never reordered', () => {
+      const step = { type: 'assistant', content: '', tool_calls: [['a', 'echo'], ['b', 'free']].map(([id, name]) => ({ id, name, arguments: {}, result_id: null, reasoning_id: null, reasoning_summary: null })), additional_content: {}, tool_approval_requests: [] };
+      const row = { type: 'tool_result', tool_results: [['b', 'free'], ['a', 'echo']].map(([id, name]) => ({ tool_call_id: id, tool_name: name, args: {}, result: id, tool_call_result_id: null, artifacts: [] })), tool_approval_responses: [] };
+      expect((threadView([step, row])[1]!.tool_results as JsonObject[]).map((entry) => entry.tool_call_id)).toEqual(['b', 'a']);
     });
 
     it('same-id calls that share a tool name: the name cannot decide, row order is kept, and a contradiction is refused', () => {
