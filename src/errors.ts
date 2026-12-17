@@ -111,6 +111,13 @@ export type HarnessErrorCode =
   | 'attachment_empty'
   /** Attachments were offered with an empty prompt, which sends no user message. */
   | 'attachment_without_prompt'
+  /**
+   * A host value object (a tool call, approval request, tool result, or
+   * decision, an approval response included) whose own fields disagree with its JSON
+   * form, on the fields the harness reads. Refused before anything is
+   * recorded, run or evented; the same code in every language.
+   */
+  | 'inconsistent_host_value'
   /** A structured turn came back with text holding no readable document. */
   | 'structured_unreadable'
   /** A structured turn returned a document its schema refuses. */
@@ -142,7 +149,7 @@ export const HARNESS_ERROR_CODES = [
   'tool_policy_refused', 'skill_path_refused', 'approval_not_pending', 'duplicate_task_id', 'task_identifier_blank',
   'task_lease_invalid', 'task_not_found', 'task_already_terminal', 'task_lease_not_held', 'task_outcome_invalid',
   'attachment_by_reference', 'attachment_not_media', 'attachment_empty', 'attachment_without_prompt',
-  'structured_unreadable', 'structured_schema_violation', 'budget_unpriced', 'agent_spend_ceiling_exceeded',
+  'inconsistent_host_value', 'structured_unreadable', 'structured_schema_violation', 'budget_unpriced', 'agent_spend_ceiling_exceeded',
   'plan.disabled',
 ] as const satisfies readonly HarnessErrorCode[];
 
@@ -553,6 +560,17 @@ export class HarnessError extends Error {
   }
 
   /** An empty prompt resumes a paused run and sends no user message, so attachments would vanish. */
+  /**
+   * A host value whose fields disagree with its JSON form (see the code). The
+   * message names the kind of value only, never a value it holds.
+   */
+  static inconsistentHostValue(kind: string): HarnessError {
+    return new HarnessError(
+      'inconsistent_host_value',
+      `The ${kind} passed to the harness does not match its own serialised form, so it was refused.`,
+    );
+  }
+
   static attachmentWithoutPrompt(): HarnessError {
     return new HarnessError(
       'attachment_without_prompt',

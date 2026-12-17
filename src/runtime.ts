@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { validateAgent } from './address.js';
 import type { JsonObject, JsonValue } from './json.js';
 import { isJsonObject, jsonForm } from './json.js';
+import { DECISION_FIELDS, assertAgrees, readFields, readToolCall } from './host-values.js';
 import { fenceRun, recordingInRun, withThreadSnapshots } from './thread.js';
 import type { Clock } from './store-task-source.js';
 import type { Thread, ThreadMessage } from './thread.js';
@@ -44,7 +45,6 @@ import {
   stepCalls,
   unusableCallRecord,
   sealedCalls,
-  storedAsRun,
   type ToolCallRow,
   UNBOUND_APPROVAL_RESULT,
   NOT_OFFERED_RESULT,
@@ -301,13 +301,15 @@ function plainResponse(value: unknown): LlmResponse {
 function plainToolCalls(calls: readonly LlmToolCall[]): LlmToolCall[] {
   return calls.map((call) => {
     if (call === null || typeof call !== 'object') return call;
-    const raw = call as unknown as Record<string, unknown>;
-    const copy: Record<string, unknown> = { id: raw.id, name: raw.name, arguments: raw.arguments };
+    // Refused (inconsistent_host_value) when its fields disagree with its
+    // JSON form (host-values.ts).
+    const read = readToolCall(call);
+    const copy: Record<string, unknown> = { id: read.id, name: read.name, arguments: read.arguments };
     for (const key of ['resultId', 'reasoningId'] as const) {
-      const value = raw[key];
+      const value = read[key];
       if (value !== undefined) copy[key] = value;
     }
-    const summary = raw.reasoningSummary;
+    const summary = (call as unknown as Record<string, unknown>).reasoningSummary;
     if (summary !== undefined) copy.reasoningSummary = summary === null ? null : jsonForm(summary) ?? null;
     return copy as unknown as LlmToolCall;
   });
@@ -1749,8 +1751,11 @@ export class AgentRuntime {
         row.tool_calls = (row.tool_calls as ToolCallRow[]).map((call, at) => (unusable.has(toolCalls[at]!) ? unusableCallRecord(call) : call));
       }
       // Nor in the provider-native items kept for the replay (G-472,
-      // thr-0056; G-494): each call item holds what its call runs with.
-      Object.assign(row, storedAsRun(row));
+      // thr-0056; G-494): each call item holds what its call runs with. ONE
+      // seal: Thread.record() seals the row as it is written (storedAsRun),
+      // and what it stores is what was checked here (sealing is a fixed
+      // point, and refusedByItems above is the same seal of the same calls
+      // and items), so the runtime does not seal it a second time.
       if (requests.length > 0) {
         row.harness_tool_names = offered.map(tool => tool.name);
         // The steps this run has used, its children's included, which its
@@ -2817,23 +2822,22 @@ function assertDecisions(decisions: unknown): ApprovalDecision[] {
     throw new TypeError('A decision list needs at least one decision.');
   }
 
-  // THE BOUNDARY (json.ts, jsonForm): each decision is copied ONCE, from its
-  // own DATA properties, and only the copy is checked, pending-checked,
-  // evented and written. A field must be a data property (an accessor is
-  // refused); a toJSON() is never asked (the copy is what is stored, so the
-  // stored form is the checked form).
-  const shape = 'A decision is { approvalId: nonempty string, approved: boolean, reason?: string | null }, as plain data.';
+  // THE BOUNDARY (json.ts, jsonForm; host-values.ts): each decision's
+  // fields are read ONCE, and only that copy is checked, pending-checked,
+  // evented and written. A decision whose fields disagree with its own JSON
+  // form is refused (inconsistent_host_value), before anything else.
+  const shape = 'A decision is { approvalId: nonempty string, approved: boolean, reason?: string | null }.';
   return Array.from(decisions as readonly unknown[], (decision: unknown) => {
     if (decision === null || typeof decision !== 'object') throw new TypeError(shape);
-    const field = (key: string): unknown => {
-      const descriptor = Object.getOwnPropertyDescriptor(decision, key);
-      if (descriptor === undefined) return undefined;
-      if (!('value' in descriptor)) throw new TypeError(shape);
-      return descriptor.value;
-    };
-    const approvalId = field('approvalId');
-    const approved = field('approved');
-    const reason = field('reason');
+    const read = readFields(decision, DECISION_FIELDS);
+    let form: JsonValue | undefined;
+    try {
+      form = jsonForm(decision);
+    } catch {
+      throw HarnessError.inconsistentHostValue('decision');
+    }
+    assertAgrees('decision', read, form);
+    const { approvalId, approved, reason } = read;
     if (typeof approvalId !== 'string' || approvalId === '' || typeof approved !== 'boolean'
       || (reason !== undefined && reason !== null && typeof reason !== 'string')) {
       throw new TypeError(shape);

@@ -18,9 +18,17 @@
   model client's response (each tool call's fields, its arguments, its
   provider content), a turn's attachments (checked as they will be stored),
   and decisions (`recordApproval()`, `recordDecisions()`, `decide()`,
-  `streamDecision()`), whose fields must be plain data properties and whose
-  `approved` must be a boolean on every path; anything else is refused with a
-  `TypeError` and nothing is written.
+  `streamDecision()`), whose fields are read once and whose `approved` must
+  be a boolean on every path; anything else is refused with a `TypeError`
+  and nothing is written.
+- A host value object (a tool call, an approval request, a tool result, or
+  a decision, an approval response in a row included) whose fields disagree
+  with its own JSON form, on the fields the harness reads, is refused with
+  the new code `inconsistent_host_value` before anything is recorded, run or
+  evented. Fields the harness does not read are not compared.
+- When a provider response item's identifiers name both a usable and a
+  refused call, both calls are refused. A step is sealed once, as it is
+  written, and sealing its own output again changes nothing.
 
 ### Fixed: a run that lost its session stores nothing more, and a host's copy of a call is no call (G-387 round 18)
 

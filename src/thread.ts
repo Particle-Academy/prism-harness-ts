@@ -3,6 +3,7 @@ import type { JsonObject, JsonValue } from './json.js';
 import { isJsonObject, jsonForm } from './json.js';
 import { ANSWERS_STEP_KEY, CALL_BINDING_KEY, ENDED_BY_START_KEY, NOT_RUN_KEY, REPLACED_STEP_KEY, STARTED_KEY, SUPERSEDED_KEY, markedOwners, onlyACopy, storedAsRun, UNSUPPLIED_AT_PARK_KEY, unsuppliedNames, pausedStepIndex, supersededRow, supersedes, withBoundRequests, withoutCopiedCalls } from './thread-rows.js';
 import { HarnessError } from './errors.js';
+import { assertRowAgrees } from './host-values.js';
 
 /**
  * How the RUNTIME records a row (G-404, BRIEF-R14). @internal Never a host's:
@@ -629,7 +630,8 @@ function parksStep(message: JsonObject): boolean {
 /**
  * The rows of a write as the store will hold them (json.ts, jsonForm): each
  * taken ONCE, so the rows checked are the rows stored. A row with no JSON
- * object form is refused, with nothing written; no reader could read it.
+ * object form is refused (TypeError), and so is one whose own fields
+ * disagree with it (inconsistent_host_value), with nothing written.
  */
 function storedRows(messages: readonly JsonObject[]): JsonObject[] {
   return Array.from(messages, (message, index) => {
@@ -640,6 +642,9 @@ function storedRows(messages: readonly JsonObject[]): JsonObject[] {
       throw new TypeError(`Thread row ${index} has no JSON form.`, { cause: error });
     }
     if (!isJsonObject(row)) throw new TypeError(`Thread row ${index} is not a JSON object once serialised.`);
+    // A row whose own fields disagree with that form (on the fields the
+    // harness reads) is refused, with nothing written (host-values.ts).
+    assertRowAgrees(message, row);
     return row;
   });
 }

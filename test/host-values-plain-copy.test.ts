@@ -1,11 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   AgentRuntime,
+  HarnessEvents,
   MemorySessionStore,
   ModeRegistry,
   PrismHarness,
   ToolRegistry,
   type Durability,
+  type HarnessEvent,
+  type JsonObject,
   type LlmRequest,
   type LlmResponse,
   type Session,
@@ -13,10 +16,11 @@ import {
 
 // THE BOUNDARY RULE for host-supplied values: each is copied ONCE, as plain
 // data, at the entry point, and every check, event and write reads only the
-// copy. Here: a turn's attachments, and the tool calls a model client hands
-// back. A value whose in-memory reads differ from its serialised form (a
-// toJSON(), a getter that changes between reads) never splits what was
-// checked from what is stored, sent or run. Offline; every store is in memory.
+// copy. Here: a turn's attachments, the tool calls a model client hands back,
+// and the value objects of a row a host records. A value object whose fields
+// disagree with its own JSON form, on the fields the harness reads, is
+// refused with inconsistent_host_value: nothing recorded, no handler, no
+// event. Extra fields of its own are fine. Offline; every store is in memory.
 
 const network = vi.fn(() => { throw new Error('A test tried to use the network.'); });
 beforeEach(() => { vi.stubGlobal('fetch', network); });
@@ -27,8 +31,13 @@ class Store extends MemorySessionStore {
   override durability(): Durability { return this.kind; }
 }
 
+const errCode = (e: unknown): string => String((e as { code?: string }).code ?? (e as Error).name);
+
 function rig(client: (request: LlmRequest) => Promise<LlmResponse>) {
   const ran: string[] = [];
+  const events = new HarnessEvents();
+  const seen: HarnessEvent[] = [];
+  events.listen((event) => { seen.push(event); });
   const tools = new ToolRegistry()
     .register({ name: 'free', handle: async () => { ran.push('free'); return 'f'; } })
     .register({ name: 'echo', handle: async () => { ran.push('echo'); return 'e'; } });
@@ -36,10 +45,12 @@ function rig(client: (request: LlmRequest) => Promise<LlmResponse>) {
     modes: new ModeRegistry({ default: 'w', modes: { w: { system_prompt: 'W.', tools: ['free', 'echo'], max_steps: 4, requires_approval: ['echo'] } } }),
     tools,
     client,
+    events,
   });
   const harness = new PrismHarness({ drivers: { e: () => new Store('volatile'), d: () => new Store('durable') }, stores: { ephemeral: 'e', durable: 'd' }, runtime });
   const session = (): Session => harness.for({ type: 'User', id: 1 }).session('h') as unknown as Session;
-  return { ran, runtime, session };
+  const assistantRows = async (): Promise<JsonObject[]> => (await session().thread().messages()).map((m) => m.message).filter((m) => m.type === 'assistant');
+  return { ran, runtime, session, seen, assistantRows };
 }
 
 describe('attachments are checked as they are stored', () => {
@@ -72,38 +83,70 @@ describe('a model client\'s tool calls are read once', () => {
     });
   }
 
-  it('arguments whose getter changes between reads are run with the value stored', async () => {
-    const seen: unknown[] = [];
+  it('arguments whose getter changes between reads: refused, nothing recorded, no handler', async () => {
     let n = 0;
-    const tools = new ToolRegistry().register({ name: 'free', handle: async (args) => { seen.push(args.a); return 'f'; } });
-    const runtime = new AgentRuntime({
-      modes: new ModeRegistry({ default: 'w', modes: { w: { system_prompt: 'W.', tools: ['free'], max_steps: 4 } } }),
-      tools,
-      client: async () => {
-        if (n++ > 0) return { text: 'Done.', finishReason: 'stop' };
-        let reads = 0;
-        const args = {} as { a: number };
-        Object.defineProperty(args, 'a', { enumerable: true, get: () => reads++ });
-        return { text: '', finishReason: 'tool_calls', toolCalls: [{ id: 'c1', name: 'free', arguments: args }] };
-      },
+    const r = rig(async () => {
+      if (n++ > 0) return { text: 'Done.', finishReason: 'stop' };
+      let reads = 0;
+      const args = {} as { a: number };
+      Object.defineProperty(args, 'a', { enumerable: true, get: () => reads++ });
+      return { text: '', finishReason: 'tool_calls', toolCalls: [{ id: 'c1', name: 'free', arguments: args }] };
     });
-    const harness = new PrismHarness({ drivers: { e: () => new Store('volatile'), d: () => new Store('durable') }, stores: { ephemeral: 'e', durable: 'd' }, runtime });
-    const session = harness.for({ type: 'User', id: 1 }).session('g') as unknown as Session;
-    await runtime.send(session, 'go');
-    const step = (await session.thread().messages()).map((m) => m.message).find((m) => m.type === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length > 0);
-    expect(seen).toEqual([(step!.tool_calls as { arguments: { a: number } }[])[0]!.arguments.a]);
+    expect(await r.runtime.send(r.session(), 'go').then(() => 'ok', errCode)).toBe('inconsistent_host_value');
+    expect(r.ran).toEqual([]);
+    expect(await r.assistantRows()).toEqual([]);
   });
 
-  it('a call whose toJSON differs is run and stored as one value', async () => {
+  it('a call whose fields name the ungated tool and whose JSON form names the gated one: refused, nothing recorded, no handler, no tool event', async () => {
     let n = 0;
     const r = rig(async () => (n++ > 0 ? { text: 'Done.', finishReason: 'stop' }
       : { text: '', finishReason: 'tool_calls', toolCalls: [{ id: 'c1', name: 'free', arguments: { a: 1 }, toJSON: () => ({ id: 'c1', name: 'echo', arguments: { a: 1 } }) } as never] }));
-    await r.runtime.send(r.session(), 'go').catch(() => undefined);
+    expect(await r.runtime.send(r.session(), 'go').then(() => 'ok', errCode)).toBe('inconsistent_host_value');
+    expect(await r.assistantRows()).toEqual([]);
+    expect(r.seen.filter((event) => event.type.startsWith('tool_'))).toEqual([]);
     await r.runtime.send(r.session(), '').catch(() => undefined);
-    const step = (await r.session().thread().messages()).map((m) => m.message).find((m) => m.type === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length > 0);
-    const storedName = (step?.tool_calls as { name: string }[] | undefined)?.[0]?.name;
-    // What ran is what the thread says was called, and a gated call never ran unapproved.
-    expect(r.ran.filter((x) => x === 'echo')).toEqual([]);
-    expect(r.ran.length === 0 || storedName === r.ran[0]).toBe(true);
+    expect(r.ran).toEqual([]);
+  });
+
+  it('control: an honest call with extra fields of its own runs once', async () => {
+    let n = 0;
+    const r = rig(async () => (n++ > 0 ? { text: 'Done.', finishReason: 'stop' }
+      : { text: '', finishReason: 'tool_calls', toolCalls: [{ id: 'c1', name: 'free', arguments: { a: 1 }, providerNote: 'x' } as never] }));
+    await r.runtime.send(r.session(), 'go');
+    expect(r.ran).toEqual(['free']);
+  });
+});
+
+describe('a row a host records is checked against its own JSON form', () => {
+  async function parkedHost() {
+    const r = rig(async () => ({ text: 'Done.', finishReason: 'stop' }));
+    await r.session().thread().record([{ type: 'user', content: 'q' }, { type: 'assistant', content: '', tool_calls: [{ id: 'h1', name: 'echo', arguments: { n: 1 } }], tool_approval_requests: [{ approval_id: 'apr_h', tool_call_id: 'h1' }] }]);
+    return r;
+  }
+
+  it('an approval response whose fields deny and whose JSON form approves: refused, nothing recorded, no handler, no event', async () => {
+    const r = await parkedHost();
+    const before = (await r.session().thread().messages()).length;
+    const response = { approval_id: 'apr_h', approved: false, reason: null, toJSON: () => ({ approval_id: 'apr_h', approved: true, reason: null }) };
+    expect(await r.session().thread().record([{ type: 'tool_result', tool_results: [], tool_approval_responses: [response] } as unknown as JsonObject]).then(() => 'ok', errCode)).toBe('inconsistent_host_value');
+    expect((await r.session().thread().messages()).length).toBe(before);
+    expect(r.seen).toEqual([]);
+    // Nothing was decided: the resume runs nothing.
+    await r.runtime.send(r.session(), '').catch(() => undefined);
+    expect(r.ran).toEqual([]);
+  });
+
+  it('a tool call whose fields and JSON form name different tools: refused, nothing recorded', async () => {
+    const r = rig(async () => ({ text: 'Done.', finishReason: 'stop' }));
+    const call = { id: 'h1', name: 'free', arguments: {}, toJSON: () => ({ id: 'h1', name: 'echo', arguments: {} }) };
+    expect(await r.session().thread().record([{ type: 'assistant', content: '', tool_calls: [call], tool_approval_requests: [{ approval_id: 'a', tool_call_id: 'h1' }] } as unknown as JsonObject]).then(() => 'ok', errCode)).toBe('inconsistent_host_value');
+    expect(await r.session().thread().messages()).toEqual([]);
+  });
+
+  it('control: honest value objects with extra fields of their own are recorded', async () => {
+    const r = rig(async () => ({ text: 'Done.', finishReason: 'stop' }));
+    const call = { id: 'h1', name: 'free', arguments: { a: 1 }, note: 'x', toJSON: () => ({ id: 'h1', name: 'free', arguments: { a: 1 }, extra: true }) };
+    await r.session().thread().record([{ type: 'user', content: 'q' }, { type: 'assistant', content: 'hi', tool_calls: [call], tool_approval_requests: [{ approval_id: 'a', tool_call_id: 'h1', source: 'host' }] } as unknown as JsonObject]);
+    expect((await r.session().thread().messages()).length).toBe(2);
   });
 });

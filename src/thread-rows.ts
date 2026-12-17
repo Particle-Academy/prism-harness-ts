@@ -257,6 +257,8 @@ export function sealedCalls<T extends SealCall>(calls: readonly T[], content: Js
   };
   const claimed = new Set<number>();
   const slots: { list: string; at: number; path: string[]; owner: number | null; value: JsonValue; usable: JsonObject | null; names: number[] }[] = [];
+  // Every call each item names (crossed or not), call items and others alike.
+  const naming: number[][] = [];
   const others: { list: string; at: number; item: JsonObject }[] = [];
   for (const list of ITEM_LISTS) {
     const items = content[list];
@@ -267,6 +269,7 @@ export function sealedCalls<T extends SealCall>(calls: readonly T[], content: Js
       const type = item.type;
       const owner = itemOwner(item, type, calls, claimed);
       const names = named(item);
+      naming.push(names);
       const fields: [string[], JsonValue, boolean][] = [];
       for (const field of ARGUMENT_FIELDS) {
         if (Object.hasOwn(item, field) && item[field] !== null) fields.push([[field], item[field]!, CALL_ITEMS[type]!.includes(field)]);
@@ -286,6 +289,22 @@ export function sealedCalls<T extends SealCall>(calls: readonly T[], content: Js
       }
     });
   }
+  // CROSSED ITEMS, closed over (fail closed; one algorithm in every
+  // language): an item that names a refused call under any identity refuses
+  // EVERY call it names, repeated until no item adds a call. So a sealed
+  // item (its marker is unusable and names only refused calls) refuses
+  // nothing new when its own output is sealed again: sealing is a FIXED
+  // POINT, the stored row is the row checked, and the result does not
+  // depend on the order of the items or the calls.
+  for (const { item } of others) naming.push(named(item));
+  for (let grew = true; grew;) {
+    grew = false;
+    for (const names of naming) {
+      if (!names.some((k) => refused.has(k))) continue;
+      for (const k of names) if (!refused.has(k)) { refused.add(k); grew = true; }
+    }
+  }
+
   // Identity beats the label for a refused call (G-503).
   for (const { list, at, item } of others) {
     const names = named(item);

@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   AgentRuntime,
+  HarnessEvents,
   MemorySessionStore,
   ModeRegistry,
   PrismHarness,
@@ -9,19 +10,19 @@ import {
   recordDecisions,
   type ApprovalDecision,
   type Durability,
+  type HarnessEvent,
   type JsonObject,
   type LlmResponse,
   type Session,
 } from '../src/index.js';
 import { pendingApprovalIds } from '../src/thread-rows.js';
 
-// A decision is read ONCE, as plain data, before the pending check, the
-// actionability check, the events and the write: every one of them sees the
-// same value, and the value stored is the value checked. A decision whose
-// in-memory form and JSON form differ (a toJSON()), or whose fields change
-// between reads (an accessor), never splits what was checked from what was
-// written. Oracle: the stored decision and the tool's handler calls only.
-// Offline; every store is in memory.
+// A decision's fields are read ONCE, and only that copy is pending-checked,
+// evented and written. A decision whose fields disagree with its own JSON
+// form (on approvalId, approved and reason) is refused with
+// inconsistent_host_value before anything else: nothing is recorded, no
+// handler runs, no event fires. Extra fields of its own are fine. Oracle: the
+// stored decisions, the handler calls and the events only. Offline.
 
 const network = vi.fn(() => { throw new Error('A test tried to use the network.'); });
 beforeEach(() => { vi.stubGlobal('fetch', network); });
@@ -32,34 +33,59 @@ class Store extends MemorySessionStore {
   override durability(): Durability { return this.kind; }
 }
 
+const errCode = (e: unknown): string => String((e as { code?: string }).code ?? (e as Error).name);
+
 async function parked() {
   const ran: string[] = [];
+  const events = new HarnessEvents();
+  const seen: HarnessEvent[] = [];
   const queue: LlmResponse[] = [{ text: '', finishReason: 'tool_calls', toolCalls: [{ id: 'c1', name: 'echo', arguments: { n: 1 } }] }];
   const runtime = new AgentRuntime({
     modes: new ModeRegistry({ default: 'w', modes: { w: { system_prompt: 'W.', tools: ['echo'], max_steps: 4, requires_approval: ['echo'] } } }),
     tools: new ToolRegistry().register({ name: 'echo', handle: async () => { ran.push('echo'); return 'ok'; } }),
     client: async () => queue.shift() ?? { text: 'Done.', finishReason: 'stop' },
+    events,
   });
   const harness = new PrismHarness({ drivers: { e: () => new Store('volatile'), d: () => new Store('durable') }, stores: { ephemeral: 'e', durable: 'd' }, runtime });
   const session = (): Session => harness.for({ type: 'User', id: 1 }).session('d') as unknown as Session;
   await runtime.send(session(), 'go');
   const [id] = pendingApprovalIds(await session().thread().readerRows());
-  const stored = async (): Promise<JsonValueList> => (await session().thread().messages())
+  // Only what happens after the park is watched.
+  events.listen((event) => { seen.push(event); });
+  const stored = async (): Promise<unknown[]> => (await session().thread().messages())
     .flatMap(({ message }) => (Array.isArray(message.tool_approval_responses) ? message.tool_approval_responses as JsonObject[] : []))
     .map((response) => response.approved ?? null);
-  return { ran, runtime, session, id: id!, stored };
+  return { ran, runtime, session, id: id!, stored, seen };
 }
-type JsonValueList = unknown[];
 
-describe('a decision is copied once, as plain data', () => {
-  it('a field that is an accessor (deny on the check, approve on the write) is refused, with nothing written', async () => {
+describe('a decision is read once and checked against its own JSON form', () => {
+  it('fields that deny and a JSON form that approves: refused, nothing recorded, no handler, no event', async () => {
+    const r = await parked();
+    const decision = { approvalId: r.id, approved: false, toJSON: () => ({ approvalId: r.id, approved: true }) };
+    expect(await recordDecisions(r.session(), [decision]).then(() => 'ok', errCode)).toBe('inconsistent_host_value');
+    expect(await r.stored()).toEqual([]);
+    expect(r.seen).toEqual([]);
+    expect(r.ran).toEqual([]);
+  });
+
+  it('an accessor that denies on its first read and approves after: refused, nothing recorded, no handler, no event', async () => {
     const r = await parked();
     let reads = 0;
     const decision = { approvalId: r.id } as ApprovalDecision;
-    Object.defineProperty(decision, 'approved', { enumerable: true, get: () => (reads++ === 0 ? false : 1) });
-    await expect(recordDecisions(r.session(), [decision])).rejects.toThrow(TypeError);
+    Object.defineProperty(decision, 'approved', { enumerable: true, get: () => reads++ > 0 });
+    expect(await recordDecisions(r.session(), [decision]).then(() => 'ok', errCode)).toBe('inconsistent_host_value');
     expect(await r.stored()).toEqual([]);
-    await r.runtime.send(r.session(), '');
+    expect(r.seen).toEqual([]);
+    expect(r.ran).toEqual([]);
+  });
+
+  it('a Proxy whose get trap flips: refused, nothing recorded, no handler, no event', async () => {
+    const r = await parked();
+    let reads = 0;
+    const decision = new Proxy({ approvalId: r.id, approved: false }, { get: (t, k) => (k === 'approved' ? reads++ > 0 : (t as Record<string | symbol, unknown>)[k]) });
+    expect(await recordDecisions(r.session(), [decision]).then(() => 'ok', errCode)).toBe('inconsistent_host_value');
+    expect(await r.stored()).toEqual([]);
+    expect(r.seen).toEqual([]);
     expect(r.ran).toEqual([]);
   });
 
@@ -70,30 +96,11 @@ describe('a decision is copied once, as plain data', () => {
     expect(await r.stored()).toEqual([]);
   });
 
-  it('a decision whose properties deny and whose toJSON approves is stored as the denial it was checked as', async () => {
+  it('control: an honest decision with extra fields of its own (and a toJSON that agrees) runs the approved call once', async () => {
     const r = await parked();
-    const decision = { approvalId: r.id, approved: false, toJSON: () => ({ approvalId: r.id, approved: true }) };
+    const decision = { approvalId: r.id, approved: true, note: 'by the reviewer', toJSON: () => ({ approvalId: r.id, approved: true, note: 'by the reviewer', extra: 1 }) };
     await recordDecisions(r.session(), [decision]);
-    expect(await r.stored()).toEqual([false]);
-    await r.runtime.send(r.session(), '');
-    expect(r.ran).toEqual([]);
-  });
-
-  it('a Proxy decision whose get trap flips is read once, from its own data', async () => {
-    const r = await parked();
-    let reads = 0;
-    const decision = new Proxy({ approvalId: r.id, approved: false }, { get: (t, k) => (k === 'approved' ? reads++ > 0 : (t as Record<string | symbol, unknown>)[k]) });
-    await recordDecisions(r.session(), [decision]).catch(() => undefined);
-    const stored = await r.stored();
-    await r.runtime.send(r.session(), '');
-    // Whatever was stored is what ran: never a denial stored beside a run.
-    expect(stored.every((value) => typeof value === 'boolean')).toBe(true);
-    expect(r.ran.length).toBe(stored.includes(true) ? 1 : 0);
-  });
-
-  it('a plain decision still runs the approved call once', async () => {
-    const r = await parked();
-    await recordDecisions(r.session(), [{ approvalId: r.id, approved: true }]);
+    expect(await r.stored()).toEqual([true]);
     await r.runtime.send(r.session(), '');
     expect(r.ran).toEqual(['echo']);
   });
