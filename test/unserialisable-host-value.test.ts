@@ -64,7 +64,7 @@ describe('a host-recorded value with no JSON form', () => {
   for (const [label, row] of [
     ['a row whose toJSON() returns a string', () => ({ type: 'user', content: 'hi', toJSON: () => 'a row' })],
     ['a row whose toJSON() returns a list', () => ({ type: 'user', content: 'hi', toJSON: () => [1] })],
-  ] as [string, () => JsonObject][]) {
+  ] as unknown as [string, () => JsonObject][]) {
     it(`a row that is not a JSON object once serialised is refused with a TypeError, and nothing is written: ${label}`, async () => {
       const s = session();
       await s.thread().record([{ type: 'user', content: 'before' }]);
