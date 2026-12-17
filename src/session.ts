@@ -825,7 +825,15 @@ export class Session {
       const stored = (await this.#durable.get(name)) ?? {};
       const runs: JsonObject = isJsonObject(stored.runs) ? { ...stored.runs } : {};
       const seq = typeof stored.seq === 'number' && Number.isSafeInteger(stored.seq) ? stored.seq + 1 : 1;
-      runs[id] = provisional ? { tree, depth, seq, provisional: true } : { tree, depth, seq };
+      // MERGED into a record the run id already has (G-500): a run that
+      // reuses a known id never drops its `ended` or `resolves` marks.
+      const known = runs[id];
+      const marks: JsonObject = {};
+      if (isJsonObject(known)) {
+        if (known.ended !== undefined) marks.ended = known.ended;
+        if (known.resolves !== undefined) marks.resolves = known.resolves;
+      }
+      runs[id] = { ...(provisional ? { tree, depth, seq, provisional: true } : { tree, depth, seq }), ...marks };
       const order = Object.keys(runs).map((runId) => {
         const entry = runs[runId];
 
@@ -833,8 +841,19 @@ export class Session {
       }).sort((a, b) => b.at - a.at);
       const kept: JsonObject = {};
       let count = 0;
+      // The asking runs one failed resolver is already pinned for.
+      const pinnedFor = new Set<string>();
       for (const { runId } of order) {
-        if (count < RUN_HISTORY || parked.has(runId)) {
+        // A run that ended failed while resolving approvals the thread is
+        // still parked on is never dropped either (G-500): its failed mark is
+        // what keeps those approvals from running on a later resume. ONE is
+        // enough, and at most one is pinned per parked asking run, so a flood
+        // of failed resolvers (forged or not) keeps the record bounded.
+        const entry = runs[runId];
+        const resolves = isJsonObject(entry) && entry.ended === 'failed' && typeof entry.resolves === 'string' ? entry.resolves : null;
+        const endedResolving = resolves !== null && parked.has(resolves) && !pinnedFor.has(resolves);
+        if (count < RUN_HISTORY || parked.has(runId) || endedResolving) {
+          if (resolves !== null) pinnedFor.add(resolves);
           kept[runId] = runs[runId]!;
           count += 1;
         }
@@ -927,57 +946,76 @@ export class Session {
   }
 
   async failRun(id: string, failure: string): Promise<this> {
-    // Kept DURABLY too, and first (G-500): whether an approval this run
-    // consumed may still run is read from it (runRecord), never from
-    // the run slot a later run replaces, nor from answers the run may have
-    // failed to write.
     try {
-      await this.#rememberFailedRun(id);
-    } finally {
       await this.#finishRun(id, 'failed', { failure });
+    } finally {
+      // Kept DURABLY by run id beside its run tree (G-500): an approval
+      // decided into this run never runs on a later resume, whatever the
+      // thread kept of the failed run's own answers.
+      await this.#updateRunRecord(id, { ended: 'failed' });
     }
 
     return this;
   }
 
   /**
-   * What the durable records say of the run `id` (G-500): `failed` when
-   * failRun recorded it, `recorded` when it began here and is not recorded
-   * failed, `missing` when no record of it is kept (never begun here, or
-   * aged out: the newest RUN_HISTORY of each are kept). A caller deciding
-   * whether an approval may still run treats `missing` as `failed`.
+   * Whether the approvals asked in run `askedRunId` were decided into a run
+   * that has since ended failed (G-500): the asking run itself, or a run that
+   * took up resolving them (rememberResolving()). Read from the durable run
+   * record, or from the run slot while it still holds that run.
    *
-   * @internal Read by the runtime.
+   * @internal Read by the runtime before an approved call runs.
    */
-  async runRecord(id: string): Promise<'failed' | 'recorded' | 'missing'> {
-    const failed = (await this.#durable.get(this.#failedRunsKey()))?.runs;
-    if (isJsonObject(failed) && Object.hasOwn(failed, id)) return 'failed';
-    const begun = (await this.#durable.get(this.#runTreesKey()))?.runs;
+  async approvalsEndedFailed(askedRunId: string): Promise<boolean> {
+    const slot = await this.run();
+    if (slot !== null && slot.id === askedRunId && slot.status === 'failed') return true;
+    for (const [runId, entry] of Object.entries(await this.#runRecords())) {
+      if (!isJsonObject(entry) || entry.ended !== 'failed') continue;
+      if (runId === askedRunId || entry.resolves === askedRunId) return true;
+    }
 
-    return isJsonObject(begun) && Object.hasOwn(begun, id) ? 'recorded' : 'missing';
+    return false;
   }
 
-  async #rememberFailedRun(id: string): Promise<void> {
+  /**
+   * Whether the durable run record holds run `id` at all (G-500: an approval
+   * naming a run the record does not hold is refused).
+   *
+   * @internal Read by the runtime before an approved call runs.
+   */
+  async runRecorded(id: string): Promise<boolean> {
+    return Object.hasOwn(await this.#runRecords(), id);
+  }
+
+  /**
+   * Record DURABLY, before it runs any of them, that run `runId` is
+   * resolving the approvals asked in run `askedRunId` (G-500): if it then
+   * ends failed, those approvals end with it.
+   *
+   * @internal Written by the runtime before an approved call runs.
+   */
+  async rememberResolving(runId: string, askedRunId: string): Promise<void> {
+    await this.#updateRunRecord(runId, { resolves: askedRunId });
+  }
+
+  async #runRecords(): Promise<JsonObject> {
+    const runs = ((await this.#durable.get(this.#runTreesKey())) ?? {}).runs;
+
+    return isJsonObject(runs) ? runs : {};
+  }
+
+  /** Merge `fields` into run `id`'s durable record, under the record's own lock. */
+  async #updateRunRecord(id: string, fields: JsonObject): Promise<void> {
     this.#assertWritable();
-    const name = this.#failedRunsKey();
+    const name = this.#runTreesKey();
     await this.#durable.withLock(name, async () => {
       const stored = (await this.#durable.get(name)) ?? {};
       const runs: JsonObject = isJsonObject(stored.runs) ? { ...stored.runs } : {};
-      const seq = typeof stored.seq === 'number' && Number.isSafeInteger(stored.seq) ? stored.seq + 1 : 1;
-      runs[id] = seq;
-      const kept: JsonObject = {};
-      for (const [runId, at] of Object.entries(runs)
-        .map(([runId, at]): [string, number] => [runId, typeof at === 'number' ? at : 0])
-        .sort((a, b) => b[1] - a[1])
-        .slice(0, RUN_HISTORY)) {
-        kept[runId] = at;
-      }
-      await this.#durable.put(name, { seq, runs: kept });
+      const seq = typeof stored.seq === 'number' && Number.isSafeInteger(stored.seq) ? stored.seq : 0;
+      const entry = runs[id];
+      runs[id] = { ...(isJsonObject(entry) ? entry : { tree: 'none', depth: 0, seq }), ...fields };
+      await this.#durable.put(name, { seq, runs });
     }, 10, 5);
-  }
-
-  #failedRunsKey(): string {
-    return `${this.key()}:failed-runs`;
   }
 
   /**

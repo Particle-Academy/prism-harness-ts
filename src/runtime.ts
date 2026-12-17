@@ -47,7 +47,6 @@ import {
   isStartedRow,
   ANSWERS_STEP_KEY,
   STARTED_KEY,
-  standingDecisionAt,
   UNSTARTED_RESULT,
   START_DENIED_RESULT,
   unansweredUngatedCalls,
@@ -1813,23 +1812,25 @@ export class AgentRuntime {
       // from the parent, and a refusal withdraws it (G-479).
       const child = await live.isLinkedChild();
       let revoked: HarnessError | null = null;
-      // The run each approval was already decided into (G-500): a run that
-      // resolves the step's decisions writes a started row for an approved
-      // call, under its own run id, before that call runs, so every decision
-      // standing in a row BEFORE that started row was read by that run. If
-      // the run has since ended FAILED, the approvals it consumed never run in
-      // a later run, whether or not it managed to write the step's answers:
+      // The run each approval was decided into (G-500): the run that asked
+      // it (the run that recorded the step), or a run that took up resolving
+      // it (rememberResolving, written before its first approved call runs).
+      // If either has since ended FAILED, the step's approvals never run in a
+      // later run, whether or not the failed run's answers were written:
       // approval, then its run, then that run's status, read from the durable
-      // record; a run whose record is missing or aged out counts as failed
-      // (fail closed). A decision recorded after it was never that run's.
-      const failedRunStart = await this.#failedRunStart(live, thread, work.position, runId);
-      const decisionRows = failedRunStart === null ? [] : await thread.readerRows();
-      const consumedByFailedRun = (approvalId: string): boolean => {
-        if (failedRunStart === null) return false;
-        const at = standingDecisionAt(decisionRows, approvalId);
-
-        return at !== null && at < failedRunStart;
-      };
+      // run record. Fail closed: an asking run the record does not hold (it
+      // aged out, or was written before the record existed) and that is not
+      // this run, or a run that started one of the step's approved calls and
+      // whose record is gone or failed, ends them too.
+      // Only a step the harness wrote names its run (readerRows marks it): a
+      // run id a caller passed never makes a row a run's (G-387 round 16).
+      const stepRow = (await thread.readerRows())[work.position - 1];
+      const asked = stepRow?.harness === true
+        ? (await thread.messages()).find((entry) => entry.position === work.position)?.runId ?? null : null;
+      const approvalsEnded = asked !== null && (await live.approvalsEndedFailed(asked)
+        || (asked !== runId && !(await live.runRecorded(asked))))
+        || await this.#startedByEndedRun(live, thread, work.position, runId);
+      let resolving = false;
 
       for (const [index, call] of work.calls.entries()) {
         const input = { id: call.id, name: call.name, arguments: call.arguments, resultId: call.result_id };
@@ -1878,12 +1879,18 @@ export class AgentRuntime {
           const entry = toolResultEntry(input, CHILD_RUN_REVOKED_RESULT);
           steps?.toolResult(call.id, entry.result, { ok: false, code: 'tool_call_refused', refused: true });
           resolved.push({ entry, at, started: false });
-        } else if (decision?.approved === true && approvalId !== undefined && consumedByFailedRun(approvalId)) {
+        } else if (decision?.approved === true && approvalId !== undefined && approvalsEnded) {
           this.#toolDecision('tool_denied', live, runId, input, declared, 'policy');
           const entry = toolResultEntry(input, FAILED_RUN_APPROVAL_RESULT);
           steps?.toolResult(call.id, entry.result, { ok: false, code: 'approval_denied', refused: true });
           resolved.push({ entry, at, started: false });
         } else if (decision?.approved === true && approvalId !== undefined) {
+          // This run takes the step's approvals up, durably, before it runs
+          // one of them (G-500): if it then ends failed, they end with it.
+          if (asked !== null && asked !== runId && !resolving) {
+            await live.rememberResolving(runId, asked);
+            resolving = true;
+          }
           // The started row, written only while the call is still open on its
           // step: a call a superseding write already answered (it was denied
           // as replaced while an earlier call ran) never runs.
@@ -1959,31 +1966,32 @@ export class AgentRuntime {
   }
 
   /**
-   * The row index of the LAST started row an earlier run wrote for an
-   * APPROVED call of the step at `position` (one it resolved from the step's
-   * decisions), among runs that have since ended failed by the durable
-   * record, or whose record is missing or aged out (G-500: fail closed);
-   * null when there is none. The current run's own rows, and
-   * a started row for a call that needed no approval (written before any
-   * decision), never count.
+   * Whether a run other than this one wrote a started row for an APPROVED
+   * call of the step at `position` (it resolved the step's decisions) and
+   * the durable record now holds no such run, or holds it failed (G-500:
+   * fail closed when its record is removed or aged out). A started row for a
+   * call that needed no approval (written before any decision) never counts.
    */
-  async #failedRunStart(session: Session, thread: Thread, position: number, runId: string): Promise<number | null> {
-    const starts = new Map<string, number>();
-    for (const entry of await thread.messages()) {
-      if (entry.runId === null || entry.runId === runId || !isStartedRow(entry.message)) continue;
-      const answers = entry.message[ANSWERS_STEP_KEY];
-      const started = entry.message[STARTED_KEY];
+  async #startedByEndedRun(session: Session, thread: Thread, position: number, runId: string): Promise<boolean> {
+    const runs = new Set<string>();
+    const entries = await thread.messages();
+    // Only a started row the harness wrote counts (readerRows marks it): a
+    // host row carrying the mark changes nothing.
+    const rows = await thread.readerRows();
+    for (const [index, entry] of entries.entries()) {
+      const row = rows[index];
+      if (entry.runId === null || entry.runId === runId || row?.harness !== true || !isStartedRow(row)) continue;
+      const answers = row[ANSWERS_STEP_KEY];
+      const started = row[STARTED_KEY];
       if (!isJsonObject(answers) || answers.position !== position) continue;
-      if (!isJsonObject(started) || typeof started.approval_id !== 'string') continue;
-      // The row at index i is at thread position i + 1.
-      starts.set(entry.runId, Math.max(starts.get(entry.runId) ?? -1, entry.position - 1));
+      if (!isJsonObject(started) || typeof started.approval_id !== 'string' || started.approval_id === '') continue;
+      runs.add(entry.runId);
     }
-    let latest: number | null = null;
-    for (const [run, at] of starts) {
-      if (await session.runRecord(run) !== 'recorded') latest = Math.max(latest ?? -1, at);
+    for (const run of runs) {
+      if (!(await session.runRecorded(run)) || await session.approvalsEndedFailed(run)) return true;
     }
 
-    return latest;
+    return false;
   }
 
   /**

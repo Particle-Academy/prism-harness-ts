@@ -762,6 +762,10 @@ describe('added: an approval binds to the exact call the person was shown', () =
     const thread = r.session().thread() as unknown as { store: MemorySessionStore; key: string };
     const rows: [JsonObject, string | null][] = [[{ type: 'user', content: 'Go' }, null], [{ ...copy([call('c1', 1)], 'apr_s'), tool_approval_requests: [request] }, 'run-x']];
     await thread.store.put(thread.key, { messages: rows.map(([message, runId], index) => ({ position: index + 1, message, run_id: runId, recorded_at: '2026-11-01T00:00:00.000Z', ...(runId === null ? {} : { harness: true }) })) as never });
+    // A run the run record holds, as any run of a release that keeps it
+    // (G-500: a step naming a run it does not hold is refused outright).
+    await r.session().beginRun('run-x', 'chat', 'synthetic', 'offline', 'none', 0);
+    await r.session().completeRun('run-x', 'awaiting_approval');
   }
 
   for (const [label, binding] of [
