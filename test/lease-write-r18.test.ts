@@ -145,15 +145,15 @@ describe('W2b (a): a run\'s write is conditioned on its lease, atomically, in ev
       try {
         const lease = { key: 'k:lease', token: 'a'.repeat(32) };
         await durable.put(lease.key, { token: lease.token });
-        expect(await durable.putIfLease('k:thread', { v: 1 }, lease.key, lease.token)).toBe(true);
+        expect(await durable.putIfLease!('k:thread', { v: 1 }, lease.key, lease.token)).toBe(true);
         expect(await durable.get('k:thread')).toEqual({ v: 1 });
 
         await durable.put(lease.key, { token: B });
-        expect(await durable.putIfLease('k:thread', { v: 2 }, lease.key, lease.token)).toBe(false);
+        expect(await durable.putIfLease!('k:thread', { v: 2 }, lease.key, lease.token)).toBe(false);
         expect(await durable.get('k:thread')).toEqual({ v: 1 });
 
         await durable.forget(lease.key);
-        expect(await durable.putIfLease('k:thread', { v: 3 }, lease.key, lease.token)).toBe(false);
+        expect(await durable.putIfLease!('k:thread', { v: 3 }, lease.key, lease.token)).toBe(false);
         expect(await durable.get('k:thread')).toEqual({ v: 1 });
 
         if (durable instanceof FileSessionStore) {
