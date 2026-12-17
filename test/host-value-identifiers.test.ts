@@ -165,6 +165,11 @@ describe("a model client's tool call identifier that is a non-string primitive, 
   });
 });
 
+const toolResult = (entry: Record<string, unknown>): JsonObject => ({
+  type: 'tool_result', tool_approval_responses: [],
+  tool_results: [{ tool_call_id: 'c1', tool_name: 'free', args: {}, result: 'x', tool_call_result_id: null, artifacts: [], ...entry }],
+}) as JsonObject;
+
 const primitiveRowShapes: [string, () => JsonObject][] = [
   ['a number tool call id', () => assistant({ id: 7 })],
   ['a boolean tool call name', () => assistant({ name: true })],
@@ -174,6 +179,10 @@ const primitiveRowShapes: [string, () => JsonObject][] = [
   ['an object tool_call_result_id', () => ({ type: 'tool_result', tool_results: [{ tool_call_id: 'c1', tool_name: 'free', args: {}, result: 'x', tool_call_result_id: boxed('r1'), artifacts: [] }], tool_approval_responses: [] }) as JsonObject],
   ['a String object tool call id whose toString and valueOf say another id', () => assistant({ id: twoFaced('c1', 'c2') })],
   ['a String object approval_id whose toString and valueOf say another id', () => assistant({}, { approval_id: twoFaced('apr_1', 'apr_2') })],
+  ['a number tool result tool_name', () => toolResult({ tool_name: 7 })],
+  ['a String object tool result tool_name', () => toolResult({ tool_name: boxed('free') })],
+  ['a tool result tool_name whose toJSON and toString differ', () => toolResult({ tool_name: lie('free', 'other') })],
+  ['a String object tool result tool_name whose toString and valueOf say another name', () => toolResult({ tool_name: twoFaced('free', 'other') })],
   ['a boolean decision approval_id', () => ({ type: 'tool_result', tool_results: [], tool_approval_responses: [{ approval_id: true, approved: true, reason: null }] }) as JsonObject],
 ];
 
