@@ -29,9 +29,9 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-async function session() {
+async function session(runtime?: AgentRuntime) {
   const directory = await mkdtemp(join(tmpdir(), 'prism-g351-'));
-  const harness = new PrismHarness({drivers: {memory: () => new MemorySessionStore(), files: () => new FileSessionStore(directory)}, stores: {ephemeral: 'memory', durable: 'files'}});
+  const harness = new PrismHarness({drivers: {memory: () => new MemorySessionStore(), files: () => new FileSessionStore(directory)}, stores: {ephemeral: 'memory', durable: 'files'}, runtime});
   const live = harness.for({type: 'User', id: 1}).session('stored');
   await live.usingMode('chat'); await live.usingProvider('synthetic'); await live.usingModel('offline');
   return live;
@@ -59,9 +59,9 @@ function runtime(responses: LlmResponse[]) {
 }
 
 async function resume(rows: JsonObject[], approvalId: string, approved = true, responses: LlmResponse[] = []) {
-  const live = await session();
-  await live.thread().record(rows);
   const run = runtime(responses);
+  const live = await session(run.agent);
+  await live.thread().record(rows);
   await recordApproval(live, approvalId, approved);
   const response = await run.agent.send(live, '');
   const stored = (await live.thread().messages()).map(entry => entry.message);
@@ -168,7 +168,8 @@ describe('approvals that are not ambiguous', () => {
   it('runs a marked approval on a call id that an older, resolved, unmarked request also used', async () => {
     // Some providers number calls per response, so ids repeat across turns.
     // Only the turn being resumed decides whether an approval is ambiguous.
-    const live = await session();
+    const first = runtime([{text: '', finishReason: 'tool_calls', toolCalls: [{id: 'call-1', name: 'lookup', arguments: {}}]}]);
+    const live = await session(first.agent);
     await live.thread().record([
       ...storedRow({}, {}),
       {type: 'tool_result', tool_results: [{tool_call_id: 'call-1', tool_name: 'lookup', args: {}, result: 'done before', tool_call_result_id: null, artifacts: []}],
@@ -176,7 +177,6 @@ describe('approvals that are not ambiguous', () => {
       {type: 'assistant', content: 'ok', tool_calls: [], additional_content: {}, tool_approval_requests: []},
     ]);
 
-    const first = runtime([{text: '', finishReason: 'tool_calls', toolCalls: [{id: 'call-1', name: 'lookup', arguments: {}}]}]);
     const paused = await first.agent.send(live, 'Again.');
     expect(paused.pendingApprovals).toHaveLength(1);
 

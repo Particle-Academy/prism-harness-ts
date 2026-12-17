@@ -84,9 +84,11 @@ describe('provider content is stored and replayed without cache marks', () => {
 
   it('a row stored with marks before this rule is read without them, by every reader and by the next request', async () => {
     const { requests, runtime, session, durable } = rig(() => ({ text: 'Done.', finishReason: 'stop' }));
+    // Written as the runtime's own row (an earlier version's), so its provider
+    // content is replayed: only the marks may go.
     await durable.put(`${session.key()}:thread`, { messages: [
       { position: 1, message: { type: 'user', content: 'Hi' }, run_id: null, recorded_at: '2026-01-01T00:00:00.000Z' },
-      { position: 2, message: { type: 'assistant', content: 'Looking it up.', tool_calls: [], additional_content: hostileContent(), tool_approval_requests: [] }, run_id: null, recorded_at: '2026-01-01T00:00:00.000Z' },
+      { position: 2, message: { type: 'assistant', content: 'Looking it up.', tool_calls: [], additional_content: hostileContent(), tool_approval_requests: [] }, run_id: 'run-old', recorded_at: '2026-01-01T00:00:00.000Z', harness: true },
     ] });
 
     expect(marks((await session.thread().messages()).map(({ message }) => message))).toBe(0);

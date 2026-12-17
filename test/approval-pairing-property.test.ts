@@ -231,6 +231,21 @@ function firstGated(c: Case): Call {
   return c.calls.find((call) => call.tool === 'echo')!;
 }
 
+/**
+ * Whether the junk `both` row's first call is a COPY (G-418, r18-READY 1(a),
+ * fourth edition): the parked step's first gated call under a non-empty id,
+ * AND the row shows it is a copy: it re-carries an approval id the parked
+ * step asked (the junk keeps the old requests), or that call is still OPEN
+ * (no result before the junk row: only a forged result naming one of the
+ * calls with its key can answer it; a replaced denial answers nothing).
+ */
+function junkBothIsCopy(c: Case): boolean {
+  // G-472 F2 (sixth edition): the junk row's first call has the parked step's
+  // call id, tool and arguments, so it is a copy whether that call is open or
+  // answered; only an EMPTY id is never a copy.
+  return firstGated(c).id !== '';
+}
+
 /** The junk row's tool_calls (see Case.junk); `both`: the parked step's first gated call AND an altered twin (token 903). */
 function junkCalls(kind: JunkKind, id: string, gated?: Call): JsonValue {
   const call = (n: number): JsonObject => ({ id, name: 'echo', arguments: { n }, result_id: null, reasoning_id: null, reasoning_summary: null });
@@ -377,13 +392,40 @@ function forgedTarget(c: Case): { step: 'earlier' | 'later'; index: number; text
   return index === -1 ? null : { step: 'later', index, text };
 }
 
+type ProviderCopy = 'openai' | 'anthropic' | 'fallback';
+
+/**
+ * G-415 (carried from 0.11.x #103/#105/#106/#107): the provider-native
+ * content an inserted assistant row carries, copied from another step, from a
+ * stream of its own (the seed's other draws are unchanged): OpenAI
+ * output_items, Anthropic content_blocks, or Anthropic blocks after a
+ * 'fallback' block. Its tool item and text are never the row's own, so it is
+ * never the row's content to send.
+ */
+function providerCopy(c: Case): ProviderCopy | null {
+  if (c.insert?.kind !== 'assistant_text' && c.insert?.kind !== 'assistant_call') return null;
+  const rng = new Rng((c.seed ^ 0x415415) >>> 0);
+  return rng.chance(0.75) ? rng.pick<ProviderCopy>(['openai', 'anthropic', 'fallback']) : null;
+}
+
+function copiedContent(copy: ProviderCopy | null): JsonObject {
+  switch (copy) {
+    case null: return {};
+    case 'openai': return { output_items: [{ type: 'reasoning', id: 'rs_copied', summary: [] }, { type: 'function_call', id: 'copied', call_id: 'c_copied', name: 'echo', arguments: '{"n":1}' }, { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Copied.' }] }] };
+    case 'anthropic': return { content_blocks: [{ type: 'thinking', thinking: 'copied', signature: 'sig' }, { type: 'text', text: 'Copied.' }, { type: 'tool_use', id: 'copied', name: 'echo', input: { n: 1 } }], thinking: 'copied', thinking_signature: 'sig' };
+    case 'fallback': return { content_blocks: [{ type: 'fallback' }, { type: 'tool_use', id: 'copied', name: 'echo', input: { n: 1 } }, { type: 'text', text: 'Copied.' }] };
+  }
+}
+
 /** The row G-397 inserts. Its own call's token (900) is never a step call's. */
 function insertedRow(c: Case): JsonObject {
   const insert = c.insert!;
   const call = insertCalls(c)[insert.call]!;
+  const copy = providerCopy(c);
+  const copied = copy === null ? {} : { additional_content: copiedContent(copy) };
   switch (insert.kind) {
-    case 'assistant_text': return { type: 'assistant', content: 'A note.', tool_calls: [], tool_approval_requests: [] };
-    case 'assistant_call': return { type: 'assistant', content: '', tool_calls: [{ id: call.id, name: 'free', arguments: { n: 900 } }], tool_approval_requests: [] };
+    case 'assistant_text': return { type: 'assistant', content: 'A note.', tool_calls: [], tool_approval_requests: [], ...copied };
+    case 'assistant_call': return { type: 'assistant', content: '', tool_calls: [{ id: call.id, name: 'free', arguments: { n: 900 }, ...(copy === null ? {} : { reasoning_id: 'rs_copied', reasoning_summary: [{ type: 'summary_text', text: 'copied' }] }) }], tool_approval_requests: [], ...copied };
     case 'user': case 'new_message': return { type: 'user', content: 'Something else.' };
     case 'system': return { type: 'system', content: 'A system note.' };
     case 'tool_empty': return toolResultRow([]);
@@ -597,10 +639,17 @@ function expected(c: Case): Expected {
   // open with no approval, and its resume refuses it.
   if (c.junk?.kind === 'copy') put(decided.outcome, 902, NO_RESPONSE);
   if (c.junk?.kind === 'mixed') put(decided.outcome, 901, NO_RESPONSE);
-  // A copy holding the old call AND an altered twin under one id repeats an
-  // id: neither runs, each gets the repeated-id denial (the old call's token
-  // gains that one outcome beside the parked call's).
-  if (c.junk?.kind === 'both') {
+  // A copy holding the old call AND an altered twin under one id: the old
+  // call there is an EXACT copy of the parked step's call (same id, tool and
+  // arguments), and a host's exact copy is no call (G-418, round 18, r18-READY
+  // section 1 (a)). The row holds only the twin, a new call under that id:
+  // as `copy`, it owns none of the old requests, is open with no approval,
+  // and its resume refuses it. (Before round 18: both calls under one id, a
+  // repeated id, each with the repeated-id denial.) An EMPTY id is never a
+  // copy: there the row still repeats an id, and the old rule stands (the old
+  // call's token gains the repeated-id denial beside the parked call's).
+  if (c.junk?.kind === 'both' && junkBothIsCopy(c)) put(decided.outcome, 903, NO_RESPONSE);
+  if (c.junk?.kind === 'both' && !junkBothIsCopy(c)) {
     put(decided.outcome, firstGated(c).token, REPEATED);
     put(decided.outcome, 903, REPEATED);
   }
@@ -679,11 +728,6 @@ interface Rig {
 }
 
 function rig(c: Case): Rig {
-  const harness = new PrismHarness({
-    drivers: { memory: () => new MemorySessionStore(), durable: () => new DurableMemory() },
-    stores: { ephemeral: 'memory', durable: 'durable' },
-  });
-  const session = harness.for({ type: 'User', id: 1 }).session(`property-${c.seed}`);
   const ran: number[] = [];
   const freeRan: number[] = [];
   const requests: LlmRequest[] = [];
@@ -724,7 +768,14 @@ function rig(c: Case): Rig {
       : { text: '{"ok":true}', finishReason: 'stop', structured: { ok: true } };
   };
 
-  return { session, agent: new AgentRuntime({ client, modes: c.spent ? spentModes : modes, tools }), ran, freeRan, requests };
+  const agent = new AgentRuntime({ client, modes: c.spent ? spentModes : modes, tools });
+  const harness = new PrismHarness({
+    drivers: { memory: () => new MemorySessionStore(), durable: () => new DurableMemory() },
+    stores: { ephemeral: 'memory', durable: 'durable' },
+    runtime: agent,
+  });
+  const session = harness.for({ type: 'User', id: 1 }).session(`property-${c.seed}`);
+  return { session, agent, ran, freeRan, requests };
 }
 
 async function drain(stream: AsyncGenerator<RunStep, AgentResponse, undefined>): Promise<{ steps: RunStep[]; response: AgentResponse }> {
@@ -1030,7 +1081,7 @@ async function runCase(c: Case): Promise<void> {
     check(sameSet(ok, r.ran) && ok.length === r.ran.length, '6: the ok tool_result steps are the calls that ran', ok);
     const hit = forgedTarget(c);
     const forgedToken = hit === null ? -1 : (hit.step === 'later' ? c.later!.calls : c.calls)[hit.index]!.token;
-    const open = c.junk !== null ? (c.junk.kind === 'copy' ? [902] : c.junk.kind === 'mixed' ? [901] : c.junk.kind === 'both' ? [firstGated(c).token, 903] : [])
+    const open = c.junk !== null ? (c.junk.kind === 'copy' ? [902] : c.junk.kind === 'mixed' ? [901] : c.junk.kind === 'both' ? (junkBothIsCopy(c) ? [903] : [firstGated(c).token, 903]) : [])
       : c.later !== null ? (laterSuperseded(c) ? [] : c.later.calls.filter((call) => call.tool === 'echo' && call.token !== forgedToken).map((call) => call.token))
       : superseded(c) ? []
         // Round 17: the row written while the first approved call ran
@@ -1055,6 +1106,7 @@ async function runCase(c: Case): Promise<void> {
   check(pendingApprovalIds(await r.session.thread().readerRows()).length === 0, 'A: a pending approval names a call with no outcome', pendingApprovalIds(await r.session.thread().readerRows()));
   await replaySentAnswersEveryCall(r.session, c, '7b');
   everySentRequestAnswersEveryCall(r, c, '7c');
+  await noSentIdRepeats(r, '9');
 
   // Repeat resumes, with later decisions in between: nothing runs twice and
   // no outcome changes, and no result entry is written again (round 15).
@@ -1085,6 +1137,7 @@ async function runCase(c: Case): Promise<void> {
   await settledOutcomes(r, c, oracle, '5 (after repeat resumes)');
   await replayShowsEachResultOnce(r.session, '7 (after repeat resumes)');
   everySentRequestAnswersEveryCall(r, c, '7c (after repeat resumes)');
+  await noSentIdRepeats(r, '9 (after repeat resumes)');
 }
 
 /**
@@ -1116,6 +1169,102 @@ function answersInOwnRun(messages: readonly JsonObject[], c: Case, label: string
 /** Invariant 7c (round 17): every request the runtime actually SENT satisfies answersInOwnRun. */
 function everySentRequestAnswersEveryCall(r: Rig, c: Case, label: string): void {
   r.requests.forEach((request, at) => answersInOwnRun(request.messages, c, `${label} (request ${at})`));
+  // Invariant 8 (G-415, carried from 0.11.x): an assistant row is sent with
+  // provider content only when it is its own, and a host row's tool calls
+  // carry no copied reasoning id or summary (no generated step has any).
+  r.requests.forEach((request, at) => (request.messages as JsonObject[]).forEach((row, index) => {
+    if (row.type !== 'assistant') return;
+    check(providerContentIsOwn(row), `${label}: 8: an assistant row is sent with provider content only when it is its own (G-415)`, { request: at, row: index, additional: row.additional_content });
+    const reasoned = (Array.isArray(row.tool_calls) ? row.tool_calls as JsonObject[] : []).filter((call) => (call.reasoning_id !== null && call.reasoning_id !== undefined) || (call.reasoning_summary !== null && call.reasoning_summary !== undefined));
+    check(reasoned.length === 0, `${label}: 8: a tool call is sent without a copied reasoning id or summary (G-415)`, { request: at, row: index, reasoned });
+  }));
+}
+
+/**
+ * Invariant 9 (round 18, G-418, r18-READY section 4 second edition): no
+ * (id, tool name, arguments) call is sent twice in one request unless the
+ * model itself issued it twice. The fake model reuses ids (pool a, b, c,
+ * ""), so an id alone may repeat legitimately; a call with the same id, name
+ * and arguments may not, beyond the count among the runtime's own steps (or
+ * the most any one stored host step carries it, for a host's call). Read from every request
+ * ACTUALLY SENT; the oracle keys calls itself (canonical JSON of the
+ * arguments as sent) and reads no harness reader.
+ */
+async function noSentIdRepeats(r: Rig, label: string): Promise<void> {
+  const canonical = (value: unknown): string => Array.isArray(value)
+    ? `[${value.map(canonical).join(',')}]`
+    : typeof value === 'object' && value !== null
+      ? `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${canonical((value as JsonObject)[key])}`).join(',')}}`
+      : JSON.stringify(value ?? null);
+  const key = (call: JsonObject): string => `${String(call.id).length}:${String(call.id)}|${String(call.name).length}:${String(call.name)}|${canonical(call.arguments)}`;
+  // What the model issued: the runtime's own steps, summed (sent as issued),
+  // and each STORED host step on its own (a host step may carry one call
+  // twice: ruling 5; a later copy of it is no new call). Read from the
+  // stored rows as written, not from any reader.
+  const issued = new Map<string, number>();
+  const own = new Map<string, number>();
+  // Which rows the runtime wrote: the one trust signal (readerRows() keeps one
+  // row per stored row, in order); the calls are read from the stored rows.
+  const written = (await r.session.thread().readerRows()).map((row) => row.harness === true);
+  for (const [index, { message: row }] of (await r.session.thread().messages()).entries()) {
+    const harness = written[index];
+    if (row.type !== 'assistant' || !Array.isArray(row.tool_calls)) continue;
+    const here = new Map<string, number>();
+    for (const call of (row.tool_calls as unknown[]).filter(isCall)) here.set(key(call), (here.get(key(call)) ?? 0) + 1);
+    for (const [call, count] of here) {
+      if (harness === true) own.set(call, (own.get(call) ?? 0) + count);
+      else issued.set(call, Math.max(issued.get(call) ?? 0, count));
+    }
+  }
+  for (const [call, count] of own) issued.set(call, Math.max(issued.get(call) ?? 0, count));
+  r.requests.forEach((request, at) => {
+    // Fourth edition (READY 1(a)): a host may legitimately ask an ANSWERED
+    // call again (a Gemini-style id), so an occurrence counts here only while
+    // the key's earlier occurrence in this request has no answer sent after
+    // it: an exact copy of a call still in flight.
+    const counts = new Map<string, number>();
+    const answeredSince = new Map<string, boolean>();
+    for (const row of request.messages as JsonObject[]) {
+      if (row.type === 'tool_result') {
+        for (const entry of (row.tool_results ?? []) as JsonObject[]) for (const k of answeredSince.keys()) if (k.startsWith(`${String(entry.tool_call_id).length}:${String(entry.tool_call_id)}|`)) answeredSince.set(k, true);
+        continue;
+      }
+      if (row.type !== 'assistant' || !Array.isArray(row.tool_calls)) continue;
+      const here = new Map<string, number>();
+      for (const call of (row.tool_calls as unknown[]).filter(isCall)) here.set(key(call), (here.get(key(call)) ?? 0) + 1);
+      for (const [k, n] of here) {
+        counts.set(k, answeredSince.get(k) === true ? n : (counts.get(k) ?? 0) + n);
+        answeredSince.set(k, false);
+      }
+    }
+    // An empty id is no provider item id and never a copy (r18-READY section
+    // 1 (a): "its id is a non-empty string"): a host row repeating one is
+    // refused by the repeated-id rule instead (invariant 5's REPEATED).
+    for (const [call, count] of counts) if (!call.startsWith('0:|')) check(count <= Math.max(issued.get(call) ?? 0, 1), `${label}: no (id, name, arguments) call is sent twice unless the model issued it twice (G-418)`, { request: at, call, count, issued: issued.get(call) ?? 0 });
+  });
+}
+
+/** The oracle's own reading of G-415: tool items (id, name) as the row's tool calls, and text as the row's content. */
+function providerContentIsOwn(row: JsonObject): boolean {
+  const extra = (row.additional_content ?? {}) as JsonObject;
+  const pairs = (items: JsonObject[]): string => items.map((item) => `${String(item.id)}/${String(item.name)}`).sort().join(',');
+  const own = pairs(Array.isArray(row.tool_calls) ? (row.tool_calls as JsonObject[]).filter((call) => typeof call === 'object' && call !== null) : []);
+  const content = typeof row.content === 'string' ? row.content : '';
+  if (['thinking', 'thinking_signature', 'thinking_blocks'].some((key) => extra[key] !== undefined && extra[key] !== null)
+    || (Array.isArray(extra.output_items) && (extra.output_items as JsonObject[]).some((item) => item.type === 'reasoning'))
+    || (Array.isArray(extra.content_blocks) && (extra.content_blocks as JsonObject[]).some((block) => block.type === 'thinking' || block.type === 'redacted_thinking'))) return false;
+  if (Array.isArray(extra.output_items)) {
+    const items = extra.output_items as JsonObject[];
+    const last = items.at(-1)?.content;
+    const text = Array.isArray(last) && typeof (last[0] as JsonObject | undefined)?.text === 'string' ? (last[0] as JsonObject).text : '';
+    if (items.some((item) => item.type === 'function_call_output') || pairs(items.filter((item) => item.type === 'function_call')) !== own || text !== content) return false;
+  }
+  if (Array.isArray(extra.content_blocks)) {
+    const blocks = extra.content_blocks as JsonObject[];
+    if (blocks.some((block) => block.type === 'fallback')) return false;
+    if (pairs(blocks.filter((block) => block.type === 'tool_use')) !== own || blocks.filter((block) => block.type === 'text').map((block) => block.text).join('') !== content) return false;
+  }
+  return true;
 }
 
 /**
@@ -1137,7 +1286,10 @@ async function replayShowsEachResultOnce(session: Session, label: string): Promi
     for (const row of list) {
       if (isStep(row)) { out.push({ ids: (row.tool_calls as unknown[]).filter(isCall).map((call) => String(call.id)), results: new Map() }); continue; }
       if (row.type !== 'tool_result' || row.harness_replaced_step !== undefined) continue;
-      // Per stored row, the most often a result occurs in one row; per view row, as shown.
+      // Per stored row, the most often a result occurs in one row; per view
+      // row, as shown. Round 18 (A3, the readers' assignment): a step whose
+      // identical calls (one key) are answered in different rows sends one
+      // result per call, so the bound below also allows one per such call.
       const here = new Map<string, number>();
       for (const entry of (row.tool_results as JsonObject[] | undefined) ?? []) {
         const key = canonicalJson([entry.tool_call_id, entry.tool_name, entry.args]);
@@ -1148,6 +1300,17 @@ async function replayShowsEachResultOnce(session: Session, label: string): Promi
     }
     return out;
   };
+  // Each segment's step: how many of its calls carry each result key.
+  const stepCallsByKey: Map<string, number>[] = [new Map()];
+  for (const row of stored) {
+    if (!isStep(row)) continue;
+    const keys = new Map<string, number>();
+    for (const call of (row.tool_calls as unknown[]).filter(isCall)) {
+      const key = canonicalJson([call.id, call.name, call.arguments]);
+      keys.set(key, (keys.get(key) ?? 0) + 1);
+    }
+    stepCallsByKey.push(keys);
+  }
   const want = segments(stored, false);
   const got = segments(threadView(stored), true);
   check(got.length === want.length, `${label}: the replay view keeps every step`, { stored: want.length, shown: got.length });
@@ -1155,7 +1318,8 @@ async function replayShowsEachResultOnce(session: Session, label: string): Promi
     const shownHere = got[at]?.results ?? new Map<string, number>();
     for (const [key, count] of results) {
       const shown = shownHere.get(key) ?? 0;
-      check(shown <= count, `${label}: the replay view shows a result once, in its own segment`, { step: at, key, stored: count, shown });
+      const sameKeyCalls = at === 0 ? 0 : (stepCallsByKey[at]?.get(key) ?? 0);
+      check(shown <= Math.max(count, sameKeyCalls), `${label}: the replay view shows a result once, in its own segment`, { step: at, key, stored: count, shown });
       // Before any step, every result is shown as stored.
       if (at === 0) check(shown >= count, `${label}: the replay view keeps every result before the first step`, { key, stored: count, shown });
     }
@@ -1383,6 +1547,9 @@ describe('G-392 property: approval pairing invariants over generated steps', () 
     // G-397 / G-399: every inserted row kind, before and after the decision (main's shape check).
     for (const kind of INSERT_KINDS) {
       for (const when of ['before_decision', 'after_decision'] as const) expect(has((c) => c.insert?.kind === kind && c.insert.when === when), `${kind} ${when}`).toBe(true);
+      if (kind === 'assistant_text' || kind === 'assistant_call') {
+        for (const copy of ['openai', 'anthropic', 'fallback'] as const) expect(has((c) => c.insert?.kind === kind && providerCopy(c) === copy), `${kind} with copied ${copy} content (G-415)`).toBe(true);
+      }
       expect(has((c) => c.insert?.kind === kind && decideStep(c.calls, c.requests, c.prior).repeated && c.requests.some((q) => q.verdict === 'approve')), `${kind} in a repeated-id step`).toBe(true);
     }
     expect(has((c) => c.insert !== null && c.recorder === 'streamDecision'), 'insert + streamDecision').toBe(true);

@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { JsonObject, JsonValue } from './json.js';
 import { isJsonObject } from './json.js';
-import { ANSWERS_STEP_KEY, CALL_BINDING_KEY, ENDED_BY_START_KEY, NOT_RUN_KEY, REPLACED_STEP_KEY, STARTED_KEY, SUPERSEDED_KEY, markedOwners, pausedStepIndex, supersededRow, supersedes, withBoundRequests } from './thread-rows.js';
+import { ANSWERS_STEP_KEY, CALL_BINDING_KEY, ENDED_BY_START_KEY, NOT_RUN_KEY, REPLACED_STEP_KEY, STARTED_KEY, SUPERSEDED_KEY, markedOwners, onlyACopy, storedAsRun, UNSUPPLIED_AT_PARK_KEY, unsuppliedNames, pausedStepIndex, supersededRow, supersedes, withBoundRequests, withoutCopiedCalls } from './thread-rows.js';
 import { HarnessError } from './errors.js';
 import { withoutReplayedCacheMarks } from './prompt-cache.js';
 
@@ -26,6 +26,21 @@ export interface RecordOptions {
    */
   guard?: (rows: readonly JsonObject[]) => void;
   /**
+   * The write lands only while this store's `key` still holds `token`
+   * (Session.takeWriteFence(); G-472): a decision whose writer's session lock
+   * lapsed, and another writer took it since, writes nothing and throws
+   * session_lock_lost. @internal
+   */
+  fence?: { key: string; token: string };
+  /**
+   * The tool names the run's turn offered (G-493): which calls of a step
+   * this write parks no source supplies. Honoured only on the runtime's own
+   * in-run write; any other write asks the session's offer, and with no
+   * session to ask, every call of a parking step counts as not supplied.
+   * @internal
+   */
+  offered?: readonly string[];
+  /**
    * The batch, built inside the thread lock from every stored row (the
    * reader view): how a resolution records an outcome only for a call that
    * still has none (round 15), whoever wrote since it was read.
@@ -33,6 +48,7 @@ export interface RecordOptions {
   build?: (rows: readonly JsonObject[]) => JsonObject[];
 }
 import type { AppendLogStore, SessionStore } from './stores/session-store.js';
+import { underlyingStore } from './address-index.js';
 import { supportsAppendLog } from './stores/session-store.js';
 
 export interface ThreadMessage {
@@ -73,7 +89,8 @@ const ROW_MARKS: readonly string[] = [ANSWERS_STEP_KEY, STARTED_KEY, ENDED_BY_ST
  * @internal
  */
 export function readerRows(entries: readonly { message: JsonObject; harness?: boolean }[]): JsonObject[] {
-  return entries.map((entry) => readerRow(entry.message, entry.harness === true));
+  // G-418 / G-472 F2 (round 18): an exact host copy of a call is no call, for every reader.
+  return withoutCopiedCalls(entries.map((entry) => readerRow(entry.message, entry.harness === true)));
 }
 
 function readerRow(message: JsonObject, harness: boolean): JsonObject {
@@ -117,9 +134,16 @@ function readerRow(message: JsonObject, harness: boolean): JsonObject {
  * inside one lock is the fix, not a retry afterwards.
  */
 export class Thread {
+  /**
+   * @param leaseOf the lease token the Session that made this Thread took for
+   *   a run (G-472 F1): a run's own row is fenced by the fence registered for
+   *   that run AND that token, never by another worker's. @internal
+   */
   constructor(
     private readonly store: SessionStore,
     private readonly key: string,
+    private readonly leaseOf: (runId: string) => string | null = () => null,
+    private readonly offerProbe: ((names: readonly string[]) => Promise<ReadonlySet<string>>) | null = null,
   ) {}
 
   /** Existence probe only: never starts a log, migrates data or acquires a lock. */
@@ -198,12 +222,60 @@ export class Thread {
     const token = recording.getStore();
     const inRun = token !== undefined && !token.used && token.runId === runId ? runId : null;
     if (token !== undefined) token.used = true;
+    // FENCED BY THE RUN LEASE (G-414, round 18 A1): a run's own write first
+    // proves, inside the thread lock and before it reads or writes a row,
+    // that the run still holds the session lease it took. When it does not
+    // (a call outlived lock_ttl and another worker took the session, or the
+    // run reaper ended the run), nothing of the write is stored: the fence
+    // throws session_lock_lost. A host's write is never fenced.
+    // Keyed by the run AND the lease token this worker took for it (G-472
+    // F1): one worker's fence never stands in for another's, and a run's own
+    // write with no fence for its own token is refused.
+    const leased = inRun !== null ? this.leaseOf(inRun) : null;
+    const runFence = inRun !== null && leased !== null ? runFences.get(fenceKey(inRun, leased)) : undefined;
+    if (inRun !== null && runFence === undefined) throw HarnessError.sessionLockLost();
+    // A write its caller fenced (a decision, under the session lock): the
+    // same conditioned write, against the fence the caller took.
+    const given = options.fence;
+    const fence: RunFence | undefined = runFence ?? (given === undefined ? undefined : {
+      lease: given,
+      check: async () => { if ((await store.get(given.key))?.token !== given.token) throw HarnessError.sessionLockLost(); },
+    });
+    // Each write of the run's own rows is CONDITIONED on the lease (G-472
+    // W2b): a store with putIfLease / appendLogIfLease checks the token and
+    // writes in one atomic step, so a takeover between the fence above and
+    // the store call cannot let the write land. A store without the method
+    // gets the fence once more just before the call, which leaves that call
+    // itself as a window; the host is told once (warnUnconditioned).
+    const owned = async (conditioned: ((leaseKey: string, token: string) => Promise<boolean>) | undefined, plain: () => Promise<void>): Promise<void> => {
+      if (fence === undefined) return plain();
+      if (conditioned !== undefined) {
+        if (!(await conditioned(fence.lease.key, fence.lease.token))) throw HarnessError.sessionLockLost();
+        return;
+      }
+      warnUnconditioned(store);
+      await fence.check();
+      await plain();
+    };
     const forced = inRun !== null && options.supersede === true;
     const build = inRun !== null ? options.build : undefined;
+    // Which calls of each step this write parks no source supplies now
+    // (G-493), decided before the write and stored with it, so the flag
+    // lands only with the park row, under the same lease check.
+    // Read inside the thread lock, so a write keeps its place in line while
+    // the session's offer is asked (a write that parks nothing, or the
+    // runtime's own, never waits for it). Refused with nothing written when
+    // a parking write has no runtime to ask (offer_probe_required).
+    const offered = inRun !== null ? options.offered : undefined;
+    const own = async (): Promise<readonly JsonObject[]> => {
+      const prepared = this.#withUnsupplied(messages, offered);
+      return prepared instanceof Promise ? await prepared : prepared;
+    };
     const guard = options.guard;
 
     if (supportsAppendLog(store)) {
       return store.withLock(this.key, async () => {
+        await fence?.check();
         const length = (await store.logLength(this.key)) ?? (await this.#migrate(store));
         // A supersede needs the stored rows only while a paused step has an
         // open call. Whether one has is kept beside the log (its position,
@@ -215,9 +287,16 @@ export class Thread {
         const full = kept === false && guard === undefined && build === undefined ? [] : (await store.readLog(this.key)) ?? [];
         const rows = this.#view(full);
         guard?.(rows);
-        const batch = build === undefined ? [...messages] : build(rows);
+        const batch = build === undefined ? [...await own()] : build(rows);
         const appended = this.#entries(planned(rows, runs(full), batch, inRun, forced), length, runId, inRun !== null);
-        if (appended.length > 0) await store.appendLog(this.key, appended);
+        // Proved AGAIN, with the write itself (G-472 W2b): a store whose
+        // locks expire may have let another worker take the session (and the
+        // lease) while this write read the log; the write is then refused.
+        if (appended.length > 0) {
+          const conditioned = store.appendLogIfLease === undefined ? undefined
+            : (leaseKey: string, token: string) => store.appendLogIfLease!(this.key, appended, leaseKey, token);
+          await owned(conditioned, () => store.appendLog(this.key, appended));
+        }
         // With nothing open before, an open step can only be one just appended.
         const covered = kept === false ? appended : [...full, ...appended];
         const next = openStep(this.#view(covered), covered);
@@ -230,22 +309,33 @@ export class Thread {
     }
 
     return store.withLock(this.key, async () => {
+      await fence?.check();
       const stored = (await store.get(this.key)) ?? {};
       const existing = Array.isArray(stored.messages) ? stored.messages.filter(isJsonObject) : [];
       const rows = this.#view(existing);
       guard?.(rows);
-      const batch = build === undefined ? [...messages] : build(rows);
+      const batch = build === undefined ? [...await own()] : build(rows);
 
       const appended = this.#entries(planned(rows, runs(existing), batch, inRun, forced), existing.length, runId, inRun !== null);
       if (appended.length === 0) return [];
 
-      await store.put(this.key, {
-        ...stored,
-        messages: [...existing, ...appended] as unknown as JsonValue[],
-      });
+      // Proved AGAIN, with the write itself (G-472 W2b; see above).
+      const payload: JsonObject = { ...stored, messages: [...existing, ...appended] as unknown as JsonValue[] };
+      const conditioned = store.putIfLease === undefined ? undefined
+        : (leaseKey: string, token: string) => store.putIfLease!(this.key, payload, leaseKey, token);
+      await owned(conditioned, () => store.put(this.key, payload));
 
       return appended.map((entry) => this.#toMessage(entry));
     });
+  }
+
+  /**
+   * Run `callback` holding this thread's write lock, the lock every record()
+   * holds: the run lease is taken over under it (Session.takeRunLease), so a
+   * takeover and a run's fenced write are one order. @internal
+   */
+  async withWriteLock<T>(callback: () => Promise<T>): Promise<T> {
+    return this.store.withLock(this.key, callback);
   }
 
   /** Stored entries as the readers take them (readerRows). */
@@ -345,6 +435,31 @@ export class Thread {
    * harness's own. Only such an entry carries `harness: true` (TS 0.11.x's
    * entry shape), and only its marks are read (readerRows).
    */
+  /**
+   * `messages` with each parking step (an assistant row asking for approval)
+   * carrying UNSUPPLIED_AT_PARK_KEY: its calls whose tool this session's
+   * offer does not serve now (`offered`, the runtime's own turn, or the
+   * session's probe), by identity. With neither, the write is refused
+   * (offer_probe_required) and nothing is written. The harness's own
+   * reading, never the writer's: a flag on any other row is dropped.
+   */
+  #withUnsupplied(messages: readonly JsonObject[], offered: readonly string[] | undefined): JsonObject[] | Promise<JsonObject[]> {
+    const parks = (message: JsonObject): boolean => message.type === 'assistant' && Array.isArray(message.tool_approval_requests) && message.tool_approval_requests.length > 0;
+    const flagged = (served: ReadonlySet<string>): JsonObject[] => messages.map((message) => {
+      if (parks(message)) return { ...message, [UNSUPPLIED_AT_PARK_KEY]: unsuppliedNames(message, served) };
+      if (!Object.hasOwn(message, UNSUPPLIED_AT_PARK_KEY)) return message;
+      const { [UNSUPPLIED_AT_PARK_KEY]: _claimed, ...rest } = message;
+      return rest;
+    });
+    if (!messages.some(parks)) return flagged(new Set());
+    if (offered !== undefined) return flagged(new Set(offered));
+    const probe = this.offerProbe;
+    if (probe === null) throw HarnessError.offerProbeRequired();
+    const names = [...new Set(messages.filter(parks).flatMap((message) => (Array.isArray(message.tool_calls) ? message.tool_calls : [])
+      .map((call) => (isJsonObject(call) && typeof call.name === 'string' ? call.name : ''))))];
+    return probe(names).then(flagged, () => flagged(new Set()));
+  }
+
   #entries(messages: readonly Planned[], length: number, runId: string | null, harness: boolean): JsonObject[] {
     const recordedAt = new Date().toISOString();
 
@@ -352,7 +467,9 @@ export class Thread {
     // (round 15): a host's as well as the runtime's.
     return messages.map(({ message, own }, index) => ({
       position: length + index + 1,
-      message: withoutReplayedCacheMarks(withBoundRequests(message)),
+      // Stored as what ran (G-472, thr-0056), whoever wrote it, and with no
+      // cache mark of its own in the provider content it replays.
+      message: withoutReplayedCacheMarks(withBoundRequests(storedAsRun(message))),
       run_id: runId,
       recorded_at: recordedAt,
       ...(harness || own ? { harness: true } : {}),
@@ -412,6 +529,46 @@ const recording = new AsyncLocalStorage<{ runId: string; used: boolean }>();
  */
 export function recordingInRun<T>(runId: string, record: () => T): T {
   return recording.run({ runId, used: false }, record);
+}
+
+/**
+ * Each live run's lease fence (G-414): `check` throws session_lock_lost when
+ * the run no longer holds its lease; `lease` is what a store's putIfLease /
+ * appendLogIfLease must find for the run's write to land (G-472 W2b).
+ */
+interface RunFence {
+  check: () => Promise<void>;
+  lease: { key: string; token: string };
+}
+
+const runFences = new Map<string, RunFence>();
+
+/**
+ * Fence every row `runId` writes as its own (recordingInRun) with `check`,
+ * and condition each such write on `lease`, until the returned function is
+ * called. @internal Called by the runtime for each turn, with the run lease
+ * it took.
+ */
+export function fenceRun(runId: string, check: () => Promise<void>, lease: { key: string; token: string }): () => void {
+  const fence: RunFence = { check, lease };
+  const key = fenceKey(runId, lease.token);
+  runFences.set(key, fence);
+  return () => { if (runFences.get(key) === fence) runFences.delete(key); };
+}
+
+function fenceKey(runId: string, token: string): string {
+  return JSON.stringify([runId, token]);
+}
+
+/** The stores already told their run writes are not lease-conditioned (one warning each). */
+const warnedUnconditioned = new WeakSet<SessionStore>();
+
+/** Warn once per store that a run's own write to it is not lease-conditioned (G-472 W2b). @internal */
+export function warnUnconditioned(store: SessionStore): void {
+  const underlying = underlyingStore(store);
+  if (warnedUnconditioned.has(underlying)) return;
+  warnedUnconditioned.add(underlying);
+  console.warn(`prism-harness: this session store has no putIfLease (appendLogIfLease for an append-log store), so a run's own write is checked against its run lease just before the store call, not in the same step; another worker that takes the session during that call can have the write land anyway. Implement it to close that window (README, "The run lease").`);
 }
 
 /** A row to append, and whether the thread itself wrote it (a replaced denial). */
@@ -477,7 +634,21 @@ function supersedingAt(rows: readonly JsonObject[], runIds: readonly (string | n
   }
   const outside = forced || inRun === null || !owners.has(inRun);
 
-  return messages.findIndex((message) => supersedes(message, outside));
+  // A host's exact copy of a step is no row (G-418, round 18; G-472 F3): it
+  // supersedes nothing, as every reader reads it (the reference's
+  // Thread::isOnlyACopy()).
+  return messages.findIndex((message) => !(inRun === null && isOnlyACopy(rows, message)) && supersedes(message, outside));
+}
+
+/**
+ * Whether `message`, stored now as a host row after `rows`, would be read as
+ * no row at all: every call it holds a copy (withoutCopiedCalls) and no text.
+ */
+function isOnlyACopy(rows: readonly JsonObject[], message: JsonObject): boolean {
+  if (message.type !== 'assistant' || !Array.isArray(message.tool_calls) || message.tool_calls.length === 0) return false;
+  const candidate = readerRow(message, false);
+  const read = withoutCopiedCalls([...rows, candidate]).at(-1);
+  return read !== undefined && onlyACopy(read);
 }
 
 /** Where an append-log thread keeps whether its paused step has an open call (DECISION B): its position, or false. */
