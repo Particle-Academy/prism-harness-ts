@@ -1,7 +1,7 @@
 {
   "suite": "harness-approval-pairing",
   "schema_version": 1,
-  "corpus_version": "0.8.0",
+  "corpus_version": "0.9.0",
   "generated_by": "Hand-written expectations (G-392), written before any language ran. Each language's runner drives its real runtime offline with a fake model and asserts the outcome equals `expected`; `result` records those measured outcomes.",
   "pins_note": "Whether each approval decision reaches exactly the call it was issued for. Tools: `echo` (gated by mode, integer arg `n`) and `free` (ungated). The fake model's first reply is the row's `calls` in order; every later reply is the text `done`. Each round decides the listed approvals, by index into the parked step's pending approvals in issue order, as one batch where the language has one, then resumes once with an empty prompt; a decision the harness refuses is swallowed and the row continues. Recorded: `approvals` (how many approvals the first step issued), `free` (times the ungated tool ran), `ran` (the sorted `n` of every echo that ran) and (0.2.0) `decided`: the decision the thread RECORDED for each approval the first step issued, in issue order, the first answer or null when none was recorded. On a step whose call ids repeat, every recorded decision is a denial whatever was decided. Rows with `supersede` (0.2.0, DECISION B) first write a row that supersedes the parked step (`assistant_tool_step`, `assistant_text`, `user`, recorded by a host, or `new_message` sent through the harness), then run the rounds, and also record `outcomes`: the first result each call of the first step ended with, in call order, or null. Rows with `later` (0.2.0, SEGMENT OWNERSHIP) record, after the park, a later step with the calls `later.calls` (each `echo` call asking an approval `apr_later_<k>`, k counting that step's echo calls, naming its call id), then ONE result row `later.result` (`id`, `name`, `args`, `result`, plus the approvals of `apr_later_<k>` for each k in `approved`); then `later.rounds` (indexes into the later step's approvals), then the rounds, then `later.resumes` empty-prompt resumes. Every outcome column is read BY SEGMENT: a result counts only for the step whose segment it sits in (the rows after that step and before the next assistant row with tool calls), matched by exact arguments, then id and tool name, then id. Such rows record `outcomes` (the first step's calls), `later_outcomes` (the later step's calls) and `refusals` (each of `later.rounds` then `rounds`). Rows with `supersede` `concurrent_user` or `concurrent_text` (0.6.0, G-387 round 17) record every pending approval approved, then resume once while, inside the first echo call, a host records a user row (or an assistant text row), then send one more turn with the prompt `later`; they also record `sent`: whether every request the fake model received answers every call of every step it carries, exactly once, in that step's own result run.",
   "cases": [
@@ -2683,6 +2683,215 @@
             "User denied tool execution"
           ],
           "refusals": []
+        },
+        "py": {
+          "approvals": 1,
+          "free": 0,
+          "ran": [],
+          "decided": [
+            false
+          ],
+          "outcomes": [
+            "User denied tool execution"
+          ],
+          "refusals": []
+        }
+      },
+      "agrees": true
+    },
+    {
+      "id": "apr-0033",
+      "title": "a call whose tool was not supplied when its step parked, approved, the tool registered before the resume: it never runs",
+      "since": "0.9.0",
+      "notes": "G-493 (coordinator ruling: fail closed in every language). echo is listed in the mode and gated, and NO source supplies it when the step parks: the runner registers only `free` before the parking send, whose one model reply is text. A host then records the step: one assistant row with the row's calls and one approval request per call (`apr_<call id>`), through the session's thread. Every pending approval is recorded approved through the session's decision path with no resume, then echo is registered (its handler counts into `ran`). Then ONE resume with an empty prompt. Whether the call's tool was supplied is decided by the harness at the park and stored with the park write: the call is answered not offered and never runs, although it is approved and its tool is supplied at the resume. A runner that runs it once the tool is registered fails this row (ran, outcomes and wire_outcomes all differ).",
+      "supersede": "unsupplied_at_park_resume",
+      "calls": [
+        {
+          "id": "c1",
+          "name": "echo",
+          "args": {
+            "n": 1
+          }
+        }
+      ],
+      "rounds": [],
+      "expected": {
+        "approvals": 1,
+        "free": 0,
+        "ran": [],
+        "decided": [
+          true
+        ],
+        "outcomes": [
+          "Tool call was not run because its tool is not offered"
+        ],
+        "refusals": [],
+        "wire_outcomes": [
+          "Tool call was not run because its tool is not offered"
+        ]
+      },
+      "result": {
+        "php": {
+          "approvals": 1,
+          "free": 0,
+          "ran": [],
+          "decided": [
+            true
+          ],
+          "outcomes": [
+            "Tool call was not run because its tool is not offered"
+          ],
+          "refusals": [],
+          "wire_outcomes": [
+            "Tool call was not run because its tool is not offered"
+          ]
+        },
+        "ts": {
+          "approvals": 1,
+          "free": 0,
+          "ran": [],
+          "decided": [
+            true
+          ],
+          "outcomes": [
+            "Tool call was not run because its tool is not offered"
+          ],
+          "refusals": [],
+          "wire_outcomes": [
+            "Tool call was not run because its tool is not offered"
+          ]
+        },
+        "py": null
+      },
+      "agrees": false
+    },
+    {
+      "id": "apr-0034",
+      "title": "a call whose tool was not supplied when its step parked, approved, the tool registered, then a new message: it is superseded and never runs",
+      "since": "0.9.0",
+      "notes": "G-493 (coordinator ruling: fail closed in every language). echo is listed in the mode and gated, and NO source supplies it when the step parks: the runner registers only `free` before the parking send, whose one model reply is text. A host then records the step: one assistant row with the row's calls and one approval request per call (`apr_<call id>`), through the session's thread. Every pending approval is recorded approved through the session's decision path with no resume, then echo is registered (its handler counts into `ran`). Then a new message (`Something else.`), which is accepted and supersedes the step: the call gets the replaced denial and never runs. A runner that runs it once the tool is registered fails this row.",
+      "supersede": "unsupplied_at_park_new_message",
+      "calls": [
+        {
+          "id": "c1",
+          "name": "echo",
+          "args": {
+            "n": 1
+          }
+        }
+      ],
+      "rounds": [],
+      "expected": {
+        "approvals": 1,
+        "free": 0,
+        "ran": [],
+        "decided": [
+          true
+        ],
+        "outcomes": [
+          "Tool call was not run because a later step replaced it"
+        ],
+        "refusals": [],
+        "wire_outcomes": [
+          "Tool call was not run because a later step replaced it"
+        ]
+      },
+      "result": {
+        "php": {
+          "approvals": 1,
+          "free": 0,
+          "ran": [],
+          "decided": [
+            true
+          ],
+          "outcomes": [
+            "Tool call was not run because a later step replaced it"
+          ],
+          "refusals": [],
+          "wire_outcomes": [
+            "Tool call was not run because a later step replaced it"
+          ]
+        },
+        "ts": {
+          "approvals": 1,
+          "free": 0,
+          "ran": [],
+          "decided": [
+            true
+          ],
+          "outcomes": [
+            "Tool call was not run because a later step replaced it"
+          ],
+          "refusals": [],
+          "wire_outcomes": [
+            "Tool call was not run because a later step replaced it"
+          ]
+        },
+        "py": null
+      },
+      "agrees": false
+    },
+    {
+      "id": "apr-0035",
+      "title": "a call whose tool was not supplied when its step parked, placed after an exact copy of an earlier answered call: it never runs",
+      "since": "0.9.0",
+      "notes": "G-493 (review round 5, G1). As apr-0033, except the host first records an answered call to `free` (`f1`, no arguments: a user row `Free first.`, an assistant row with the call, a result row `free ok`, a user row `Now echo.`), and the step it parks on carries an EXACT COPY of `f1` FIRST, then the row's calls, one approval request per row call. Every reader drops the copy from the step, which moves each later call to a new position: a supplied-at-park record that names calls by position would then name the wrong call, and echo would run once registered. The record names each call by identity, so the call is answered not offered and never runs. `outcomes` is read in the parked step's segment (the second assistant row with tool calls). The negative control replaces the RUNTIME's reading of the record with one by position and must fail this row.",
+      "supersede": "unsupplied_after_copy_resume",
+      "calls": [
+        {
+          "id": "c1",
+          "name": "echo",
+          "args": {
+            "n": 1
+          }
+        }
+      ],
+      "rounds": [],
+      "expected": {
+        "approvals": 1,
+        "free": 0,
+        "ran": [],
+        "decided": [
+          true
+        ],
+        "outcomes": [
+          "Tool call was not run because its tool is not offered"
+        ],
+        "refusals": [],
+        "wire_outcomes": [
+          "Tool call was not run because its tool is not offered"
+        ]
+      },
+      "result": {
+        "php": {
+          "approvals": 1,
+          "free": 0,
+          "ran": [],
+          "decided": [
+            true
+          ],
+          "outcomes": [
+            "Tool call was not run because its tool is not offered"
+          ],
+          "refusals": [],
+          "wire_outcomes": [
+            "Tool call was not run because its tool is not offered"
+          ]
+        },
+        "ts": {
+          "approvals": 1,
+          "free": 0,
+          "ran": [],
+          "decided": [
+            true
+          ],
+          "outcomes": [
+            "Tool call was not run because its tool is not offered"
+          ],
+          "refusals": [],
+          "wire_outcomes": [
+            "Tool call was not run because its tool is not offered"
+          ]
         },
         "py": null
       },

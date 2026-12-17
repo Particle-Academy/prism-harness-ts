@@ -1,7 +1,8 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { assistantRow, threadView, toolResultRow, type JsonObject } from '../src/index.js';
-import { answeringStep, endedByStart, endedByStartRow, newResults, pairStepApprovals, pendingApprovalIds, requestView, standingDecisions, startedRow, stepAnswers, withBoundRequests } from '../src/thread-rows.js';
+import { answeringStep, endedByStart, endedByStartRow, newResults, pairStepApprovals, pendingApprovalIds, requestView, standingDecisions, startedRow, stepAnswers, storedAsRun, unusableCallRecord, withBoundRequests } from '../src/thread-rows.js';
+import { usableArguments } from '../src/tool-arguments.js';
 import { readerRows } from '../src/thread.js';
 
 /**
@@ -14,7 +15,7 @@ import { readerRows } from '../src/thread.js';
  */
 interface RowsCase {
   id: string;
-  input?: JsonObject & { write: 'assistant' | 'tool_result' | 'ended_by_start' | 'started' | 'answer' };
+  input?: JsonObject & { write: 'assistant' | 'tool_result' | 'ended_by_start' | 'started' | 'answer' | 'model_call' };
   fold?: JsonObject[];
   /** A PLACE case (0.5.1): rows as stored (`harness: true` on a row the harness wrote), placed then folded as the replay sends them. */
   place?: JsonObject[];
@@ -24,7 +25,7 @@ interface RowsCase {
   /** call_outcomes (0.6.0): the thread position of the step read. */
   step?: number;
   approvals?: string[];
-  rows: { php: string; ts: string; py: string };
+  rows: { php: string; ts: string; py: string | null };
   agrees: boolean;
 }
 
@@ -92,6 +93,21 @@ function rowsFor(testCase: RowsCase): JsonObject[] | boolean[] {
 
   const input = testCase.input as unknown as Record<string, never>;
 
+  if (testCase.input?.write === 'model_call') {
+    // 0.9.0 (G-472): a model call as the thread STORES it (what ran: the
+    // object core runs it with, or the marker, flagged), with its OpenAI
+    // function_call item carrying the raw text as the provider sent it; then
+    // core's own decision: whether it runs, and with what.
+    // As the runtime records it: the call as core decoded it ({} when
+    // refused), a refused call marked, the row then stored as what ran.
+    const usable = usableArguments(input.arguments);
+    const row = assistantRow('', [{ id: input.id, name: input.tool, arguments: usable ?? {}, resultId: input.result_id }], {
+      output_items: [{ id: input.id, type: 'function_call', status: 'completed', arguments: input.arguments, call_id: input.result_id, name: input.tool }],
+    });
+    if (usable === null) row.tool_calls = row.tool_calls.map(unusableCallRecord);
+    return [storedAsRun(row as unknown as JsonObject), { runs: usable !== null, runs_with: usable }];
+  }
+
   if (testCase.input?.write === 'ended_by_start') {
     // The row a runner start writes when it ends the calls its child was
     // parked on (G-387): the harness's own builder, each call paired with
@@ -114,21 +130,24 @@ function rowsFor(testCase: RowsCase): JsonObject[] | boolean[] {
   if (testCase.input?.write === 'assistant') {
     // `bind`: the requests as Thread.record() stores them, each bound to its own call (round 15).
     const bind = (row: JsonObject): JsonObject => (testCase.input?.bind === true ? withBoundRequests(row) : row);
-    return [
-      bind(assistantRow(
-        input.content,
-        (input.tool_calls as JsonObject[]).map((call) => ({
-          id: call.id as string,
-          name: call.name as string,
-          arguments: call.arguments as JsonObject,
-          resultId: (call.result_id as string | undefined) ?? null,
-          reasoningId: (call.reasoning_id as string | undefined) ?? null,
-          reasoningSummary: (call.reasoning_summary as JsonObject[] | undefined) ?? null,
-        })),
-        input.additional_content,
-        input.approval_requests,
-      )),
-    ];
+    const calls = input.tool_calls as JsonObject[];
+    const row = assistantRow(
+      input.content,
+      calls.map((call) => ({
+        id: call.id as string,
+        name: call.name as string,
+        arguments: (typeof call.arguments === 'string' ? {} : call.arguments) as JsonObject,
+        resultId: (call.result_id as string | undefined) ?? null,
+        reasoningId: (call.reasoning_id as string | undefined) ?? null,
+        reasoningSummary: (call.reasoning_summary as JsonObject[] | undefined) ?? null,
+      })),
+      input.additional_content,
+      input.approval_requests,
+    ) as unknown as JsonObject;
+    // 0.9.0 (G-503): a host call's arguments may be its raw text, passed
+    // through; the row is then the step as Thread.record() STORES it.
+    row.tool_calls = (row.tool_calls as JsonObject[]).map((call, at) => (typeof calls[at]!.arguments === 'string' ? { ...call, arguments: calls[at]!.arguments! } : call));
+    return [bind(storedAsRun(row))];
   }
 
   return [
@@ -158,8 +177,9 @@ describe('harness-thread-rows corpus', () => {
   }
 
   it('is the whole suite, not a subset someone trimmed to green', () => {
-    // 0.8.0 (round 18): thr-0042..thr-0053 added, thr-0020 changed (G-418); 5th edition: thr-0054..thr-0056.
-    expect(corpus.cases).toHaveLength(56);
+    // 0.8.0 (round 18): thr-0042..thr-0053 added, thr-0020 changed (G-418); 5th edition: thr-0054..thr-0056;
+    // 0.9.0: thr-0057..thr-0065 (G-472, a model call stored as what ran); thr-0066..thr-0068 (G-503).
+    expect(corpus.cases).toHaveLength(68);
   });
 
   it.each(corpus.cases.map((testCase) => [testCase.id, testCase] as const))('%s stores and replays the rows the corpus records for this port', (_id, testCase) => {
@@ -167,7 +187,11 @@ describe('harness-thread-rows corpus', () => {
   });
 
   it('agrees with the reference and the Python port on every row', () => {
-    for (const testCase of corpus.cases) {
+    // Rows the Python port has not recorded yet (0.9.0, G-503): named, so a
+    // new gap fails here, and removed once prism-parity carries their rows.
+    const pendingPython = ['thr-0066', 'thr-0067', 'thr-0068'];
+    expect(corpus.cases.filter((testCase) => testCase.rows.py === null).map((testCase) => testCase.id)).toEqual(pendingPython);
+    for (const testCase of corpus.cases.filter((candidate) => !pendingPython.includes(candidate.id))) {
       expect([testCase.rows.ts, testCase.rows.py], testCase.id).toEqual([testCase.rows.php, testCase.rows.php]);
       expect(testCase.agrees, testCase.id).toBe(true);
     }

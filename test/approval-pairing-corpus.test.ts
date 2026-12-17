@@ -13,6 +13,7 @@ import {
   type LlmResponse,
 } from '../src/index.js';
 import { ARGUMENTS_AS_SENT, assistantRow, toolResultEntry, toolResultRow } from '../src/thread-rows.js';
+import { body } from './support/sent-requests.js';
 
 /**
  * The cross-language approval-pairing corpus (harness-approval-pairing, G-392).
@@ -35,7 +36,8 @@ interface PairingCase {
   rounds: [number, boolean][][];
   /** DECISION B (0.2.0): what supersedes the parked step, after the park and before the rounds. */
   supersede?: 'assistant_tool_step' | 'assistant_text' | 'user' | 'user_owning_run_id' | 'new_message' | 'new_message_failed' | 'altered_copy' | 'altered_copy_after_approval' | 'host_result' | 'denial_after_run' | 'concurrent_user' | 'concurrent_text'
-    | 'approved_in_window' | 'denied_in_window' | 'denied_before_run';
+    | 'approved_in_window' | 'denied_in_window' | 'denied_before_run' | 'unsupplied_at_park_resume' | 'unsupplied_at_park_new_message'
+    | 'unsupplied_after_copy_resume';
   /**
    * SEGMENT OWNERSHIP (0.2.0, round 13b): a later step a host records after
    * the park, each echo call asking its own approval (`apr_later_<k>`, k
@@ -104,15 +106,21 @@ async function record(row: PairingCase): Promise<unknown> {
   let free = 0;
   // 0.6.0 (round 17): a host row written WHILE the first echo call runs, once.
   let during: (() => Promise<unknown>) | null = null;
-  const tools = new ToolRegistry()
-    .register({ name: 'echo', handle: async (args: JsonObject) => {
+  // 0.9.0 (G-493): no source supplies echo when the step parks; it is
+  // registered only after the step's approvals are decided.
+  const afterCopy = row.supersede === 'unsupplied_after_copy_resume';
+  const unsupplied = row.supersede === 'unsupplied_at_park_resume' || row.supersede === 'unsupplied_at_park_new_message' || afterCopy;
+  const tools = new ToolRegistry().register({ name: 'free', handle: () => { free += 1; return 'free ok'; } });
+  const registerEcho = (): void => {
+    tools.register({ name: 'echo', handle: async (args: JsonObject) => {
       ran.push(Number(args.n));
       const hook = during;
       during = null;
       if (hook !== null) await hook();
       return 'ok';
-    } })
-    .register({ name: 'free', handle: () => { free += 1; return 'free ok'; } });
+    } });
+  };
+  if (!unsupplied) registerEcho();
   const modes = new ModeRegistry({
     default: 'guarded',
     modes: { guarded: { system_prompt: 'Careful.', tools: ['echo', 'free'], max_steps: 6, requires_approval: ['echo'] } },
@@ -124,7 +132,7 @@ async function record(row: PairingCase): Promise<unknown> {
     step += 1;
     // apr-0023 (0.3.0): the provider fails the new message's request.
     if (step === 2 && row.supersede === 'new_message_failed') throw new Error('The provider is unavailable (scripted).');
-    return step === 1
+    return step === 1 && !unsupplied
       ? { text: '', finishReason: 'tool_calls', toolCalls: row.calls.map((call) => ({ id: call.id, name: call.name, arguments: call.args })) }
       : { text: 'done', finishReason: 'stop' };
   };
@@ -143,7 +151,26 @@ async function record(row: PairingCase): Promise<unknown> {
   const parked = await runtime.send(session, 'go');
   // In the window the approvals are decided before the turn returns: the
   // decided ones are read from the stored step, in issue order.
-  const pending = inWindow
+  // 0.9.0 (G-493): a host records the step through the session's thread,
+  // one approval request per call (`apr_<call id>`).
+  // apr-0035: first an answered call to `free` (f1, no arguments), and the
+  // step carries an EXACT COPY of it first, which every reader drops.
+  const copied = { id: 'f1', name: 'free', arguments: {} };
+  if (afterCopy) {
+    await session.thread().record([
+      { type: 'user', content: 'Free first.' },
+      assistantRow('', [copied], {}, []),
+      toolResultRow([toolResultEntry(copied, 'free ok')]),
+      { type: 'user', content: 'Now echo.' },
+    ]);
+  }
+  if (unsupplied) {
+    await session.thread().record([assistantRow('', [...(afterCopy ? [copied] : []), ...row.calls.map((call) => ({ id: call.id, name: call.name, arguments: call.args }))], {},
+      row.calls.map((call) => ({ approval_id: `apr_${call.id}`, tool_call_id: call.id, arguments_format: ARGUMENTS_AS_SENT })))]);
+  }
+  const pending = unsupplied
+    ? row.calls.map((call) => ({ id: `apr_${call.id}`, toolCallId: call.id }))
+    : inWindow
     ? ((await session.thread().messages()).map((entry) => entry.message).find((message) => Array.isArray(message.tool_approval_requests) && message.tool_approval_requests.length > 0)
       ?.tool_approval_requests as JsonObject[]).map((request) => ({ id: String(request.approval_id), toolCallId: String(request.tool_call_id) }))
     : parked.pendingApprovals;
@@ -209,6 +236,14 @@ async function record(row: PairingCase): Promise<unknown> {
     await recordDecisions(session, pending.map((approval) => ({ approvalId: approval.id, approved: false })));
     await runtime.send(session, '');
   }
+  // 0.9.0 (G-493): every pending approval recorded approved through the
+  // decision path with no resume, echo registered, then one resume or a new
+  // message.
+  if (unsupplied) {
+    await recordDecisions(session, pending.map((approval) => ({ approvalId: approval.id, approved: true })));
+    registerEcho();
+    await runtime.send(session, row.supersede === 'unsupplied_at_park_new_message' ? 'Something else.' : '');
+  }
   const later = row.later;
   const laterIds: string[] = [];
   if (later !== undefined) {
@@ -271,7 +306,8 @@ async function record(row: PairingCase): Promise<unknown> {
     // The result each call of a step ended with, in call order: its FIRST
     // result IN ITS STEP'S SEGMENT (round 13b), or null.
     const steps = segments((await session.thread().messages()).map((entry) => entry.message));
-    outcome.outcomes = segmentOutcomes(row.calls, steps[0] ?? []);
+    // apr-0035: the parked step is the second with tool calls.
+    outcome.outcomes = segmentOutcomes(row.calls, steps[afterCopy ? 1 : 0] ?? []);
     if (later !== undefined) outcome.later_outcomes = segmentOutcomes(later.calls, steps[1] ?? []);
     outcome.refusals = refusals;
   }
@@ -280,6 +316,19 @@ async function record(row: PairingCase): Promise<unknown> {
   if (row.supersede === 'concurrent_user' || row.supersede === 'concurrent_text') outcome.sent = sent.every((request) => answersInOwnRun(request.messages));
   // 0.7.0: the parking turn's own response.
   if (turn !== undefined) outcome.turn = turn;
+  // 0.9.0: per call, the answer the model was SENT: its function_call_output
+  // in the last request that carries one (a Responses body), or null.
+  if (unsupplied) {
+    outcome.wire_outcomes = row.calls.map((call) => {
+      let answer: string | null = null;
+      for (const request of sent) {
+        const outputs = (body('openai_responses', request.messages as JsonObject[]).input as JsonObject[])
+          .filter((item) => item.type === 'function_call_output' && item.call_id === call.id);
+        if (outputs.length > 0) answer = String(outputs.at(-1)!.output);
+      }
+      return answer;
+    });
+  }
 
   return outcome;
 }
