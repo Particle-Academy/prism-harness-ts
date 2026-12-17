@@ -1357,7 +1357,7 @@ export class AgentRuntime {
         // A thread an older harness wrote may hold an earlier step it left
         // superseded and unanswered: answered once, first (0.11.x shape).
         if (started === null) await this.#answerReplacedSteps(session, mode, runId, stepping?.locked === true);
-        if (started === null && prompt === '' && !turn.ledger.cancelled && !outOfTime) offered = await this.#resolveApprovals(session, mode, offered, runId, called, scope?.legacy === true, steps, stepping?.locked === true);
+        if (started === null && prompt === '' && !turn.ledger.cancelled && !outOfTime) offered = await this.#resolveApprovals(session, mode, offered, runId, called, scope?.legacy === true, steps, stepping?.locked === true, toolNames);
 
         if (prompt !== '') {
           // With attachments, the shape prism-ts's UserMessage.toObject() writes:
@@ -1926,6 +1926,7 @@ export class AgentRuntime {
     legacyDiagnosticEmitted: boolean,
     steps?: RunStepTagger,
     alreadyLocked = false,
+    requested?: readonly string[],
   ): Promise<HarnessTool[]> {
     // A read without the lock first: nearly every send() has nothing to resolve
     // and should not wait on the session lock to find that out.
@@ -1982,11 +1983,13 @@ export class AgentRuntime {
           const entry = { ...toolResultEntry(input, REPEATED_CALL_ID_RESULT), [NOT_RUN_KEY]: REPEATED_CALL_ID, ...(approvalId === undefined ? {} : { approval_id: approvalId }) };
           steps?.toolResult(call.id, entry.result, { ok: false, code: 'approval_denied', refused: true });
           resolved.push({ entry, at, started: false });
-        } else if (!offered.some((tool) => tool.name === call.name)) {
+        } else if (!offered.some((tool) => tool.name === call.name) && (requested === undefined || requested.includes(call.name))) {
           // NOT OFFERED (G-472 E2, the reference's rule): a tool the mode lists
           // but no source supplies to this session, or the authorizer does not
           // offer. Answered once, here, whatever was decided, and never run: a
-          // tool registered under that name later does not revive it.
+          // tool registered under that name later does not revive it. (A tool
+          // the caller left out of THIS turn's names is supplied, only not
+          // requested: an approved call to it is answered as before.)
           this.#toolDecision('tool_denied', live, runId, input, declared, 'policy');
           const entry = toolResultEntry(input, NOT_OFFERED_RESULT);
           steps?.toolResult(call.id, entry.result, { ok: false, code: 'tool_not_available', refused: true });
