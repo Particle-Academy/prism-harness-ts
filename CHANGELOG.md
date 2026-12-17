@@ -30,8 +30,8 @@
   an approved call starts.
 - A subagent's renewals renew the runs above it first, so a parent waiting on
   a child keeps its session.
-- `Session.forget()` now takes the state's lock, so a run writing its state at
-  the same moment can no longer put the forgotten state back.
+- `Session.forget()` now takes the state's lock, so a forget and a run's state
+  write apply one after the other.
 - A run settles its budget holds before it releases its lease.
 
 ### Added: durable cross-process cancel (G-285)

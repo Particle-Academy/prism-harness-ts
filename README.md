@@ -745,8 +745,8 @@ of a start's holds). A plan tool call whose write is refused ends the run with
 parent's lease no longer holds fails with `session_lock_lost`, and the start's
 own failure is its `cause`. A subagent's records are written by the run that started
 it, so they are fenced by that run's lease. A write of budget a run takes
-(a hold) is not fenced, so a stale run can over-charge a budget until its hold
-expires, never under-charge it. A refused write writes nothing; a refused
+(a hold) is not fenced: a hold counts against the budget until it is settled
+or expires. A refused write writes nothing; a refused
 budget release is not reported as a failure. Writes you make yourself (your own
 `thread().record()`, `tasks().release()`, `usingModel()`) are never fenced.
 
