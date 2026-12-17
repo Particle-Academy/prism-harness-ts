@@ -165,7 +165,7 @@ export interface AgentResponse {
    * ended: the turn finished before a step boundary took them. They are not
    * lost: the session's next turn opens with them.
    */
-  injectionsCarried?: number;
+  injectionsCarried: number;
 }
 
 /**

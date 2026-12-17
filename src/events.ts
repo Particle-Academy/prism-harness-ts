@@ -159,7 +159,7 @@ export interface RunFinished extends HarnessAgentTag {
   costUsd: number | null;
   at: string;
   /** Injected messages (G-391.4) still undelivered when the run ended; the next turn opens with them. */
-  injectionsCarried?: number;
+  injectionsCarried: number;
 }
 
 export interface RunFailed extends HarnessAgentTag {
