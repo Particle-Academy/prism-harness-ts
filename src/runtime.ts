@@ -138,6 +138,8 @@ export interface LlmRequest {
    * `provider.cache_marks_dropped` event, once per call with marks and never
    * for an empty list, with each mark's codes only. It never throws, so it
    * never stops the request; a client that does not call it is unchanged.
+   * It reports only while the client's call is open: called after the call
+   * has settled, it does nothing.
    *
    * Optional on the type so a request built by hand (a client's own test)
    * still compiles; the harness always sets it. Call it as
@@ -1738,22 +1740,31 @@ export class AgentRuntime {
       await this.#leases.get(runId)?.();
       steps?.stepStart();
       const messages = requestView(sent);
-      // Each request its own copy: a client that edits the layout it was
-      // handed never changes a later step of the same run.
-      const response = await this.#client({
-        systemPrompt,
-        // G-415: a host row is sent without provider content not its own.
-        messages,
-        layout: structuredClone(layout),
-        contextIndex: contextIndex(layout, messages),
-        tools: offered,
-        provider,
-        model,
-        providerOptions: mode.providerOptions,
-        ...(run.budget.maxOutputTokensPerCall === null ? {} : { maxOutputTokens: run.budget.maxOutputTokensPerCall }),
-        ...(schema === undefined ? {} : { schema }),
-        onCacheMarksDropped: (dropped) => { this.#reportProviderDrops(session, runId, provider, model, dropped); },
-      });
+      // The cache-mark hook reports only while this call is open: once the
+      // call settles (answered or failed), a client that kept the hook can no
+      // longer put an event on a run that has moved on.
+      let hookOpen = true;
+      let response: LlmResponse;
+      try {
+        // Each request its own copy: a client that edits the layout it was
+        // handed never changes a later step of the same run.
+        response = await this.#client({
+          systemPrompt,
+          // G-415: a host row is sent without provider content not its own.
+          messages,
+          layout: structuredClone(layout),
+          contextIndex: contextIndex(layout, messages),
+          tools: offered,
+          provider,
+          model,
+          providerOptions: mode.providerOptions,
+          ...(run.budget.maxOutputTokensPerCall === null ? {} : { maxOutputTokens: run.budget.maxOutputTokensPerCall }),
+          ...(schema === undefined ? {} : { schema }),
+          onCacheMarksDropped: (dropped) => { if (hookOpen) this.#reportProviderDrops(session, runId, provider, model, dropped); },
+        });
+      } finally {
+        hookOpen = false;
+      }
 
       run.ledger.recordSteps(1);
       run.ledger.recordCost(response.costUsd ?? null, session.agent);

@@ -578,7 +578,9 @@ call: 0 for the first), `marks` and, for a named agent, `harnessAgent`. `marks`
 are core's marks as core reports them: `{origin, reason, type, id, step}` for a
 mark in tool output, or `{origin, location, reason, step}` for a breakpoint. It
 holds codes only, never the tool output itself: any other key a client passes
-on is left out. A report with no marks is no event. A listener that throws is
+on is left out, and a mark that is not core's shape is dropped. A report with
+no marks is no event. The hook reports only while your client's call is open:
+called after the call has settled, it does nothing. A listener that throws is
 reported, and the request is still sent.
 
 **Stable context and sensitive modes.** Context is Volatile unless its source
