@@ -304,6 +304,20 @@ export class Session {
   }
 
   /**
+   * Whether this session is a subagent CHILD, linked beneath a parent.
+   *
+   * @internal Read by the runtime.
+   */
+  async isLinkedChild(): Promise<boolean> {
+    // The runner's address for a child, whatever was or was not saved with
+    // it (an earlier release saved less), else its DURABLE child records.
+    // Never a run context or a run slot: a host resuming a parked child
+    // supplies none, and is still resuming a child (G-479, the reference's
+    // Session::isLinkedChild()).
+    return this.scope.includes('::sub::') || (await this.childBinding()) !== null || (await this.childRefs()) !== null;
+  }
+
+  /**
    * The run tree and shared plan budget this session was last started under
    * by the subagent runner, as written by the runtime; null for a session the
    * runner never started, or one written before these were kept here. Every

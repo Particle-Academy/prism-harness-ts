@@ -241,7 +241,16 @@ interface Stepping {
 interface Invoked {
   entry: ToolResultEntry;
   outcome: ToolCallOutcome;
+  /** A linked child's approved call the policy now refuses (G-479): the run fails with it. */
+  revoked?: HarnessError;
 }
+
+/**
+ * The result of each call of a step after a linked child's refused approved
+ * call (G-479): not run, because the child's run ended at that refusal. One
+ * fixed text in every language.
+ */
+const CHILD_RUN_REVOKED_RESULT = 'Not run: an earlier call in this step was refused by the tool authorization policy, and the subagent run ended.';
 
 const REFUSED_CALL: ToolCallOutcome = { ok: false, code: 'tool_call_refused', refused: true };
 
@@ -1787,6 +1796,11 @@ export class AgentRuntime {
       // interrupted and never runs again. No claim, no ttl.
       const thread = live.thread();
       const resolved: { entry: ToolResultEntry; at: number; started: boolean }[] = [];
+      // A linked CHILD, by its durable link and never by a run context (a
+      // host resuming a parked child supplies none): its tools are a grant
+      // from the parent, and a refusal withdraws it (G-479).
+      const child = await live.isLinkedChild();
+      let revoked: HarnessError | null = null;
 
       for (const [index, call] of work.calls.entries()) {
         const input = { id: call.id, name: call.name, arguments: call.arguments, resultId: call.result_id };
@@ -1796,7 +1810,15 @@ export class AgentRuntime {
         const at = work.indices[index]!;
 
         const declared = bounded.find((tool) => tool.name === call.name);
-        if (work.repeated) {
+        if (revoked !== null) {
+          // The child's run ends at the refused call (G-479): no later call
+          // of the step runs, now or on a later resume, and each is answered
+          // so none stays open to be resumed.
+          this.#toolDecision('tool_denied', live, runId, input, declared, 'policy');
+          const entry = toolResultEntry(input, CHILD_RUN_REVOKED_RESULT);
+          steps?.toolResult(call.id, entry.result, { ok: false, code: 'tool_call_refused', refused: true });
+          resolved.push({ entry, at, started: false });
+        } else if (work.repeated) {
           // The step repeats a call id, so no decision can be told apart from
           // another (G-392): none of its gated calls runs, whatever was
           // decided. Marked, so the step reads settled and no later decision
@@ -1844,9 +1866,10 @@ export class AgentRuntime {
           }
           this.#toolDecision('tool_approved', live, runId, input, declared, 'person');
           called.push(call.name);
-          const invoked = await this.#runApproved(bounded, input);
+          const invoked = await this.#runApproved(bounded, input, child);
           steps?.toolResult(call.id, invoked.entry.result, invoked.outcome);
           resolved.push({ entry: invoked.entry, at, started: true });
+          if (invoked.revoked !== undefined) revoked = invoked.revoked;
         } else {
           // Denied, or never answered: either way not approved, and refused.
           this.#toolDecision('tool_denied', live, runId, input, declared, 'person');
@@ -1887,6 +1910,10 @@ export class AgentRuntime {
           return [own.length === 0 ? row : answeringStep(row, work.position)];
         },
       }));
+      // Thrown only once the step's outcomes are recorded (G-479): the calls
+      // that ran keep their results, and nothing is left open. The run fails
+      // here, before any further provider request.
+      if (revoked !== null) throw revoked;
       return bounded;
     };
 
@@ -2047,8 +2074,15 @@ export class AgentRuntime {
    * run or the authorizer now refuses it, would throw again on every later
    * send(), and the session could never move on. The approval stands, but the
    * call does not run.
+   *
+   * In a linked CHILD (`child`) a refusal also ends the run (G-479): the
+   * refusal is recorded the same way, and handed back as `revoked` for the
+   * caller to throw once the step's outcomes are written. The parent granted
+   * the child its tools; the refusal withdraws that grant, and is not a
+   * per-call decision the child's model may route around. A top-level run is
+   * unchanged.
    */
-  async #runApproved(offered: readonly HarnessTool[], call: LlmToolCall): Promise<Invoked> {
+  async #runApproved(offered: readonly HarnessTool[], call: LlmToolCall, child: boolean): Promise<Invoked> {
     if (!offered.some((tool) => tool.name === call.name)) {
       return {
         entry: toolResultEntry(call, `Not run: ${call.name} is not available to this run.`),
@@ -2060,7 +2094,8 @@ export class AgentRuntime {
       return await this.#invoke(offered, call);
     } catch (error) {
       if (error instanceof HarnessError && error.code === 'call_not_authorized') {
-        return { entry: toolResultEntry(call, `Not run: this call to ${call.name} is not authorized.`), outcome: REFUSED_CALL };
+        const entry = toolResultEntry(call, `Not run: this call to ${call.name} is not authorized.`);
+        return child ? { entry, outcome: REFUSED_CALL, revoked: error } : { entry, outcome: REFUSED_CALL };
       }
 
       throw error;
