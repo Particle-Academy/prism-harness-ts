@@ -10,6 +10,7 @@ import {
   type LlmResponse,
 } from '../src/index.js';
 import { withWireIds } from '../src/wire-ids.js';
+import { requestView } from '../src/thread-rows.js';
 
 // What each model request SENDS, read as output only: no request carries a
 // tool call id (or a Responses call id) twice, every call is answered by the
@@ -171,5 +172,36 @@ describe('one turn per run of call rows', () => {
   it('a tool-result row ends the turn: a result for the earlier turn after the next turn\'s calls is refused', () => {
     expect(() => withWireIds([step([['c1', 'Paris']]), results([['c1', 'Paris']]), step([['c2', 'Rome']]), results([['c2', 'Rome'], ['c1', 'Paris']])]))
       .toThrow(expect.objectContaining({ code: 'duplicate_tool_call_id' }));
+  });
+
+  it('same-id results listed out of call order are refused, never re-paired by their arguments', () => {
+    expect(() => withWireIds([step([['c1', 'Paris'], ['c1', 'Rome']]), results([['c1', 'Rome'], ['c1', 'Paris']])]))
+      .toThrow(expect.objectContaining({ code: 'duplicate_tool_call_id' }));
+    expect(() => requestView([step([['c1', 'Paris'], ['c1', 'Rome']]), results([['c1', 'Rome'], ['c1', 'Paris']])]))
+      .toThrow(expect.objectContaining({ code: 'duplicate_tool_call_id' }));
+  });
+
+  it('a same-id result whose tool name is not that of its in-order call is refused', () => {
+    const named = results([['c1', 'Paris'], ['c1', 'Rome']]);
+    (named.tool_results as JsonObject[])[1]!.tool_name = 'forecast';
+    expect(() => withWireIds([step([['c1', 'Paris'], ['c1', 'Rome']]), named])).toThrow(expect.objectContaining({ code: 'duplicate_tool_call_id' }));
+  });
+
+  it('same-id results in call order pair in order; distinct ids pair by id, in any order', () => {
+    expect(wire(withWireIds([step([['c1', 'Paris'], ['c1', 'Rome']]), results([['c1', 'Paris'], ['c1', 'Rome']])])).pairs)
+      .toEqual([['c1', '{"city":"Paris"}', '{"city":"Paris"}'], ['c1_1', '{"city":"Rome"}', '{"city":"Rome"}']]);
+    expect(wire(withWireIds([step([['a', 'Paris'], ['b', 'Rome']]), results([['b', 'Rome'], ['a', 'Paris']])])).pairs)
+      .toEqual([['b', '{"city":"Rome"}', '{"city":"Rome"}'], ['a', '{"city":"Paris"}', '{"city":"Paris"}']]);
+  });
+
+  it('a stored step whose same-id results are out of call order: the request is refused and nothing is sent', async () => {
+    const r = rig([]);
+    await r.session.thread().record([
+      { type: 'user', content: 'Paris and Rome?' },
+      step([['c1', 'Paris'], ['c1', 'Rome']]),
+      results([['c1', 'Rome'], ['c1', 'Paris']]),
+    ]);
+    await expect(r.agent.send(r.session, 'next')).rejects.toMatchObject({ code: 'duplicate_tool_call_id' });
+    expect(r.requests).toEqual([]);
   });
 });
