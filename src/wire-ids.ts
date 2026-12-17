@@ -17,7 +17,8 @@ import type { JsonObject, JsonValue } from './json.js';
  * result id equals its id keeps the two equal; a Responses item id and call
  * id are each renamed by the same rule, so the item id keeps its `fc_`
  * prefix. Each result is sent with its call's wire ids: same-id results
- * answer that id's calls of the turn in order. A result pairs only with the
+ * answer that id's calls of the turn in order, and one whose own tool name
+ * or arguments are not its in-order call's is refused, never re-paired. A result pairs only with the
  * calls of the latest turn: a run of assistant rows with tool calls that only
  * a tool-result row ends (an assistant message between two of them does not;
  * the shared Responses vectors' rule). A result naming no call of its turn is sent under its own
@@ -82,7 +83,7 @@ export function withWireIds(rows: readonly JsonObject[]): JsonObject[] {
         const wire = claim(call.id);
         const resultId = typeof call.result_id === 'string' ? call.result_id : null;
         const wireResult = resultId === null ? null : resultId === call.id ? wire : claim(resultId);
-        own.push({ id: call.id, resultId, wire, wireResult });
+        own.push({ id: call.id, resultId, wire, wireResult, name: typeof call.name === 'string' ? call.name : null, argumentsKey: call.arguments_malformed === true ? null : canonicalKey(call.arguments) });
         if (wire === call.id && wireResult === resultId) return call;
         return { ...call, id: wire, ...(resultId === null ? {} : { result_id: wireResult }) };
       });
@@ -121,6 +122,10 @@ export function withWireIds(rows: readonly JsonObject[]): JsonObject[] {
         if (index >= calls.length) throw HarnessError.duplicateToolCallId();
         taken.set(id, index + 1);
         const call = calls[index]!;
+        // Same-id results answer that id's calls in order and are never
+        // re-paired by what they carry: one whose own tool name or arguments
+        // are not its in-order call's is ambiguous.
+        if (calls.length > 1 && contradicts(call, result)) throw HarnessError.duplicateToolCallId();
         const resultId = result.tool_call_result_id;
         const wireResult = typeof resultId === 'string' && resultId === call.resultId ? call.wireResult : resultId;
         if (call.wire === id && wireResult === resultId) return result;
@@ -141,6 +146,33 @@ interface TurnCall {
   resultId: string | null;
   wire: string;
   wireResult: string | null;
+  /** The call's tool name, or null when it has none. */
+  name: string | null;
+  /** The call's arguments in canonical JSON, or null when they are not a map (or are recorded as unusable). */
+  argumentsKey: string | null;
+}
+
+/**
+ * Whether a result names a different tool, or carries different arguments,
+ * than the call it is paired with. A result whose arguments are absent or
+ * empty (a 0.3.0 row, which reads as `{}`, included) makes no claim through
+ * them.
+ */
+function contradicts(call: TurnCall, result: JsonObject): boolean {
+  if (call.name !== null && typeof result.tool_name === 'string' && result.tool_name !== call.name) return true;
+  if (!isObject(result.args) || Object.keys(result.args).length === 0) return false;
+  return call.argumentsKey !== null && canonicalKey(result.args) !== call.argumentsKey;
+}
+
+/** A map in canonical JSON (keys sorted at every depth), or null for anything else. */
+function canonicalKey(value: JsonValue | undefined): string | null {
+  return isObject(value) ? JSON.stringify(sortedKeys(value)) : null;
+}
+
+function sortedKeys(value: JsonValue): JsonValue {
+  if (Array.isArray(value)) return value.map(sortedKeys);
+  if (!isObject(value)) return value;
+  return Object.fromEntries(Object.keys(value).sort().map((key) => [key, sortedKeys(value[key]!)]));
 }
 
 /** The wire alphabet. */
