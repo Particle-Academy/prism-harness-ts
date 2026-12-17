@@ -2509,6 +2509,10 @@ function assertPending(rows: readonly JsonObject[], given: readonly ApprovalDeci
 
 /** Writes the decisions and returns them as RECORDED (a repeated-id step's as denials). */
 async function writeDecisionsIn(session: Session, given: readonly ApprovalDecision[], context?: RunContext): Promise<ApprovalDecision[]> {
+  // Taken under the session lock, before anything is read (G-472): the
+  // decision row lands only while no later holder of the lock has taken a
+  // fence of its own, so a holder whose lock lapsed writes nothing.
+  const fence = await session.takeWriteFence();
   const rows = (await session.thread().readerRows());
   assertPending(rows, given);
   // A step whose call ids repeat runs none of its gated calls (G-392), so
@@ -2535,7 +2539,7 @@ async function writeDecisionsIn(session: Session, given: readonly ApprovalDecisi
     approval_id: decision.approvalId,
     approved: decision.approved,
     reason: decision.reason ?? null,
-  })))], run?.id ?? null, { guard: (now) => assertPending(now, given) });
+  })))], run?.id ?? null, { guard: (now) => assertPending(now, given), fence });
 
   // A plan held on one of these approvals reads the decision from the thread,
   // before the run resumes (G-360).

@@ -1075,6 +1075,21 @@ export class Session {
   }
 
   /**
+   * Fence a write made under the session lock (G-472; a decision): a new
+   * token at `<sessionKey>:write-fence` in the thread's store, written under
+   * that key's own lock. A write conditioned on it (Thread.record()'s `fence`)
+   * lands only while no later holder of the lock took a fence of its own, so
+   * a holder whose lock lapsed meanwhile writes nothing. @internal
+   */
+  async takeWriteFence(): Promise<{ key: string; token: string }> {
+    this.#assertWritable();
+    const key = `${this.key()}:write-fence`;
+    const token = randomBytes(16).toString('hex');
+    await this.#durable.withLock(`${key}-lock`, async () => { await this.#durable.put(key, { token }); }, 10, 5);
+    return { key, token };
+  }
+
+  /**
    * Refuse with run_live, having written nothing, while any run on this
    * session still holds an unexpired entry in its lease (G-472 F1): a resume
    * that would be refused must not first record its decisions. @internal

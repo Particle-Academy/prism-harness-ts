@@ -25,6 +25,13 @@ export interface RecordOptions {
    */
   guard?: (rows: readonly JsonObject[]) => void;
   /**
+   * The write lands only while this store's `key` still holds `token`
+   * (Session.takeWriteFence(); G-472): a decision whose writer's session lock
+   * lapsed, and another writer took it since, writes nothing and throws
+   * session_lock_lost. @internal
+   */
+  fence?: { key: string; token: string };
+  /**
    * The batch, built inside the thread lock from every stored row (the
    * reader view): how a resolution records an outcome only for a call that
    * still has none (round 15), whoever wrote since it was read.
@@ -215,8 +222,15 @@ export class Thread {
     // F1): one worker's fence never stands in for another's, and a run's own
     // write with no fence for its own token is refused.
     const leased = inRun !== null ? this.leaseOf(inRun) : null;
-    const fence = inRun !== null && leased !== null ? runFences.get(fenceKey(inRun, leased)) : undefined;
-    if (inRun !== null && fence === undefined) throw HarnessError.sessionLockLost();
+    const runFence = inRun !== null && leased !== null ? runFences.get(fenceKey(inRun, leased)) : undefined;
+    if (inRun !== null && runFence === undefined) throw HarnessError.sessionLockLost();
+    // A write its caller fenced (a decision, under the session lock): the
+    // same conditioned write, against the fence the caller took.
+    const given = options.fence;
+    const fence: RunFence | undefined = runFence ?? (given === undefined ? undefined : {
+      lease: given,
+      check: async () => { if ((await store.get(given.key))?.token !== given.token) throw HarnessError.sessionLockLost(); },
+    });
     // Each write of the run's own rows is CONDITIONED on the lease (G-472
     // W2b): a store with putIfLease / appendLogIfLease checks the token and
     // writes in one atomic step, so a takeover between the fence above and
