@@ -146,6 +146,57 @@ describe('how long a run holds its session', () => {
 });
 
 describe('renewal chains up the run tree', () => {
+  it("a child whose parent's lease another worker retook is refused at its next step: no provider call, no row, the lease untouched", async () => {
+    const clock = { now: 1_800_000_000 };
+    const ephemeral = new Store('volatile');
+    const durable = new Store('durable');
+    const modes = new ModeRegistry({
+      default: 'chat',
+      modes: {
+        chat: { system_prompt: 'Parent.', tools: ['research'], max_steps: 6, subagents: { research: { mode: 'research' } } } as ModeConfig,
+        research: { system_prompt: 'Child.', tools: ['step'], max_steps: 6 } as ModeConfig,
+      },
+    });
+    const harness = (): PrismHarness => new PrismHarness({ drivers: { e: () => ephemeral, d: () => durable }, stores: { ephemeral: 'e', durable: 'd' }, runtime });
+    const session = (scope = 'chat') => harness().for({ type: 'User', id: 1 }).session(scope);
+    const leaseKey = `${session().key()}:lease`;
+    let left = '';
+    // Inside the child's tool call: another worker takes the parent's lease
+    // (a new token, its own entry), as a takeover or the run reaper does.
+    const tools = new ToolRegistry().register({ name: 'step', handle: async () => {
+      await ephemeral.withLock(`${leaseKey}-lock`, async () => {
+        await ephemeral.put(leaseKey, { token: 'b'.repeat(32), until: clock.now + TTL, runs: { run_b: clock.now + TTL } });
+      });
+      left = JSON.stringify(await ephemeral.get(leaseKey));
+      return 'stepped';
+    } });
+    let child = 0;
+    const runtime: AgentRuntime = new AgentRuntime({
+      clock: () => clock.now,
+      config: { lock_ttl: TTL, lock_wait: 0 },
+      modes,
+      tools,
+      client: async (request: LlmRequest): Promise<LlmResponse> => {
+        if (JSON.stringify(request).includes('Child.')) {
+          child += 1;
+          return child === 1 ? toolStep('c1') : { text: 'child done', finishReason: 'stop' };
+        }
+        return { text: '', finishReason: 'tool_calls', toolCalls: [{ id: 'd1', name: 'research', arguments: { task: 'dig' } }] };
+      },
+    } as ConstructorParameters<typeof AgentRuntime>[0]);
+    tools.register(new SubagentRunner(harness(), runtime).tool(modes.resolve('chat').subagents.research!, session(), RunContext.root('host', new RunBudget(100)), 'host_run'));
+
+    const failure = await runtime.send(session(), 'go').then(() => null, (error: unknown) => error);
+
+    expect(codeOf(failure)).toBe('session_lock_lost');
+    // The child's next step made no provider call and wrote no row.
+    expect(child).toBe(1);
+    const childRows = JSON.stringify(await durable.get(`${session('chat::sub::research').key()}:thread`));
+    expect(childRows).not.toContain('child done');
+    expect(left).toContain('run_b');
+    expect(JSON.stringify(await ephemeral.get(leaseKey))).toBe(left);
+  });
+
   it("a child of two 40-second calls keeps its parent's 60-second lease: the whole run completes", async () => {
     const clock = { now: 1_800_000_000 };
     const ephemeral = new Store('volatile');
