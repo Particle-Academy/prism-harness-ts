@@ -56,6 +56,44 @@
   refused call, both calls are refused. A step is sealed once, as it is
   written, and sealing its own output again changes nothing.
 
+### Added: a person's message at the next step (G-391.4)
+
+- `session.inject(runId, message)` gives a running run a person's message from
+  any process. It is written to the session's durable inbox under the cancel
+  lock and delivered at the run's next step boundary, after the step's tool
+  results and before the next provider request, recorded first as the
+  person's `user` row (never harness-written, with
+  `injected: { id, origin, injected_at, after_step }`). Delivery is
+  effectively once: under the cancel lock, an entry the thread already holds
+  (same id and text, on a user row with a run id) is cleared, never delivered
+  again, so a worker dying between the record and the inbox write never
+  repeats a message. Returns `queued`,
+  `not-running`, `refused`, `full` or `unsupported`.
+- Plain text only, within `injection.max_bytes` UTF-8 bytes (default 16384,
+  hard maximum 65536), not blank by an explicit codepoint set; at most
+  `injection.max_pending` undelivered (default 5, hard maximum 20). A run
+  parked on an approval, cancelled or ended is `not-running`; an id this
+  session never issued is `refused`.
+- A message the turn ends before delivering opens the next turn
+  (`injection.on_turn_end` = `next_turn`, the default) or takes one more step
+  (`continue`, once per run, through every gate). `AgentResponse` and
+  `run.finished` carry `injectionsCarried`. Structured turns never deliver
+  mid-turn. New event `run.input_injected` (no text).
+
+### Added: skills bring authorised tools mid-turn (G-391.4)
+
+- New runtime option `skills: SkillRegistry`. A mode's skills are wired as the
+  reference wires them: `SKILL.md` in the system prompt and a `skill_read`
+  tool, offered through the same pipeline as every other tool.
+- Tools a skill declares in its `SKILL.md` front matter (`tools: [...]` or a
+  block list) are held back from the run's resolved offer until a `skill_read`
+  of that skill succeeds inside one of the run's tool calls, then offered from
+  the next request (`tools.activated`). Only names the run was already
+  authorised to offer can be activated; a declared name must be exactly a tool
+  name, never normalised. `SkillRegistry.declaredTools()` /
+  `SkillRegistry.parseDeclaredTools()`, pinned by the cross-language
+  `harness-step-input` corpus.
+
 ### Added: durable cross-process cancel (G-285)
 
 - `session.cancel(runId)` stops a run from any process: a durable flag the run
