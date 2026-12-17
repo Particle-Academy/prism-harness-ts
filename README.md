@@ -541,10 +541,12 @@ the same JSON the PHP reference's `PromptLayout::toArray()` returns:
   adds against the same four.
 
 Provider content the harness stores and replays (`content_blocks`,
-`thinking_blocks`, and provider-tool results inside them) never keeps a
-`cache_control` of its own: any an upstream returned is removed when the row
-is written and whenever it is read, so a replayed step never carries a mark
-nobody placed.
+`thinking_blocks`, `provider_tool_results`) never keeps a cache mark of its
+own: a block's `cache_control`, and that of each block inside a provider-tool
+result, is removed when the row is written and whenever it is read, so a
+replayed step never carries a mark nobody placed. Nothing else changes: a
+tool call's `input` (an argument named `cache_control` included) and a
+thinking `signature` are kept byte for byte.
 
 Each request carries its own copy of the layout, so a client may change it
 freely. A client that predates the layout reads `systemPrompt` and is unchanged.

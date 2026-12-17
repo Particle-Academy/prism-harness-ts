@@ -23,10 +23,12 @@
   never changes a later step of the same run.
 - `systemPrompt` is unchanged, so a client that does not read the layout behaves as
   before.
-- Stored provider content (`content_blocks`, `thinking_blocks`, and the
-  provider-tool results inside them) keeps no `cache_control`: one an upstream
-  returned is removed when the row is written and whenever a row is read, so
-  a replayed step never carries a mark nobody placed.
+- Stored provider content (`content_blocks`, `thinking_blocks`,
+  `provider_tool_results`) keeps no cache mark of its own: a block's
+  `cache_control`, and that of each block inside a provider-tool result, is
+  removed when the row is written and whenever a row is read, so a replayed
+  step never carries a mark nobody placed. A tool call's `input` and a
+  thinking `signature` are kept byte for byte.
 - The layout is built once per run and each model call gets one copy; a
   layout that cannot be built sends nothing and records nothing.
 

@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { HarnessError } from './errors.js';
-import type { JsonObject } from './json.js';
+import type { JsonObject, JsonValue } from './json.js';
 
 /**
  * Prompt caching through the harness (G-391.2), as INTENT.
@@ -323,17 +323,26 @@ export function contextIndex(layout: PromptLayoutShape, messages: readonly JsonO
   return null;
 }
 
-/** The stored provider lists a row replays to the provider (Anthropic's content and thinking blocks, provider-tool results inside them). */
-const REPLAYED_PROVIDER_LISTS = ['content_blocks', 'thinking_blocks'] as const;
+/**
+ * The stored provider lists a row replays to the provider: Anthropic's
+ * content and thinking blocks, and provider-tool results.
+ */
+const REPLAYED_PROVIDER_LISTS = ['content_blocks', 'thinking_blocks', 'provider_tool_results'] as const;
 
 /**
- * A stored row without any `cache_control` in the provider content it
+ * A stored row without the STRUCTURAL cache marks of the provider content it
  * replays. A provider's own answer never needs a mark, and one kept there is
  * sent back on every later request: a mark nobody placed, counted by no
  * reader, that can take a request past the provider's limit or put a
  * sensitive mode's conversation before a cache mark. Applied when a row is
  * written and whenever one is read, so rows stored earlier are cleaned too.
- * The row is returned as it is when there is nothing to remove.
+ *
+ * Only marks are removed: a block's own `cache_control`, and that of each
+ * block inside a provider-tool result's `content`. Nothing inside a block's
+ * other fields is touched: a tool call's `input` is what the model sent and
+ * what ran, and an argument named `cache_control` there is kept byte for
+ * byte, as is every other field (a thinking `signature` included). The row
+ * is returned as it is when there is nothing to remove.
  */
 export function withoutReplayedCacheMarks(message: JsonObject): JsonObject {
   const content = message.additional_content;
@@ -341,21 +350,33 @@ export function withoutReplayedCacheMarks(message: JsonObject): JsonObject {
   let changed: JsonObject | null = null;
   for (const list of REPLAYED_PROVIDER_LISTS) {
     const value = (content as JsonObject)[list];
-    if (!Array.isArray(value) || !hasCacheMark(value)) continue;
+    if (!Array.isArray(value) || !value.some(markedBlock)) continue;
     changed ??= { ...(content as JsonObject) };
-    changed[list] = withoutCacheMarks(value) as JsonObject[];
+    changed[list] = value.map(unmarkedBlock);
   }
   return changed === null ? message : { ...message, additional_content: changed };
 }
 
-function hasCacheMark(value: unknown): boolean {
-  if (Array.isArray(value)) return value.some(hasCacheMark);
-  if (typeof value !== 'object' || value === null) return false;
-  return Object.prototype.hasOwnProperty.call(value, 'cache_control') || Object.values(value).some(hasCacheMark);
+const isBlock = (value: unknown): value is JsonObject => typeof value === 'object' && value !== null && !Array.isArray(value);
+const hasOwnMark = (block: JsonObject): boolean => Object.prototype.hasOwnProperty.call(block, 'cache_control');
+/** A provider-tool result block: its `content` holds blocks of their own (`web_search_tool_result`, `web_fetch_tool_result`, ...). */
+const isToolResultBlock = (block: JsonObject): boolean => typeof block.type === 'string' && block.type.endsWith('_tool_result');
+
+function markedBlock(value: unknown): boolean {
+  if (!isBlock(value)) return false;
+  if (hasOwnMark(value)) return true;
+  return isToolResultBlock(value) && Array.isArray(value.content) && value.content.some((inner) => isBlock(inner) && hasOwnMark(inner));
 }
 
-function withoutCacheMarks(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(withoutCacheMarks);
-  if (typeof value !== 'object' || value === null) return value;
-  return Object.fromEntries(Object.entries(value).filter(([key]) => key !== 'cache_control').map(([key, entry]) => [key, withoutCacheMarks(entry)]));
+function withoutOwnMark(block: JsonObject): JsonObject {
+  if (!hasOwnMark(block)) return block;
+  const { cache_control: _mark, ...rest } = block;
+  return rest;
+}
+
+function unmarkedBlock(value: JsonValue): JsonValue {
+  if (!isBlock(value)) return value;
+  const block = withoutOwnMark(value);
+  if (!isToolResultBlock(block) || !Array.isArray(block.content)) return block;
+  return { ...block, content: block.content.map((inner) => (isBlock(inner) ? withoutOwnMark(inner) : inner)) };
 }
