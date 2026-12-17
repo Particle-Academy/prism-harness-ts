@@ -366,10 +366,16 @@ describe('a turn that outlives the lock TTL is charged what it took (item 4)', (
     await r.runner('a');
     vi.restoreAllMocks();
     expect(refused).toMatchObject({ code: 'run_not_permitted' });
+    // Round 18 (A1, G-414): the 400 s turn outlived its run lease (lock_ttl,
+    // 300 s) and the other turn began meanwhile, so the long turn's own
+    // writes are refused (session_lock_lost): its step is never stored and
+    // nothing is parked. (Before round 18: its step was stored after the other
+    // turn, parked, and three more steps followed its approval.)
+    expect(await r.pending(r.child())).toEqual([]);
 
     await r.approveLoop(() => r.child(), none);
 
-    expect(r.requests).toHaveLength(4);
+    expect(r.requests).toHaveLength(1);
   });
 });
 

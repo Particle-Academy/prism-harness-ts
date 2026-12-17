@@ -53,11 +53,6 @@ interface Rig {
 }
 
 function rig(calls: LlmToolCall[]): Rig {
-  const harness = new PrismHarness({
-    drivers: { memory: () => new MemorySessionStore(), durable: () => new DurableMemory() },
-    stores: { ephemeral: 'memory', durable: 'durable' },
-  });
-  const session = harness.for({ type: 'User', id: 1 }).session('repeated');
   const ran: number[] = [];
   let free = 0;
   const tools = new ToolRegistry()
@@ -72,7 +67,14 @@ function rig(calls: LlmToolCall[]): Rig {
       : { text: 'done', finishReason: 'stop' };
   };
 
-  return { session, agent: new AgentRuntime({ client, modes, tools }), requests, ran, free: () => free };
+  const agent = new AgentRuntime({ client, modes, tools });
+  const harness = new PrismHarness({
+    drivers: { memory: () => new MemorySessionStore(), durable: () => new DurableMemory() },
+    stores: { ephemeral: 'memory', durable: 'durable' },
+    runtime: agent,
+  });
+  const session = harness.for({ type: 'User', id: 1 }).session('repeated');
+  return { session, agent, requests, ran, free: () => free };
 }
 
 const echo = (id: string, n: number): LlmToolCall => ({ id, name: 'echo', arguments: { n } });

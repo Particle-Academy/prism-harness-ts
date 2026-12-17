@@ -13,6 +13,7 @@ import {
   type LlmResponse,
 } from '../src/index.js';
 import { ARGUMENTS_AS_SENT, assistantRow, toolResultEntry, toolResultRow } from '../src/thread-rows.js';
+import { body } from './support/sent-requests.js';
 
 /**
  * The cross-language approval-pairing corpus (harness-approval-pairing, G-392).
@@ -34,7 +35,9 @@ interface PairingCase {
   calls: { id: string; name: string; args: JsonObject }[];
   rounds: [number, boolean][][];
   /** DECISION B (0.2.0): what supersedes the parked step, after the park and before the rounds. */
-  supersede?: 'assistant_tool_step' | 'assistant_text' | 'user' | 'user_owning_run_id' | 'new_message' | 'new_message_failed' | 'altered_copy' | 'altered_copy_after_approval' | 'host_result' | 'denial_after_run' | 'concurrent_user' | 'concurrent_text';
+  supersede?: 'assistant_tool_step' | 'assistant_text' | 'user' | 'user_owning_run_id' | 'new_message' | 'new_message_failed' | 'altered_copy' | 'altered_copy_after_approval' | 'host_result' | 'denial_after_run' | 'concurrent_user' | 'concurrent_text'
+    | 'approved_in_window' | 'denied_in_window' | 'denied_before_run' | 'unsupplied_at_park_resume' | 'unsupplied_at_park_new_message'
+    | 'unsupplied_after_copy_resume';
   /**
    * SEGMENT OWNERSHIP (0.2.0, round 13b): a later step a host records after
    * the park, each echo call asking its own approval (`apr_later_<k>`, k
@@ -62,6 +65,38 @@ class DurableMemory extends MemorySessionStore {
   }
 }
 
+/**
+ * 0.7.0 (round 18, A20/A14): a host decides every approval of the parking
+ * step IN THE WINDOW, after the step is stored and before the turn returns.
+ * The reference records it at RunFinished of the parking send; this port's
+ * turn reads what is still pending once, under the thread lock, after its
+ * step, so the decision is recorded just before that read: at the first
+ * thread lock taken after the step with approval requests is stored.
+ */
+class WindowStore extends DurableMemory {
+  #ids: string[] | null = null;
+  decide: ((ids: string[]) => Promise<void>) | null = null;
+
+  override async put(key: string, payload: JsonObject, ttlSeconds?: number | null): Promise<void> {
+    await super.put(key, payload, ttlSeconds);
+    if (this.decide === null || !key.endsWith(':thread') || !Array.isArray(payload.messages)) return;
+    const last = (payload.messages.at(-1) as JsonObject | undefined)?.message as JsonObject | undefined;
+    const requests = Array.isArray(last?.tool_approval_requests) ? last.tool_approval_requests as JsonObject[] : [];
+    if (requests.length > 0) this.#ids = requests.map((request) => String(request.approval_id));
+  }
+
+  override async withLock<T>(key: string, callback: () => T | Promise<T>, ttlSeconds?: number, waitSeconds?: number): Promise<T> {
+    const ids = this.#ids;
+    const decide = this.decide;
+    if (ids !== null && decide !== null && key.endsWith(':thread')) {
+      this.#ids = null;
+      this.decide = null;
+      await decide(ids);
+    }
+    return super.withLock(key, callback, ttlSeconds, waitSeconds);
+  }
+}
+
 const network = vi.fn(() => { throw new Error('A test tried to use the network.'); });
 beforeEach(() => { vi.stubGlobal('fetch', network); });
 afterEach(() => { expect(network).not.toHaveBeenCalled(); vi.unstubAllGlobals(); });
@@ -71,15 +106,21 @@ async function record(row: PairingCase): Promise<unknown> {
   let free = 0;
   // 0.6.0 (round 17): a host row written WHILE the first echo call runs, once.
   let during: (() => Promise<unknown>) | null = null;
-  const tools = new ToolRegistry()
-    .register({ name: 'echo', handle: async (args: JsonObject) => {
+  // 0.9.0 (G-493): no source supplies echo when the step parks; it is
+  // registered only after the step's approvals are decided.
+  const afterCopy = row.supersede === 'unsupplied_after_copy_resume';
+  const unsupplied = row.supersede === 'unsupplied_at_park_resume' || row.supersede === 'unsupplied_at_park_new_message' || afterCopy;
+  const tools = new ToolRegistry().register({ name: 'free', handle: () => { free += 1; return 'free ok'; } });
+  const registerEcho = (): void => {
+    tools.register({ name: 'echo', handle: async (args: JsonObject) => {
       ran.push(Number(args.n));
       const hook = during;
       during = null;
       if (hook !== null) await hook();
       return 'ok';
-    } })
-    .register({ name: 'free', handle: () => { free += 1; return 'free ok'; } });
+    } });
+  };
+  if (!unsupplied) registerEcho();
   const modes = new ModeRegistry({
     default: 'guarded',
     modes: { guarded: { system_prompt: 'Careful.', tools: ['echo', 'free'], max_steps: 6, requires_approval: ['echo'] } },
@@ -91,19 +132,55 @@ async function record(row: PairingCase): Promise<unknown> {
     step += 1;
     // apr-0023 (0.3.0): the provider fails the new message's request.
     if (step === 2 && row.supersede === 'new_message_failed') throw new Error('The provider is unavailable (scripted).');
-    return step === 1
+    return step === 1 && !unsupplied
       ? { text: '', finishReason: 'tool_calls', toolCalls: row.calls.map((call) => ({ id: call.id, name: call.name, arguments: call.args })) }
       : { text: 'done', finishReason: 'stop' };
   };
+  const durable = new WindowStore();
+  const inWindow = row.supersede === 'approved_in_window' || row.supersede === 'denied_in_window';
   const harness = new PrismHarness({
-    drivers: { memory: () => new MemorySessionStore(), durable: () => new DurableMemory() },
+    drivers: { memory: () => new MemorySessionStore(), durable: () => durable },
     stores: { ephemeral: 'memory', durable: 'durable' },
   });
   const session = harness.for({ type: 'User', id: 1 }).session('corpus');
   const runtime = new AgentRuntime({ client, modes, tools });
 
+  if (inWindow) {
+    durable.decide = async (ids) => { await recordDecisions(session, ids.map((approvalId) => ({ approvalId, approved: row.supersede === 'approved_in_window' }))); };
+  }
   const parked = await runtime.send(session, 'go');
-  const pending = parked.pendingApprovals;
+  // In the window the approvals are decided before the turn returns: the
+  // decided ones are read from the stored step, in issue order.
+  // 0.9.0 (G-493): a host records the step through the session's thread,
+  // one approval request per call (`apr_<call id>`).
+  // apr-0035: first an answered call to `free` (f1, no arguments), and the
+  // step carries an EXACT COPY of it first, which every reader drops.
+  const copied = { id: 'f1', name: 'free', arguments: {} };
+  if (afterCopy) {
+    await session.thread().record([
+      { type: 'user', content: 'Free first.' },
+      assistantRow('', [copied], {}, []),
+      toolResultRow([toolResultEntry(copied, 'free ok')]),
+      { type: 'user', content: 'Now echo.' },
+    ]);
+  }
+  if (unsupplied) {
+    await session.thread().record([assistantRow('', [...(afterCopy ? [copied] : []), ...row.calls.map((call) => ({ id: call.id, name: call.name, arguments: call.args }))], {},
+      row.calls.map((call) => ({ approval_id: `apr_${call.id}`, tool_call_id: call.id, arguments_format: ARGUMENTS_AS_SENT })))]);
+  }
+  const pending = unsupplied
+    ? row.calls.map((call) => ({ id: `apr_${call.id}`, toolCallId: call.id }))
+    : inWindow
+    ? ((await session.thread().messages()).map((entry) => entry.message).find((message) => Array.isArray(message.tool_approval_requests) && message.tool_approval_requests.length > 0)
+      ?.tool_approval_requests as JsonObject[]).map((request) => ({ id: String(request.approval_id), toolCallId: String(request.tool_call_id) }))
+    : parked.pendingApprovals;
+  const turn = inWindow ? {
+    awaiting_approval: parked.finishReason === 'awaiting_approval',
+    pending: parked.pendingApprovals.length,
+    decided_awaiting_resume: parked.decidedAwaitingResume,
+    stopped_because: parked.stoppedBecause,
+  } : undefined;
+  if (inWindow) await runtime.send(session, '');
   // DECISION B (0.2.0): a row that supersedes the parked step, recorded by a
   // host (outside the run that owns the step), or a new message.
   if (row.supersede === 'assistant_tool_step') await session.thread().record([{ type: 'assistant', content: '', tool_calls: [{ id: 'later', name: 'free', arguments: {} }], tool_approval_requests: [] }]);
@@ -151,6 +228,22 @@ async function record(row: PairingCase): Promise<unknown> {
     await runtime.send(session, '');
     await runtime.send(session, 'later');
   }
+  // 0.8.0 (G-472, DENIAL WINS): every pending approval recorded approved
+  // through the decision path, then denied through it, with no resume
+  // between; then one resume.
+  if (row.supersede === 'denied_before_run') {
+    await recordDecisions(session, pending.map((approval) => ({ approvalId: approval.id, approved: true })));
+    await recordDecisions(session, pending.map((approval) => ({ approvalId: approval.id, approved: false })));
+    await runtime.send(session, '');
+  }
+  // 0.9.0 (G-493): every pending approval recorded approved through the
+  // decision path with no resume, echo registered, then one resume or a new
+  // message.
+  if (unsupplied) {
+    await recordDecisions(session, pending.map((approval) => ({ approvalId: approval.id, approved: true })));
+    registerEcho();
+    await runtime.send(session, row.supersede === 'unsupplied_at_park_new_message' ? 'Something else.' : '');
+  }
   const later = row.later;
   const laterIds: string[] = [];
   if (later !== undefined) {
@@ -188,13 +281,24 @@ async function record(row: PairingCase): Promise<unknown> {
   for (let resume = 0; resume < (later?.resumes ?? 0); resume += 1) await runtime.send(session, '');
 
   // The decision the thread RECORDED for each approval the first step issued,
-  // in issue order (0.2.0): the first answer, or null when none was recorded.
+  // in issue order (0.2.0): the first answer, or null when none was recorded;
+  // from 0.8.0, a later denial recorded before the call ran or started
+  // revokes an approval (DENIAL WINS), so the denial is the decision.
   const recorded = new Map<string, boolean>();
+  const outcomeSeen = new Set<string>();
+  const callOf = new Map(pending.map((approval) => [approval.id, approval.toolCallId]));
   for (const { message } of await session.thread().messages()) {
     if (message.type !== 'tool_result') continue;
     for (const answer of (message.tool_approval_responses ?? []) as JsonObject[]) {
-      if (typeof answer.approval_id === 'string' && !recorded.has(answer.approval_id)) recorded.set(answer.approval_id, answer.approved === true);
+      if (typeof answer.approval_id !== 'string') continue;
+      const id = answer.approval_id;
+      const call = callOf.get(id);
+      if (!recorded.has(id)) recorded.set(id, answer.approved === true);
+      else if (recorded.get(id) === true && answer.approved !== true && (call === undefined || !outcomeSeen.has(call))) recorded.set(id, false);
     }
+    for (const entry of (message.tool_results ?? []) as JsonObject[]) if (typeof entry.tool_call_id === 'string') outcomeSeen.add(entry.tool_call_id);
+    const started = message.harness_started as JsonObject | undefined;
+    if (started !== undefined && started !== null && typeof started.tool_call_id === 'string') outcomeSeen.add(started.tool_call_id);
   }
 
   const outcome: Record<string, unknown> = { approvals: pending.length, free, ran: [...ran].sort((a, b) => a - b), decided: pending.map((approval) => recorded.get(approval.id) ?? null) };
@@ -202,13 +306,29 @@ async function record(row: PairingCase): Promise<unknown> {
     // The result each call of a step ended with, in call order: its FIRST
     // result IN ITS STEP'S SEGMENT (round 13b), or null.
     const steps = segments((await session.thread().messages()).map((entry) => entry.message));
-    outcome.outcomes = segmentOutcomes(row.calls, steps[0] ?? []);
+    // apr-0035: the parked step is the second with tool calls.
+    outcome.outcomes = segmentOutcomes(row.calls, steps[afterCopy ? 1 : 0] ?? []);
     if (later !== undefined) outcome.later_outcomes = segmentOutcomes(later.calls, steps[1] ?? []);
     outcome.refusals = refusals;
   }
   // 0.6.0: every request the fake model received answers every call of
   // every step it carries, exactly once, in that step's own result run.
   if (row.supersede === 'concurrent_user' || row.supersede === 'concurrent_text') outcome.sent = sent.every((request) => answersInOwnRun(request.messages));
+  // 0.7.0: the parking turn's own response.
+  if (turn !== undefined) outcome.turn = turn;
+  // 0.9.0: per call, the answer the model was SENT: its function_call_output
+  // in the last request that carries one (a Responses body), or null.
+  if (unsupplied) {
+    outcome.wire_outcomes = row.calls.map((call) => {
+      let answer: string | null = null;
+      for (const request of sent) {
+        const outputs = (body('openai_responses', request.messages as JsonObject[]).input as JsonObject[])
+          .filter((item) => item.type === 'function_call_output' && item.call_id === call.id);
+        if (outputs.length > 0) answer = String(outputs.at(-1)!.output);
+      }
+      return answer;
+    });
+  }
 
   return outcome;
 }

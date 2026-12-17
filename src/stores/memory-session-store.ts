@@ -61,6 +61,21 @@ export class MemorySessionStore implements SessionStore {
     this.#entries.delete(key);
   }
 
+  /**
+   * G-472 W2b: the lease check and the put under `<leaseKey>-lock`, the lock
+   * the harness holds whenever it changes that lease record, so the token
+   * cannot change between them. The write goes through put(), so a subclass
+   * that overrides put still sees it.
+   */
+  async putIfLease(key: string, payload: JsonObject, leaseKey: string, token: string, ttlSeconds: number | null = null): Promise<boolean> {
+    return this.withLock(`${leaseKey}-lock`, async () => {
+      const stored = await this.get(leaseKey);
+      if (stored === null || stored.token !== token) return false;
+      await this.put(key, payload, ttlSeconds);
+      return true;
+    }, 10, 5);
+  }
+
   async withLock<T>(
     key: string,
     callback: () => T | Promise<T>,

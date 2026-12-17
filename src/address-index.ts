@@ -136,6 +136,14 @@ export class StoreAddressIndex {
   }
 }
 
+/** The store each indexedStore wrapper writes to: one store, however many wrappers a session makes. */
+const wrapped = new WeakMap<SessionStore, SessionStore>();
+
+/** The store `store` writes to: itself, or the store an indexedStore wrapper wraps. @internal */
+export function underlyingStore(store: SessionStore): SessionStore {
+  return wrapped.get(store) ?? store;
+}
+
 /** Preserve append-log capabilities and existing transcript bytes while indexing writes. */
 export function indexedStore(inner: SessionStore, index: StoreAddressIndex, address: SessionAddress, slot: 'ephemeral' | 'durable', kind: 'state' | 'tasks' | 'thread' = 'state'): SessionStore {
   const wrapper: SessionStore = {
@@ -147,12 +155,24 @@ export function indexedStore(inner: SessionStore, index: StoreAddressIndex, addr
     durability: () => inner.durability(),
     withLock: async (key, callback, ttl, wait) => { await index.record(address, slot, 'lock', key); return inner.withLock(key, callback, ttl, wait); },
   };
+  wrapped.set(wrapper, underlyingStore(inner));
+  // G-472 W2b: the inner store stays the one that makes the check and the write atomic.
+  if (inner.putIfLease !== undefined) {
+    const conditioned = inner.putIfLease.bind(inner);
+    wrapper.putIfLease = async (key, payload, leaseKey, token, ttl) => { await index.record(address, slot, kind, key); return conditioned(key, payload, leaseKey, token, ttl); };
+  }
   if (supportsAppendLog(inner)) {
     return Object.assign(wrapper, {
       readLog: (key: string) => inner.readLog(key),
       logLength: (key: string) => inner.logLength(key),
       clearLog: (key: string) => inner.clearLog(key),
       appendLog: async (key: string, entries: readonly JsonObject[]) => { await index.record(address, slot, kind, key); await inner.appendLog(key, entries); },
+      ...(inner.appendLogIfLease === undefined ? {} : {
+        appendLogIfLease: async (key: string, entries: readonly JsonObject[], leaseKey: string, token: string) => {
+          await index.record(address, slot, kind, key);
+          return inner.appendLogIfLease!(key, entries, leaseKey, token);
+        },
+      }),
     });
   }
   return wrapper;

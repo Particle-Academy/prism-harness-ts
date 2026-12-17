@@ -61,6 +61,10 @@
   parked in their own sessions, and a root parked in the tree a cancelled child
   belongs to. A plan whose step turn was cancelled, or whose held step waits
   on approvals of a cancelled run, blocks with `run_cancelled`.
+- Every write a cancel makes to a run row goes through the run's lease-fenced
+  state write (G-414): a run whose session another worker took lands no
+  cancelled end and announces no `run.cancelled`, and a cancelled or parked
+  end never puts back a field another worker changed meanwhile.
 - New events `run.cancel_requested` and `run.cancelled` (instead of
   `run.finished` / `run.failed`), new error code `run_cancelled`, run status
   `cancelled`.
@@ -71,6 +75,100 @@
   `session.run()` keeps reading `cancelled` for that run, because the cancel
   was recorded first; listeners should treat the first terminal event for a
   run id as final.
+
+### Fixed: a run that lost its session stores nothing more, and a host's copy of a call is no call (G-387 round 18)
+
+- Every turn holds a run lease on its session (`<sessionKey>:lease`, for the
+  agent's `lock_ttl`), renewed before each model step and each tool call. A
+  run that no longer holds it (a call outlived `lock_ttl` while another turn
+  began, or the run was ended from outside) stores nothing more: its next own
+  write fails with the new code `session_lock_lost`, and it records no failure
+  of its own. A call it had started reads "Tool call was interrupted, it may
+  have run". Host writes through `thread().record()` are never refused. New
+  `AgentRuntimeOptions.clock` (whole Unix seconds) times the lease.
+- A resume while another run on the session still holds its lease is refused
+  with the new code `run_live`, and writes nothing.
+- A resumed run gates every tool the resumed step's approvals asked about. When
+  the runtime did not write that step (a host's step, or an older version's),
+  each of those tools needs a person's approval for every call in the run,
+  whatever the mode or the host `ToolPolicy` says.
+- A host row that repeats an earlier call (same id, tool and arguments),
+  whether that call is still open or already answered, is read as a copy: the
+  copy is no call, its approval requests go with it, and it is never sent, so
+  a call id reaches a provider once. A host row left with no call and no text
+  is no row. A reused id under another tool or with other arguments is
+  another call, and two identical calls in one row both stay. A host row's
+  provider content that is not its own is not sent.
+- Each of the run's own writes, its thread rows and its run state (its end
+  and its step sequence included), is made only while the lease is still the
+  one it took, so a write is refused when the session changed hands while the
+  write was being prepared or made (a store whose locks expire). New optional
+  `SessionStore.putIfLease()` and `appendLogIfLease()` make the check and the
+  write one step; `MemorySessionStore` and `FileSessionStore` implement them.
+  A store without them is still supported, with a narrower check and a
+  one-time `console.warn` (README, "The run lease").
+- A resume of the same parked run on another worker while the first is still
+  live is refused with `run_live`, and `streamDecision()` refuses it before it
+  records any decision.
+- Session state the run writes (its run record) is changed from what is
+  stored at that moment, under the state's lock, so a model, provider, mode or
+  capability another worker changed during the run is kept; so is the mode a
+  sub-agent start writes, confirms or puts back.
+- A host's exact copy of a parked step does not end that step: its approvals
+  stay pending and its calls run once.
+- A result recorded for a call whose arguments are not a JSON object carries
+  `{}` as its `args`, and the provider items the runtime keeps with its step
+  (Responses `output_items`, Anthropic `content_blocks`) hold `"]"` in place of
+  that call's arguments: the text the model sent is never stored.
+- A decision (`recordApproval()`, `recordDecisions()`, `decide()`,
+  `streamDecision()`) is written only while its writer still holds the session
+  lock: one whose lock lapsed while another writer took it writes nothing and
+  fails with `session_lock_lost`. A denial recorded after an approval, before
+  the call starts, still revokes it.
+- A paused call whose tool the mode lists but nothing supplies to the session
+  (or the authorizer does not offer) is answered "Tool call was not run because
+  its tool is not offered" when the run resumes. That is its one outcome
+  whatever was decided, and registering a tool under that name later does not
+  run it. The parked step records those calls by call id and approval id, so
+  the outcome follows the call, not its position; a step written before this
+  version keeps its earlier outcome. A new message instead of the resume is
+  accepted and replaces the step. A tool the mode lists that nothing supplies
+  is not offered on any turn; a tool added by name that the mode does not list
+  is still refused with `tool_not_available`.
+- **BREAKING:** a step that asks for approval is written only when a runtime
+  can record which of its tools are offered. Through a session whose harness
+  has no runtime and which no runtime has served, it is refused with the new
+  code `offer_probe_required`, and nothing is written. Register the runtime:
+  `new PrismHarness({ ..., runtime })`.
+- A refused call's provider items are sealed by the call's identity (its id
+  or its result id, either way round), whatever the item's type, in
+  `output_items`, `content_blocks` and `tool_calls`; each argument field holds
+  `"]"`. A usable call's string arguments are stored in the PHP reference's
+  `json_encode` form.
+- `additional_content` beyond `output_items`, `content_blocks` and
+  `tool_calls` is persisted exactly as supplied. Do not put raw provider
+  responses there; they can carry the unvalidated text of refused tool calls.
+- Each result answers one call, assigned strictest first (id, tool and
+  arguments; then id and tool; then id), the same for the readers and for
+  what a provider is sent; a result paired by id alone is sent under its
+  call's ids and tool name. Stored string arguments that encode an object are
+  keyed and sent as that object; an empty arguments string is `{}`, so a host
+  copy stored as `""` of an open call is no call.
+- A call whose arguments cannot be used is stored, and reaches the model
+  client, as the PHP reference records it: arguments `"]"` with
+  `arguments_malformed: true` (it was `{}`). The text the model sent is never
+  stored, and the record can never run.
+- A turn reports `parked_elsewhere` (not `replaced`) while a newer step has
+  any unresolved approval, decided or not, and takes no further model step
+  over a newer step with an open call. Each call of a batch is re-checked
+  just before it runs.
+- New `AgentResponse.decidedAwaitingResume`: the turn's step is still paused
+  and every approval it asked for was decided before it returned; send an
+  empty prompt to act on them.
+- A step's tool calls keyed from 1 (a sparse array, or an object) are stored,
+  run and sent as a list; any other shape that is not a list is refused
+  before anything is stored.
+- An unlocked resume reads the stored thread once fewer.
 
 ### Fixed: every request a provider is sent answers every call, in its own step (G-387 round 17)
 
