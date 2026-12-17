@@ -1205,6 +1205,7 @@ export class AgentRuntime {
     // The run's own fence (its session and token), kept past the lease's
     // release for nothing: the holds are settled before it (below).
     let runFence: RunWriteFence | null = null;
+    let renewLease: (() => Promise<void>) | null = null;
     let unfence: () => void = () => {};
     const endLease = async (): Promise<void> => {
       unfence();
@@ -1230,7 +1231,15 @@ export class AgentRuntime {
       // clock, as the lease was written with it, just before every
       // conditioned write; the store's conditioned write catches a takeover.
       unfence = fenceRun(runId, async () => { if (!(await session.holdsRunLease(taken, runId, clock()))) throw HarnessError.sessionLockLost(); }, session.runLeaseCondition(taken));
-      this.#leases.set(runId, async () => { await session.renewRunLease(runId, taken, holdTtl, this.#clock()); });
+      // A runner start's child renews the run that started it first, and
+      // through it every ancestor, then its own: a parent waiting on a child
+      // keeps its session, and a refusal anywhere stops the child.
+      const renewParent = start?.renew ?? null;
+      renewLease = async () => {
+        if (renewParent !== null) await renewParent();
+        await session.renewRunLease(runId, taken, holdTtl, clock());
+      };
+      this.#leases.set(runId, renewLease);
       if (steps !== undefined && stepping?.watchPlan === true) unwatchPlan = await this.#watchPlan(session, steps);
       // A runner start wrote the child's mode with its records (b).
       // A runner start's run is provisional until its task row (round 9).
@@ -1432,7 +1441,7 @@ export class AgentRuntime {
       // outside this scope an approved subagent would run in no tree, at the
       // depth and on the budget of the context the host wired its tool with.
       const turn = run;
-      return await activeTurns.run({ sessionKey: session.key(), runId, run: turn, fence: runFence }, async () => {
+      return await activeTurns.run({ sessionKey: session.key(), runId, run: turn, fence: runFence, renew: renewLease }, async () => {
         // A RESUME (an empty prompt) acts on the decisions recorded since the
         // run stopped, before any model call, so the results land after the
         // calls they answer. A new prompt supersedes the step instead
@@ -2900,7 +2909,7 @@ function assertDecisions(decisions: unknown): ApprovalDecision[] {
 }
 
 /** The turn whose tools are running, for the code those tools call. */
-const activeTurns = new AsyncLocalStorage<{ sessionKey: string; runId: string; run: RunContext; fence: RunWriteFence | null }>();
+const activeTurns = new AsyncLocalStorage<{ sessionKey: string; runId: string; run: RunContext; fence: RunWriteFence | null; renew: (() => Promise<void>) | null }>();
 
 /**
  * The run id and run context of the turn running on this session whose tool
@@ -2910,10 +2919,10 @@ const activeTurns = new AsyncLocalStorage<{ sessionKey: string; runId: string; r
  *
  * @internal Read by SubagentRunner.
  */
-export function activeTurn(sessionKey: string): { runId: string; run: RunContext; fence: RunWriteFence | null } | null {
+export function activeTurn(sessionKey: string): { runId: string; run: RunContext; fence: RunWriteFence | null; renew: (() => Promise<void>) | null } | null {
   const turn = activeTurns.getStore();
 
-  return turn === undefined || turn.sessionKey !== sessionKey ? null : { runId: turn.runId, run: turn.run, fence: turn.fence };
+  return turn === undefined || turn.sessionKey !== sessionKey ? null : { runId: turn.runId, run: turn.run, fence: turn.fence, renew: turn.renew };
 }
 
 /**

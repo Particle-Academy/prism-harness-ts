@@ -164,6 +164,8 @@ export class SubagentRunner {
       host,
       // The calling turn's own lease: the start's writes are that run's.
       turn?.fence ?? null,
+      // And its renewal, which the child's own renewal chains up through.
+      turn?.renew ?? null,
     );
 
     // Built, never written: a refused start reads the child and leaves it as it was.
