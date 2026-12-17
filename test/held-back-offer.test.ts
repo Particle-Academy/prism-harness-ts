@@ -1,3 +1,5 @@
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -19,14 +21,28 @@ const SKILLS = join(fileURLToPath(new URL('.', import.meta.url)), 'fixtures', 'g
 const code = (e: unknown) => String((e as { code?: string }).code ?? (e as Error).message);
 type Reply = { text: string; finishReason: string; toolCalls?: { id: string; name: string; arguments: JsonObject }[] };
 
-function world(opts: { r1Skills: string[]; r2Skills?: string[]; register: boolean }) {
+/**
+ * A skill directory of the test's own: `travel` and `other` both declare
+ * booking, so two runtimes can hold the same tool behind different skills.
+ */
+function ownSkills(): string {
+  const root = mkdtempSync(join(tmpdir(), 'prism-held-back-'));
+  for (const name of ['travel', 'other']) {
+    mkdirSync(join(root, name));
+    writeFileSync(join(root, name, 'SKILL.md'), ['---', `name: ${name}`, `description: The ${name} skill.`, 'tools: [booking]', '---', '', `Read ${name}/NOTES.md.`, ''].join('\n'));
+    writeFileSync(join(root, name, 'NOTES.md'), `${name} notes.\n`);
+  }
+  return root;
+}
+
+function world(opts: { r1Skills: string[]; r2Skills?: string[]; register: boolean; skillsRoot?: string }) {
   const ran: Record<string, number> = { search: 0, weather: 0, booking: 0 };
   const tools = new ToolRegistry();
   for (const name of Object.keys(ran)) tools.register({ name, handle: async () => { ran[name]! += 1; return `${name} done`; } });
   const offers: string[][] = [];
   const queue: Reply[] = [];
   const client = async (req: LlmRequest) => { offers.push(req.tools.map((t) => t.name)); return queue.shift() ?? { text: 'Done.', finishReason: 'stop' }; };
-  const mk = (skills: string[]) => new AgentRuntime({ client: client as never, tools, skills: new SkillRegistry(SKILLS),
+  const mk = (skills: string[]) => new AgentRuntime({ client: client as never, tools, skills: new SkillRegistry(opts.skillsRoot ?? SKILLS),
     modes: new ModeRegistry({ default: 'w', modes: { w: { system_prompt: 'W.', tools: ['search', 'weather', 'booking'], requires_approval: ['booking', 'weather'], skills, max_steps: 6 } } }) } as never);
   const R1 = mk(opts.r1Skills);
   const R2 = mk(opts.r2Skills ?? opts.r1Skills);
@@ -96,6 +112,35 @@ describe('host parks and non-registered senders against held-back tools', () => 
     await w.approveAll();
     const r1 = await send(w.R1, w.session(), '');
     expect(r1).not.toBe('awaiting_approval');
+    expect(w.ran.booking).toBe(1);
+  });
+});
+
+describe('a release counts only through a skill the executing runtime holds the tool behind', () => {
+  it('R1 holds booking behind travel (never read); R2 holds it behind other and reads other, then parks on booking; approved: booking is not offered and never runs, whoever resumes', async () => {
+    for (const resumer of ['R1', 'R2'] as const) {
+      const w = world({ r1Skills: ['travel'], r2Skills: ['other'], register: true, skillsRoot: ownSkills() });
+      w.calls(['skill_read', { skill: 'other', path: 'NOTES.md' }]); w.calls(['booking', { q: 'Paris' }]);
+      expect(await send(w.R2, w.session(), 'go')).toBe('awaiting_approval');
+      const p = await w.park();
+      expect(p?.harness_unsupplied).toEqual([{ tool_call_id: (p!.tool_calls as JsonObject[])[0]!.id, approval_id: (p!.tool_approval_requests as JsonObject[])[0]!.approval_id }]);
+      await w.approveAll();
+      await send(resumer === 'R1' ? w.R1 : w.R2, w.session(), '');
+
+      expect(w.ran.booking).toBe(0);
+      const results = (await w.session().thread().messages()).map((m) => m.message).filter((m) => m.type === 'tool_result')
+        .flatMap((m) => (Array.isArray(m.tool_results) ? m.tool_results as JsonObject[] : [])).filter((entry) => entry.tool_name === 'booking');
+      expect(results.map((entry) => entry.result)).toEqual(['Tool call was not run because its tool is not offered']);
+    }
+  });
+
+  it('control: R2 holds booking behind travel, reads it and parks; resumed by R1 (also travel): booking runs once', async () => {
+    const w = world({ r1Skills: ['travel'], r2Skills: ['travel'], register: true, skillsRoot: ownSkills() });
+    w.calls(['skill_read', { skill: 'travel', path: 'NOTES.md' }]); w.calls(['booking', { q: 'Paris' }]);
+    expect(await send(w.R2, w.session(), 'go')).toBe('awaiting_approval');
+    await w.approveAll();
+    await send(w.R1, w.session(), '');
+
     expect(w.ran.booking).toBe(1);
   });
 });
