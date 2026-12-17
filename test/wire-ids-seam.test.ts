@@ -10,7 +10,7 @@ import {
   type LlmResponse,
 } from '../src/index.js';
 import { withWireIds } from '../src/wire-ids.js';
-import { requestView } from '../src/thread-rows.js';
+import { requestView, threadView } from '../src/thread-rows.js';
 
 // What each model request SENDS, read as output only: no request carries a
 // tool call id (or a Responses call id) twice, every call is answered by the
@@ -208,6 +208,49 @@ describe('one turn per run of call rows', () => {
       .toEqual([['c1', '{"city":"Paris"}', '{"city":"Paris"}'], ['c1_1', '{"city":"Rome"}', '{"city":"Rome"}']]);
     expect(wire(withWireIds([step([['a', 'Paris'], ['b', 'Rome']]), results([['b', 'Rome'], ['a', 'Paris']])])).pairs)
       .toEqual([['b', '{"city":"Rome"}', '{"city":"Rome"}'], ['a', '{"city":"Paris"}', '{"city":"Paris"}']]);
+  });
+
+  describe('the replay puts a step\u2019s same-id results into call order by tool name, when the name decides', () => {
+    const mixed = (calls: [string, string][]): JsonObject => ({ type: 'assistant', content: '', tool_calls: calls.map(([name, n]) => ({ id: 'dup', name, arguments: { n }, result_id: null, reasoning_id: null, reasoning_summary: null })), additional_content: {}, tool_approval_requests: [] });
+    const answers = (entries: [string, string][]): JsonObject => ({ type: 'tool_result', tool_results: entries.map(([name, n]) => ({ tool_call_id: 'dup', tool_name: name, args: { n }, result: `${name}-${n}`, tool_call_result_id: null, artifacts: [] })), tool_approval_responses: [] });
+
+    it('two same-id calls with different tools, results stored in the other order: replayed in call order, each sent with its own call', () => {
+      const rows = [mixed([['echo', '1'], ['free', '2']]), answers([['free', '2'], ['echo', '1']])];
+      const viewed = threadView(rows);
+      expect((viewed[1]!.tool_results as JsonObject[]).map((entry) => entry.tool_name)).toEqual(['echo', 'free']);
+      const sent = requestView(rows);
+      expect((sent[0]!.tool_calls as JsonObject[]).map((call) => [call.id, call.name])).toEqual([['dup', 'echo'], ['dup_1', 'free']]);
+      expect((sent[1]!.tool_results as JsonObject[]).map((entry) => [entry.tool_call_id, entry.tool_name, entry.result])).toEqual([['dup', 'echo', 'echo-1'], ['dup_1', 'free', 'free-2']]);
+    });
+
+    it('only that id\u2019s results move: a result with another id keeps its place in the row', () => {
+      const step = { ...mixed([['echo', '1'], ['free', '2']]) };
+      (step.tool_calls as JsonObject[]).push({ id: 'solo', name: 'echo', arguments: { n: '3' }, result_id: null, reasoning_id: null, reasoning_summary: null });
+      const row = answers([['free', '2'], ['echo', '1']]);
+      (row.tool_results as JsonObject[]).unshift({ tool_call_id: 'solo', tool_name: 'echo', args: { n: '3' }, result: 'solo', tool_call_result_id: null, artifacts: [] });
+      expect((threadView([step, row])[1]!.tool_results as JsonObject[]).map((entry) => [entry.tool_call_id, entry.tool_name])).toEqual([['solo', 'echo'], ['dup', 'echo'], ['dup', 'free']]);
+    });
+
+    it('same-id calls that share a tool name: the name cannot decide, row order is kept, and a contradiction is refused', () => {
+      const rows = [mixed([['echo', '1'], ['echo', '2']]), answers([['echo', '2'], ['echo', '1']])];
+      expect((threadView(rows)[1]!.tool_results as JsonObject[]).map((entry) => (entry.args as JsonObject).n)).toEqual(['2', '1']);
+      expect(() => requestView(rows)).toThrow(expect.objectContaining({ code: 'duplicate_tool_call_id' }));
+    });
+
+    it('a result with no tool name: row order is kept, and a contradiction is refused', () => {
+      const row = answers([['free', '2'], ['echo', '1']]);
+      delete (row.tool_results as JsonObject[])[0]!.tool_name;
+      const rows = [mixed([['echo', '1'], ['free', '2']]), row];
+      expect((threadView(rows)[1]!.tool_results as JsonObject[]).map((entry) => (entry.args as JsonObject).n)).toEqual(['2', '1']);
+      expect(() => requestView(rows)).toThrow(expect.objectContaining({ code: 'duplicate_tool_call_id' }));
+    });
+
+    it('never across steps: a later step\u2019s results are not moved into an earlier step', () => {
+      const rows = [mixed([['echo', '1'], ['free', '2']]), answers([['echo', '1'], ['free', '2']]), mixed([['free', '3'], ['echo', '4']]), answers([['echo', '4'], ['free', '3']])];
+      const viewed = threadView(rows);
+      expect((viewed[1]!.tool_results as JsonObject[]).map((entry) => (entry.args as JsonObject).n)).toEqual(['1', '2']);
+      expect((viewed[3]!.tool_results as JsonObject[]).map((entry) => (entry.args as JsonObject).n)).toEqual(['3', '4']);
+    });
   });
 
   it('a stored step whose same-id results are out of call order: the request is refused and nothing is sent', async () => {
