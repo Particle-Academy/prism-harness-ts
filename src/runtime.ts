@@ -333,6 +333,16 @@ const NO_APPROVAL_RESPONSE = 'No approval response provided';
  * an older version wrote), or no offer flag (a step an earlier version
  * parked). Such a step can only be denied.
  */
+/**
+ * The paused step a resume judges, in `rows` as the readers take them: its
+ * place and its row. A resume answers only the step it judged; when the
+ * paused step read under the lock is not that one, it is refused.
+ */
+function judgedStep(rows: readonly JsonObject[]): string {
+  const at = pausedStepIndex(rows);
+  return JSON.stringify([at, at === null ? null : rows[at]]);
+}
+
 function unverifiedPark(rows: readonly JsonObject[]): boolean {
   const scope = approvalToolScope(rows);
   if (scope === null) return false;
@@ -1357,6 +1367,9 @@ export class AgentRuntime {
       } else offered = (await this.#offer(session, mode, toolNames, planTools, resuming)).tools;
       const stored = (await thread.readerRows());
       const scope = approvalToolScope(stored);
+      // The step this resume judges (its offer, its gates): the resolution
+      // answers only this step, judged again under the lock.
+      const judged = started === null && prompt === '' ? judgedStep(stored) : null;
       // A NEW prompt on a parked session under a context that was cancelled
       // or whose time is spent is refused: it would act on none of the parked
       // turn's decisions, and its user row would end that turn, so they would
@@ -1493,7 +1506,7 @@ export class AgentRuntime {
         // superseded and unanswered: answered once, first (0.11.x shape).
         if (started === null) await this.#answerReplacedSteps(session, mode, runId, stepping?.locked === true);
         const cancelRequested = (): Promise<boolean> => turn.ledger.cancelRequested();
-        if (started === null && prompt === '' && !(await cancelRequested()) && !turn.ledger.cancelled && !outOfTime) offered = await this.#resolveApprovals(session, mode, offered, runId, called, scope?.legacy === true, cancelRequested, steps, stepping?.locked === true, toolNames);
+        if (started === null && prompt === '' && !(await cancelRequested()) && !turn.ledger.cancelled && !outOfTime) offered = await this.#resolveApprovals(session, mode, offered, runId, called, scope?.legacy === true, cancelRequested, steps, stepping?.locked === true, toolNames, judged);
 
         if (prompt !== '') {
           // With attachments, the shape prism-ts's UserMessage.toObject() writes:
@@ -2147,6 +2160,7 @@ export class AgentRuntime {
     steps?: RunStepTagger,
     alreadyLocked = false,
     requested?: readonly string[],
+    judged: string | null = null,
   ): Promise<HarnessTool[]> {
     // A read without the lock first: nearly every send() has nothing to resolve
     // and should not wait on the session lock to find that out.
@@ -2160,6 +2174,12 @@ export class AgentRuntime {
     // SessionLocked, and nothing runs. A streamed turn already holds that lock
     // for the whole turn, and the lock is not reentrant, so it resolves in place.
     const resolve = async (live: Session): Promise<HarnessTool[]> => {
+      // The step judged without the lock must be the one held now (the same
+      // place, the same row): a step any writer recorded since is never
+      // answered on a judgement made about other rows. Refused before
+      // anything is written.
+      const sameStep = (rows: readonly JsonObject[]): boolean => judged === null || judgedStep(rows) === judged;
+      if (!sameStep(await live.thread().readerRows())) throw HarnessError.offerUnverifiable();
       const work = await this.#unresolved(live, mode);
 
       if (work === null) {
@@ -2396,6 +2416,8 @@ export class AgentRuntime {
           const decisions = turnDecisions(rows);
           // An unverified park is answered only on a denial that still stands.
           if (unverified && !standsDenied(decisions)) throw HarnessError.offerUnverifiable();
+          // While none of its calls ran, the write answers only the step judged.
+          if (!resolved.some(({ started }) => started) && !sameStep(rows)) throw HarnessError.offerUnverifiable();
           // A row left with no results and no decisions is not written.
           if (own.length === 0 && decisions.size === 0) return [];
 
