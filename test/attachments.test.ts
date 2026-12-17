@@ -69,13 +69,15 @@ describe('attachments on a turn', () => {
     expect((await session.thread().messages())[0]!.message).toEqual(turn);
   });
 
-  it('keeps a turn without attachments in its existing shape', async () => {
+  it('keeps a turn without attachments in its existing stored shape, and sends it in the reference form', async () => {
     const session = await aSession();
     const model = recording();
 
     await new AgentRuntime({ client: model.client, modes, tools: new ToolRegistry() }).send(session, 'Hi');
 
-    expect(model.requests[0]!.messages[0]).toEqual({ type: 'user', content: 'Hi' });
+    expect((await session.thread().messages())[0]!.message).toEqual({ type: 'user', content: 'Hi' });
+    // thr-0078: sent with empty additional content and attributes, as the reference sends it.
+    expect(model.requests[0]!.messages[0]).toEqual({ type: 'user', content: 'Hi', additional_content: [], additional_attributes: [] });
   });
 
   it('asks a media object where it came from before serializing it', async () => {

@@ -21,6 +21,11 @@
 - Only the request changes: the rows as stored keep the original ids, and an
   approval stays bound to the stored call. A wire id depends only on earlier
   rows, so each request is sent again unchanged at the start of the next.
+- A user row stored without additional content or attributes (a turn with
+  no attachments) is sent with both, empty, as the reference sends it:
+  `{"type":"user","content":"…","additional_content":[],"additional_attributes":[]}`.
+  A running turn's request and the replay of the same rows send the same
+  row. The stored row is unchanged.
 - Shared corpus: harness-thread-rows 0.10.0 and the harness wire-id vectors
   (prism-parity).
 

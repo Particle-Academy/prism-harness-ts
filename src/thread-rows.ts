@@ -532,7 +532,20 @@ export function turnSteps(rows: readonly JsonObject[]): number {
 function requestView$(rows: readonly JsonObject[]): JsonObject[] {
   // Last, on the rows as sent (G-540): every call under a wire id no earlier
   // row of the request used (wire-ids.ts). The rows as stored are unchanged.
-  return withWireIds(threadView(withoutRepeatedItemIds(placedRows(rows).map((row) => (row.harness === true || row.type !== 'assistant' ? row : withoutHostToolItems(row))))));
+  return withWireIds(threadView(withoutRepeatedItemIds(placedRows(rows).map((row) => (row.harness === true || row.type !== 'assistant' ? row : withoutHostToolItems(row)))))).map(userRowAsSent);
+}
+
+/**
+ * A user row is sent in the reference's form (thr-0078): with its additional
+ * content and attributes, empty (`[]`, as the reference writes an empty
+ * list) when the row was stored without them, as a turn with no attachments
+ * is. The same in a running turn's request and in the replay of the same
+ * rows, since both are built here. A row that carries them is sent as
+ * stored; the stored row never changes.
+ */
+function userRowAsSent(row: JsonObject): JsonObject {
+  if (row.type !== 'user' || (Object.hasOwn(row, 'additional_content') && Object.hasOwn(row, 'additional_attributes'))) return row;
+  return { type: row.type, content: row.content ?? '', additional_content: [], additional_attributes: [], ...row };
 }
 
 /**
