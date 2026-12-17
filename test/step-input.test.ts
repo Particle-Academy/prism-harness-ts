@@ -752,22 +752,20 @@ describe('G-391.4 B: skills bring authorised tools mid-turn', () => {
 });
 
 describe('G-391.4 B with the record of what a parked step was offered', () => {
-  it('a gated held-back tool called before its skill was read parks as not offered, and never runs after approval', async () => {
+  it('a gated held-back tool called before its skill was read is answered in the run as no tool found: no approval is asked, and it never runs', async () => {
     const w = world({ tools: ['search', 'weather', 'booking'], requiresApproval: ['booking'], skills: ['research', 'travel'] });
     w.calls(['booking', { query: 'Paris' }]);
     w.text('Not booked.');
 
-    const parked = await w.turn('send');
+    const result = await w.turn('send');
 
     expect(w.offers[0]).not.toContain('booking');
+    expect(result.pendingApprovals ?? []).toEqual([]);
     const live = await w.session();
-    const step = (await live.thread().messages()).map((row) => row.message).filter((row) => row.type === 'assistant').at(-1)!;
-    expect(step.harness_tool_names).not.toContain('booking');
-    // The parked call is recorded as not offered (by call id and approval id).
-    expect(step.harness_unsupplied).toEqual([{ tool_call_id: (step.tool_calls as JsonObject[])[0]!.id, approval_id: parked.pendingApprovals[0]!.id }]);
-    for (const pending of parked.pendingApprovals ?? []) await recordApproval(live, pending.id, true);
-    await w.runtime().send(await w.session(), '').catch(() => undefined);
-
+    const rows = (await live.thread().messages()).map((row) => row.message);
+    const step = rows.filter((row) => row.type === 'assistant').find((row) => Array.isArray(row.tool_calls) && (row.tool_calls as JsonObject[]).length > 0)!;
+    expect(step.tool_approval_requests ?? []).toEqual([]);
+    expect(rows.filter((row) => row.type === 'tool_result').flatMap((row) => row.tool_results as JsonObject[]).map((entry) => entry.result)).toEqual(['Tool (booking) not found']);
     expect(w.ran.booking).toBe(0);
   });
 });

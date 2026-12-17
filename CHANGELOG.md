@@ -28,6 +28,15 @@
   0.3.0 wrote.
 - The record of a host step is made against the step as it is read, without
   the copies of earlier calls it carries.
+- A resume acts only on the paused step it found before taking the session
+  lock. When another writer has recorded a different paused step by the
+  time the lock is held, the resume refuses with `offer_probe_required` and
+  writes nothing. The skills the parking run read, recorded on its parked
+  row, are read from the step as the lock holds it.
+- A call of a tool the run holds back until a skill is read, made before
+  that skill was read, is answered in the same run with the PHP reference's
+  text "Tool (<name>) not found". It is never parked or put to a person,
+  never runs, and the run continues.
 - Host-supplied values are copied once, as plain data, where they enter: a
   model client's response (each tool call's fields, its arguments, its
   provider content), a turn's attachments (checked as they will be stored),

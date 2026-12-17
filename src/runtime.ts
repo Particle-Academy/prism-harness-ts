@@ -1684,7 +1684,11 @@ export class AgentRuntime {
       // G-391.4: the tools the mode's skills declare are held back from the
       // resolved offer until a skill_read of the skill succeeds in this run.
       const toolOffer = new ToolOffer();
-      offered = toolOffer.settle(offered, this.#declared(mode), scoped, scoped ? pausedSkillsRead(stored) : []);
+      // A RESUME is judged here, without the lock, and acts under it: what
+      // its parking run read is taken from the step the locked read holds,
+      // and that must be the step judged here (#resolveApprovals).
+      const judged = started === null && prompt === '' ? judgedStep(stored) : null;
+      offered = toolOffer.settle(offered, this.#declared(mode), scoped, scoped && judged === null ? pausedSkillsRead(stored) : []);
       const called: string[] = [];
 
       // The tools this turn calls run inside it: a subagent tool reads the
@@ -1720,7 +1724,7 @@ export class AgentRuntime {
         // superseded and unanswered: answered once, first (0.11.x shape).
         if (started === null) await this.#answerReplacedSteps(session, mode, runId, stepping?.locked === true);
         const cancelRequested = (): Promise<boolean> => turn.ledger.cancelRequested();
-        if (started === null && prompt === '' && !(await cancelRequested()) && !turn.ledger.cancelled && !outOfTime) offered = await this.#resolveApprovals(session, mode, offered, runId, called, scope?.legacy === true, cancelRequested, steps, stepping?.locked === true, toolNames, toolOffer);
+        if (started === null && prompt === '' && !(await cancelRequested()) && !turn.ledger.cancelled && !outOfTime) offered = await this.#resolveApprovals(session, mode, offered, runId, called, scope?.legacy === true, cancelRequested, steps, stepping?.locked === true, toolNames, toolOffer, judged ?? undefined);
 
         if (prompt !== '') {
           // With attachments, the shape prism-ts's UserMessage.toObject() writes:
@@ -2014,8 +2018,17 @@ export class AgentRuntime {
       // replacement applies from the next call (G-326).
       const autoAllowed = new Set<LlmToolCall>();
       const gated: LlmToolCall[] = [];
+      // A call of a tool this run holds back (G-391.4), made before a skill
+      // that releases it was read: the run offers no such tool, so the call
+      // is answered here as the reference answers a tool it cannot find. It
+      // is never parked, never put to a person, and never runs.
+      const withheld = new Set<LlmToolCall>();
       for (const call of failedFinish === null ? toolCalls : []) {
         if (unusable.has(call)) continue;
+        if (toolOffer?.withheld(call.name) === true) {
+          withheld.add(call);
+          continue;
+        }
         const tool = offered.find((candidate) => candidate.name === call.name);
         // A plan tool gates itself (G-360), in place of the mode's list and
         // the host policy: neither can ask about it or let it through.
@@ -2183,7 +2196,7 @@ export class AgentRuntime {
       // runs. And when the write fails (TS run20 F3b), nothing of the batch
       // has run: each call is answered "not run" (best effort), so it never
       // reads as a call with no outcome.
-      const ungated = toolCalls.filter((candidate) => !gated.includes(candidate) && !unusable.has(candidate));
+      const ungated = toolCalls.filter((candidate) => !gated.includes(candidate) && !unusable.has(candidate) && !withheld.has(candidate));
       let runnable = new Set<LlmToolCall>(ungated);
       if (ungated.length > 0 && recordedStep !== undefined) {
         const open: LlmToolCall[] = [];
@@ -2218,6 +2231,12 @@ export class AgentRuntime {
         if (unusable.has(call)) {
           const entry = toolResultEntry(call, `Not run: the arguments for ${call.name} are not a JSON object.`);
           steps?.toolResult(call.id, entry.result, { ok: false, code: 'tool_failed', refused: false });
+          results.push({ entry, at, started: false });
+          continue;
+        }
+        if (withheld.has(call)) {
+          const entry = toolResultEntry(call, toolNotFoundResult(call.name));
+          steps?.toolResult(call.id, entry.result, { ok: false, code: 'tool_not_available', refused: true });
           results.push({ entry, at, started: false });
           continue;
         }
@@ -2429,6 +2448,7 @@ export class AgentRuntime {
     alreadyLocked = false,
     requested?: readonly string[],
     toolOffer?: ToolOffer,
+    judged?: JudgedStep,
   ): Promise<HarnessTool[]> {
     // A read without the lock first: nearly every send() has nothing to resolve
     // and should not wait on the session lock to find that out.
@@ -2442,6 +2462,19 @@ export class AgentRuntime {
     // SessionLocked, and nothing runs. A streamed turn already holds that lock
     // for the whole turn, and the lock is not reentrant, so it resolves in place.
     const resolve = async (live: Session): Promise<HarnessTool[]> => {
+      // The step the resume judged without the lock must be the one held
+      // now (the same place, the same row): a step any writer recorded since
+      // is never acted on by a judgement made about other rows. Refused
+      // before anything is written. What the parking run read releases its
+      // held-back tools only from this locked read.
+      if (judged !== undefined) {
+        const locked = await live.thread().readerRows();
+        if (!sameStep(judgedStep(locked), judged)) throw HarnessError.offerRecordMissing();
+        if (toolOffer !== undefined) {
+          toolOffer.releaseRead(pausedSkillsRead(locked));
+          offered = toolOffer.current();
+        }
+      }
       const work = await this.#unresolved(live, mode);
 
       if (work === null) {
@@ -3354,4 +3387,21 @@ async function cancelReallyRequested(session: Session, runId: string, run: RunCo
   } catch {
     return false;
   }
+}
+
+/** The paused step a resume judges: its place and its row, as stored. */
+type JudgedStep = { at: number | null; row: string | null };
+
+function judgedStep(rows: readonly JsonObject[]): JudgedStep {
+  const at = pausedStepIndex(rows);
+  return { at, row: at === null ? null : JSON.stringify(rows[at]) };
+}
+
+function sameStep(a: JudgedStep, b: JudgedStep): boolean {
+  return a.at === b.at && a.row === b.row;
+}
+
+/** What the reference answers a call of a tool it cannot find (PrismException::toolNotFound()), byte for byte. */
+function toolNotFoundResult(name: string): string {
+  return `Tool (${name}) not found`;
 }

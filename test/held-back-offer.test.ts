@@ -58,7 +58,24 @@ function world(opts: { r1Skills: string[]; r2Skills?: string[]; register: boolea
 const send = (rt: AgentRuntime, s: Session, p: string) => rt.send(s, p).then((x) => (x as { finishReason?: string }).finishReason, code);
 
 describe('runtime-own parks, one registered runtime', () => {
-  it('P1 held-back booking called BEFORE travel is read: parks unsupplied, never runs after approval', async () => {
+  it('a held-back tool called BEFORE its skill is read is answered in the same run as no tool is found: never parked, never put to a person, never run', async () => {
+    const w = world({ r1Skills: ['travel'], register: true });
+    w.calls(['booking', { q: 'Paris' }]); w.text('continued');
+    const first = await send(w.R1, w.session(), 'go');
+
+    expect(first).toBe('stop');
+    expect(await w.park()).toBeUndefined();
+    expect(pendingApprovalIds(await w.session().thread().readerRows())).toEqual([]);
+    expect(w.ran.booking).toBe(0);
+    // The run continued: a second model request, after the answer.
+    expect(w.offers.length).toBe(2);
+    const results = (await w.session().thread().messages()).map((m) => m.message).filter((m) => m.type === 'tool_result')
+      .flatMap((m) => m.tool_results as JsonObject[]);
+    // The reference's bytes (PrismException::toolNotFound()).
+    expect(results.map((entry) => [entry.tool_call_id, entry.result])).toEqual([['c1', 'Tool (booking) not found']]);
+  });
+
+  it('P1 held-back booking called BEFORE travel is read: never runs, whatever is approved or resumed', async () => {
     const w = world({ r1Skills: ['travel'], register: true });
     w.calls(['booking', { q: 'Paris' }]); w.text('x');
     const first = await send(w.R1, w.session(), 'go');

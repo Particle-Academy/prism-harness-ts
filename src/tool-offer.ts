@@ -66,6 +66,18 @@ export class ToolOffer {
   }
 
   /**
+   * A resume acts on a parked step: the skills its parking run read, as the
+   * runtime recorded them on that step (read under the session lock),
+   * release what this runtime holds back for them.
+   */
+  releaseRead(readAtPark: readonly string[]): void {
+    for (const skill of readAtPark) {
+      this.#readInRun.add(skill);
+      for (const name of this.#bySkill.get(skill) ?? []) this.#release(name, skill);
+    }
+  }
+
+  /**
    * Narrow the whole offer to the names `keep` admits (a resume bounded to
    * the stored offer it acts on): never widened again by an activation.
    */
@@ -114,6 +126,11 @@ export class ToolOffer {
    */
   released(): ReadonlyMap<string, ReadonlySet<string>> {
     return new Map([...this.#releasedBy].map(([name, skills]) => [name, new Set(skills)]));
+  }
+
+  /** Whether `name` is a tool of the resolved offer this run holds back now (no skill read has released it). */
+  withheld(name: string): boolean {
+    return this.#held.has(name) && !this.#applied.has(name) && this.#all.some((tool) => tool.name === name);
   }
 
   /** What the run offers now: the resolved offer without the held-back tools no skill read has activated. */
