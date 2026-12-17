@@ -12,9 +12,9 @@ import { withWireIds } from '../src/wire-ids.js';
  */
 
 const FILE = new URL('./fixtures/harness-wire-id-vectors.json', import.meta.url);
-// prism-parity 045b51d6e09773ae3487bdda6e6846c0c6bc2f1d, line endings as LF. The `responses`
+// prism-parity 4e40589dd55aea80ab5e763e526168c05a223f95, line endings as LF. The `responses`
 // and `mistral` sections are core's (raw provider items), not the request view's.
-const PINNED = '36562994dc2387a4e9eee8327ebcc1982f43d031b5eb281183336b71ff1b3493';
+const PINNED = '4ecc5fcf3601390ee861aa8867a52908121af8c93a48ae0256ca4645ce38699c';
 
 interface Call { id: string; name?: string; arguments?: JsonObject; call_id?: string }
 interface Message { role: 'assistant' | 'tool_results'; tool_calls?: Call[]; content_blocks?: JsonObject[]; results?: { id: string; content: string }[] }
