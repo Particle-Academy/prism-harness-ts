@@ -68,7 +68,7 @@ async function park(r: ReturnType<typeof rig>, by: 'host' | 'runtime'): Promise<
   }
   r.queue.push({ text: '', finishReason: 'tool_calls', toolCalls: [{ id: 'c1', name: 'echo', arguments: { n: 1 } }] });
   await r.agent.send(r.session, 'go');
-  const step = (await r.session.thread().messages()).map((entry) => entry.message).findLast((row) => row.type === 'assistant')!;
+  const step = (await r.session.thread().messages()).map((entry) => entry.message).filter((row) => row.type === 'assistant').at(-1)!;
   return { call: (step.tool_calls as JsonObject[])[0]!, request: (step.tool_approval_requests as JsonObject[])[0]! };
 }
 
