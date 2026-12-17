@@ -12,6 +12,7 @@ import {
   type Session,
 } from '../src/index.js';
 import { ARGUMENTS_AS_SENT, toolResultEntry, toolResultRow } from '../src/thread-rows.js';
+import { recordingInRun } from '../src/thread.js';
 
 // G-397: a result is matched to its call by id and by the call's arguments in
 // the form the harness uses them (parsed), whatever form they are stored in:
@@ -55,8 +56,13 @@ const step = (id: string, args: JsonValue, approval: string): JsonObject => ({
   harness_tool_names: ['echo', 'free'],
 });
 
-/** An earlier answered step with `earlier` arguments (or none), then a parked step whose one call has `parked` arguments. */
-async function thread(s: Session, earlier: JsonValue | null, parked: JsonValue): Promise<void> {
+/**
+ * An earlier answered step with `earlier` arguments (or none), then a parked
+ * step whose one call has `parked` arguments. Written as the RUNTIME's own
+ * rows (a provider reusing an id across turns): a runtime row is never a copy.
+ * The same rows written by a HOST are a copy under G-472 F2 (below).
+ */
+async function thread(s: Session, earlier: JsonValue | null, parked: JsonValue, host = false): Promise<void> {
   const rows: JsonObject[] = [];
   if (earlier !== null) {
     rows.push(
@@ -67,7 +73,8 @@ async function thread(s: Session, earlier: JsonValue | null, parked: JsonValue):
     );
   }
   rows.push({ type: 'user', content: 'two' }, step('c1', parked, 'apr_s'));
-  await s.thread().record(rows, 'run_x');
+  if (host) await s.thread().record(rows, 'run_x');
+  else await recordingInRun('run_x', () => s.thread().record(rows, 'run_x'));
 }
 
 async function outcomesAfterPark(s: Session): Promise<string[]> {
@@ -124,5 +131,17 @@ describe('G-397: an approved call runs once, whatever form its arguments are sto
       expect(ran).toEqual([1]);
       expect(await outcomesAfterPark(s)).toEqual(['ran:1']);
     });
+
+    if (earlier !== null) {
+      it(`${label}, written by a HOST: the re-asked step is a copy (G-472 F2), its approval is refused, and nothing runs`, async () => {
+        const s = session();
+        const ran: number[] = [];
+        const agent = new AgentRuntime({ modes: mode(6), tools: tools(ran), client: async (): Promise<LlmResponse> => ({ text: 'done', finishReason: 'stop' }) });
+        await thread(s, earlier, parked, true);
+        await expect(recordApproval(s, 'apr_s', true)).rejects.toMatchObject({ code: 'approval_not_pending' });
+        for (let i = 0; i < 3; i += 1) await agent.send(s, '');
+        expect(ran).toEqual([]);
+      });
+    }
   }
 });

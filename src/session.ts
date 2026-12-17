@@ -176,10 +176,10 @@ export class Session {
 
   async usingMode(mode: string): Promise<this> {
     this.#assertWritable();
-    const { mode_provisional: _mark, ...state } = await this.state();
-    const next: JsonObject = { ...state, mode };
-    await this.#ephemeral.put(this.#ephemeralKey(), next, this.#ttlSeconds);
-    this.#cachedState = next;
+    await this.#changeState((state) => {
+      const { mode_provisional: _mark, ...rest } = state;
+      return { ...rest, mode };
+    });
 
     return this;
   }
@@ -1067,11 +1067,24 @@ export class Session {
 
   async #write(key: string, value: JsonValue): Promise<this> {
     this.#assertWritable();
-    const state = { ...(await this.state()), [key]: value };
-    await this.#ephemeral.put(this.#ephemeralKey(), state, this.#ttlSeconds);
-    this.#cachedState = state;
+    await this.#changeState((state) => ({ ...state, [key]: value }));
 
     return this;
+  }
+
+  /**
+   * Change ONE part of the ephemeral state from what is stored NOW, under the
+   * key's lock (G-472 W2a): never from this object's cached copy, so a run's
+   * own write (its run state, from beginRun to completeRun) never puts back a
+   * model, provider, mode or capability another worker changed meanwhile.
+   */
+  async #changeState(change: (state: JsonObject) => JsonObject): Promise<void> {
+    const name = this.#ephemeralKey();
+    await this.#ephemeral.withLock(name, async () => {
+      const next = change((await this.#ephemeral.get(name)) ?? {});
+      await this.#ephemeral.put(name, next, this.#ttlSeconds);
+      this.#cachedState = next;
+    }, 10, 5);
   }
 
   async #writeCapabilities(

@@ -614,6 +614,17 @@ person's approval for every call in the run, whatever the mode or the host
 `ToolPolicy` says: a tool a person denied is never called again without a new
 approval.
 
+A paused call whose tool the mode lists but nothing supplies to the session
+(or your authorizer does not offer) is answered "Tool call was not run because
+its tool is not offered" when the run resumes, whatever was decided. That is
+its one outcome: registering a tool under that name later never runs it.
+
+A step you record yourself that asks a call again under an earlier call's id,
+tool and arguments is a copy, whether the earlier call is still open or was
+answered: it is no call, its approval requests are not pending, and it is never
+sent, so a provider never sees one call id twice. A reused id under another
+tool or with other arguments is a new call.
+
 Record a decision for every pending approval, then resume with an empty prompt:
 
 ```ts
@@ -667,7 +678,11 @@ resume. Resume again once
 that run has ended. A new message during a live run is not refused. Writes you
 make yourself through `thread().record()` are never refused. The lease is
 timed by the runtime's `clock` option (whole Unix seconds; the system clock by
-default).
+default). The lease is checked again immediately before each of the run's own
+writes, so a store whose locks expire cannot let a write land after another
+worker took the session. Renewing the lease writes only the lease record, and
+the run's own state writes start from what is stored at that moment, so a
+model, mode or capability another worker sets during a run is kept.
 
 A decision must answer an approval the session is waiting on. `recordApproval()`,
 `recordDecisions()` and `streamDecision()` reject with a `HarnessError` coded

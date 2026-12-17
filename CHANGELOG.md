@@ -18,10 +18,25 @@
   the runtime did not write that step (a host's step, or an older version's),
   each of those tools needs a person's approval for every call in the run,
   whatever the mode or the host `ToolPolicy` says.
-- A host row that repeats a call still open (same id, tool and arguments), or
-  re-carries an earlier approval or provider item id, is read as a copy: the
-  copy is no call, and is never sent. Two identical calls in one row both
-  stay. A host row's provider content that is not its own is not sent.
+- A host row that repeats an earlier call (same id, tool and arguments),
+  whether that call is still open or already answered, is read as a copy: the
+  copy is no call, its approval requests go with it, and it is never sent, so
+  a call id reaches a provider once. A host row left with no call and no text
+  is no row. A reused id under another tool or with other arguments is
+  another call, and two identical calls in one row both stay. A host row's
+  provider content that is not its own is not sent.
+- The run lease is proved again immediately before each of the run's own
+  writes, so a write is refused when the session changed hands while the write
+  was being prepared (a store whose locks expire).
+- Session state the run writes (its run record) is changed from what is
+  stored at that moment, under the state's lock, so a model, provider, mode or
+  capability another worker changed during the run is kept.
+- A paused call whose tool the mode lists but nothing supplies to the session
+  (or the authorizer does not offer) is answered "Tool call was not run because
+  its tool is not offered" when the run resumes. That is its one outcome
+  whatever was decided, and registering a tool under that name later does not
+  run it. A resume no longer fails on such a tool; any other turn still
+  refuses it with `tool_not_available`.
 - Each result answers one call, assigned strictest first (id, tool and
   arguments; then id and tool; then id), the same for the readers and for
   what a provider is sent; a result paired by id alone is sent under its

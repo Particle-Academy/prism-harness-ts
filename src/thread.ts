@@ -72,12 +72,8 @@ const ROW_MARKS: readonly string[] = [ANSWERS_STEP_KEY, STARTED_KEY, ENDED_BY_ST
  * @internal
  */
 export function readerRows(entries: readonly { message: JsonObject; harness?: boolean }[]): JsonObject[] {
-  // G-418 (round 18): an exact host copy of a call is no call, for every reader.
-  // A replaced denial (written because a later step arrived) answers no call
-  // for the copy rule, read from the STORED row as the reference reads it.
-  const replaced = entries.map((entry) => entry.message.type === 'tool_result'
-    && (Object.hasOwn(entry.message, SUPERSEDED_KEY) || Object.hasOwn(entry.message, 'harness_replaced')));
-  return withoutCopiedCalls(entries.map((entry) => readerRow(entry.message, entry.harness === true)), replaced);
+  // G-418 / G-472 F2 (round 18): an exact host copy of a call is no call, for every reader.
+  return withoutCopiedCalls(entries.map((entry) => readerRow(entry.message, entry.harness === true)));
 }
 
 function readerRow(message: JsonObject, harness: boolean): JsonObject {
@@ -229,7 +225,13 @@ export class Thread {
         guard?.(rows);
         const batch = build === undefined ? [...messages] : build(rows);
         const appended = this.#entries(planned(rows, runs(full), batch, inRun, forced), length, runId, inRun !== null);
-        if (appended.length > 0) await store.appendLog(this.key, appended);
+        // Proved AGAIN immediately before the write (G-472 W2b): a store whose
+        // locks expire may have let another worker take the session (and the
+        // lease) while this write read the log; the write is then refused.
+        if (appended.length > 0) {
+          await fence?.();
+          await store.appendLog(this.key, appended);
+        }
         // With nothing open before, an open step can only be one just appended.
         const covered = kept === false ? appended : [...full, ...appended];
         const next = openStep(this.#view(covered), covered);
@@ -252,6 +254,8 @@ export class Thread {
       const appended = this.#entries(planned(rows, runs(existing), batch, inRun, forced), existing.length, runId, inRun !== null);
       if (appended.length === 0) return [];
 
+      // Proved AGAIN immediately before the write (G-472 W2b; see above).
+      await fence?.();
       await store.put(this.key, {
         ...stored,
         messages: [...existing, ...appended] as unknown as JsonValue[],

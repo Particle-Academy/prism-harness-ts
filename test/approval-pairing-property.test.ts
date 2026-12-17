@@ -240,13 +240,10 @@ function firstGated(c: Case): Call {
  * calls with its key can answer it; a replaced denial answers nothing).
  */
 function junkBothIsCopy(c: Case): boolean {
-  const gated = firstGated(c);
-  if (gated.id === '') return false;
-  if (c.junk!.requests && c.requests.length > 0) return true;
-  const same = c.calls.filter((call) => call.id === gated.id && call.tool === gated.tool && call.token === gated.token).length;
-  const hit = forgedTarget(c);
-  const answered = hit !== null && hit.step === 'earlier' && (() => { const call = c.calls[hit.index]!; return call.id === gated.id && call.tool === gated.tool && call.token === gated.token; })() ? 1 : 0;
-  return same - answered > 0;
+  // G-472 F2 (sixth edition): the junk row's first call has the parked step's
+  // call id, tool and arguments, so it is a copy whether that call is open or
+  // answered; only an EMPTY id is never a copy.
+  return firstGated(c).id !== '';
 }
 
 /** The junk row's tool_calls (see Case.junk); `both`: the parked step's first gated call AND an altered twin (token 903). */

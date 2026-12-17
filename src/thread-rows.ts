@@ -78,6 +78,9 @@ export function callArgsDigest(args: JsonValue | undefined): string {
  *
  * @internal
  */
+/** A paused call whose tool is not offered to the resume (G-472 E2; the reference's Thread::NOT_OFFERED_RESULT). @internal */
+export const NOT_OFFERED_RESULT = 'Tool call was not run because its tool is not offered';
+
 export const UNBOUND_APPROVAL_RESULT = 'Not run: this call is not the one that was approved, or it is no longer open.';
 
 /** `request` bound to `call` (CALL_BINDING_KEY last). @internal */
@@ -373,74 +376,42 @@ function withoutRepeatedItemIds(rows: readonly JsonObject[]): JsonObject[] {
 const COPY_EMPTIED = new WeakSet<JsonObject>();
 
 /**
- * G-418, reader level (round 18, r18-READY section 1 (a), fourth edition;
- * the reference's ProviderItems::withoutCopiedCalls(), applied before EVERY
- * reader and the replay). A HOST assistant row's tool call is a COPY, and no
- * call at all, when an EARLIER row (the runtime's or a host's) carries a call
- * with the same non-empty id, tool name and canonical arguments (a
- * JSON-string arguments value decoded first) AND the row shows it is a copy
- * rather than the model asking again:
- *  - that earlier call has no result yet (a model asks again only after it
- *    was sent the answer; a replaced denial, written because a later step
- *    arrived, answers nothing here);
- *  - or the row re-carries an approval id an earlier row asked for;
- *  - or the row's provider content carries an item id an earlier row's
- *    provider content carries.
- * Otherwise it is the model asking the same thing again under a reused id
- * (Gemini names a call by its function) and stays a call. Two identical calls
- * in ONE row are both calls. A copied call is removed from the row's
- * tool_calls (the list shape stays), with every approval request that names
- * it and no kept call; a row that lost a call loses its output_items and
- * content_blocks. Rows the runtime wrote are never changed.
- *
- * `replaced`: per row, whether its STORED form carries a replaced-denial mark
- * (the reference reads the stored payload, so a host row's forged mark
- * counts here too: it can only make a later row read as a copy).
+ * G-418, reader level (round 18, sixth edition, G-472 F2; the reference's
+ * ProviderItems::withoutCopiedCalls(), applied before EVERY reader and the
+ * replay). A HOST assistant row's tool call is a COPY, and no call at all,
+ * when an EARLIER row (the runtime's or a host's) carries a call with the same
+ * non-empty id, tool name and canonical arguments (a JSON-string arguments
+ * value decoded first), whether that earlier call is still open or was
+ * answered: sent again, its id would appear twice, and a provider that
+ * requires unique ids refuses every later request of the session. A reused id
+ * under another tool or with other arguments is ANOTHER call (G-392). Two
+ * identical calls in ONE row are both calls. A copied call is removed from the
+ * row's tool_calls (the list shape stays), with every approval request that
+ * names it and no kept call; a row that lost a call loses its output_items
+ * and content_blocks, and a row left with no call and no text is no row
+ * (COPY_EMPTIED). Rows the runtime wrote are never changed.
  *
  * @internal
  */
-export function withoutCopiedCalls(rows: readonly JsonObject[], replaced: readonly boolean[] = []): JsonObject[] {
+export function withoutCopiedCalls(rows: readonly JsonObject[]): JsonObject[] {
   // No host row holds a call with an id: nothing can be a copy, and no
   // argument is digested (a long argument list is read once, not twice).
   if (!rows.some((row) => row.harness !== true && row.type === 'assistant' && Array.isArray(row.tool_calls)
     && row.tool_calls.some((call) => isObject(call) && nonEmpty(call.id) !== null))) return [...rows];
-  const carried = new Map<string, number>();
-  const open = new Map<string, number>();
-  const askedIds = new Set<string>();
-  const itemIds = new Set<string>();
-  const answerOne = (result: JsonObject): void => {
-    const id = nonEmpty(result.tool_call_id);
-    if (id === null) return;
-    const exact = isObject(result.args) ? copyKey({ id, name: typeof result.tool_name === 'string' ? result.tool_name : '', arguments: result.args }) : null;
-    if (exact !== null && (open.get(exact) ?? 0) > 0) { open.set(exact, open.get(exact)! - 1); return; }
-    const name = typeof result.tool_name === 'string' ? result.tool_name : '';
-    const prefix = `${id.length}:${id}|${name.length}:${name}|`;
-    for (const [key, count] of open) if (count > 0 && key.startsWith(prefix)) { open.set(key, count - 1); return; }
-  };
+  const carried = new Set<string>();
   let changed = false;
-  const out = rows.map((row, index) => {
-    if (row.type === 'tool_result') {
-      if (replaced[index] !== true && !Object.hasOwn(row, SUPERSEDED_KEY) && !Object.hasOwn(row, 'harness_replaced')) {
-        for (const result of list(row.tool_results)) answerOne(result);
-      }
-      return row;
-    }
+  const out = rows.map((row) => {
     if (row.type !== 'assistant' || !Array.isArray(row.tool_calls)) return row;
-    const asked = list(row.tool_approval_requests).flatMap((request) => (typeof request.approval_id === 'string' || typeof request.approval_id === 'number' ? [String(request.approval_id)] : []));
-    const items = isObject(row.additional_content) ? contentItemIds(row.additional_content) : [];
-    const copiesState = asked.some((id) => askedIds.has(id)) || items.some((id) => itemIds.has(id));
     const removed: string[] = [];
     const kept: JsonValue[] = [];
-    const own = new Map<string, number>();
+    const own: string[] = [];
     for (const call of row.tool_calls) {
       const k = isObject(call) ? copyKey(call) : null;
-      if (row.harness !== true && k !== null && carried.has(k) && (copiesState || (open.get(k) ?? 0) > 0)) { removed.push(text((call as JsonObject).id)); continue; }
-      if (k !== null) own.set(k, (own.get(k) ?? 0) + 1);
+      if (row.harness !== true && k !== null && carried.has(k)) { removed.push(text((call as JsonObject).id)); continue; }
+      if (k !== null) own.push(k);
       kept.push(call);
     }
-    for (const [k, count] of own) { carried.set(k, (carried.get(k) ?? 0) + count); open.set(k, (open.get(k) ?? 0) + count); }
-    for (const id of asked) askedIds.add(id);
-    for (const id of items) itemIds.add(id);
+    for (const k of own) carried.add(k);
     if (removed.length === 0) return row;
     changed = true;
     const keptIds = new Set(kept.filter(isObject).map((call) => text(call.id)));

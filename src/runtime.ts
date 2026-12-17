@@ -44,6 +44,7 @@ import {
   unusableCallRecord,
   type ToolCallRow,
   UNBOUND_APPROVAL_RESULT,
+  NOT_OFFERED_RESULT,
   ownRequests,
   revocableApprovalIds,
   stepResultsByPosition as answeredCalls,
@@ -68,7 +69,7 @@ import { RunTrees, type RunTreeRef, type TreeMembership } from './run-trees.js';
 import { RunStarts, StartRefused } from './run-starts.js';
 import { RunBudgets, type AllowanceFacts } from './run-budgets.js';
 import { PLAN_BUDGET_EXHAUSTED, type RunContextKind } from './plans/budget.js';
-import type { HarnessTool, ToolAuthorizer, ToolRegistry } from './tools.js';
+import type { HarnessTool, ResolvedTool, ToolAuthorizer, ToolRegistry } from './tools.js';
 import { settleWithRefusalScope } from './refusals.js';
 import { RunStepTagger, StepChannel, type RunStep, type ToolCallOutcome } from './steps.js';
 import { planApprovalGate } from './plans/tools.js';
@@ -682,10 +683,10 @@ export class AgentRuntime {
     return (await this.#offer(session, mode)).descriptors;
   }
 
-  async #offer(session: Session, mode: AgentMode, requested?: readonly string[], planTools: readonly HarnessTool[] = []): Promise<{ tools: HarnessTool[]; descriptors: EffectiveTool[] }> {
+  async #offer(session: Session, mode: AgentMode, requested?: readonly string[], planTools: readonly HarnessTool[] = [], resume = false): Promise<{ tools: HarnessTool[]; descriptors: EffectiveTool[] }> {
     return session.resolveReadOnly(mode.name, async view => {
       const names = session.agent !== null || this.#narrowRequestedTools ? narrowedTools(mode.tools, requested) : (requested ?? mode.tools);
-      const detailed = await this.#tools.resolveDetailed(names, view);
+      const detailed = await this.#resolveForTurn(names, view, resume);
       const tools = new Map([...detailed].map(([name, entry]) => [name, entry.tool]));
       const owners = new Map<string, { owner: string; source: string }>([...detailed.values()].map(entry => [entry.tool.name, { owner: entry.owner, source: entry.source }]));
       // G-360: the plan tools, built for the live session; never during inspection.
@@ -1211,11 +1212,14 @@ export class AgentRuntime {
       // wrap them; the authorizer still filters them like any other tool.
       const planTools = plans === null ? [] : await plans.tools(session, mode.name);
       let offered: HarnessTool[];
+      // A resume (an empty prompt, not a runner start): a listed tool no source
+      // supplies counts as not supplied (G-472 E2, #resolveForTurn).
+      const resuming = prompt === '' && started === null;
       if (session.agent === null && !this.#narrowRequestedTools) {
-        const resolved = await this.#tools.resolve(toolNames ?? mode.tools, session);
+        const resolved = new Map([...(await this.#resolveForTurn(toolNames ?? mode.tools, session, resuming))].map(([name, entry]) => [name, entry.tool]));
         for (const tool of planTools) resolved.set(tool.name, tool);
         offered = this.#authorizer ? await this.#authorizer.allowed(session, resolved) : [...resolved.values()];
-      } else offered = (await this.#offer(session, mode, toolNames, planTools)).tools;
+      } else offered = (await this.#offer(session, mode, toolNames, planTools, resuming)).tools;
       const stored = (await thread.readerRows());
       const scope = approvalToolScope(stored);
       // A NEW prompt on a parked session under a context that was cancelled
@@ -1889,6 +1893,30 @@ export class AgentRuntime {
     };
   }
 
+  /**
+   * The tools a turn's names resolve to. On a RESUME (G-472 E2) a listed tool
+   * no source supplies counts as not supplied instead of refusing the turn: the
+   * paused call that names it is then answered "not offered", once, and can
+   * never be revived by a tool registered under that name later. Any other
+   * turn refuses an unsupplied listed tool (tool_not_available), as before.
+   */
+  async #resolveForTurn(names: readonly string[], session: Session, resume: boolean): Promise<Map<string, ResolvedTool>> {
+    try {
+      return await this.#tools.resolveDetailed(names, session);
+    } catch (error) {
+      if (!resume || !(error instanceof HarnessError) || error.code !== 'tool_not_available') throw error;
+      const supplied = new Map<string, ResolvedTool>();
+      for (const name of names) {
+        try {
+          for (const [key, tool] of await this.#tools.resolveDetailed([name], session)) supplied.set(key, tool);
+        } catch (missing) {
+          if (!(missing instanceof HarnessError) || missing.code !== 'tool_not_available') throw missing;
+        }
+      }
+      return supplied;
+    }
+  }
+
   async #resolveApprovals(
     session: Session,
     mode: AgentMode,
@@ -1953,6 +1981,15 @@ export class AgentRuntime {
           this.#toolDecision('tool_denied', live, runId, input, declared, 'policy');
           const entry = { ...toolResultEntry(input, REPEATED_CALL_ID_RESULT), [NOT_RUN_KEY]: REPEATED_CALL_ID, ...(approvalId === undefined ? {} : { approval_id: approvalId }) };
           steps?.toolResult(call.id, entry.result, { ok: false, code: 'approval_denied', refused: true });
+          resolved.push({ entry, at, started: false });
+        } else if (!offered.some((tool) => tool.name === call.name)) {
+          // NOT OFFERED (G-472 E2, the reference's rule): a tool the mode lists
+          // but no source supplies to this session, or the authorizer does not
+          // offer. Answered once, here, whatever was decided, and never run: a
+          // tool registered under that name later does not revive it.
+          this.#toolDecision('tool_denied', live, runId, input, declared, 'policy');
+          const entry = toolResultEntry(input, NOT_OFFERED_RESULT);
+          steps?.toolResult(call.id, entry.result, { ok: false, code: 'tool_not_available', refused: true });
           resolved.push({ entry, at, started: false });
         } else if (decision?.approved === true && work.unbound.has(at)) {
           // Approved for ANOTHER call (round 15): its request is bound to a
