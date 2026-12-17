@@ -82,6 +82,7 @@ import { planApprovalGate } from './plans/tools.js';
 import { inRunTool, type SkillRegistry } from './skills.js';
 import { ToolOffer } from './tool-offer.js';
 import { InjectedInput, type InjectionConfig } from './injected-input.js';
+import { RESULT_NOT_SERIALISABLE, resultText } from './unserialisable-result.js';
 
 /**
  * What the runtime needs from a model, and NOTHING MORE.
@@ -2808,12 +2809,7 @@ export class AgentRuntime {
       // nothing) is known only now, after the handler ran: the call's one
       // outcome is the tool failing, with a fixed text. Nothing of the value,
       // and no error text (it can hold values), is stored; never interrupted.
-      let text: string | undefined;
-      try {
-        text = typeof result === 'string' ? result : JSON.stringify(result ?? null);
-      } catch {
-        text = undefined;
-      }
+      const text = resultText(result);
       if (text === undefined) {
         return {
           // The bare text, stored and sent as it is (no failure prefix): the
@@ -3193,9 +3189,6 @@ export function stopCodeOf(response: AgentResponse): RunStop | null {
  * convert, or a throwing message getter, reads as its class by the
  * named-class rule; it never turns a tool's failure into a broken run.
  */
-/** The fixed text a tool result with no JSON form is recorded with (the same in every language). */
-const RESULT_NOT_SERIALISABLE = "The tool's result could not be serialised, so it was not recorded.";
-
 function toolFailureText(error: unknown): string {
   // A lock refusal's text names the session's internal key: the model is
   // told only that the tool could not get the session (round 15, Py run19 F2).
