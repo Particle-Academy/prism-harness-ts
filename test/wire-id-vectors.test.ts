@@ -2,7 +2,11 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import type { JsonObject } from '../src/index.js';
+import { resultsInCallOrder } from '../src/thread-rows.js';
 import { withWireIds } from '../src/wire-ids.js';
+
+/** A step's results put in call order (the replay's rule), then the wire ids. */
+const sentRows = (rows: JsonObject[]): JsonObject[] => withWireIds(resultsInCallOrder(rows));
 
 /**
  * The shared wire-id vectors (prism-parity tools/harness-wire-ids, vendored
@@ -12,12 +16,12 @@ import { withWireIds } from '../src/wire-ids.js';
  */
 
 const FILE = new URL('./fixtures/harness-wire-id-vectors.json', import.meta.url);
-// prism-parity 4e40589dd55aea80ab5e763e526168c05a223f95, line endings as LF. The `responses`
+// prism-parity 20f3b6a (test/wire-id-divergence-vectors), line endings as LF. The `responses`
 // and `mistral` sections are core's (raw provider items), not the request view's.
-const PINNED = '4ecc5fcf3601390ee861aa8867a52908121af8c93a48ae0256ca4645ce38699c';
+const PINNED = '81c1817aee3805caaef05694f0beb3e772a5fc45ff10e94b4bfcca480ab8ef29';
 
 interface Call { id: string; name?: string; arguments?: JsonObject; call_id?: string }
-interface Message { role: 'assistant' | 'tool_results'; tool_calls?: Call[]; content_blocks?: JsonObject[]; results?: { id: string; content: string }[] }
+interface Message { role: 'assistant' | 'tool_results'; tool_calls?: Call[]; content_blocks?: JsonObject[]; results?: { id: string; name?: string; arguments?: JsonObject; content: string }[] }
 interface Vector { id: string; messages: Message[]; expected: { sent?: JsonObject[]; refused?: string } }
 
 const text = readFileSync(FILE, 'utf8');
@@ -42,7 +46,8 @@ function rowsOf(messages: readonly Message[]): JsonObject[] {
       type: 'tool_result',
       tool_results: (message.results ?? []).map((result) => {
         const responses = latest.find((call) => call.call_id === result.id);
-        return { tool_call_id: responses?.id ?? result.id, tool_name: 'weather', args: {}, result: result.content, tool_call_result_id: responses === undefined ? null : result.id, artifacts: [] };
+        // A result's tool name as the vector gives it; none given reads as no name.
+        return { tool_call_id: responses?.id ?? result.id, ...(result.name === undefined ? {} : { tool_name: result.name }), args: result.arguments ?? {}, result: result.content, tool_call_result_id: responses === undefined ? null : result.id, artifacts: [] };
       }),
       tool_approval_responses: [],
     } as JsonObject;
@@ -76,11 +81,11 @@ describe('the shared wire-id vectors', () => {
   it.each(vectors.vectors.map((vector) => [vector.id, vector] as const))('%s', (_id, vector) => {
     const rows = rowsOf(vector.messages);
     if (vector.expected.refused !== undefined) {
-      expect(() => withWireIds(rows)).toThrow(expect.objectContaining({ code: vector.expected.refused }));
+      expect(() => sentRows(rows)).toThrow(expect.objectContaining({ code: vector.expected.refused }));
       return;
     }
     const before = JSON.stringify(rows);
-    expect(sentOf(withWireIds(rows), vector.messages)).toEqual(vector.expected.sent);
+    expect(sentOf(sentRows(rows), vector.messages)).toEqual(vector.expected.sent);
     // The rows the pass was given are never changed.
     expect(JSON.stringify(rows)).toBe(before);
   });
