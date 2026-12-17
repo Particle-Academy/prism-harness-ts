@@ -1,4 +1,5 @@
 import type { JsonObject } from './json.js';
+import { plainJsonCopy } from './plain-json.js';
 import type { HarnessTool } from './tools.js';
 
 /**
@@ -23,9 +24,10 @@ export interface LlmToolDescriptor {
  * The descriptors for a turn's offered tools, in offer order.
  *
  * The schema is read from the tool's `parametersAsSchema()` when it has one,
- * else from a `parameters` JSON object, then copied by a JSON round trip: the
+ * else from a `parameters` JSON object, then copied with `plainJsonCopy()`: the
  * copy holds only plain objects, arrays and scalars, so nothing callable or
- * tool-owned survives it. Everything returned is deeply frozen.
+ * tool-owned survives it, and a schema that is not plain, bounded JSON is
+ * refused. Everything returned is deeply frozen.
  *
  * @internal Built by the runtime for each model request.
  */
@@ -54,18 +56,7 @@ export function toolSchema(tool: HarnessTool): Readonly<JsonObject> | null {
   const declared: unknown = typeof source.parametersAsSchema === 'function'
     ? (source.parametersAsSchema as () => unknown).call(tool)
     : source.parameters;
-  if (typeof declared !== 'object' || declared === null || Array.isArray(declared)) return null;
+  if (typeof declared !== 'object' || declared === null) return null;
 
-  const copy: unknown = JSON.parse(JSON.stringify(declared));
-
-  return typeof copy === 'object' && copy !== null && !Array.isArray(copy) ? deepFreeze(copy as JsonObject) : null;
-}
-
-function deepFreeze<T>(value: T): T {
-  if (typeof value === 'object' && value !== null) {
-    for (const child of Object.values(value)) deepFreeze(child);
-    Object.freeze(value);
-  }
-
-  return value;
+  return plainJsonCopy(declared, `schema of tool [${String(tool.name)}]`);
 }

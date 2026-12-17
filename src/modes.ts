@@ -1,6 +1,7 @@
 import { HarnessError } from './errors.js';
 import type { JsonObject } from './json.js';
 import { isJsonObject } from './json.js';
+import { plainJsonCopy } from './plain-json.js';
 import type { Subagent } from './subagents.js';
 import { isAgentId, subagentFromConfig } from './subagents.js';
 import { validateAgent } from './address.js';
@@ -51,8 +52,8 @@ export class AgentMode {
     readonly subagents: Readonly<Record<string, Subagent>> = {},
     /** Tools that must not run until a human says so. */
     readonly requiresApproval: readonly string[] = [],
-    /** Options handed to the provider on every run in this mode, unchanged. */
-    readonly providerOptions: Readonly<JsonObject> = {},
+    /** Options handed to the provider on every run in this mode: a frozen JSON copy. */
+    providerOptions: Readonly<JsonObject> = {},
     /** The provider runs in this mode use, or null to fall through to the agent. */
     readonly provider: string | null = null,
     /** The model runs in this mode use, or null to fall through to the agent. */
@@ -61,7 +62,12 @@ export class AgentMode {
     readonly agents: readonly string[] = [],
     /** Whether runs in this mode may keep an agent plan (G-360). Off unless set. */
     readonly plans: boolean = false,
-  ) {}
+  ) {
+    this.providerOptions = plainJsonCopy(providerOptions, `provider_options of mode [${name}]`);
+  }
+
+  /** Options handed to the provider on every run in this mode: a frozen JSON copy, shared with no caller. */
+  readonly providerOptions: Readonly<JsonObject>;
 
   /**
    * Whether a named tool needs a human before it runs IN THIS MODE.
@@ -276,5 +282,10 @@ function providerOptionsFor(name: string, declared: unknown): Readonly<JsonObjec
     throw HarnessError.modeMalformed(name, 'provider_options must be a map of option names to values');
   }
 
-  return declared;
+  try {
+    return plainJsonCopy(declared, `provider_options of mode [${name}]`);
+  } catch (error) {
+    if (error instanceof HarnessError) throw HarnessError.modeMalformed(name, `provider_options must be plain JSON (${error.message})`);
+    throw error;
+  }
 }

@@ -96,6 +96,8 @@ export type HarnessErrorCode =
   | 'structured_unreadable'
   /** A structured turn returned a document its schema refuses. */
   | 'structured_schema_violation'
+  /** A value a model client is handed (a tool schema, provider options, a structured schema) is not plain, bounded JSON. */
+  | 'json_value_refused'
   /**
    * A named agent's run would spend under a ceiling no provider gives numbers
    * for: it reported no cost, so the ceiling cannot be enforced (G-321 E).
@@ -123,7 +125,7 @@ export const HARNESS_ERROR_CODES = [
   'tool_policy_refused', 'skill_path_refused', 'approval_not_pending', 'duplicate_task_id', 'task_identifier_blank',
   'task_lease_invalid', 'task_not_found', 'task_already_terminal', 'task_lease_not_held', 'task_outcome_invalid',
   'attachment_by_reference', 'attachment_not_media', 'attachment_empty', 'attachment_without_prompt',
-  'structured_unreadable', 'structured_schema_violation', 'budget_unpriced', 'agent_spend_ceiling_exceeded',
+  'structured_unreadable', 'structured_schema_violation', 'json_value_refused', 'budget_unpriced', 'agent_spend_ceiling_exceeded',
   'plan.disabled',
 ] as const satisfies readonly HarnessErrorCode[];
 

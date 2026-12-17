@@ -67,6 +67,7 @@ import { settleWithRefusalScope } from './refusals.js';
 import { RunStepTagger, StepChannel, type RunStep, type ToolCallOutcome } from './steps.js';
 import { planApprovalGate } from './plans/tools.js';
 import { toolDescriptors, type LlmToolDescriptor } from './tool-descriptors.js';
+import { plainJsonCopy } from './plain-json.js';
 
 /**
  * What the runtime needs from a model, and NOTHING MORE.
@@ -931,8 +932,10 @@ export class AgentRuntime {
     context?: RunContext,
     additionalContent: readonly unknown[] = [],
   ): Promise<StructuredAgentResponse> {
+    // The client is handed this frozen copy, never the caller's object.
+    const copied = plainJsonCopy(schema, 'structured schema');
     const response = await this.#resumeLocked(session, prompt, context, (live, stepping) =>
-      this.#turn(live, prompt, toolNames, context, additionalContent, schema, stepping));
+      this.#turn(live, prompt, toolNames, context, additionalContent, copied, stepping));
 
     // A run that ended with a document carries it (#loop, checked against the
     // schema). One that stopped before any document (parked on approval, or

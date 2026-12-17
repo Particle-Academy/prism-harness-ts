@@ -470,6 +470,12 @@ const client: LlmClient = async (request) => {
 A tool declares its schema as a `parameters` JSON object, or with a
 `parametersAsSchema()` method; the descriptor holds a copy.
 
+`request.providerOptions` and `request.schema` are frozen copies as well, so
+the request shares nothing mutable with your configuration. Each copy must be
+plain JSON, at most 64 levels deep and 1 MiB: anything else (a cycle, NaN, a
+function) is refused with `json_value_refused`, or `mode_malformed` when it is
+a mode's `provider_options`.
+
 `request.messages` is the thread, oldest first, in the shape the PHP reference
 stores Prism's messages:
 
