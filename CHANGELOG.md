@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+### Upgrading
+
+- A step approved but not yet started under 0.11.x will not run after the upgrade: finish it, or re-ask, before upgrading.
+
+### Changed: a paused step with no offer record the harness can verify can only be denied
+
+- A paused step whose offer the runtime did not record (a step a host wrote,
+  a step a tool wrote from inside a call, or a step an earlier version parked)
+  can only be denied. An approval alone, or with the rest undecided, is
+  refused with `offer_probe_required` before anything is recorded, and so is
+  a resume with no call of the step denied.
+- In a batch with a denial, each approval is recorded as a denial: "Tool call
+  was not run because its step has no offer record the harness can verify".
+- The resume answers every open call of the step in one write and runs none:
+  its denial, "No approval response provided" for one left undecided, or not
+  offered for one never asked about. Each answer is streamed as a tool
+  result, and the continuation is offered only the tools the step asked
+  about, each needing a person. A new message still replaces the step.
+- `offer_probe_required` now has one meaning: this refusal.
+
 ### Added: durable cross-process cancel (G-285)
 
 - `session.cancel(runId)` stops a run from any process: a durable flag the run
