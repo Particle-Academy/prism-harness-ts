@@ -1231,15 +1231,23 @@ export class AgentRuntime {
       // clock, as the lease was written with it, just before every
       // conditioned write; the store's conditioned write catches a takeover.
       unfence = fenceRun(runId, async () => { if (!(await session.holdsRunLease(taken, runId, clock()))) throw HarnessError.sessionLockLost(); }, session.runLeaseCondition(taken));
-      // A runner start's child renews the run that started it first, and
-      // through it every ancestor, then its own: a parent waiting on a child
-      // keeps its session, and a refusal anywhere stops the child.
-      const renewParent = start?.renew ?? null;
+      // A runner start's child renews its ancestors first, walking up: the
+      // run that started it, then that run's parent, to the root; then its
+      // own. Each link is the same conditional renewal. A parent waiting on
+      // a child keeps its session, and a refusal anywhere stops the chain
+      // there (no later ancestor and not the child is renewed) and the child
+      // with it.
+      const ancestors = start?.renew ?? null;
+      const own = async (): Promise<void> => { await session.renewRunLease(runId, taken, holdTtl, clock()); };
+      // What a child of this run calls: this run's own renewal, then its ancestors'.
       renewLease = async () => {
-        if (renewParent !== null) await renewParent();
-        await session.renewRunLease(runId, taken, holdTtl, clock());
+        await own();
+        if (ancestors !== null) await ancestors();
       };
-      this.#leases.set(runId, renewLease);
+      this.#leases.set(runId, async () => {
+        if (ancestors !== null) await ancestors();
+        await own();
+      });
       if (steps !== undefined && stepping?.watchPlan === true) unwatchPlan = await this.#watchPlan(session, steps);
       // A runner start wrote the child's mode with its records (b).
       // A runner start's run is provisional until its task row (round 9).
