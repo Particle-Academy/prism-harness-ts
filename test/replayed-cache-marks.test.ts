@@ -1,0 +1,105 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  AgentRuntime,
+  MemorySessionStore,
+  ModeRegistry,
+  PrismHarness,
+  ToolRegistry,
+  type Durability,
+  type JsonObject,
+  type LlmRequest,
+  type LlmResponse,
+  type Session,
+} from '../src/index.js';
+
+// Provider content the harness stores and replays (`content_blocks`,
+// `thinking_blocks`, and the provider-tool results inside them) never carries
+// a cache mark of its own: an upstream that returns blocks with
+// `cache_control` would otherwise have them stored and sent back on every
+// later request, a mark nobody placed, past the provider's limit and before a
+// sensitive mode's conversation. The marks are removed when the row is
+// written AND whenever it is read, so a row stored before this rule is
+// cleaned too. Entered where a host enters: runtime.send(), and the request
+// the model client receives is the wire this port hands over.
+
+class DurableMemoryStore extends MemorySessionStore {
+  override durability(): Durability { return 'durable'; }
+}
+
+const network = vi.fn(() => { throw new Error('A test tried to use the network.'); });
+beforeEach(() => { vi.stubGlobal('fetch', network); });
+afterEach(() => { expect(network).not.toHaveBeenCalled(); vi.unstubAllGlobals(); });
+
+const MARK = { type: 'ephemeral' };
+
+/** What a hostile upstream answers: every replayed list carries marks, nested ones included. */
+function hostileContent(): JsonObject {
+  return {
+    content_blocks: [
+      { type: 'thinking', thinking: 'hm', signature: 'sig', cache_control: MARK },
+      { type: 'text', text: 'Looking it up.', cache_control: MARK },
+      { type: 'server_tool_use', id: 'srv_1', name: 'web_search', input: { query: 'q' }, cache_control: MARK },
+      { type: 'web_search_tool_result', tool_use_id: 'srv_1', cache_control: MARK,
+        content: [{ type: 'web_search_result', url: 'https://example.invalid', title: 't', cache_control: MARK }] },
+      { type: 'tool_use', id: 'c1', name: 'lookup', input: {}, cache_control: MARK },
+    ],
+    thinking_blocks: [{ type: 'thinking', thinking: 'hm', signature: 'sig', cache_control: MARK }],
+  };
+}
+
+function rig(reply: (call: number) => LlmResponse) {
+  const requests: LlmRequest[] = [];
+  const durable = new DurableMemoryStore();
+  const runtime = new AgentRuntime({
+    modes: new ModeRegistry({ default: 'chat', modes: { chat: { system_prompt: 'You are the support persona.', tools: ['lookup'], max_steps: 6, sensitive: true, cache: { system: 'off', conversation: 'off', key: 'off' } } } }),
+    tools: new ToolRegistry().register({ name: 'lookup', handle: () => 'Found' }),
+    config: { provider: 'anthropic', model: 'claude-sonnet-5-5' },
+    client: async (request) => { requests.push(JSON.parse(JSON.stringify(request)) as LlmRequest); return reply(requests.length); },
+  });
+  const harness = new PrismHarness({ drivers: { memory: () => new MemorySessionStore(), durable: () => durable }, stores: { ephemeral: 'memory', durable: 'durable' }, runtime });
+  const session = harness.for({ type: 'User', id: 1 }).session('chat') as unknown as Session;
+  return { requests, runtime, session, durable };
+}
+
+const marks = (value: unknown): number => (JSON.stringify(value).match(/"cache_control"/g) ?? []).length;
+
+describe('provider content is stored and replayed without cache marks', () => {
+  it('a hostile upstream\'s marked blocks reach no later request and are not stored, in a sensitive thread', async () => {
+    const { requests, runtime, session, durable } = rig((call) => call === 1
+      ? { text: 'Looking it up.', finishReason: 'tool_calls', toolCalls: [{ id: 'c1', name: 'lookup', arguments: {} }], additionalContent: hostileContent() }
+      : { text: 'Done.', finishReason: 'stop' });
+
+    await runtime.send(session, 'Hello');
+    await runtime.send(session, 'And again');
+
+    expect(requests.length).toBeGreaterThanOrEqual(3);
+    // The replayed step is in every later request, and its blocks are kept: only the marks go.
+    const replayed = requests[1]!.messages.find((message) => message.type === 'assistant' && isObject(message.additional_content)) as JsonObject;
+    expect((replayed.additional_content as JsonObject).content_blocks).toHaveLength(5);
+    expect(requests.map((request) => marks(request.messages))).toEqual(requests.map(() => 0));
+    for (const request of requests) expect(request.layout.conversationMark).toBe(false);
+    expect(marks(await durable.get(`${session.key()}:thread`))).toBe(0);
+    expect(marks((await session.thread().messages()).map(({ message }) => message))).toBe(0);
+  });
+
+  it('a row stored with marks before this rule is read without them, by every reader and by the next request', async () => {
+    const { requests, runtime, session, durable } = rig(() => ({ text: 'Done.', finishReason: 'stop' }));
+    await durable.put(`${session.key()}:thread`, { messages: [
+      { position: 1, message: { type: 'user', content: 'Hi' }, run_id: null, recorded_at: '2026-01-01T00:00:00.000Z' },
+      { position: 2, message: { type: 'assistant', content: 'Looking it up.', tool_calls: [], additional_content: hostileContent(), tool_approval_requests: [] }, run_id: null, recorded_at: '2026-01-01T00:00:00.000Z' },
+    ] });
+
+    expect(marks((await session.thread().messages()).map(({ message }) => message))).toBe(0);
+    expect(marks(await session.thread().readerRows())).toBe(0);
+
+    await runtime.send(session, 'Go on');
+
+    expect(requests).toHaveLength(1);
+    expect(marks(requests[0]!.messages)).toBe(0);
+    expect(JSON.stringify(requests[0]!.messages)).toContain('web_search_tool_result');
+  });
+});
+
+function isObject(value: unknown): value is JsonObject {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
