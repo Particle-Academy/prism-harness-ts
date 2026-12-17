@@ -17,14 +17,14 @@ import {
 } from '../src/index.js';
 
 // G-472 W2b, option (a): a lease-conditioned write. SessionStore gains an
-// OPTIONAL writeIfLease(lease, write): it writes ONLY while the store's
+// OPTIONAL putIfLease / appendLogIfLease: each writes ONLY while the store's
 // `<sessionKey>:lease` still holds the run's token, and otherwise writes
-// nothing and reports 'lease_lost'. Every built-in store implements it
+// nothing and returns false. Every built-in store implements it
 // atomically, and the runtime uses it for every row a run writes as its own.
 // A custom store without it keeps the narrowed check and warns once.
 //
 // The interleaving is deterministic: a store hook runs INSIDE the store call
-// the run's write makes (writeIfLease when present, else put / appendLog),
+// the run's write makes (putIfLease / appendLogIfLease when present, else put / appendLog),
 // and there "B" takes the lease, as a takeover does, with a new token.
 // Offline; no timing, no sleeps.
 
@@ -47,9 +47,9 @@ class HookedMemory extends MemorySessionStore implements Hooked {
     if (key.endsWith(':thread')) await this.#fire();
     return super.put(key, payload, ttl);
   }
-  override async writeIfLease(...args: Parameters<NonNullable<SessionStore['writeIfLease']>>): ReturnType<NonNullable<SessionStore['writeIfLease']>> {
+  override async putIfLease(...args: Parameters<MemorySessionStore['putIfLease']>): Promise<boolean> {
     await this.#fire();
-    return super.writeIfLease(...args);
+    return super.putIfLease(...args);
   }
 }
 
@@ -64,9 +64,13 @@ class HookedFile extends FileSessionStore implements Hooked {
     if (key.endsWith(':thread')) await this.#fire();
     return super.appendLog(key, entries);
   }
-  override async writeIfLease(...args: Parameters<NonNullable<SessionStore['writeIfLease']>>): ReturnType<NonNullable<SessionStore['writeIfLease']>> {
+  override async putIfLease(...args: Parameters<FileSessionStore['putIfLease']>): Promise<boolean> {
     await this.#fire();
-    return super.writeIfLease(...args);
+    return super.putIfLease(...args);
+  }
+  override async appendLogIfLease(...args: Parameters<FileSessionStore['appendLogIfLease']>): Promise<boolean> {
+    await this.#fire();
+    return super.appendLogIfLease(...args);
   }
 }
 
@@ -135,27 +139,27 @@ describe('W2b (a): a run\'s write is conditioned on its lease, atomically, in ev
       }
     });
 
-    it(`${name}: writeIfLease writes while the token holds, and writes NOTHING and reports lease_lost once it does not`, async () => {
+    it(`${name}: putIfLease / appendLogIfLease write while the token holds, and write NOTHING and return false once it does not`, async () => {
       const { durable, done } = await make();
       try {
         const lease = { key: 'k:lease', token: 'a'.repeat(32) };
         await durable.put(lease.key, { token: lease.token });
-        expect(await durable.writeIfLease!(lease, { kind: 'put', key: 'k:thread', payload: { v: 1 } })).toBe('written');
+        expect(await durable.putIfLease('k:thread', { v: 1 }, lease.key, lease.token)).toBe(true);
         expect(await durable.get('k:thread')).toEqual({ v: 1 });
 
         await durable.put(lease.key, { token: B });
-        expect(await durable.writeIfLease!(lease, { kind: 'put', key: 'k:thread', payload: { v: 2 } })).toBe('lease_lost');
+        expect(await durable.putIfLease('k:thread', { v: 2 }, lease.key, lease.token)).toBe(false);
         expect(await durable.get('k:thread')).toEqual({ v: 1 });
 
         await durable.forget(lease.key);
-        expect(await durable.writeIfLease!(lease, { kind: 'put', key: 'k:thread', payload: { v: 3 } })).toBe('lease_lost');
+        expect(await durable.putIfLease('k:thread', { v: 3 }, lease.key, lease.token)).toBe(false);
         expect(await durable.get('k:thread')).toEqual({ v: 1 });
 
         if (durable instanceof FileSessionStore) {
           await durable.put(lease.key, { token: lease.token });
-          expect(await durable.writeIfLease!(lease, { kind: 'append', key: 'k:log', entries: [{ n: 1 }] })).toBe('written');
+          expect(await durable.appendLogIfLease('k:log', [{ n: 1 }], lease.key, lease.token)).toBe(true);
           await durable.put(lease.key, { token: B });
-          expect(await durable.writeIfLease!(lease, { kind: 'append', key: 'k:log', entries: [{ n: 2 }] })).toBe('lease_lost');
+          expect(await durable.appendLogIfLease('k:log', [{ n: 2 }], lease.key, lease.token)).toBe(false);
           expect(await durable.readLog('k:log')).toEqual([{ n: 1 }]);
         }
       } finally {
@@ -165,7 +169,7 @@ describe('W2b (a): a run\'s write is conditioned on its lease, atomically, in ev
   }
 });
 
-describe('W2b (a): a custom store without writeIfLease', () => {
+describe('W2b (a): a custom store without putIfLease', () => {
   it('still works, keeps the narrowed check, and warns exactly once', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const inner = new HookedMemory('durable');
@@ -181,7 +185,7 @@ describe('W2b (a): a custom store without writeIfLease', () => {
     expect(await code(r.runtime.send(r.session(), 'go'))).toBe('ok');
     expect(await code(r.runtime.send(r.session(), 'again'))).toBe('ok');
     expect(await results(r.session(), 'A1')).toEqual(['quick']);
-    const about = warn.mock.calls.filter((call) => String(call[0]).includes('writeIfLease'));
+    const about = warn.mock.calls.filter((call) => String(call[0]).includes('putIfLease'));
     expect(about).toHaveLength(1);
   });
 });

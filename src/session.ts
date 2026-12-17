@@ -4,7 +4,7 @@ import { ParticipantRef, SessionAddress } from './address.js';
 import { indexedStore, storeLockRank, StoreAddressIndex } from './address-index.js';
 import type { JsonObject, JsonValue } from './json.js';
 import { isJsonObject } from './json.js';
-import type { SessionStore } from './stores/session-store.js';
+import type { AppendLogStore, SessionStore } from './stores/session-store.js';
 import { StoreTaskSource } from './store-task-source.js';
 import type { StoreTaskSourceOptions } from './store-task-source.js';
 import { HarnessError } from './errors.js';
@@ -984,8 +984,41 @@ export class Session {
       const live = record === null ? {} : liveRuns(record.runs, now, runId);
       if (resume && Object.keys(live).length > 0) throw HarnessError.runLive();
       const token = record !== null && Object.keys(live).length > 0 ? record.token : randomBytes(16).toString('hex');
+      await this.#mirrorLease(token);
       return { record: leaseRecord(token, { ...live, [runId]: now + seconds }), value: token };
     }));
+  }
+
+  /**
+   * The lease a run's own writes are conditioned on (G-472 W2b): the key and
+   * the token putIfLease / appendLogIfLease must find IN THE THREAD'S STORE.
+   * That is the real lease record when the thread and the lease share a
+   * store, and otherwise the `{ token }` mirror takeRunLease keeps there.
+   * @internal
+   */
+  runLeaseCondition(token: string): { key: string; token: string } {
+    return { key: this.#leaseKey(), token };
+  }
+
+  /**
+   * G-472 W2b: copy the run lease's token into the thread's store, so that
+   * store's putIfLease / appendLogIfLease can check it in the same atomic step as the write.
+   * Written before the lease record itself, under both the lease's lock (held
+   * by the caller) and the thread store's lock on the same key, the one
+   * built-in stores check under, so a run's write in progress
+   * finishes before the token changes. Skipped when the thread store already
+   * holds the real record, or has neither method to read it.
+   *
+   * Anything else that changes the token must change this copy too: the run
+   * reaper (G-391.5) bumps both, or a reaped run's conditioned write still
+   * lands.
+   */
+  async #mirrorLease(token: string): Promise<void> {
+    const lockRaw = this.#lockStore === this.#durable ? this.#rawDurable : this.#rawEphemeral;
+    const raw = this.#rawDurable as SessionStore & Partial<AppendLogStore>;
+    if (lockRaw === raw || (raw.putIfLease === undefined && raw.appendLogIfLease === undefined)) return;
+    const key = this.#leaseKey();
+    await this.#durable.withLock(`${key}-lock`, async () => { await this.#durable.put(key, { token }); }, 10, 5);
   }
 
   /**

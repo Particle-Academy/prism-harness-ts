@@ -1145,7 +1145,7 @@ export class AgentRuntime {
       // here, before its run began, ends its own view and is undone too.
       const taken = await session.takeRunLease(runId, holdTtl, this.#clock(), prompt === '' && started === null);
       lease = taken;
-      unfence = fenceRun(runId, async () => { if (!(await session.holdsRunLease(taken))) throw HarnessError.sessionLockLost(); });
+      unfence = fenceRun(runId, async () => { if (!(await session.holdsRunLease(taken))) throw HarnessError.sessionLockLost(); }, session.runLeaseCondition(taken));
       this.#leases.set(runId, async () => { await session.renewRunLease(runId, taken, holdTtl, this.#clock()); });
       if (steps !== undefined && stepping?.watchPlan === true) unwatchPlan = await this.#watchPlan(session, steps);
       // A runner start wrote the child's mode with its records (b).
