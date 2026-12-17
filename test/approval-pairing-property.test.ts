@@ -776,7 +776,45 @@ function rig(c: Case): Rig {
     runtime: agent,
   });
   const session = harness.for({ type: 'User', id: 1 }).session(`property-${c.seed}`);
+  refusing(agent, () => requests.length, () => ran.length + freeRan.length);
   return { session, agent, ran, freeRan, requests };
+}
+
+/** What a refused turn left behind: how many requests it sent and calls it ran. */
+const REFUSED_TURN = new WeakMap<object, { requests: number; runs: number }>();
+
+/**
+ * Wraps each entry point of the runtime so a duplicate_tool_call_id refusal
+ * carries what that one turn did before it was refused: the requests it sent
+ * and the calls it ran, counted from outside, at the tools and the client.
+ */
+function refusing(agent: AgentRuntime, requests: () => number, runs: () => number): void {
+  const mark = (error: unknown, at: { requests: number; runs: number }): void => {
+    if (error instanceof HarnessError && error.code === 'duplicate_tool_call_id') REFUSED_TURN.set(error, { requests: requests() - at.requests, runs: runs() - at.runs });
+  };
+  const target = agent as unknown as Record<string, (...args: unknown[]) => unknown>;
+  for (const name of ['send', 'sendStructured'] as const) {
+    const original = target[name]!.bind(agent);
+    target[name] = async (...args: unknown[]) => {
+      const at = { requests: requests(), runs: runs() };
+      try { return await original(...args); } catch (error) { mark(error, at); throw error; }
+    };
+  }
+  for (const name of ['streamSteps', 'streamDecision'] as const) {
+    const original = target[name]!.bind(agent) as (...args: unknown[]) => AsyncGenerator<unknown, unknown, unknown>;
+    target[name] = (...args: unknown[]) => {
+      const at = { requests: requests(), runs: runs() };
+      const stream = original(...args);
+      const wrapped: AsyncGenerator<unknown, unknown, unknown> = {
+        next: async (...value: [] | [unknown]) => { try { return await stream.next(...value); } catch (error) { mark(error, at); throw error; } },
+        return: async (value: unknown) => await stream.return(value),
+        throw: async (error: unknown) => await stream.throw(error),
+        [Symbol.asyncIterator]() { return wrapped; },
+        [Symbol.asyncDispose]: async () => { await stream.return(undefined); },
+      };
+      return wrapped;
+    };
+  }
 }
 
 async function drain(stream: AsyncGenerator<RunStep, AgentResponse, undefined>): Promise<{ steps: RunStep[]; response: AgentResponse }> {
@@ -1455,7 +1493,12 @@ async function failure(c: Case): Promise<string | null> {
     // Arguments never place a result, so that refusal is the expected
     // outcome. Read from the input only: a host-recorded result whose id two
     // calls of a step share.
-    if (error instanceof HarnessError && error.code === 'duplicate_tool_call_id' && forgedIntoRepeatedId(c)) return null;
+    // The refused turn sent nothing and ran nothing.
+    if (error instanceof HarnessError && error.code === 'duplicate_tool_call_id' && forgedIntoRepeatedId(c)) {
+      const left = REFUSED_TURN.get(error);
+      if (left !== undefined && left.requests === 0 && left.runs === 0) return null;
+      return `refused turn left ${JSON.stringify(left ?? 'no record')}: ${error.message}`;
+    }
     return error instanceof Error ? `${error.constructor.name}: ${error.message}` : String(error);
   }
 }
