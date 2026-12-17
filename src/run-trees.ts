@@ -1,5 +1,5 @@
 import { failureName } from './failures.js';
-import type { JsonObject } from './json.js';
+import { isJsonObject, type JsonObject } from './json.js';
 import { PlanBudget, type PlanBudgetGrant, type PlanBudgetState, type RunContextKind } from './plans/budget.js';
 import { RunBudgets, type AllowanceFacts, type StepAllowance } from './run-budgets.js';
 import type { ChildRefs, Session } from './session.js';
@@ -368,6 +368,24 @@ export const RunTrees = {
     }
   },
 
+  /**
+   * A person cancelled a run of this tree (G-285): every run in it stops,
+   * the ones parked on a person in other sessions included. Kept apart from
+   * the tree's budget record, durable, and never evicted, so a child
+   * answered long after the cancel still reads it. The same key and value
+   * as the reference: `<treeKey>:cancelled`, `{"at": "<iso8601>"}`.
+   *
+   * @internal Written by `Session.cancel()`.
+   */
+  async cancelTree(session: Session, tree: RunTreeRef): Promise<void> {
+    await session.planStore().put(treeCancelledKey(tree), { at: new Date().toISOString() });
+  },
+
+  /** Whether a person cancelled a run of this tree (G-285). Reads the store every time. @internal */
+  async treeCancelled(session: Session, tree: RunTreeRef | null): Promise<boolean> {
+    return tree !== null && isJsonObject(await session.planStore().get(treeCancelledKey(tree)));
+  },
+
   /** A run is over: its membership is dropped, and a run that holds part of a tree settles what the tree spent under it. */
   async finished(session: Session, runId: string): Promise<void> {
     if (members.get(runId)?.session === session.key()) members.delete(runId);
@@ -434,5 +452,10 @@ function record(stored: JsonObject | null, tree: RunTreeRef): PlanBudgetState | 
 
 function key(tree: RunTreeRef): string {
   return `${tree.session}:run-tree:${tree.run}`;
+}
+
+/** Where a tree's cancel mark is kept (G-285), beside its budget record. */
+function treeCancelledKey(tree: RunTreeRef): string {
+  return `${key(tree)}:cancelled`;
 }
 

@@ -755,6 +755,78 @@ answered, and refuse the whole batch when any one decision is like that. Nothing
 is written and nothing is sent, so a made-up id cannot cancel a real one, and a
 decision with nothing pending starts no model turn.
 
+## Cancelling a run
+
+A run executing in one process can be stopped from another: a web request
+stopping a run in a queue worker.
+
+```ts
+// In the web request, after YOUR authorization check:
+const outcome = await session.cancel(runId); // 'ok' | 'not-running' | 'no-turn' | 'unsupported' | 'refused'
+```
+
+- **The flag is durable.** `cancel()` writes it to the session's durable store
+  (`<sessionKey>:cancel`), so the process running the run reads it at its next
+  check. Nothing in memory is shared.
+- **Where it is checked.** Before every model step and before every tool call,
+  an approved call included. A tool call that is already running is **not
+  interrupted**: it finishes, its result is recorded, and the next tool or step
+  is refused with `Not run: the run was cancelled.` The run then ends
+  `cancelled`, and `send()`, `sendStructured()` and `streamSteps()` reject with
+  a `HarnessError` coded `run_cancelled`. A cancel that lands during the run's
+  last model call still ends the run `cancelled`; the answer that call produced
+  is kept in the thread. A run whose step would park on an approval ends
+  `cancelled` instead of parking. A cancelled run reads `status: 'cancelled'`
+  with `failure: 'cancelled'`, and an empty-prompt turn that would continue
+  it rejects with `run_cancelled` before anything begins: no run, no thread
+  row, no event, no provider call. A new prompt starts a new run as usual.
+- **Events.** `run.cancel_requested` fires the moment the flag is written, in
+  the process that wrote it, once. `run.cancelled` fires when the run stops,
+  instead of `run.finished` or `run.failed`. Both carry the run's `runId`,
+  `sessionKey`, `parentRunId`, `rootRunId` and `harnessAgent`, and `turnId`
+  when the run serves an ACP turn.
+- **The first terminal event is final.** `run.finished`, `run.failed` and
+  `run.cancelled` each end a run. A listener should treat the first one it
+  receives for a `runId` as final and ignore any later one for the same id.
+  During a deploy that mixes this release with TS harness ≤0.11.3, an old
+  process does not read the cancel flag: its run continues, and can write and
+  announce its own end after `cancelled`; `session.run()` keeps reading
+  `cancelled` for that run, because the cancel was recorded first. Drain every
+  ≤0.11.3 process before relying on cancel. Until every older harness process
+  is drained, cancel does not stop runs on those processes: their tools keep
+  running to the run's own end.
+- **A run parked on an approval** is cancelled at once. Its approvals read
+  `await session.approvalStatus(id) === 'cancelled'`, never `pending`, and
+  `recordApproval()`, `recordDecisions()`, `runtime.decide()` and
+  `streamDecision()` reject with `approval_not_pending` for them. A cancelled
+  run never resumes: an empty-prompt turn that would continue it rejects with
+  `run_cancelled`. A run whose approvals a person already decided, but that no
+  resume has acted on yet (`decide()` records a decision and runs nothing), is
+  still parked, and is cancelled the same way: the approved call never runs,
+  and its approval reads `cancelled`, because it never ran.
+- **The whole tree stops.** Cancelling a run stops the run tree it belongs to:
+  its subagents' child runs. A subagent child parked on an approval, in its own
+  session, is cancelled with the tree: its approvals read `cancelled` and cannot
+  be decided, and no later turn on the child continues that tree. A plan whose
+  step turn was cancelled, or whose step is held on an approval of a cancelled
+  run, is blocked with `run_cancelled`, and `resume()` continues it with a new
+  run.
+- **The outcome.** `ok`: the flag is set (a second cancel of a run still running
+  is `ok` too, and announces nothing again). `not-running`: one of this
+  session's runs (the current one, or one of its last 20) that has already
+  ended; nothing changed, and cancelling a finished run twice is `ok` then
+  `not-running`. `no-turn`: the session has no run. `unsupported`: the session
+  was built without a runtime, or its lock store reports `lockScope()`
+  `unsupported`. `refused`: the id is not one of this session's runs, whether
+  malformed, padded, upper-cased, made up or another session's. This port's run
+  ids are lowercase v4 UUIDs, matched exactly.
+
+**Who may cancel is your decision.** The session is scoped to a participant, so
+nobody can cancel another participant's run through it, but whether this user
+may stop THIS run is a question only your application can answer. Authorize
+before calling, as for `recordApproval()`. Nothing a thread row or a tool result
+says can set the flag: only `cancel()` writes it.
+
 ## Run steps for a UI
 
 `streamSteps()` takes the same arguments as `send()` and yields run steps as the
