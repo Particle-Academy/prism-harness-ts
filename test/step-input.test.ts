@@ -226,6 +226,26 @@ describe('G-391.4 A: a person\'s message at the next step', () => {
     expect(await w.web().pendingInjections()).toEqual([]);
   });
 
+  it('reports the carried count as a number on every response and run.finished, 0 when nothing waits', async () => {
+    const plain = world();
+    plain.text('Answered.');
+    const parked = world({ requiresApproval: ['search'] });
+    parked.calls(['search', { query: 'tigers' }]);
+    const structured = world();
+    structured.text('{"ok":true}');
+
+    const responses = [await plain.turn('send'), await parked.turn('send'), await structured.turn('sendStructured')];
+
+    // Typed and returned as a number, never absent: the reference's int, 0 by default.
+    const counts: number[] = responses.map((response) => response.injectionsCarried);
+    expect(counts).toEqual([0, 0, 0]);
+    expect(responses.map((response) => response.finishReason)).toEqual(['stop', 'awaiting_approval', 'stop']);
+    const finished = [...plain.events, ...structured.events]
+      .filter((event): event is Extract<HarnessEvent, { type: 'run.finished' }> => event.type === 'run.finished');
+    const fromEvents: number[] = finished.map((event) => event.injectionsCarried);
+    expect(fromEvents).toEqual([0, 0]);
+  });
+
   it('never delivers mid-turn on a structured turn: the entries wait for the next text turn', async () => {
     const w = world();
     w.during.search = async () => { expect(await w.web().inject(await w.runId(), 'Structured waits.')).toBe('queued'); };
