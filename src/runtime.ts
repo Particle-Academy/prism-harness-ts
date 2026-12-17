@@ -42,6 +42,7 @@ import {
   newResults,
   stepCalls,
   unusableCallRecord,
+  withoutRawArguments,
   type ToolCallRow,
   UNBOUND_APPROVAL_RESULT,
   NOT_OFFERED_RESULT,
@@ -1615,6 +1616,10 @@ export class AgentRuntime {
       // text the model sent is never stored, and the record never runs.
       if (unusable.size > 0) {
         row.tool_calls = (row.tool_calls as ToolCallRow[]).map((call, at) => (unusable.has(toolCalls[at]!) ? unusableCallRecord(call) : call));
+        // Nor in the provider-native items kept for the replay (G-472): an
+        // item naming such a call keeps the marker in place of its arguments.
+        const kept = row.additional_content;
+        if (kept !== null && typeof kept === 'object' && !Array.isArray(kept)) row.additional_content = withoutRawArguments(kept, toolCalls.filter((call) => unusable.has(call)));
       }
       if (requests.length > 0) {
         row.harness_tool_names = offered.map(tool => tool.name);

@@ -191,6 +191,32 @@ export function unusableCallRecord(call: ToolCallRow): ToolCallRow {
   return { id, name, arguments: UNUSABLE_ARGUMENTS_RECORD, arguments_malformed: true, ...rest } as unknown as ToolCallRow;
 }
 
+/**
+ * A runtime row's provider-native content (Responses output_items, Anthropic
+ * content_blocks, any other replay metadata) without the raw argument text of
+ * the calls whose arguments were unusable (G-472, thr-0055): every argument
+ * field (`arguments`, `input`, `args`) of an item naming one of those calls by
+ * id, and every value anywhere equal to one of the raw values, becomes the
+ * marker. The raw text is never persisted. @internal
+ */
+export function withoutRawArguments(content: JsonObject, calls: readonly { id: string; arguments: unknown }[]): JsonObject {
+  if (calls.length === 0) return content;
+  const ids = new Set(calls.map((call) => call.id).filter((id) => id !== ''));
+  const raw = new Set(calls.map((call) => JSON.stringify(call.arguments ?? null)));
+  const scrub = (value: JsonValue): JsonValue => {
+    if (raw.has(JSON.stringify(value)) && value !== null && value !== '') return UNUSABLE_ARGUMENTS_RECORD;
+    if (Array.isArray(value)) return value.map(scrub);
+    if (!isObject(value)) return value;
+    const names = [value.id, value.call_id, value.tool_call_id].some((id) => typeof id === 'string' && ids.has(id));
+    const out: JsonObject = {};
+    for (const [key, entry] of Object.entries(value) as [string, JsonValue][]) {
+      out[key] = names && (key === 'arguments' || key === 'input' || key === 'args') ? UNUSABLE_ARGUMENTS_RECORD : scrub(entry);
+    }
+    return out;
+  };
+  return scrub(content) as JsonObject;
+}
+
 export function toolResultEntry(call: ToolCallInput, result: string): ToolResultEntry {
   return {
     tool_call_id: call.id,
