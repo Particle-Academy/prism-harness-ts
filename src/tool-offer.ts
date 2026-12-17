@@ -128,6 +128,11 @@ export class ToolOffer {
     return new Map([...this.#releasedBy].map(([name, skills]) => [name, new Set(skills)]));
   }
 
+  /** Whether `name` is a tool of the resolved offer this run holds back now (no skill read has released it). */
+  withheld(name: string): boolean {
+    return this.#held.has(name) && !this.#applied.has(name) && this.#all.some((tool) => tool.name === name);
+  }
+
   /** What the run offers now: the resolved offer without the held-back tools no skill read has activated. */
   current(): HarnessTool[] {
     return this.#all.filter((tool) => !this.#held.has(tool.name) || this.#applied.has(tool.name));

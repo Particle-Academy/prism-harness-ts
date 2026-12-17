@@ -2016,8 +2016,17 @@ export class AgentRuntime {
       // replacement applies from the next call (G-326).
       const autoAllowed = new Set<LlmToolCall>();
       const gated: LlmToolCall[] = [];
+      // A call of a tool this run holds back (G-391.4), made before a skill
+      // that releases it was read: the run offers no such tool, so the call
+      // is answered here as the reference answers a tool it cannot find. It
+      // is never parked, never put to a person, and never runs.
+      const withheld = new Set<LlmToolCall>();
       for (const call of failedFinish === null ? toolCalls : []) {
         if (unusable.has(call)) continue;
+        if (toolOffer?.withheld(call.name) === true) {
+          withheld.add(call);
+          continue;
+        }
         const tool = offered.find((candidate) => candidate.name === call.name);
         // A plan tool gates itself (G-360), in place of the mode's list and
         // the host policy: neither can ask about it or let it through.
@@ -2185,7 +2194,7 @@ export class AgentRuntime {
       // runs. And when the write fails (TS run20 F3b), nothing of the batch
       // has run: each call is answered "not run" (best effort), so it never
       // reads as a call with no outcome.
-      const ungated = toolCalls.filter((candidate) => !gated.includes(candidate) && !unusable.has(candidate));
+      const ungated = toolCalls.filter((candidate) => !gated.includes(candidate) && !unusable.has(candidate) && !withheld.has(candidate));
       let runnable = new Set<LlmToolCall>(ungated);
       if (ungated.length > 0 && recordedStep !== undefined) {
         const open: LlmToolCall[] = [];
@@ -2220,6 +2229,12 @@ export class AgentRuntime {
         if (unusable.has(call)) {
           const entry = toolResultEntry(call, `Not run: the arguments for ${call.name} are not a JSON object.`);
           steps?.toolResult(call.id, entry.result, { ok: false, code: 'tool_failed', refused: false });
+          results.push({ entry, at, started: false });
+          continue;
+        }
+        if (withheld.has(call)) {
+          const entry = toolResultEntry(call, toolNotFoundResult(call.name));
+          steps?.toolResult(call.id, entry.result, { ok: false, code: 'tool_not_available', refused: true });
           results.push({ entry, at, started: false });
           continue;
         }
@@ -3381,4 +3396,9 @@ function judgedStep(rows: readonly JsonObject[]): JudgedStep {
 
 function sameStep(a: JudgedStep, b: JudgedStep): boolean {
   return a.at === b.at && a.row === b.row;
+}
+
+/** What the reference answers a call of a tool it cannot find (PrismException::toolNotFound()), byte for byte. */
+function toolNotFoundResult(name: string): string {
+  return `Tool (${name}) not found`;
 }
