@@ -4,7 +4,7 @@ import {join} from 'node:path';
 import {describe, expect, it} from 'vitest';
 import {AgentRuntime, FileSessionStore, HarnessEvents, MemorySessionStore, ModeRegistry, PrismHarness, RunBudget, RunContext,
   SubagentRunner, ToolAuthorizer, ToolRegistry, recordApproval, type HarnessEvent, type JsonObject, type JsonValue, type LlmResponse, type Session} from '../src/index.js';
-import {assistantRow, pendingApprovalIds} from '../src/thread-rows.js';
+import {assistantRow, offerDigest, pendingApprovalIds} from '../src/thread-rows.js';
 
 /*
  * G-500, the reference's final design (PHP #181): an approval decided into a
@@ -392,7 +392,7 @@ describe('G-500: approvals decided into a failed run (PHP #181 ChildCallRevocati
     await editStep(r, (message) => { delete message[UNSUPPLIED]; return message; });
     await r.approveAll();
 
-    expect(await r.resume()).toMatchObject({code: 'offer_probe_required'});
+    expect(await r.resume()).toMatchObject({code: 'offer_probe_required', message: OFFER_UNVERIFIABLE});
     expect(r.handlers).toEqual({alpha: 0, bravo: 0, charlie: 0});
   });
 
@@ -401,7 +401,7 @@ describe('G-500: approvals decided into a failed run (PHP #181 ChildCallRevocati
     // A parked call no source supplied, edited out of the stamp, the mark kept.
     await editStep(r, (message) => ({...message, [UNSUPPLIED]: [{tool_call_id: 'c-bravo'}]}));
     await r.approveAll();
-    expect(await r.resume()).toMatchObject({code: 'offer_probe_required'});
+    expect(await r.resume()).toMatchObject({code: 'offer_probe_required', message: OFFER_UNVERIFIABLE});
     expect(r.handlers).toEqual({alpha: 0, bravo: 0, charlie: 0});
   });
 
@@ -409,7 +409,7 @@ describe('G-500: approvals decided into a failed run (PHP #181 ChildCallRevocati
     const r = await rig({revoked: null});
     await editStep(r, (message) => ({...message, harness_tool_names: ['alpha']}));
     await r.approveAll();
-    expect(await r.resume()).toMatchObject({code: 'offer_probe_required'});
+    expect(await r.resume()).toMatchObject({code: 'offer_probe_required', message: OFFER_UNVERIFIABLE});
     expect(r.handlers).toEqual({alpha: 0, bravo: 0, charlie: 0});
   });
 
@@ -485,7 +485,23 @@ async function assertMarked(store: FileSessionStore, session: Session): Promise<
   expect(step.harness).toBe(true);
   expect(mark).toMatch(/^[0-9a-f]{32}$/);
   expect(runs[step.runId!]?.park_mark).toBe(mark);
+  expect(runs[step.runId!]?.park_offer).toBe(offerDigest(step.message));
 }
+
+const OFFER_UNVERIFIABLE = 'This run may not resume (offer_probe_required): the step it resumes has no offer record the harness can verify, so none of its calls may run.';
+
+describe('the offer digest', () => {
+  // Pinned against the PHP reference: the same input gives the same hex in
+  // every port (sorted object keys, no whitespace, slashes and non-ASCII
+  // unescaped, SHA-256 lowercase hex).
+  it.each([
+    [{harness_unsupplied: [{tool_call_id: 'c1', approval_id: null}], harness_tool_names: ['alpha']}, '664d5ccb117b3c4f087ad0a40fa7d09298ec36952235b1749e48d8e75d69834b'],
+    [{}, '95cb9b4f84ceff132cc7a875d8c192bf4997016a939ee64141c1fd628c0e8738'],
+    [{harness_unsupplied: [{tool_call_id: 'c/2', approval_id: 'apr_1'}], harness_tool_names: ['pr\u00e9/vue', '\u30c4\u30fc\u30eb']}, '83c50755d5661ab9c4ab59fcfe73cd4c4a0f9a4f466f381100c0af7828b686f8'],
+  ] as [JsonObject, string][])('%j digests as the reference does', (message, hex) => {
+    expect(offerDigest(message)).toBe(hex);
+  });
+});
 
 async function pending(session: Session): Promise<string[]> {
   return pendingApprovalIds((await session.thread().messages()).map((entry) => entry.message));
