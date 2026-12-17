@@ -209,3 +209,41 @@ describe('a decision approval id that is a non-string primitive', () => {
     });
   }
 });
+
+// The check is on what is STORED: a list (or a whole row) whose JSON form is
+// not the in-memory value (a toJSON() that returns a list, or a row whose
+// toJSON() returns a list of another length) is checked as its stored form,
+// so a non-string identifier never reaches storage through it.
+class ListLike {
+  constructor(private readonly items: unknown[]) {}
+  toJSON(): unknown[] { return this.items; }
+}
+
+const step = (calls: unknown, requests: unknown = []): Record<string, unknown> => ({ type: 'assistant', content: '', tool_calls: calls, tool_approval_requests: requests });
+
+const formOnlyShapes: [string, () => unknown[]][] = [
+  ['tool_calls whose toJSON() holds a number id', () => [{ type: 'user', content: 'q' }, step(new ListLike([{ id: 7, name: 'free', arguments: {} }]))]],
+  ['a number call id paired with a "7" request, both lists toJSON()', () => [{ type: 'user', content: 'q' }, step(new ListLike([{ id: 7, name: 'free', arguments: {} }]), new ListLike([{ approval_id: 'apr_7', tool_call_id: '7' }]))]],
+  ['a number approval id in a toJSON() request list', () => [{ type: 'user', content: 'q' }, step([{ id: 'c1', name: 'free', arguments: {} }], new ListLike([{ approval_id: 7, tool_call_id: 'c1' }]))]],
+  ['a row whose toJSON() yields a list of another length with a number id', () => [{ type: 'user', content: 'q' }, { ...step([]), toJSON: () => step([{ id: 7, name: 'free', arguments: {} }, { id: 'c2', name: 'free', arguments: {} }]) }]],
+  ['tool_results whose toJSON() holds a number tool_name', () => [{ type: 'user', content: 'q' }, step([{ id: 'c1', name: 'free', arguments: {} }]), { type: 'tool_result', tool_results: new ListLike([{ tool_call_id: 'c1', tool_name: 5, result: 'r', args: {} }]), tool_approval_responses: [] }]],
+  ['decisions whose toJSON() holds a boolean approval id', () => [{ type: 'user', content: 'q' }, { type: 'tool_result', tool_results: [], tool_approval_responses: new ListLike([{ approval_id: true, approved: true, reason: null }]) }]],
+];
+
+describe('an identifier checked on the stored form, whatever the in-memory shape', () => {
+  for (const [label, rows] of formOnlyShapes) {
+    it(`is refused with inconsistent_host_value, nothing is written and nothing runs: ${label}`, async () => {
+      const r = rig({}, true);
+      await expect(r.session().thread().record(rows() as JsonObject[])).rejects.toMatchObject({ code: 'inconsistent_host_value' });
+      expect(await r.session().thread().messages()).toEqual([]);
+      await r.runtime.send(r.session(), '').catch(() => undefined);
+      expect(r.ran).toEqual([]);
+    });
+  }
+
+  it('control: a toJSON() list of string identifiers is stored', async () => {
+    const r = rig({}, true);
+    await r.session().thread().record([{ type: 'user', content: 'q' }, step(new ListLike([{ id: 'c1', name: 'free', arguments: {} }]))] as unknown as JsonObject[]);
+    expect((await r.session().thread().messages()).length).toBe(2);
+  });
+});
