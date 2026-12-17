@@ -2,6 +2,42 @@
 
 ## Unreleased
 
+### Added: durable cross-process cancel (G-285)
+
+- `session.cancel(runId)` stops a run from any process: a durable flag the run
+  reads before every model step and before every tool call. A call already
+  running finishes and its result is kept; the next call records
+  `Not run: the run was cancelled.`; the run ends `cancelled` and rejects with
+  `run_cancelled`. Returns `ok`, `not-running`, `no-turn`, `unsupported` or
+  `refused` (an id that is not this session's own run: malformed, padded,
+  forged or another session's).
+- A run parked on a person, on undecided approvals or on decisions no resume
+  has acted on, is settled at once: its approvals read `cancelled`
+  (`session.approvalStatus()`), every decision path refuses them with
+  `approval_not_pending`, and an empty-prompt turn that would continue it
+  rejects with `run_cancelled`. The approved call never runs.
+- A cancel that lands during a run's last step still ends it `cancelled`, under
+  a lock of its own, so a cancel that returned `ok` is never followed by a run
+  that reads `completed`.
+- Cancelling a run stops its whole run tree: subagent children, running or
+  parked in their own sessions, and a root parked in the tree a cancelled child
+  belongs to. A plan whose step turn was cancelled, or whose held step waits
+  on approvals of a cancelled run, blocks with `run_cancelled`.
+- Every write a cancel makes to a run row goes through the run's lease-fenced
+  state write (G-414): a run whose session another worker took lands no
+  cancelled end and announces no `run.cancelled`, and a cancelled or parked
+  end never puts back a field another worker changed meanwhile.
+- New events `run.cancel_requested` and `run.cancelled` (instead of
+  `run.finished` / `run.failed`), new error code `run_cancelled`, run status
+  `cancelled`.
+- Upgrading: drain every TS harness ≤0.11.3 process before relying on cancel.
+  Until every older harness process is drained, cancel does not stop runs on
+  those processes: their tools keep running to the run's own end. During a
+  mixed deploy an old process can write a terminal state after `cancelled`.
+  `session.run()` keeps reading `cancelled` for that run, because the cancel
+  was recorded first; listeners should treat the first terminal event for a
+  run id as final.
+
 ### Changed: a subagent child fails when a granted call is revoked
 
 - A linked subagent child whose approved call the tool authorization policy now refuses (the grant was revoked while it waited) fails with `call_not_authorized` instead of continuing: no further provider request, and no other tool runs. Top-level sessions are unchanged.
