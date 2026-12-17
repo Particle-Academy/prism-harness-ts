@@ -836,7 +836,7 @@ export class Session {
    * order, and a run whose approvals the thread is still parked on is never
    * dropped: a resume that keeps failing must not forget the tree it resumes.
    */
-  async #rememberRunTree(id: string, tree: { session: string; run: string } | 'host' | 'none', depth: number, provisional = false): Promise<void> {
+  async #rememberRunTree(id: string, tree: { session: string; run: string } | 'host' | 'none', depth: number, provisional = false, continues: string | null = null): Promise<void> {
     this.#assertWritable();
     // Read before the lock: stale, it can only keep an extra entry or miss
     // pinning a run that parked a moment ago, which has the newest seq.
@@ -849,14 +849,20 @@ export class Session {
       const runs: JsonObject = isJsonObject(stored.runs) ? { ...stored.runs } : {};
       const seq = typeof stored.seq === 'number' && Number.isSafeInteger(stored.seq) ? stored.seq + 1 : 1;
       // MERGED into a record the run id already has (G-500): a run that
-      // reuses a known id never drops its `ended` or `resolves` marks.
+      // reuses a known id never drops its `ended`, `resolves`,
+      // `resolved_by` or `continues` marks (a new `continues` replaces one).
       const known = runs[id];
       const marks: JsonObject = {};
       if (isJsonObject(known)) {
-        if (known.ended !== undefined) marks.ended = known.ended;
-        if (known.resolves !== undefined) marks.resolves = known.resolves;
+        for (const mark of ['ended', 'resolves', 'resolved_by', 'continues']) {
+          if (known[mark] !== undefined) marks[mark] = known[mark]!;
+        }
       }
-      runs[id] = { ...(provisional ? { tree, depth, seq, provisional: true } : { tree, depth, seq }), ...marks };
+      runs[id] = {
+        ...marks,
+        ...(provisional ? { tree, depth, seq, provisional: true } : { tree, depth, seq }),
+        ...(continues !== null ? { continues } : {}),
+      };
       const order = Object.keys(runs).map((runId) => {
         const entry = runs[runId];
 
@@ -864,19 +870,23 @@ export class Session {
       }).sort((a, b) => b.at - a.at);
       const kept: JsonObject = {};
       let count = 0;
-      // The asking runs one failed resolver is already pinned for.
+      // One run that ended failed while resolving approvals the thread is
+      // still parked on is never dropped either (G-500), the NEWEST, ONE per
+      // parked run however many there are: its failed mark is what keeps
+      // those approvals from running on a later resume, and a flood of
+      // failed resolvers (forged or not) keeps the record bounded.
+      const pinned = new Set<string>();
       const pinnedFor = new Set<string>();
       for (const { runId } of order) {
-        // A run that ended failed while resolving approvals the thread is
-        // still parked on is never dropped either (G-500): its failed mark is
-        // what keeps those approvals from running on a later resume. ONE is
-        // enough, and at most one is pinned per parked asking run, so a flood
-        // of failed resolvers (forged or not) keeps the record bounded.
         const entry = runs[runId];
         const resolves = isJsonObject(entry) && entry.ended === 'failed' && typeof entry.resolves === 'string' ? entry.resolves : null;
-        const endedResolving = resolves !== null && parked.has(resolves) && !pinnedFor.has(resolves);
-        if (count < RUN_HISTORY || parked.has(runId) || endedResolving) {
-          if (resolves !== null) pinnedFor.add(resolves);
+        if (resolves !== null && parked.has(resolves) && !pinnedFor.has(resolves)) {
+          pinned.add(runId);
+          pinnedFor.add(resolves);
+        }
+      }
+      for (const { runId } of order) {
+        if (count < RUN_HISTORY || parked.has(runId) || pinned.has(runId)) {
           kept[runId] = runs[runId]!;
           count += 1;
         }
@@ -941,7 +951,16 @@ export class Session {
     // A runner start's run (G-387 round 9) is provisional until its task
     // row: it keeps the run the session had, which run() reads until then.
     const prior = provisional ? await this.run() : null;
-    if (tree !== undefined) await this.#rememberRunTree(id, typeof tree === 'object' ? { session: tree.session, run: tree.run } : tree, depth ?? 0, provisional);
+    // The run this one continues (G-500): the run the slot held, when that
+    // run had stopped. Read when an approval's run has no record left. A run
+    // parked on approvals stays `running` in this port (send() returns
+    // awaiting_approval without closing it), so the thread's paused step
+    // says it stopped.
+    const slot = (await this.state()).run;
+    const stopped = isJsonObject(slot) && typeof slot.id === 'string' && slot.id !== id
+      && (slot.status !== 'running' || (await this.#parkedRunIds()).includes(slot.id));
+    const continues = stopped && typeof slot.id === 'string' ? slot.id : null;
+    if (tree !== undefined) await this.#rememberRunTree(id, typeof tree === 'object' ? { session: tree.session, run: tree.run } : tree, depth ?? 0, provisional, continues);
 
     return this.#write('run', {
       ...(provisional ? { provisional: id, prior: prior === null ? null : { ...prior } } : {}),
@@ -995,8 +1014,8 @@ export class Session {
    * @internal Read by the runtime before an approved call runs.
    */
   async approvalsEndedFailed(askedRunId: string): Promise<boolean> {
-    const slot = await this.run();
-    if (slot !== null && slot.id === askedRunId && slot.status === 'failed') return true;
+    const slot = (await this.state()).run;
+    if (isJsonObject(slot) && slot.id === askedRunId && slot.status === 'failed') return true;
     for (const [runId, entry] of Object.entries(await this.#runRecords())) {
       if (!isJsonObject(entry) || entry.ended !== 'failed') continue;
       if (runId === askedRunId || entry.resolves === askedRunId) return true;
@@ -1006,24 +1025,38 @@ export class Session {
   }
 
   /**
-   * Whether the durable run record holds run `id` at all (G-500: an approval
-   * naming a run the record does not hold is refused).
+   * Whether the approvals asked in run `askedRunId` cannot be accounted for
+   * by run `runId`, about to run one (G-500), so it must not: the asking run
+   * has no record left and is not the run `runId` continues, or another run
+   * already took them up (and, the step still being open, did not finish
+   * them).
    *
    * @internal Read by the runtime before an approved call runs.
    */
-  async runRecorded(id: string): Promise<boolean> {
-    return Object.hasOwn(await this.#runRecords(), id);
+  async approvalsUnaccounted(askedRunId: string, runId: string): Promise<boolean> {
+    const runs = await this.#runRecords();
+    const asked = Object.hasOwn(runs, askedRunId) ? runs[askedRunId] : undefined;
+    if (!isJsonObject(asked)) {
+      const current = Object.hasOwn(runs, runId) ? runs[runId] : undefined;
+
+      return !isJsonObject(current) || current.continues !== askedRunId;
+    }
+    const by = asked.resolved_by;
+
+    return typeof by === 'string' && by !== runId;
   }
 
   /**
    * Record DURABLY, before it runs any of them, that run `runId` is
-   * resolving the approvals asked in run `askedRunId` (G-500): if it then
-   * ends failed, those approvals end with it.
+   * resolving the approvals asked in run `askedRunId`, and on the asking run
+   * that `runId` took them up (G-500): if it then ends failed, those
+   * approvals end with it, and no other run takes them up.
    *
    * @internal Written by the runtime before an approved call runs.
    */
   async rememberResolving(runId: string, askedRunId: string): Promise<void> {
     await this.#updateRunRecord(runId, { resolves: askedRunId });
+    await this.#updateRunRecord(askedRunId, { resolved_by: runId });
   }
 
   async #runRecords(): Promise<JsonObject> {

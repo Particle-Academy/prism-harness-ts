@@ -311,6 +311,8 @@ const CHILD_RUN_REVOKED_RESULT = 'Not run: an earlier call in this step was refu
  * language.
  */
 const FAILED_RUN_APPROVAL_RESULT = 'Not run: the run this call was approved in ended failed.';
+/** What an approved call reads when the run it was approved in cannot be accounted for (G-500). */
+const UNACCOUNTED_APPROVAL_RESULT = 'Not run: the run this call was approved in cannot be accounted for.';
 
 const REFUSED_CALL: ToolCallOutcome = { ok: false, code: 'tool_call_refused', refused: true };
 
@@ -2036,21 +2038,15 @@ export class AgentRuntime {
       // The run each approval was decided into (G-500): the run that asked
       // it (the run that recorded the step), or a run that took up resolving
       // it (rememberResolving, written before its first approved call runs).
-      // If either has since ended FAILED, the step's approvals never run in a
-      // later run, whether or not the failed run's answers were written:
-      // approval, then its run, then that run's status, read from the durable
-      // run record. Fail closed: an asking run the record does not hold (it
-      // aged out, or was written before the record existed) and that is not
-      // this run, or a run that started one of the step's approved calls and
-      // whose record is gone or failed, ends them too.
-      // Only a step the harness wrote names its run (readerRows marks it): a
-      // run id a caller passed never makes a row a run's (G-387 round 16).
+      // If either has since ended FAILED, the step's approvals never run,
+      // whether or not the failed run's answers were written: read from the
+      // durable run record. Only a step the runtime wrote names its run
+      // (readerRows marks it, the reference's Thread::stepRunId): a run id a
+      // host wrote is never a trust signal (G-387 round 16), so a host's step
+      // or a legacy child's resumes as before.
       const stepRow = (await thread.readerRows())[work.position - 1];
       const asked = stepRow?.harness === true
         ? (await thread.messages()).find((entry) => entry.position === work.position)?.runId ?? null : null;
-      const approvalsEnded = asked !== null && (await live.approvalsEndedFailed(asked)
-        || (asked !== runId && !(await live.runRecorded(asked))))
-        || await this.#startedByEndedRun(live, thread, work.position, runId);
       let resolving = false;
 
       for (const [index, call] of work.calls.entries()) {
@@ -2113,17 +2109,30 @@ export class AgentRuntime {
           const entry = toolResultEntry(input, CHILD_RUN_REVOKED_RESULT);
           steps?.toolResult(call.id, entry.result, { ok: false, code: 'tool_call_refused', refused: true });
           resolved.push({ entry, at, started: false });
-        } else if (decision?.approved === true && approvalId !== undefined && approvalsEnded) {
-          this.#toolDecision('tool_denied', live, runId, input, declared, 'policy');
-          const entry = toolResultEntry(input, FAILED_RUN_APPROVAL_RESULT);
-          steps?.toolResult(call.id, entry.result, { ok: false, code: 'approval_denied', refused: true });
-          resolved.push({ entry, at, started: false });
         } else if (decision?.approved === true && approvalId !== undefined) {
-          // This run takes the step's approvals up, durably, before it runs
-          // one of them (G-500): if it then ends failed, they end with it.
-          if (asked !== null && asked !== runId && !resolving) {
-            await live.rememberResolving(runId, asked);
-            resolving = true;
+          // An approval decided into a run that has since ended FAILED never
+          // runs (G-500); nor one whose run cannot be accounted for: its
+          // record is lost, trimmed or edited and this run does not provably
+          // continue the run that asked it, or another run took it up. Each
+          // is answered and never run, with no tool_denied (the reference's).
+          let unusable: string | null = null;
+          if (asked !== null && await live.approvalsEndedFailed(asked)) {
+            unusable = FAILED_RUN_APPROVAL_RESULT;
+          } else if (asked !== null && asked !== runId && !resolving) {
+            // This run takes the step's approvals up, durably, before it
+            // runs one of them: if it then ends failed, they end with it.
+            if (await live.approvalsUnaccounted(asked, runId)) {
+              unusable = UNACCOUNTED_APPROVAL_RESULT;
+            } else {
+              await live.rememberResolving(runId, asked);
+              resolving = true;
+            }
+          }
+          if (unusable !== null) {
+            const entry = toolResultEntry(input, unusable);
+            steps?.toolResult(call.id, entry.result, { ok: false, code: 'approval_denied', refused: true });
+            resolved.push({ entry, at, started: false });
+            continue;
           }
           // The started row, written only while the call is still open on its
           // step: a call a superseding write already answered (it was denied
@@ -2197,35 +2206,6 @@ export class AgentRuntime {
     if (alreadyLocked) return await resolve(session);
 
     return await this.#holding(session, resolve);
-  }
-
-  /**
-   * Whether a run other than this one wrote a started row for an APPROVED
-   * call of the step at `position` (it resolved the step's decisions) and
-   * the durable record now holds no such run, or holds it failed (G-500:
-   * fail closed when its record is removed or aged out). A started row for a
-   * call that needed no approval (written before any decision) never counts.
-   */
-  async #startedByEndedRun(session: Session, thread: Thread, position: number, runId: string): Promise<boolean> {
-    const runs = new Set<string>();
-    const entries = await thread.messages();
-    // Only a started row the harness wrote counts (readerRows marks it): a
-    // host row carrying the mark changes nothing.
-    const rows = await thread.readerRows();
-    for (const [index, entry] of entries.entries()) {
-      const row = rows[index];
-      if (entry.runId === null || entry.runId === runId || row?.harness !== true || !isStartedRow(row)) continue;
-      const answers = row[ANSWERS_STEP_KEY];
-      const started = row[STARTED_KEY];
-      if (!isJsonObject(answers) || answers.position !== position) continue;
-      if (!isJsonObject(started) || typeof started.approval_id !== 'string' || started.approval_id === '') continue;
-      runs.add(entry.runId);
-    }
-    for (const run of runs) {
-      if (!(await session.runRecorded(run)) || await session.approvalsEndedFailed(run)) return true;
-    }
-
-    return false;
   }
 
   /**

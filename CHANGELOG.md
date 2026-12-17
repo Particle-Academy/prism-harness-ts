@@ -2,10 +2,12 @@
 
 ## Unreleased
 
-### Changed: a subagent child fails when a granted call is revoked (G-479)
+### Changed: a subagent child fails when a granted call is revoked
 
 - A linked subagent child whose approved call the tool authorization policy now refuses (the grant was revoked while it waited) fails with `call_not_authorized` instead of continuing: no further provider request, and no other tool runs. Top-level sessions are unchanged.
-- **Behaviour change:** an approval decided into a run that has since ended failed never runs, in top-level sessions as well as subagent children: the run that asked it, or a run that took up resolving it, ended failed. It is answered "Not run: the run this call was approved in ended failed.", even when the failed run never wrote the step's answers. The run record keeps `ended` and `resolves` per run (merged into a reused run id, one failed resolver pinned per parked asking run), and an approval whose step names a run the record does not hold (a step parked by a release without the record, or a lost record) is refused. A later call of the step that the person denied keeps the person's denial and its one `person` event (G-500).
+- **Behaviour change:** an approved tool call now never runs once the run that resumed its approval ended failed. A later continue answers it "Not run: the run this call was approved in ended failed." instead of running it. This applies to top-level sessions as well as subagent children.
+- An approved call whose run cannot be accounted for (its run record is missing and the resuming run does not continue that run, or another run already took the step's approvals up) is answered "Not run: the run this call was approved in cannot be accounted for." and is not run. Neither answer emits a `tool_denied`. A run id begun again keeps the marks of its run record.
+- A later call of a refused child step that the person denied keeps the person's denial and its one `person` event.
 
 ### Fixed: a run that lost its session stores nothing more, and a host's copy of a call is no call (G-387 round 18)
 

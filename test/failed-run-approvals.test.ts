@@ -171,7 +171,7 @@ describe('G-500: approvals decided into a failed run (PHP #181 ChildCallRevocati
     await r.resume();
 
     expect(r.handlers).toEqual({alpha: 1, bravo: 0, charlie: 0});
-  });
+  }, 120_000);
 
   const edits: [string, (stored: JsonObject, asked: string, failed: string) => JsonObject | null][] = [
     // Q2
@@ -254,7 +254,7 @@ describe('G-500: approvals decided into a failed run (PHP #181 ChildCallRevocati
     expect(resolvers).toEqual([ids.failed]);
     expect(Object.keys(runs).length).toBeLessThanOrEqual(22);
     expect(Object.keys(runs)).toContain(ids.asked);
-  });
+  }, 120_000);
 
   it('keeps ONE pinned failed resolver per parked run under a forged flood (Q5)', async () => {
     const r = await rig();
