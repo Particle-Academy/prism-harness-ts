@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { JsonObject, JsonValue } from './json.js';
-import { isJsonObject } from './json.js';
+import { isJsonObject, jsonForm } from './json.js';
 import { ANSWERS_STEP_KEY, CALL_BINDING_KEY, ENDED_BY_START_KEY, NOT_RUN_KEY, REPLACED_STEP_KEY, STARTED_KEY, SUPERSEDED_KEY, markedOwners, onlyACopy, storedAsRun, UNSUPPLIED_AT_PARK_KEY, unsuppliedNames, pausedStepIndex, supersededRow, supersedes, withBoundRequests, withoutCopiedCalls } from './thread-rows.js';
 import { HarnessError } from './errors.js';
 
@@ -32,10 +32,12 @@ export interface RecordOptions {
    */
   fence?: { key: string; token: string };
   /**
-   * The tool names the run's turn offered (G-493): which calls of a step
-   * this write parks no source supplies. Honoured only on the runtime's own
-   * in-run write; any other write asks the session's offer, and with no
-   * session to ask, every call of a parking step counts as not supplied.
+   * The tool names offered when the step this write parks was made (G-493):
+   * which of its calls no source supplies. The runtime passes the answer of
+   * the runtime that answers for the session (AgentRuntime #offeredAtPark),
+   * never a sending runtime's own wider offer. Honoured only on the
+   * runtime's own in-run write; any other write asks the session's offer,
+   * and with no runtime to ask, the write is refused (offer_probe_required).
    * @internal
    */
   offered?: readonly string[];
@@ -202,7 +204,14 @@ export class Thread {
   async record(messages: readonly JsonObject[], runId: string | null = null, options: RecordOptions = {}): Promise<ThreadMessage[]> {
     if (messages.length === 0) return [];
     try {
-      return await this.#record(messages, runId, options);
+      // THE BOUNDARY (json.ts, jsonForm): each row is taken ONCE, as the
+      // store will hold it, and only that copy is classified (a parking
+      // step), recorded against (its unsupplied calls), bound and stored. A
+      // value that reads one way in memory and serialises another (a
+      // toJSON(), a getter, a Proxy) can no longer park a step the writer
+      // never saw park.
+      const build = options.build;
+      return await this.#record(storedRows(messages), runId, build === undefined ? options : { ...options, build: (rows) => storedRows(build(rows)) });
     } finally {
       // A write ends the turn's snapshot of this thread (item 7), written or not.
       forgetThreadSnapshot(this.key);
@@ -266,8 +275,8 @@ export class Thread {
     // runtime's own, never waits for it). Refused with nothing written when
     // a parking write has no runtime to ask (offer_probe_required).
     const offered = inRun !== null ? options.offered : undefined;
-    const own = async (): Promise<readonly JsonObject[]> => {
-      const prepared = this.#withUnsupplied(messages, offered);
+    const own = async (rows: readonly JsonObject[]): Promise<readonly JsonObject[]> => {
+      const prepared = this.#withUnsupplied(messages, offered, rows, inRun !== null);
       return prepared instanceof Promise ? await prepared : prepared;
     };
     const guard = options.guard;
@@ -283,10 +292,15 @@ export class Thread {
         // write reads it all: its check is about every stored row.
         const payload = (await store.get(this.key)) ?? {};
         const kept = keptOpen(payload[OPEN_STEP_KEY]);
-        const full = kept === false && guard === undefined && build === undefined ? [] : (await store.readLog(this.key)) ?? [];
+        // So does a host write that parks a step: its record of unsupplied
+        // calls is made against the step as the readers will read it, with
+        // its copies of earlier calls dropped (the runtime's rows are never
+        // read as copies, so its own write needs no read).
+        const hostPark = inRun === null && messages.some(parksStep);
+        const full = kept === false && guard === undefined && build === undefined && !hostPark ? [] : (await store.readLog(this.key)) ?? [];
         const rows = this.#view(full);
         guard?.(rows);
-        const batch = build === undefined ? [...await own()] : build(rows);
+        const batch = build === undefined ? [...await own(rows)] : build(rows);
         const appended = this.#entries(planned(rows, runs(full), batch, inRun, forced), length, runId, inRun !== null);
         // Proved AGAIN, with the write itself (G-472 W2b): a store whose
         // locks expire may have let another worker take the session (and the
@@ -313,7 +327,7 @@ export class Thread {
       const existing = Array.isArray(stored.messages) ? stored.messages.filter(isJsonObject) : [];
       const rows = this.#view(existing);
       guard?.(rows);
-      const batch = build === undefined ? [...await own()] : build(rows);
+      const batch = build === undefined ? [...await own(rows)] : build(rows);
 
       const appended = this.#entries(planned(rows, runs(existing), batch, inRun, forced), existing.length, runId, inRun !== null);
       if (appended.length === 0) return [];
@@ -442,20 +456,28 @@ export class Thread {
    * (offer_probe_required) and nothing is written. The harness's own
    * reading, never the writer's: a flag on any other row is dropped.
    */
-  #withUnsupplied(messages: readonly JsonObject[], offered: readonly string[] | undefined): JsonObject[] | Promise<JsonObject[]> {
-    const parks = (message: JsonObject): boolean => message.type === 'assistant' && Array.isArray(message.tool_approval_requests) && message.tool_approval_requests.length > 0;
-    const flagged = (served: ReadonlySet<string>): JsonObject[] => messages.map((message) => {
-      if (parks(message)) return { ...message, [UNSUPPLIED_AT_PARK_KEY]: unsuppliedNames(message, served) };
+  #withUnsupplied(messages: readonly JsonObject[], offered: readonly string[] | undefined, stored: readonly JsonObject[], harness: boolean): JsonObject[] | Promise<JsonObject[]> {
+    // Each row as the readers will read it, after every stored row (`stored`,
+    // the reader view): a host's exact copy of an earlier call is dropped
+    // there (withoutCopiedCalls), so the record names only the calls the
+    // step will hold. Recorded against the raw row, an entry for a copy
+    // could name, by its id and approval, a NEW call the reader pairs that
+    // approval with, and refuse a call that was supplied.
+    const parking = messages.some(parksStep);
+    const read = parking ? withoutCopiedCalls([...stored, ...messages.map((message) => readerRow(message, harness))]).slice(stored.length) : [];
+    const flagged = (served: ReadonlySet<string>): JsonObject[] => messages.map((message, index) => {
+      if (parksStep(message)) return { ...message, [UNSUPPLIED_AT_PARK_KEY]: unsuppliedNames(read[index] ?? message, served) };
       if (!Object.hasOwn(message, UNSUPPLIED_AT_PARK_KEY)) return message;
       const { [UNSUPPLIED_AT_PARK_KEY]: _claimed, ...rest } = message;
       return rest;
     });
-    if (!messages.some(parks)) return flagged(new Set());
+    if (!parking) return flagged(new Set());
     if (offered !== undefined) return flagged(new Set(offered));
     const probe = this.offerProbe;
     if (probe === null) throw HarnessError.offerProbeRequired();
-    const names = [...new Set(messages.filter(parks).flatMap((message) => (Array.isArray(message.tool_calls) ? message.tool_calls : [])
-      .map((call) => (isJsonObject(call) && typeof call.name === 'string' ? call.name : ''))))];
+    const names = [...new Set(read.filter((row, index) => parksStep(messages[index]!) && row !== undefined)
+      .flatMap((row) => (Array.isArray(row.tool_calls) ? row.tool_calls : [])
+        .map((call) => (isJsonObject(call) && typeof call.name === 'string' ? call.name : ''))))];
     return probe(names).then(flagged, () => flagged(new Set()));
   }
 
@@ -598,6 +620,32 @@ function planned(rows: readonly JsonObject[], runIds: readonly (string | null)[]
   if (denial === null) return plain;
 
   return [...plain.slice(0, at), { message: denial as unknown as JsonObject, own: true }, ...plain.slice(at)];
+}
+
+/**
+ * A parking step: an assistant row asking for approval. Asked of a row's
+ * stored form only (storedRows), the form every reader classifies.
+ */
+function parksStep(message: JsonObject): boolean {
+  return message.type === 'assistant' && Array.isArray(message.tool_approval_requests) && message.tool_approval_requests.length > 0;
+}
+
+/**
+ * The rows of a write as the store will hold them (json.ts, jsonForm): each
+ * taken ONCE, so the rows checked are the rows stored. A row with no JSON
+ * object form is refused, with nothing written; no reader could read it.
+ */
+function storedRows(messages: readonly JsonObject[]): JsonObject[] {
+  return Array.from(messages, (message, index) => {
+    let row: JsonValue | undefined;
+    try {
+      row = jsonForm(message);
+    } catch (error) {
+      throw new TypeError(`Thread row ${index} has no JSON form.`, { cause: error });
+    }
+    if (!isJsonObject(row)) throw new TypeError(`Thread row ${index} is not a JSON object once serialised.`);
+    return row;
+  });
 }
 
 /** The run that recorded each stored entry. */

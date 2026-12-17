@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { validateAgent } from './address.js';
 import type { JsonObject, JsonValue } from './json.js';
-import { isJsonObject } from './json.js';
+import { isJsonObject, jsonForm } from './json.js';
 import { fenceRun, recordingInRun, withThreadSnapshots } from './thread.js';
 import type { Clock } from './store-task-source.js';
 import type { Thread, ThreadMessage } from './thread.js';
@@ -261,6 +261,65 @@ function responseToolCalls(value: unknown): LlmToolCall[] {
     }
   }
   throw new TypeError('The model client returned tool calls that are not a list.');
+}
+
+/**
+ * A model client's response, each top-level field read ONCE (the boundary
+ * rule, json.ts): its provider content and document as their JSON form, its
+ * tool calls kept as the value read (responseToolCalls() then reads that
+ * value once, and plainToolCalls() copies each call). A response that is not
+ * an object is refused.
+ */
+function plainResponse(value: unknown): LlmResponse {
+  if (value === null || typeof value !== 'object') throw new TypeError('The model client returned a response that is not an object.');
+  const raw = value as Record<string, unknown>;
+  const text = raw.text;
+  const finishReason = raw.finishReason;
+  const costUsd = raw.costUsd;
+  const toolCalls = raw.toolCalls;
+  const additionalContent = raw.additionalContent === undefined ? undefined : jsonForm(raw.additionalContent);
+  const structured = raw.structured === undefined ? undefined : jsonForm(raw.structured);
+  return {
+    text: text as string,
+    finishReason: finishReason as string,
+    ...(costUsd === undefined ? {} : { costUsd: costUsd as number | null }),
+    ...(toolCalls === undefined ? {} : { toolCalls: toolCalls as readonly LlmToolCall[] }),
+    ...(additionalContent === undefined ? {} : { additionalContent: additionalContent as JsonObject }),
+    ...(structured === undefined ? {} : { structured }),
+  };
+}
+
+/**
+ * Each call as plain data, each field read ONCE (the boundary rule): its id,
+ * name and provider ids as the values read, so the gate, the stored row and
+ * the run see one value; a toJSON() on the call is never asked (the row is
+ * built from this copy). Its arguments are read once here too, and are made
+ * plain data where they are USED (usable arguments are JSON by definition;
+ * see the turn's step), never here: arguments with no JSON form must stay
+ * recognisable as unusable. A call that is not an object is passed on.
+ */
+function plainToolCalls(calls: readonly LlmToolCall[]): LlmToolCall[] {
+  return calls.map((call) => {
+    if (call === null || typeof call !== 'object') return call;
+    const raw = call as unknown as Record<string, unknown>;
+    const copy: Record<string, unknown> = { id: raw.id, name: raw.name, arguments: raw.arguments };
+    for (const key of ['resultId', 'reasoningId'] as const) {
+      const value = raw[key];
+      if (value !== undefined) copy[key] = value;
+    }
+    const summary = raw.reasoningSummary;
+    if (summary !== undefined) copy.reasoningSummary = summary === null ? null : jsonForm(summary) ?? null;
+    return copy as unknown as LlmToolCall;
+  });
+}
+
+/** Usable arguments as their JSON form, taken once; undefined (unusable) when they have none. */
+function plainArguments(value: JsonObject): unknown {
+  try {
+    return jsonForm(value);
+  } catch {
+    return undefined;
+  }
 }
 
 /** The system clock in whole Unix seconds (the run lease's default clock). */
@@ -699,6 +758,37 @@ export class AgentRuntime {
     } catch {
       return new Set();
     }
+  }
+
+  /**
+   * The tools a step this runtime parks records as offered (G-493). Only the
+   * runtime that ANSWERS for the session says what was offered: the one
+   * registered with the harness, or the one the session was bound to by the
+   * first runtime that served it (Session.servedBy). When that is this
+   * runtime, its turn's own offer is that answer. When it is another, the
+   * answer is the other runtime's offer now, narrowed by this turn's own: a
+   * runtime that merely sends never widens it, so a tool only it offers is
+   * recorded as not supplied, and never runs, whoever resumes.
+   */
+  async #offeredAtPark(session: Session, offered: readonly HarnessTool[], names: readonly string[]): Promise<string[]> {
+    const own = offered.map((tool) => tool.name);
+    const answering = session.planRuntime();
+    if (answering === null || answering === this) return own;
+    const served = await answering.offersNow(session, [...new Set(names)]);
+    return own.filter((name) => served.has(name));
+  }
+
+  /**
+   * Whether the runtime that answers for the session offers each of `names`
+   * now, when that runtime is not this one (#offeredAtPark): null when this
+   * runtime answers (its own offer is the answer). Asked at a resume, so a
+   * resume by a runtime that merely sends never runs what the answering
+   * runtime does not offer, whatever the step's record says.
+   */
+  async #answeringOffer(session: Session, names: readonly string[]): Promise<ReadonlySet<string> | null> {
+    const answering = session.planRuntime();
+    if (answering === null || answering === this) return null;
+    return answering.offersNow(session, [...new Set(names)]);
   }
 
   /** Inspect the offer without a run/handler or logical mutation; reads may purge expired entries. */
@@ -1557,7 +1647,7 @@ export class AgentRuntime {
       // lease takes no further step.
       await this.#leases.get(runId)?.();
       steps?.stepStart();
-      const response = await this.#client({
+      const answered = await this.#client({
         systemPrompt,
         // G-415: a host row is sent without provider content not its own.
         messages: requestView(sent),
@@ -1569,6 +1659,12 @@ export class AgentRuntime {
         ...(schema === undefined ? {} : { schema }),
       });
 
+      // THE BOUNDARY (json.ts, jsonForm): the client's response is read ONCE,
+      // as plain data, and only the copy is gated, stored, sent and run. A
+      // call whose fields read one way to the gate and another to the run
+      // (a getter, a toJSON(), a Proxy) can no longer run a gated tool.
+      // The cost is recorded first: the step was paid for whatever it holds.
+      const response = plainResponse(answered);
       run.ledger.recordSteps(1);
       run.ledger.recordCost(response.costUsd ?? null, session.agent);
       text = response.text;
@@ -1579,14 +1675,19 @@ export class AgentRuntime {
       const unusable = new Set<LlmToolCall>();
       // A call is refused, too, when the provider item it is read from carries
       // arguments core refuses (G-494): the stored row says so, so it never runs.
-      const received = responseToolCalls(response.toolCalls);
+      const received = plainToolCalls(responseToolCalls(response.toolCalls));
       const refusedByItems = sealedCalls(
         received.map((call) => ({ id: call.id, result_id: call.resultId ?? null, arguments: call.arguments as unknown })),
         isJsonObject(response.additionalContent) ? response.additionalContent as JsonObject : null,
       ).refused;
       const toolCalls = received.map((call, at) => {
-        const usable = refusedByItems.has(at) ? null : usableArguments(call.arguments);
-        if (usable !== null) return usable === call.arguments ? call : { ...call, arguments: usable };
+        // Usable arguments are plain JSON data: taken as their JSON form ONCE
+        // (the boundary rule), and checked again as that form, so the host
+        // policy, the digest, the stored row and the run read one value.
+        const checked = refusedByItems.has(at) ? null : usableArguments(call.arguments);
+        const plain = checked === null ? undefined : plainArguments(checked);
+        const usable = plain === undefined ? null : usableArguments(plain);
+        if (usable !== null) return { ...call, arguments: usable };
         const recorded: LlmToolCall = { ...call, arguments: {} };
         unusable.add(recorded);
         return recorded;
@@ -1692,7 +1793,10 @@ export class AgentRuntime {
       // may write a replaced denial BEFORE it (a step another writer
       // recorded during the model request is superseded by this one), so the
       // step is the last row appended, the one assistant row of the write.
-      const recordedStep = (await recordingInRun(runId, () => thread.record([row], runId, { offered: offered.map((tool) => tool.name) }))).filter((entry) => entry.message.type === 'assistant').at(-1);
+      // What was offered is answered by the runtime that answers for the
+      // session, never by one that merely sent (#offeredAtPark).
+      const offeredAtPark = requests.length > 0 ? await this.#offeredAtPark(session, offered, gated.map((call) => call.name)) : offered.map((tool) => tool.name);
+      const recordedStep = (await recordingInRun(runId, () => thread.record([row], runId, { offered: offeredAtPark }))).filter((entry) => entry.message.type === 'assistant').at(-1);
       // Every result row the harness writes for this step names it (round
       // 15): a tool-call step another writer records while a call runs never
       // takes the call's result.
@@ -2009,6 +2113,9 @@ export class AgentRuntime {
       // interrupted and never runs again. No claim, no ttl.
       const thread = live.thread();
       const resolved: { entry: ToolResultEntry; at: number; started: boolean }[] = [];
+      // At the resume too, only the answering runtime says what is offered:
+      // a call it does not offer is not offered here, whichever runtime resumes.
+      const answering = await this.#answeringOffer(live, work.calls.map((call) => call.name));
 
       for (const [index, call] of work.calls.entries()) {
         const input = { id: call.id, name: call.name, arguments: call.arguments, resultId: call.result_id };
@@ -2027,7 +2134,8 @@ export class AgentRuntime {
           const entry = { ...toolResultEntry(input, REPEATED_CALL_ID_RESULT), [NOT_RUN_KEY]: REPEATED_CALL_ID, ...(approvalId === undefined ? {} : { approval_id: approvalId }) };
           steps?.toolResult(call.id, entry.result, { ok: false, code: 'approval_denied', refused: true });
           resolved.push({ entry, at, started: false });
-        } else if (work.unsupplied.has(at) || (!offered.some((tool) => tool.name === call.name) && (requested === undefined || requested.includes(call.name)))) {
+        } else if (work.unsupplied.has(at) || (answering !== null && !answering.has(call.name))
+          || (!offered.some((tool) => tool.name === call.name) && (requested === undefined || requested.includes(call.name)))) {
           // A call whose tool no source supplied when its step parked (G-493)
           // is answered the same way, whatever was decided or registered since.
           // NOT OFFERED (G-472 E2, the reference's rule): a tool the mode lists
@@ -2479,7 +2587,7 @@ export async function recordApproval(
   approved: boolean,
   reason: string | null = null,
 ): Promise<void> {
-  await writeDecisionsLocked(session, [{ approvalId, approved, reason }]);
+  await writeDecisionsLocked(session, assertDecisions([{ approvalId, approved, reason }]));
 }
 
 /**
@@ -2711,16 +2819,29 @@ function assertDecisions(decisions: unknown): ApprovalDecision[] {
     throw new TypeError('A decision list needs at least one decision.');
   }
 
-  return decisions.map((decision: unknown) => {
-    const candidate = decision as Partial<ApprovalDecision> | null;
-    if (candidate === null || typeof candidate !== 'object'
-      || typeof candidate.approvalId !== 'string' || candidate.approvalId === ''
-      || typeof candidate.approved !== 'boolean'
-      || (candidate.reason !== undefined && candidate.reason !== null && typeof candidate.reason !== 'string')) {
-      throw new TypeError('A decision is { approvalId: nonempty string, approved: boolean, reason?: string | null }.');
+  // THE BOUNDARY (json.ts, jsonForm): each decision is copied ONCE, from its
+  // own DATA properties, and only the copy is checked, pending-checked,
+  // evented and written. An accessor is refused (it could answer the check
+  // one way and the write another); a toJSON() is never asked (the copy is
+  // what is stored, so the stored form is the checked form).
+  const shape = 'A decision is { approvalId: nonempty string, approved: boolean, reason?: string | null }, as plain data.';
+  return Array.from(decisions as readonly unknown[], (decision: unknown) => {
+    if (decision === null || typeof decision !== 'object') throw new TypeError(shape);
+    const field = (key: string): unknown => {
+      const descriptor = Object.getOwnPropertyDescriptor(decision, key);
+      if (descriptor === undefined) return undefined;
+      if (!('value' in descriptor)) throw new TypeError(shape);
+      return descriptor.value;
+    };
+    const approvalId = field('approvalId');
+    const approved = field('approved');
+    const reason = field('reason');
+    if (typeof approvalId !== 'string' || approvalId === '' || typeof approved !== 'boolean'
+      || (reason !== undefined && reason !== null && typeof reason !== 'string')) {
+      throw new TypeError(shape);
     }
 
-    return { approvalId: candidate.approvalId, approved: candidate.approved, reason: candidate.reason ?? null };
+    return { approvalId, approved, reason: reason ?? null };
   });
 }
 
