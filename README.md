@@ -542,8 +542,8 @@ the same JSON the PHP reference's `PromptLayout::toArray()` returns:
 
 Provider content the harness stores and replays (`content_blocks`,
 `thinking_blocks`, `provider_tool_results`) never keeps a cache mark of its
-own: a block's `cache_control`, and that of each block inside a provider-tool
-result, is removed when the row is written and whenever it is read, so a
+own: a block's `cache_control`, and that of each block in a result's
+`content` (whatever the result's type is called), is removed when the row is written and whenever it is read, so a
 replayed step never carries a mark nobody placed. Nothing else changes: a
 tool call's `input` (an argument named `cache_control` included) and a
 thinking `signature` are kept byte for byte.

@@ -338,7 +338,9 @@ const REPLAYED_PROVIDER_LISTS = ['content_blocks', 'thinking_blocks', 'provider_
  * written and whenever one is read, so rows stored earlier are cleaned too.
  *
  * Only marks are removed: a block's own `cache_control`, and that of each
- * block inside a provider-tool result's `content`. Nothing inside a block's
+ * block in its `content` list (a result's blocks: a provider-tool result, a
+ * `tool_result`, any entry of `provider_tool_results`, whatever its type is
+ * called; the position decides, not the type). Nothing inside a block's
  * other fields is touched: a tool call's `input` is what the model sent and
  * what ran, and an argument named `cache_control` there is kept byte for
  * byte, as is every other field (a thinking `signature` included). The row
@@ -359,8 +361,11 @@ export function withoutReplayedCacheMarks(message: JsonObject): JsonObject {
 
 const isBlock = (value: unknown): value is JsonObject => typeof value === 'object' && value !== null && !Array.isArray(value);
 const hasOwnMark = (block: JsonObject): boolean => Object.prototype.hasOwnProperty.call(block, 'cache_control');
-/** A provider-tool result block: its `content` holds blocks of their own (`web_search_tool_result`, `web_fetch_tool_result`, ...). */
-const isToolResultBlock = (block: JsonObject): boolean => typeof block.type === 'string' && block.type.endsWith('_tool_result');
+/**
+ * A block whose `content` is a list of blocks: a result of any type. A tool
+ * call keeps its arguments in `input`, which is never read here.
+ */
+const isToolResultBlock = (block: JsonObject): boolean => Array.isArray(block.content);
 
 function markedBlock(value: unknown): boolean {
   if (!isBlock(value)) return false;

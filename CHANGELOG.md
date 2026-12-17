@@ -25,8 +25,8 @@
   before.
 - Stored provider content (`content_blocks`, `thinking_blocks`,
   `provider_tool_results`) keeps no cache mark of its own: a block's
-  `cache_control`, and that of each block inside a provider-tool result, is
-  removed when the row is written and whenever a row is read, so a replayed
+  `cache_control`, and that of each block in a result's `content` (whatever
+  the result's type is called), is removed when the row is written and whenever a row is read, so a replayed
   step never carries a mark nobody placed. A tool call's `input` and a
   thinking `signature` are kept byte for byte.
 - The layout is built once per run and each model call gets one copy; a
