@@ -709,6 +709,12 @@ can have the write land anyway. It says so once per store, through
 `console.warn`. Implement `putIfLease` (and `appendLogIfLease` on an append-log
 store) to close it.
 
+A decision is written only while its writer still holds the session lock. A
+writer whose lock lapsed while another took the lock and decided writes
+nothing, and fails with `session_lock_lost`. The harness keeps a token for that
+at `<sessionKey>:write-fence` in the thread's store, and writes the decision
+with `putIfLease` / `appendLogIfLease` where the store has them.
+
 A decision must answer an approval the session is waiting on. `recordApproval()`,
 `recordDecisions()` and `streamDecision()` reject with a `HarnessError` coded
 `approval_not_pending` for an approval id the run never issued, or one already

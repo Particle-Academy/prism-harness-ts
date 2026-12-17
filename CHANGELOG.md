@@ -43,7 +43,14 @@
 - A host's exact copy of a parked step does not end that step: its approvals
   stay pending and its calls run once.
 - A result recorded for a call whose arguments are not a JSON object carries
-  `{}` as its `args`.
+  `{}` as its `args`, and the provider items the runtime keeps with its step
+  (Responses `output_items`, Anthropic `content_blocks`) hold `"]"` in place of
+  that call's arguments: the text the model sent is never stored.
+- A decision (`recordApproval()`, `recordDecisions()`, `decide()`,
+  `streamDecision()`) is written only while its writer still holds the session
+  lock: one whose lock lapsed while another writer took it writes nothing and
+  fails with `session_lock_lost`. A denial recorded after an approval, before
+  the call starts, still revokes it.
 - A paused call whose tool the mode lists but nothing supplies to the session
   (or the authorizer does not offer) is answered "Tool call was not run because
   its tool is not offered" when the run resumes. That is its one outcome
