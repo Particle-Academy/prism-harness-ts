@@ -187,6 +187,22 @@ describe('one turn per run of call rows', () => {
     expect(() => withWireIds([step([['c1', 'Paris'], ['c1', 'Rome']]), named])).toThrow(expect.objectContaining({ code: 'duplicate_tool_call_id' }));
   });
 
+  it('a same-id result with absent or empty arguments makes no claim: it pairs in order', () => {
+    const bare = results([['c1', 'Paris'], ['c1', 'Rome']]);
+    delete (bare.tool_results as JsonObject[])[0]!.args;
+    (bare.tool_results as JsonObject[])[1]!.args = {};
+    expect(wire(withWireIds([step([['c1', 'Paris'], ['c1', 'Rome']]), bare])).ids).toEqual(['c1', 'c1_1']);
+    expect((withWireIds([step([['c1', 'Paris'], ['c1', 'Rome']]), bare])[1]!.tool_results as JsonObject[]).map((entry) => entry.tool_call_id)).toEqual(['c1', 'c1_1']);
+    // A 0.3.0 result row (one per call, no arguments) reads as {}: no claim either.
+    const legacy = (city: string): JsonObject => ({ type: 'tool_result', tool_call_id: 'c1', name: 'weather', result: city });
+    expect(() => requestView([step([['c1', 'Paris'], ['c1', 'Rome']]), legacy('Paris'), legacy('Rome')])).not.toThrow();
+  });
+
+  it('more same-id results than calls is refused', () => {
+    expect(() => withWireIds([step([['c1', 'Paris'], ['c1', 'Rome']]), results([['c1', 'Paris'], ['c1', 'Rome'], ['c1', 'Rome']])]))
+      .toThrow(expect.objectContaining({ code: 'duplicate_tool_call_id' }));
+  });
+
   it('same-id results in call order pair in order; distinct ids pair by id, in any order', () => {
     expect(wire(withWireIds([step([['c1', 'Paris'], ['c1', 'Rome']]), results([['c1', 'Paris'], ['c1', 'Rome']])])).pairs)
       .toEqual([['c1', '{"city":"Paris"}', '{"city":"Paris"}'], ['c1_1', '{"city":"Rome"}', '{"city":"Rome"}']]);
