@@ -928,7 +928,7 @@ export class Session {
 
   async failRun(id: string, failure: string): Promise<this> {
     // Kept DURABLY too, and first (G-500): whether an approval this run
-    // consumed may still run is read from it (runEndedFailed), never from
+    // consumed may still run is read from it (runRecord), never from
     // the run slot a later run replaces, nor from answers the run may have
     // failed to write.
     try {
@@ -941,16 +941,20 @@ export class Session {
   }
 
   /**
-   * Whether the run `id` ended failed, by the durable record failRun keeps
-   * (G-500). The newest RUN_HISTORY failed runs are kept.
+   * What the durable records say of the run `id` (G-500): `failed` when
+   * failRun recorded it, `recorded` when it began here and is not recorded
+   * failed, `missing` when no record of it is kept (never begun here, or
+   * aged out: the newest RUN_HISTORY of each are kept). A caller deciding
+   * whether an approval may still run treats `missing` as `failed`.
    *
    * @internal Read by the runtime.
    */
-  async runEndedFailed(id: string): Promise<boolean> {
-    const stored = await this.#durable.get(this.#failedRunsKey());
-    const runs = stored?.runs;
+  async runRecord(id: string): Promise<'failed' | 'recorded' | 'missing'> {
+    const failed = (await this.#durable.get(this.#failedRunsKey()))?.runs;
+    if (isJsonObject(failed) && Object.hasOwn(failed, id)) return 'failed';
+    const begun = (await this.#durable.get(this.#runTreesKey()))?.runs;
 
-    return isJsonObject(runs) && Object.hasOwn(runs, id);
+    return isJsonObject(begun) && Object.hasOwn(begun, id) ? 'recorded' : 'missing';
   }
 
   async #rememberFailedRun(id: string): Promise<void> {

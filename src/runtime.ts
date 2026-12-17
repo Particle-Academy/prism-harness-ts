@@ -262,7 +262,7 @@ const CHILD_RUN_REVOKED_RESULT = 'Not run: an earlier call in this step was refu
  * has since ended failed (G-500): never run on it. One fixed text in every
  * language.
  */
-const FAILED_RUN_APPROVAL_RESULT = 'Not run: the run this approval was decided into ended failed.';
+const FAILED_RUN_APPROVAL_RESULT = 'Not run: the run this call was approved in ended failed.';
 
 const REFUSED_CALL: ToolCallOutcome = { ok: false, code: 'tool_call_refused', refused: true };
 
@@ -1820,7 +1820,8 @@ export class AgentRuntime {
       // the run has since ended FAILED, the approvals it consumed never run in
       // a later run, whether or not it managed to write the step's answers:
       // approval, then its run, then that run's status, read from the durable
-      // record. A decision recorded after it was never that run's.
+      // record; a run whose record is missing or aged out counts as failed
+      // (fail closed). A decision recorded after it was never that run's.
       const failedRunStart = await this.#failedRunStart(live, thread, work.position, runId);
       const decisionRows = failedRunStart === null ? [] : await thread.readerRows();
       const consumedByFailedRun = (approvalId: string): boolean => {
@@ -1961,7 +1962,8 @@ export class AgentRuntime {
    * The row index of the LAST started row an earlier run wrote for an
    * APPROVED call of the step at `position` (one it resolved from the step's
    * decisions), among runs that have since ended failed by the durable
-   * record (G-500); null when there is none. The current run's own rows, and
+   * record, or whose record is missing or aged out (G-500: fail closed);
+   * null when there is none. The current run's own rows, and
    * a started row for a call that needed no approval (written before any
    * decision), never count.
    */
@@ -1978,7 +1980,7 @@ export class AgentRuntime {
     }
     let latest: number | null = null;
     for (const [run, at] of starts) {
-      if (await session.runEndedFailed(run)) latest = Math.max(latest ?? -1, at);
+      if (await session.runRecord(run) !== 'recorded') latest = Math.max(latest ?? -1, at);
     }
 
     return latest;
