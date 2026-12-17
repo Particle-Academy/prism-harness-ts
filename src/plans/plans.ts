@@ -150,10 +150,19 @@ export class Plans {
     return typeof plan === 'object' && plan !== null && !Array.isArray(plan) ? plan as unknown as Plan : null;
   }
 
-  /** Write a plan, compare-and-set on its revision. Refused with `plan.conflict` when the stored revision is not the one read. */
+  /**
+   * Write a plan, compare-and-set on its revision. Refused with `plan.conflict` when the stored revision is not the one read.
+   *
+   * A write made through a session a run is running on (its plan tools, its
+   * plan context, its plan bookkeeping) is that run's own: it lands only
+   * while the run still holds its lease, else nothing is written and it is
+   * refused session_lock_lost. A host's write through a session of its own
+   * is not fenced.
+   */
   async write(session: Session, plan: Plan, expectedRevision: number | null): Promise<void> {
     const store = session.planStore();
     const name = key(session.key());
+    const fence = session.heldRunFence();
     await store.withLock(name, async () => {
       const current = (await store.get(name))?.plan;
       const live = typeof current === 'object' && current !== null && !Array.isArray(current) ? current as unknown as Plan : null;
@@ -161,10 +170,10 @@ export class Plans {
       if (revision !== expectedRevision && !(expectedRevision === null && live !== null && !PlanMachine.isLive(live))) {
         throw PlanRefused.because('plan.conflict');
       }
-      await store.put(name, { plan: plan as unknown as JsonObject });
+      await writeAsRun(store, name, { plan: plan as unknown as JsonObject }, fence);
     }, 10, 5);
 
-    await this.#indexed(session.key(), plan);
+    await this.#indexed(session.key(), plan, fence);
     this.#announce(session, plan);
   }
 
@@ -193,14 +202,14 @@ export class Plans {
     return this.mutate(session, (current) => PlanMachine.reconcile(current, pending, decided, this.now(), runId, superseding, ended));
   }
 
-  async #indexed(sessionKey: string, plan: Plan): Promise<void> {
+  async #indexed(sessionKey: string, plan: Plan, fence: RunWriteFence | null): Promise<void> {
     const store = this.#indexStore();
     if (store === null) return;
     await store.withLock(Plans.INDEX_KEY, async () => {
       const index = { ...((await store.get(Plans.INDEX_KEY)) ?? {}) };
       if (PlanMachine.isLive(plan)) index[sessionKey] = plan.id;
       else delete index[sessionKey];
-      await store.put(Plans.INDEX_KEY, index);
+      await writeAsRun(store, Plans.INDEX_KEY, index, fence);
     }, 10, 5);
   }
 
@@ -256,6 +265,8 @@ export class Plans {
     try {
       await this.reconciled(session);
     } catch (error) {
+      // A run that lost its lease is refused, as for any of its own writes.
+      if (HarnessError.isLeaseLost(error)) throw error;
       // The run is over either way; the next advance reconciles again.
       reportQuietly(error);
     }
@@ -284,6 +295,8 @@ export class Plans {
     try {
       plan = await this.reconciled(session, prompt !== '', await this.runId(session));
     } catch (error) {
+      // A run that lost its lease is refused, as for any of its own writes.
+      if (HarnessError.isLeaseLost(error)) throw error;
       reportQuietly(error);
 
       return '';

@@ -1476,6 +1476,19 @@ export class Session {
     return held === undefined ? null : { session: this, token: held.token, runId, clock: held.clock };
   }
 
+  /**
+   * The fence of the run this Session object is running now: the lease it
+   * took most recently and still holds, or null when it holds none (a host's
+   * own session object). A write a run makes through this object (its plan,
+   * from its plan tools, its plan context and its plan bookkeeping) is fenced
+   * by it; a host's write through an object of its own is not. @internal
+   */
+  heldRunFence(): RunWriteFence | null {
+    let last: string | null = null;
+    for (const runId of this.#runLeases.keys()) last = runId;
+    return last === null ? null : this.runFence(last);
+  }
+
   /** @internal The shared fenced write (lease-write.ts), on Session for its callers. */
   static writeAsRun = writeAsRun;
 
