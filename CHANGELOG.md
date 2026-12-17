@@ -4,6 +4,8 @@
 
 ### Changed (breaking for client implementers): clients receive tool descriptors, not tools
 
+BREAKING CHANGE: LlmRequest.tools carries read-only tool descriptors (name, description, parameters); a client that called handle() must return a tool call and let the runtime dispatch it.
+
 - `LlmRequest.tools` is now `readonly LlmToolDescriptor[]`: frozen plain data
   holding `name`, `description` (or `null`) and `parameters` (the tool's JSON
   Schema, or `null` when it declares none). It no longer carries the
