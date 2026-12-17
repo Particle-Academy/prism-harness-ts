@@ -236,3 +236,45 @@ describe('G-472 (PHP review shape 2): a decision is written only while its write
     expect(w.ran).toEqual([]);
   });
 });
+
+describe('G-472 (coordinator ruling, identical name in every language): a lapsed resumer', () => {
+  const pairs: [boolean, boolean][] = [[true, true], [true, false], [false, true]];
+  for (const path of ['decide', 'streamDecision'] as const) {
+    for (const [first, second] of pairs) {
+      it(`writes no decision for a resumer whose lease lapsed after its pending check, while another worker decided and ran (${path}, ${first ? 'approve' : 'deny'} then ${second ? 'approve' : 'deny'})`, async () => {
+        const w = rig(['slow']);
+        w.a.queue.push({ text: '', finishReason: 'tool_calls', toolCalls: [{ id: 'c1', name: 'slow', arguments: { n: 1 } }] });
+        const parked = await w.a.runtime.send(w.a.session(), 'go');
+        const approval = parked.pendingApprovals[0]!.id;
+        const thread = `${w.a.session().key()}:thread`;
+        // Armed once A has taken its fence (under the session lock); fired as
+        // A's decision write takes the thread lock, after its pending check.
+        let armed = false;
+        let fired = false;
+        w.durable.afterPut = async (key) => { if (!armed && !fired && key.endsWith(':write-fence')) armed = true; };
+        w.durable.beforeLock = async (key) => {
+          if (!armed || fired || key !== thread) return;
+          fired = true;
+          w.durable.afterPut = null;
+          w.durable.beforeLock = null;
+          w.clock.now += 3600;
+          await w.b.runtime.decide(w.b.session(), approval, second);
+          await w.b.runtime.send(w.b.session(), '');
+        };
+        const decided = path === 'decide'
+          ? w.a.runtime.decide(w.a.session(), approval, first)
+          : drain(w.a.runtime.streamDecision(w.a.session(), [{ approvalId: approval, approved: first }]));
+        expect(await code(decided)).toBe('session_lock_lost');
+        expect(fired).toBe(true);
+        // A decision row is a result row that answers no call (the decision
+        // path writes it); the resume's own result row repeats the response.
+        const decisions = (await rows(w.b.session()))
+          .filter((row) => row.type === 'tool_result' && (row.tool_results as JsonObject[]).length === 0)
+          .flatMap((row) => row.tool_approval_responses as JsonObject[])
+          .filter((response) => response.approval_id === approval);
+        expect(decisions.map((response) => response.approved)).toEqual([second]);
+        expect(w.ran).toEqual(second ? ['B:slow:1'] : []);
+      });
+    }
+  }
+});
