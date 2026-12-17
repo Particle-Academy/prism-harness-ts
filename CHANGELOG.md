@@ -106,11 +106,9 @@
   accepted and replaces the step. A tool the mode lists that nothing supplies
   is not offered on any turn; a tool added by name that the mode does not list
   is still refused with `tool_not_available`.
-- **BREAKING:** a step that asks for approval is written only when a runtime
-  can record which of its tools are offered. Through a session whose harness
-  has no runtime and which no runtime has served, it is refused with the new
-  code `offer_probe_required`, and nothing is written. Register the runtime:
-  `new PrismHarness({ ..., runtime })`.
+- A step that asks for approval, written through a session whose harness has
+  no runtime and which no runtime has served, is recorded without its offer
+  record, and can only be denied.
 - A refused call's provider items are sealed by the call's identity (its id
   or its result id, either way round), whatever the item's type, in
   `output_items`, `content_blocks` and `tool_calls`; each argument field holds

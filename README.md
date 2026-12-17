@@ -648,9 +648,10 @@ const harness = new PrismHarness({ drivers, stores, runtime });
 ```
 
 A step that asks for approval, written through a session whose harness has no
-runtime and which no runtime has served, is refused with
-`offer_probe_required`, and nothing is written. A session the runtime has
-already run a turn on is served by it too.
+runtime and which no runtime has served, is recorded without its offer record.
+A session the runtime has already run a turn on is served by it too.
+
+A parked step written by the host can only be denied.
 
 A step you record yourself that asks a call again under an earlier call's id,
 tool and arguments is a copy, whether the earlier call is still open or was

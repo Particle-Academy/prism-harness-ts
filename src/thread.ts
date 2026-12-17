@@ -441,17 +441,18 @@ export class Thread {
    * `messages` with each parking step (an assistant row asking for approval)
    * carrying UNSUPPLIED_AT_PARK_KEY: its calls whose tool this session's
    * offer does not serve now (`offered`, the runtime's own turn, or the
-   * session's probe), by identity. With neither, the write is refused
-   * (offer_probe_required) and nothing is written. The harness's own
-   * reading, never the writer's: a flag on any other row is dropped.
+   * session's probe), by identity. With neither, the step is recorded
+   * without the flag: it then has no offer record the harness can verify,
+   * and can only be denied. The harness's own reading, never the writer's:
+   * a flag on any other row is dropped.
    */
   #withUnsupplied(messages: readonly JsonObject[], offered: readonly string[] | undefined, own: boolean): JsonObject[] | Promise<JsonObject[]> {
     const parks = (message: JsonObject): boolean => message.type === 'assistant' && Array.isArray(message.tool_approval_requests) && message.tool_approval_requests.length > 0;
-    const flagged = (served: ReadonlySet<string>): JsonObject[] => messages.map((message) => {
+    const flagged = (served: ReadonlySet<string> | null): JsonObject[] => messages.map((message) => {
       // The park mark is the harness's own as well: the runtime's own park
       // gets a fresh one, and a mark any writer passed is dropped.
       const { [UNSUPPLIED_AT_PARK_KEY]: _claimed, [PARK_MARK_KEY]: _mark, ...rest } = message;
-      if (parks(message)) {
+      if (parks(message) && served !== null) {
         return { ...rest, [UNSUPPLIED_AT_PARK_KEY]: unsuppliedNames(message, served), ...(own ? { [PARK_MARK_KEY]: randomBytes(16).toString('hex') } : {}) };
       }
       return Object.hasOwn(message, UNSUPPLIED_AT_PARK_KEY) || Object.hasOwn(message, PARK_MARK_KEY) ? rest : message;
@@ -459,7 +460,7 @@ export class Thread {
     if (!messages.some(parks)) return flagged(new Set());
     if (offered !== undefined) return flagged(new Set(offered));
     const probe = this.offerProbe;
-    if (probe === null) throw HarnessError.offerProbeRequired();
+    if (probe === null) return flagged(null);
     const names = [...new Set(messages.filter(parks).flatMap((message) => (Array.isArray(message.tool_calls) ? message.tool_calls : [])
       .map((call) => (isJsonObject(call) && typeof call.name === 'string' ? call.name : ''))))];
     return probe(names).then(flagged, () => flagged(new Set()));
