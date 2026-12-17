@@ -19,8 +19,10 @@ import { writeAsRun } from '../src/lease-write.js';
 
 // More of a run's own writes, each probed where the run makes it: the run
 // state beginRun writes, a fenced write whose own lease lapses while it waits
-// for its ancestors' lease locks, and the rows of a person's message a run
-// delivers at a step boundary, with the inbox that message came from.
+// for its ancestors' lease locks (a stored value and a thread row), a fenced
+// forget whose lease is retaken just before it, and the rows of a person's
+// message a run delivers at a step boundary, with the inbox that message
+// came from.
 // Offline; every store is in memory; the clock is a variable.
 
 const network = vi.fn(() => { throw new Error('A test tried to use the network.'); });
@@ -121,6 +123,32 @@ describe('a fenced write that waits for its ancestors\' lease locks', () => {
   });
 });
 
+describe('a fenced forget', () => {
+  it('is refused when its own lease is retaken just before the forget takes the lease lock: the key stays', async () => {
+    const w = single();
+    const clock = () => w.clock.now;
+    const session = w.session();
+    await session.takeRunLease('run_a', TTL, w.clock.now, false, clock);
+    const fence = session.runFence('run_a')!;
+    await w.ephemeral.put('probe:key', { x: 1 });
+    // The run's own entry is judged held first; another worker then retakes
+    // the lease just before the forget takes the lease record's lock.
+    let retaken = false;
+    w.ephemeral.beforeLock = async (key) => {
+      if (retaken || key !== `${w.leaseKey}-lock`) return;
+      retaken = true;
+      await w.ephemeral.put(w.leaseKey, { token: 'b'.repeat(32), until: w.clock.now + TTL, runs: { run_b: w.clock.now + TTL } });
+    };
+
+    const outcome = await writeAsRun(w.ephemeral, 'probe:key', 'forget', fence).then(() => 'forgotten', (error: unknown) => codeOf(error));
+    w.ephemeral.beforeLock = null;
+
+    expect(retaken).toBe(true);
+    expect(outcome).toBe('session_lock_lost');
+    expect(await w.ephemeral.get('probe:key')).toEqual({ x: 1 });
+  });
+});
+
 describe("a person's message a child run delivers at a step boundary", () => {
   function nested() {
     const clock = { now: 1_800_000_000 };
@@ -202,4 +230,33 @@ describe("a person's message a child run delivers at a step boundary", () => {
       expect(JSON.stringify(await w.durable.get(`${w.childKey}:inject`))).toBe(inbox);
     });
   }
+
+  it("a child's row write whose own lease lapses while it waits for its parent's lease lock writes no row", async () => {
+    const w = nested();
+    let lapsed = false;
+    // While the child's first thread-row write waits for the parent's lease
+    // lock (the lock taken from the thread's write, after that write has
+    // judged the child's lease held), the parent's worker renews the
+    // parent's lease and the child's own lease lapses.
+    w.ephemeral.beforeLock = async (key) => {
+      if (lapsed || key !== `${w.parentKey}:lease-lock`) return;
+      if (!(new Error().stack ?? '').replace(/[\\]/g, '/').includes('/src/thread.ts')) return;
+      lapsed = true;
+      const parent = (await w.ephemeral.get(`${w.parentKey}:lease`))!;
+      const runs = Object.fromEntries(Object.entries(parent.runs as Record<string, number>).map(([run, until]) => [run, until + 1000]));
+      await w.ephemeral.put(`${w.parentKey}:lease`, { ...parent, until: (parent.until as number) + 1000, runs });
+      w.clock.now += TTL + 1;
+    };
+
+    const failure = await w.runtime.send(w.session(), 'go').then(() => null, (error: unknown) => error);
+
+    expect(lapsed).toBe(true);
+    // The child wrote nothing and asked nothing; its parent, still held,
+    // gets the child's failure as that call's result and finishes.
+    expect(failure).toBeNull();
+    expect(w.childRequests()).toBe(0);
+    const stored = await w.durable.get(`${w.childKey}:thread`);
+    expect(Array.isArray(stored?.messages) ? stored.messages.length : 0).toBe(0);
+    expect(JSON.stringify(await w.durable.get(`${w.parentKey}:thread`))).toContain('did not run: it failed (HarnessError session_lock_lost)');
+  });
 });
