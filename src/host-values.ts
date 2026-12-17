@@ -58,7 +58,8 @@ export function readFields(value: object, fields: readonly string[]): Record<str
 }
 
 /**
- * The identifier fields of every kind, in either spelling. One that is
+ * The identifier fields of every kind, in either spelling: every field a
+ * stored row is matched or keyed by, an id or a name. One that is
  * present (neither null nor undefined) must be a primitive string: an object
  * standing in for one (a String object, or a value whose toJSON() and
  * toString() say different things) is refused even when its JSON form is a
@@ -67,7 +68,7 @@ export function readFields(value: object, fields: readonly string[]): Record<str
  */
 const IDENTIFIERS: ReadonlySet<string> = new Set([
   'id', 'name', 'resultId', 'result_id', 'reasoningId', 'reasoning_id',
-  'approval_id', 'approvalId', 'tool_call_id', 'tool_call_result_id',
+  'approval_id', 'approvalId', 'tool_call_id', 'tool_call_result_id', 'tool_name', 'toolName',
 ]);
 
 /**
