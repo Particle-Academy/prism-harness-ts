@@ -234,6 +234,11 @@ describe('provider tools on a mode', () => {
       [{ type: 'web_fetch_20250910', name: 'web_fetch', options: { x: new Date() } }]))
       .toThrow(expect.objectContaining({ code: 'mode_malformed', message: expect.stringContaining('Harness mode [direct] declares') }));
 
+    // Copied once only here, so a `__proto__` key must be refused, not assigned.
+    expect(() => new AgentMode('direct', '', [], [], 1, {}, [], {}, null, null, [], false, undefined, undefined, undefined,
+      [{ type: 'web_fetch_20250910', name: 'web_fetch', options: JSON.parse('{"__proto__":{"cache_control":{"type":"ephemeral"}}}') as unknown }]))
+      .toThrow(expect.objectContaining({ code: 'mode_malformed' }));
+
     const mode = new AgentMode('direct', '', [], [], 1, {}, [], {}, null, null, [], false, undefined, undefined, undefined, [{ type: 'web_fetch_20250910', name: 'web_fetch' }]);
     expect(mode.providerTools).toEqual([{ type: 'web_fetch_20250910', name: 'web_fetch', options: {} }]);
   });
