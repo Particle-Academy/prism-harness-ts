@@ -238,3 +238,70 @@ describe('renewal chains up the run tree', () => {
     expect((await session().run())?.status).toBe('completed');
   });
 });
+
+describe("a child's lease is held only while every lease above it is", () => {
+  for (const during of ['model call', 'tool call'] as const) {
+    it(`the parent's lease retaken during the child's ${during}: the child writes no row and no state, asks nothing more, and leaves the lease as the other worker wrote it`, async () => {
+      const clock = { now: 1_800_000_000 };
+      const ephemeral = new Store('volatile');
+      const durable = new Store('durable');
+      const modes = new ModeRegistry({
+        default: 'chat',
+        modes: {
+          chat: { system_prompt: 'Parent.', tools: ['research'], max_steps: 6, subagents: { research: { mode: 'research' } } } as ModeConfig,
+          research: { system_prompt: 'Child.', tools: ['step'], max_steps: 6 } as ModeConfig,
+        },
+      });
+      const harness = (): PrismHarness => new PrismHarness({ drivers: { e: () => ephemeral, d: () => durable }, stores: { ephemeral: 'e', durable: 'd' }, runtime });
+      const session = (scope = 'chat') => harness().for({ type: 'User', id: 1 }).session(scope);
+      const leaseKey = (): string => `${session().key()}:lease`;
+      const childKey = (): string => session('chat::sub::research').key();
+      const snapshot = async (): Promise<string[]> => [
+        JSON.stringify(await durable.get(`${childKey()}:thread`)),
+        JSON.stringify(await ephemeral.get(`${childKey()}:ephemeral`)),
+        JSON.stringify(await durable.get(`${childKey()}:durable`)),
+      ];
+      let lease = '';
+      let left: string[] = [];
+      // Another worker takes the parent's lease (a new token, its own entry);
+      // the child's own lease is still unexpired and still its own.
+      const retake = async (): Promise<void> => {
+        await ephemeral.withLock(`${leaseKey()}-lock`, async () => {
+          await ephemeral.put(leaseKey(), { token: 'b'.repeat(32), until: clock.now + TTL, runs: { run_b: clock.now + TTL } });
+        });
+        lease = JSON.stringify(await ephemeral.get(leaseKey()));
+        left = await snapshot();
+      };
+      const tools = new ToolRegistry().register({ name: 'step', handle: async () => {
+        if (during === 'tool call') await retake();
+        return 'stepped';
+      } });
+      let child = 0;
+      const runtime: AgentRuntime = new AgentRuntime({
+        clock: () => clock.now,
+        config: { lock_ttl: TTL, lock_wait: 0 },
+        modes,
+        tools,
+        client: async (request: LlmRequest): Promise<LlmResponse> => {
+          if (JSON.stringify(request).includes('Child.')) {
+            child += 1;
+            if (during === 'model call' && child === 1) await retake();
+            return child === 1 ? toolStep('c1') : { text: 'child done', finishReason: 'stop' };
+          }
+          return { text: '', finishReason: 'tool_calls', toolCalls: [{ id: 'd1', name: 'research', arguments: { task: 'dig' } }] };
+        },
+      } as ConstructorParameters<typeof AgentRuntime>[0]);
+      tools.register(new SubagentRunner(harness(), runtime).tool(modes.resolve('chat').subagents.research!, session(), RunContext.root('host', new RunBudget(100)), 'host_run'));
+
+      const failure = await runtime.send(session(), 'go').then(() => null, (error: unknown) => error);
+
+      expect(codeOf(failure)).toBe('session_lock_lost');
+      expect(child).toBe(1);
+      expect(left.length).toBe(3);
+      // No step row, no result row, no run state: the child's records are as they were at the retake.
+      expect(await snapshot()).toEqual(left);
+      expect(lease).toContain('run_b');
+      expect(JSON.stringify(await ephemeral.get(leaseKey()))).toBe(lease);
+    });
+  }
+});
