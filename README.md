@@ -736,14 +736,27 @@ holds its lease does not end the run another worker began.
 Every durable write a run makes on its own behalf is made only while it still
 holds its lease: its thread rows, its run state, its entry in the session's
 run history, the records of a subagent it starts (and their confirmation or
-undo), the model's `complete_task` tool, and the budget it gives back when it
+undo), the model's `complete_task` tool, its plan records (the plan, the
+live-plans index, and what the plan tools, the turn's plan context and its
+end-of-turn bookkeeping write), and the budget it gives back when it
 ends (a run tree's or a delegation's settle, a plan step's settle, the release
-of a start's holds). A subagent's records are written by the run that started
+of a start's holds). A plan tool call whose write is refused ends the run with
+`session_lock_lost`. A child start that fails and cannot be undone because the
+parent's lease no longer holds fails with `session_lock_lost`, and the start's
+own failure is its `cause`. A subagent's records are written by the run that started
 it, so they are fenced by that run's lease. A write of budget a run takes
 (a hold) is not fenced, so a stale run can over-charge a budget until its hold
 expires, never under-charge it. A refused write writes nothing; a refused
 budget release is not reported as a failure. Writes you make yourself (your own
 `thread().record()`, `tasks().release()`, `usingModel()`) are never fenced.
+
+The session lock and the run lease do different jobs. The session lock is a
+short mutex: it lasts `lock_ttl` from when it is taken, is never extended, and
+only keeps two writers out of the same step at once. The run lease is what
+authorises a run's writes. A resumed turn and a decision write are both
+checked against it, so a run whose session lock lapsed during its turn, and
+whose session another worker then took, has its next write refused with
+`session_lock_lost`.
 
 Each of these writes first checks that the run's lease has not expired, then
 writes in ONE step with the lease's token. The built-in stores do the second

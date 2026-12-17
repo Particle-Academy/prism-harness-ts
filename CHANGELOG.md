@@ -7,10 +7,21 @@
 - Every durable write a run makes for itself lands only while it still holds
   its session lease: its entry in the session's run history, the records of a
   subagent it starts with their confirmation and undo, the model's
-  `complete_task` tool, and the budget it gives back (run tree, delegation
-  and plan step settles, the release of a start's holds). A run that lost its
-  lease writes nothing and is refused `session_lock_lost`. Holds a run takes
-  are not fenced. A host's own writes are not fenced.
+  `complete_task` tool, its plan records (the plan, the live-plans index, and
+  the writes of the plan tools, the turn's plan context and its end-of-turn
+  bookkeeping), and the budget it gives back (run tree, delegation and plan
+  step settles, the release of a start's holds). A run that lost its lease
+  writes nothing and is refused `session_lock_lost`. Holds a run takes are not
+  fenced. A host's own writes are not fenced.
+- A tool call during which the calling run lost its lease ends the run with
+  `session_lock_lost` instead of becoming a tool result.
+- A child start that fails and cannot be undone because the parent's lease no
+  longer holds fails with `session_lock_lost`; the start's own failure is kept
+  as the error's `cause`. `HarnessError.sessionLockLost()` takes an optional
+  `cause`.
+- The session lock stays a short mutex that is never extended; the run lease
+  is what authorises a run's writes, a resumed turn's and a decision's
+  included.
 - A run's lease is held only while it has not expired, even when no other
   worker took the session. A single model or tool call longer than `lock_ttl`
   is now refused. Set `lock_ttl` above your longest single call.
