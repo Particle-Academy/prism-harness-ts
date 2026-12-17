@@ -62,10 +62,6 @@ interface Rig {
 
 function rig(marker: string, calls: { id: string; name: string; n: number }[]): Rig {
   const store = new FailingOnce(marker);
-  const harness = new PrismHarness({
-    drivers: { memory: () => new MemorySessionStore(), durable: () => store },
-    stores: { ephemeral: 'memory', durable: 'durable' },
-  });
   const ran: number[] = [];
   const free: number[] = [];
   const requests: LlmRequest[] = [];
@@ -81,6 +77,11 @@ function rig(marker: string, calls: { id: string; name: string; n: number }[]): 
         ? { text: '', finishReason: 'tool_calls', toolCalls: calls.map((call) => ({ id: call.id, name: call.name, arguments: { n: call.n } })) }
         : { text: 'done', finishReason: 'stop' };
     },
+  });
+  const harness = new PrismHarness({
+    drivers: { memory: () => new MemorySessionStore(), durable: () => store },
+    stores: { ephemeral: 'memory', durable: 'durable' },
+    runtime: agent,
   });
   return { session: harness.for({ type: 'User', id: 1 }).session('write-fails'), agent, ran, free, requests };
 }
@@ -148,11 +149,6 @@ const THR_0022 = '[{"type":"tool_result","tool_results":[],"tool_approval_respon
 
 describe('G-410: the started row', () => {
   function weatherRig(during: (session: Session) => Promise<void> = async () => {}): { session: Session; agent: AgentRuntime; ran: string[]; requests: LlmRequest[] } {
-    const harness = new PrismHarness({
-      drivers: { memory: () => new MemorySessionStore(), durable: () => new FailingOnce('never') },
-      stores: { ephemeral: 'memory', durable: 'durable' },
-    });
-    const session = harness.for({ type: 'User', id: 1 }).session('started');
     const ran: string[] = [];
     const requests: LlmRequest[] = [];
     const agent = new AgentRuntime({
@@ -163,6 +159,12 @@ describe('G-410: the started row', () => {
         return { text: 'done', finishReason: 'stop' };
       },
     });
+    const harness = new PrismHarness({
+      drivers: { memory: () => new MemorySessionStore(), durable: () => new FailingOnce('never') },
+      stores: { ephemeral: 'memory', durable: 'durable' },
+      runtime: agent,
+    });
+    const session = harness.for({ type: 'User', id: 1 }).session('started');
     return { session, agent, ran, requests };
   }
   const parked = (calls: [string, string, string][]): JsonObject[] => [

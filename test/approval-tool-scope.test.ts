@@ -15,7 +15,7 @@ async function exercise(options: {
 }) {
   const directory = await mkdtemp(join(tmpdir(), 'prism-approval-scope-'));
   const open = async () => {
-    const harness = new PrismHarness({drivers: {memory: () => new MemorySessionStore(), files: () => new FileSessionStore(directory)}, stores: {ephemeral: 'memory', durable: 'files'}});
+    const harness = new PrismHarness({drivers: {memory: () => new MemorySessionStore(), files: () => new FileSessionStore(directory)}, stores: {ephemeral: 'memory', durable: 'files'}, runtime: runtime()});
     const session = harness.for({type: 'User', id: 1}).session('scope');
     await session.usingMode('chat'); await session.usingProvider('synthetic'); await session.usingModel('offline');
     return session;

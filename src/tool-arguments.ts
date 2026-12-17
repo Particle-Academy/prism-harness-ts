@@ -139,7 +139,7 @@ function isIntegerKey(key: string): boolean {
  * left as it is, so that the decode refuses it: a control character outside a
  * string, or straight after a backslash, has no value it can be repaired to.
  */
-function escapeControlCharactersInStrings(json: string): string {
+export function escapeControlCharactersInStrings(json: string): string {
   let result = '';
   let inString = false;
   let escaped = false;
@@ -168,3 +168,6 @@ function escapeControlCharactersInStrings(json: string): string {
 
   return result;
 }
+
+/** @internal */
+export { phpArgumentsJson } from './php-json.js';

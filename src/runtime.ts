@@ -48,6 +48,8 @@ import {
   type ToolCallRow,
   UNBOUND_APPROVAL_RESULT,
   NOT_OFFERED_RESULT,
+  notOfferedEntry,
+  unsuppliedAtPark,
   ownRequests,
   revocableApprovalIds,
   stepResultsByPosition as answeredCalls,
@@ -680,6 +682,25 @@ export class AgentRuntime {
     return this.#setting(session, 'lock_ttl') ?? RESOLUTION_LOCK_SECONDS;
   }
 
+  /**
+   * Which of `names` are in this session's offer now (G-493): what a step's
+   * park write records for each of its calls. Read as a resume reads it (a
+   * listed tool no source supplies is not offered), the plan tools included;
+   * an offer that cannot be read serves nothing (fail closed).
+   * @internal Asked by the thread the session hands out, as it parks a step.
+   */
+  async offersNow(session: Session, names: readonly string[]): Promise<Set<string>> {
+    try {
+      const mode = this.#modes.forAgent(session.agent).resolve(await session.mode());
+      const plans = session.planService();
+      const planTools = plans === null ? [] : await plans.tools(session, mode.name);
+      const offered = new Set((await this.#offer(session, mode, undefined, planTools, true)).tools.map((tool) => tool.name));
+      return new Set(names.filter((name) => offered.has(name)));
+    } catch {
+      return new Set();
+    }
+  }
+
   /** Inspect the offer without a run/handler or logical mutation; reads may purge expired entries. */
   async effectiveTools(session: Session, modeName?: string): Promise<EffectiveTool[]> {
     const mode = this.#modes.forAgent(session.agent).resolve(modeName ?? await session.mode());
@@ -689,7 +710,7 @@ export class AgentRuntime {
   async #offer(session: Session, mode: AgentMode, requested?: readonly string[], planTools: readonly HarnessTool[] = [], resume = false): Promise<{ tools: HarnessTool[]; descriptors: EffectiveTool[] }> {
     return session.resolveReadOnly(mode.name, async view => {
       const names = session.agent !== null || this.#narrowRequestedTools ? narrowedTools(mode.tools, requested) : (requested ?? mode.tools);
-      const detailed = await this.#resolveForTurn(names, view, resume);
+      const detailed = await this.#resolveForTurn(names, view, resume, mode.tools);
       const tools = new Map([...detailed].map(([name, entry]) => [name, entry.tool]));
       const owners = new Map<string, { owner: string; source: string }>([...detailed.values()].map(entry => [entry.tool.name, { owner: entry.owner, source: entry.source }]));
       // G-360: the plan tools, built for the live session; never during inspection.
@@ -1038,6 +1059,8 @@ export class AgentRuntime {
     schema?: Readonly<JsonObject>,
     stepping?: Stepping,
   ): Promise<AgentResponse> {
+    // A session this runtime serves can ask it what is offered (G-493).
+    session.servedBy(this);
     // Refused before a run exists: a bad attachment is a mistake in the call,
     // and it should not cost a run, events or budget.
     const attachments = admitAttachments(prompt, additionalContent);
@@ -1222,7 +1245,7 @@ export class AgentRuntime {
       // supplies counts as not supplied (G-472 E2, #resolveForTurn).
       const resuming = prompt === '' && started === null;
       if (session.agent === null && !this.#narrowRequestedTools) {
-        const resolved = new Map([...(await this.#resolveForTurn(toolNames ?? mode.tools, session, resuming))].map(([name, entry]) => [name, entry.tool]));
+        const resolved = new Map([...(await this.#resolveForTurn(toolNames ?? mode.tools, session, resuming, mode.tools))].map(([name, entry]) => [name, entry.tool]));
         for (const tool of planTools) resolved.set(tool.name, tool);
         offered = this.#authorizer ? await this.#authorizer.allowed(session, resolved) : [...resolved.values()];
       } else offered = (await this.#offer(session, mode, toolNames, planTools, resuming)).tools;
@@ -1669,7 +1692,7 @@ export class AgentRuntime {
       // may write a replaced denial BEFORE it (a step another writer
       // recorded during the model request is superseded by this one), so the
       // step is the last row appended, the one assistant row of the write.
-      const recordedStep = (await recordingInRun(runId, () => thread.record([row], runId))).filter((entry) => entry.message.type === 'assistant').at(-1);
+      const recordedStep = (await recordingInRun(runId, () => thread.record([row], runId, { offered: offered.map((tool) => tool.name) }))).filter((entry) => entry.message.type === 'assistant').at(-1);
       // Every result row the harness writes for this step names it (round
       // 15): a tool-call step another writer records while a call runs never
       // takes the call's result.
@@ -1912,23 +1935,26 @@ export class AgentRuntime {
   }
 
   /**
-   * The tools a turn's names resolve to. On a RESUME (G-472 E2) a listed tool
-   * no source supplies counts as not supplied instead of refusing the turn: the
-   * paused call that names it is then answered "not offered", once, and can
-   * never be revived by a tool registered under that name later. Any other
-   * turn refuses an unsupplied listed tool (tool_not_available), as before.
+   * The tools a turn's names resolve to. A tool the MODE lists that no source
+   * supplies counts as not supplied instead of refusing the turn (G-472 E2;
+   * G-493, the reference's offer): it is simply not offered, so a paused call
+   * that names it is answered "not offered" at a resume, a new message
+   * supersedes its step, and a tool registered under that name later never
+   * revives it. On a resume any unsupplied name counts so. A name the caller
+   * adds that the mode does not list still refuses the turn
+   * (tool_not_available), as before.
    */
-  async #resolveForTurn(names: readonly string[], session: Session, resume: boolean): Promise<Map<string, ResolvedTool>> {
+  async #resolveForTurn(names: readonly string[], session: Session, resume: boolean, listed: readonly string[]): Promise<Map<string, ResolvedTool>> {
     try {
       return await this.#tools.resolveDetailed(names, session);
     } catch (error) {
-      if (!resume || !(error instanceof HarnessError) || error.code !== 'tool_not_available') throw error;
+      if (!(error instanceof HarnessError) || error.code !== 'tool_not_available') throw error;
       const supplied = new Map<string, ResolvedTool>();
       for (const name of names) {
         try {
           for (const [key, tool] of await this.#tools.resolveDetailed([name], session)) supplied.set(key, tool);
         } catch (missing) {
-          if (!(missing instanceof HarnessError) || missing.code !== 'tool_not_available') throw missing;
+          if (!(missing instanceof HarnessError) || missing.code !== 'tool_not_available' || !(resume || listed.includes(name))) throw missing;
         }
       }
       return supplied;
@@ -2001,7 +2027,9 @@ export class AgentRuntime {
           const entry = { ...toolResultEntry(input, REPEATED_CALL_ID_RESULT), [NOT_RUN_KEY]: REPEATED_CALL_ID, ...(approvalId === undefined ? {} : { approval_id: approvalId }) };
           steps?.toolResult(call.id, entry.result, { ok: false, code: 'approval_denied', refused: true });
           resolved.push({ entry, at, started: false });
-        } else if (!offered.some((tool) => tool.name === call.name) && (requested === undefined || requested.includes(call.name))) {
+        } else if (work.unsupplied.has(at) || (!offered.some((tool) => tool.name === call.name) && (requested === undefined || requested.includes(call.name)))) {
+          // A call whose tool no source supplied when its step parked (G-493)
+          // is answered the same way, whatever was decided or registered since.
           // NOT OFFERED (G-472 E2, the reference's rule): a tool the mode lists
           // but no source supplies to this session, or the authorizer does not
           // offer. Answered once, here, whatever was decided, and never run: a
@@ -2177,6 +2205,8 @@ export class AgentRuntime {
     indices: number[];
     /** Indices (among the step's calls) of calls whose approval is bound to another call (round 15). */
     unbound: Set<number>;
+    /** Indices (among the step's calls) of calls whose tool no source supplied when the step parked (G-493). */
+    unsupplied: Set<number>;
   } | null> {
     // The rows as the readers take them: only the harness's own marks count.
     const rows = await session.thread().readerRows();
@@ -2227,6 +2257,7 @@ export class AgentRuntime {
     // A step that repeats a call id: its gated calls are open until the
     // harness settled the step.
     const settled = pairing.repeated && repeatedStepSettled(rows, stored);
+    const unsupplied = unsuppliedAtPark(rows[stored]);
 
     // A call that has a result is DONE, whatever its decision says. A call that
     // needs nobody is not this method's to run.
@@ -2243,7 +2274,9 @@ export class AgentRuntime {
       && !bindsCall(storedRequests.get(approvalId), storedCalls[index]!)).map(({ index }) => index));
 
     // The row at index i is at thread position i + 1 (Thread assigns them so).
-    return calls.length === 0 ? null : { calls, results, decisions, approvalIds, repeated: pairing.repeated, scope: approvalToolScope(rows), unusable: unusableStoredCalls(rows), ambiguous: ambiguousCalls(assistant), position: stored + 1, indices, unbound };
+    return calls.length === 0 ? null : { calls, results, decisions, approvalIds, repeated: pairing.repeated, scope: approvalToolScope(rows), unusable: unusableStoredCalls(rows), ambiguous: ambiguousCalls(assistant), position: stored + 1, indices, unbound,
+      // By identity, never by position: the view drops a host's copied calls (G-493).
+      unsupplied: new Set(open.filter(({ call, approvalId }) => unsupplied(call.id, approvalId)).map(({ index }) => index)) };
   }
 
   /**
@@ -2769,5 +2802,7 @@ function ungatedAnswers(rows: readonly JsonObject[], mode: AgentMode): JsonObjec
   const open = unansweredUngatedCalls(rows, (name) => mode.needsApproval(name));
   if (open.length === 0) return [];
   const calls = stepCalls(rows[step]);
-  return [answeringStep(toolResultRow(open.map((at) => interruptedEntry(calls[at]!))) as unknown as JsonObject, step + 1)];
+  // A call whose tool no source supplied when its step parked (G-493) is not offered.
+  const unsupplied = unsuppliedAtPark(rows[step]);
+  return [answeringStep(toolResultRow(open.map((at) => (unsupplied(typeof calls[at]!.id === 'string' ? calls[at]!.id as string : '') ? notOfferedEntry(calls[at]!) : interruptedEntry(calls[at]!)))) as unknown as JsonObject, step + 1)];
 }

@@ -1012,7 +1012,8 @@ describe('DECISION B on an append-log thread (the file store)', () => {
     const directory = await mkdtemp(join(tmpdir(), 'prism-harness-decision-b-'));
     const store = new FileSessionStore(directory);
     const step: JsonObject = { type: 'assistant', content: '', tool_calls: [{ id: 'c1', name: 'echo', arguments: { n: 1 } }, { id: 'c2', name: 'free', arguments: {} }], additional_content: {}, tool_approval_requests: [{ approval_id: 'apr_1', tool_call_id: 'c1', arguments_format: 1 }] };
-    await new Thread(store, 'b:thread').record([{ type: 'user', content: 'Go' }, step], 'run-1');
+    // G-493: a parking step needs an offer to ask; this bare thread is given one that serves every tool.
+    await new Thread(store, 'b:thread', undefined, async (names) => new Set(names)).record([{ type: 'user', content: 'Go' }, step], 'run-1');
     await new Thread(store, 'b:thread').record([{ type: 'tool_result', tool_results: [{ tool_call_id: 'c2', tool_name: 'free', args: {}, result: 'free ok', tool_call_result_id: null, artifacts: [] }], tool_approval_responses: [] }], 'run-1');
     await new Thread(store, 'b:thread').record([{ type: 'system', content: 'Note.' }]);
     await new Thread(store, 'b:thread').record([{ type: 'user', content: 'Later.' }]);

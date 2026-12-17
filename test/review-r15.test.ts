@@ -428,7 +428,8 @@ describe('item 3: the ended-by-start channel is the runtime\'s only', () => {
   });
 
   it('Z3: a thread with no session (a bare Thread on a store) takes a superseding row, with its replaced denial', async () => {
-    const thread = new Thread(new MemorySessionStore(), 'shared:admin-review');
+    // G-493: a parking step needs an offer to ask; this bare thread is given one that serves every tool.
+    const thread = new Thread(new MemorySessionStore(), 'shared:admin-review', undefined, async (names) => new Set(names));
     await thread.record([{ type: 'user', content: 'Go' }, hostStep('c1', 1, 'a1')]);
     await thread.record([{ type: 'user', content: 'Next.' }]);
     const rows = await thread.readerRows();

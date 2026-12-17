@@ -24,7 +24,7 @@ it('an unlocked resume reads the stored thread no more often than the turn needs
     tools: new ToolRegistry().register({ name: 'echo', handle: () => 'ran' }),
     client: async () => (queue.shift() ?? { text: 'ok', finishReason: 'stop' }) as never,
   });
-  const session = () => new PrismHarness({ drivers: { m: () => new MemorySessionStore(), d: () => durable }, stores: { ephemeral: 'm', durable: 'd' } })
+  const session = () => new PrismHarness({ drivers: { m: () => new MemorySessionStore(), d: () => durable }, stores: { ephemeral: 'm', durable: 'd' }, runtime })
     .for({ type: 'User', id: 1 }).session('reads');
   // A host's step: no run tree is parked, so the resume takes no session lock.
   await session().thread().record([{ type: 'user', content: 'go' }, { type: 'assistant', content: '', tool_calls: [{ id: 'h1', name: 'echo', arguments: { n: 1 } }],

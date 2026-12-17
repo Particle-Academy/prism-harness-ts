@@ -101,7 +101,7 @@ export class Session {
   readonly #ttlSeconds: number | null;
 
   readonly #plans: Plans | null;
-  readonly #runtime: AgentRuntime | null;
+  #runtime: AgentRuntime | null;
 
   #cachedState: JsonObject | null = null;
   #resolutionOnly = false;
@@ -242,7 +242,11 @@ export class Session {
    */
   #threadOf(): Thread {
     const store = this.#addressIndex ? indexedStore(this.#rawDurable, this.#addressIndex, this.address, 'durable', 'thread') : this.#durable;
-    return new Thread(store, `${this.key()}:thread`, (runId) => this.#runLeases.get(runId) ?? null);
+    // The thread asks this session's offer which tools a step it parks can be
+    // served by (G-493); a session with no runtime has no offer to ask.
+    const runtime = this.#runtime;
+    return new Thread(store, `${this.key()}:thread`, (runId) => this.#runLeases.get(runId) ?? null,
+      runtime === null ? null : (names) => runtime.offersNow(this, names));
   }
 
   async findThread(): Promise<Thread | null> {
@@ -284,6 +288,15 @@ export class Session {
   /** @internal The plans service this session was resolved with, or null. */
   planService(): Plans | null {
     return this.#plans;
+  }
+
+  /**
+   * @internal A runtime serving this session (G-493): a session resolved
+   * without one is bound to the first runtime that serves it, so the threads
+   * it hands out can ask what is offered. A bound runtime is never replaced.
+   */
+  servedBy(runtime: AgentRuntime): void {
+    this.#runtime ??= runtime;
   }
 
   /** @internal The runtime this session was resolved with, or null. */

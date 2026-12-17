@@ -52,12 +52,7 @@ interface Rig {
 }
 
 function rig(calls: LlmToolCall[]): Rig {
-  const harness = new PrismHarness({
-    drivers: { memory: () => new MemorySessionStore(), durable: () => new DurableMemory() },
-    stores: { ephemeral: 'memory', durable: 'durable' },
-  });
-  const session = harness.for({ type: 'User', id: 1 }).session('replaced');
-  const r: Rig = { session, agent: undefined as unknown as AgentRuntime, ran: [], requests: 0 };
+  const r: Rig = { session: undefined as unknown as Session, agent: undefined as unknown as AgentRuntime, ran: [], requests: 0 };
   const tools = new ToolRegistry()
     .register({ name: 'echo', handle: (args: JsonObject) => { r.ran.push(Number(args.n)); return `ran:${String(args.n)}`; } })
     .register({ name: 'free', handle: (args: JsonObject) => `free:${String(args.n)}` });
@@ -68,6 +63,12 @@ function rig(calls: LlmToolCall[]): Rig {
       return request.schema === undefined ? { text: 'done', finishReason: 'stop' } : { text: '{}', finishReason: 'stop', structured: {} };
     },
   });
+  const harness = new PrismHarness({
+    drivers: { memory: () => new MemorySessionStore(), durable: () => new DurableMemory() },
+    stores: { ephemeral: 'memory', durable: 'durable' },
+    runtime: r.agent,
+  });
+  r.session = harness.for({ type: 'User', id: 1 }).session('replaced');
   return r;
 }
 

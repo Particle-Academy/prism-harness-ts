@@ -39,8 +39,6 @@ interface Rig {
 }
 
 function rig(options: { tools?: string[]; gated?: string[]; maxSteps?: number } = {}): Rig {
-  const harness = new PrismHarness({ drivers: { m: () => new MemorySessionStore(), d: () => new Durable() }, stores: { ephemeral: 'm', durable: 'd' } });
-  const session = harness.for({ type: 'User', id: 1 }).session('r18');
   const ran: JsonObject[] = [];
   const requests: LlmRequest[] = [];
   const queue: LlmResponse[] = [];
@@ -54,6 +52,8 @@ function rig(options: { tools?: string[]; gated?: string[]; maxSteps?: number } 
       return queue.shift() ?? { text: 'done', finishReason: 'stop' };
     },
   });
+  const harness = new PrismHarness({ drivers: { m: () => new MemorySessionStore(), d: () => new Durable() }, stores: { ephemeral: 'm', durable: 'd' }, runtime: agent });
+  const session = harness.for({ type: 'User', id: 1 }).session('r18');
   return { session, agent, ran, requests, queue };
 }
 

@@ -728,11 +728,6 @@ interface Rig {
 }
 
 function rig(c: Case): Rig {
-  const harness = new PrismHarness({
-    drivers: { memory: () => new MemorySessionStore(), durable: () => new DurableMemory() },
-    stores: { ephemeral: 'memory', durable: 'durable' },
-  });
-  const session = harness.for({ type: 'User', id: 1 }).session(`property-${c.seed}`);
   const ran: number[] = [];
   const freeRan: number[] = [];
   const requests: LlmRequest[] = [];
@@ -773,7 +768,14 @@ function rig(c: Case): Rig {
       : { text: '{"ok":true}', finishReason: 'stop', structured: { ok: true } };
   };
 
-  return { session, agent: new AgentRuntime({ client, modes: c.spent ? spentModes : modes, tools }), ran, freeRan, requests };
+  const agent = new AgentRuntime({ client, modes: c.spent ? spentModes : modes, tools });
+  const harness = new PrismHarness({
+    drivers: { memory: () => new MemorySessionStore(), durable: () => new DurableMemory() },
+    stores: { ephemeral: 'memory', durable: 'durable' },
+    runtime: agent,
+  });
+  const session = harness.for({ type: 'User', id: 1 }).session(`property-${c.seed}`);
+  return { session, agent, ran, freeRan, requests };
 }
 
 async function drain(stream: AsyncGenerator<RunStep, AgentResponse, undefined>): Promise<{ steps: RunStep[]; response: AgentResponse }> {

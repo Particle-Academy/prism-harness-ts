@@ -41,15 +41,16 @@ interface Rig {
 
 /** A run whose one step is spent when it parks: a resume makes no model call. */
 function spent(): Rig {
-  const harness = new PrismHarness({
-    drivers: { memory: () => new MemorySessionStore(), durable: () => new DurableMemory() },
-    stores: { ephemeral: 'memory', durable: 'durable' },
-  });
   const ran: number[] = [];
   const agent = new AgentRuntime({
     modes: new ModeRegistry({ default: 'guarded', modes: { guarded: { system_prompt: 'Careful.', tools: ['echo', 'free'], max_steps: 1, requires_approval: ['echo'] } } }),
     tools: new ToolRegistry().register({ name: 'echo', handle: (args: JsonObject) => { ran.push(Number(args.n)); return `ran:${String(args.n)}`; } }).register({ name: 'free', handle: (args: JsonObject) => { ran.push(Number(args.n)); return 'free'; } }),
     client: async (): Promise<LlmResponse> => ({ text: 'done', finishReason: 'stop' }),
+  });
+  const harness = new PrismHarness({
+    drivers: { memory: () => new MemorySessionStore(), durable: () => new DurableMemory() },
+    stores: { ephemeral: 'memory', durable: 'durable' },
+    runtime: agent,
   });
   return { session: harness.for({ type: 'User', id: 1 }).session('non-object'), agent, ran };
 }

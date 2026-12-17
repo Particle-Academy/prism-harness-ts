@@ -145,20 +145,6 @@ describe('arguments as the loop reads them', () => {
 
   async function resumeStored(stored: unknown, approved = true) {
     const directory = await mkdtemp(join(tmpdir(), 'prism-stored-'));
-    const harness = new PrismHarness({drivers: {memory: () => new MemorySessionStore(), files: () => new FileSessionStore(directory)}, stores: {ephemeral: 'memory', durable: 'files'}});
-    const session = harness.for({type: 'User', id: 1}).session('stored');
-    await session.usingMode('chat'); await session.usingProvider('synthetic'); await session.usingModel('offline');
-    await session.thread().record([
-      {type: 'user', content: 'Look it up.', additional_content: [], additional_attributes: {}},
-      {
-        type: 'assistant',
-        content: '',
-        tool_calls: [{id: 'call-1', name: 'lookup', arguments: stored as JsonObject, result_id: null, reasoning_id: null, reasoning_summary: null}],
-        additional_content: {},
-        tool_approval_requests: [{approval_id: 'apr-1', tool_call_id: 'call-1', arguments_format: 1}],
-      },
-    ]);
-
     const received: unknown[] = [];
     const requests: LlmRequest[] = [];
     const tools = new ToolRegistry();
@@ -171,6 +157,20 @@ describe('arguments as the loop reads them', () => {
       tools,
       modes: new ModeRegistry({default: 'chat', modes: {chat: {tools: ['lookup'], max_steps: 4, requires_approval: ['lookup']}}}),
     });
+
+    const harness = new PrismHarness({drivers: {memory: () => new MemorySessionStore(), files: () => new FileSessionStore(directory)}, stores: {ephemeral: 'memory', durable: 'files'}, runtime});
+    const session = harness.for({type: 'User', id: 1}).session('stored');
+    await session.usingMode('chat'); await session.usingProvider('synthetic'); await session.usingModel('offline');
+    await session.thread().record([
+      {type: 'user', content: 'Look it up.', additional_content: [], additional_attributes: {}},
+      {
+        type: 'assistant',
+        content: '',
+        tool_calls: [{id: 'call-1', name: 'lookup', arguments: stored as JsonObject, result_id: null, reasoning_id: null, reasoning_summary: null}],
+        additional_content: {},
+        tool_approval_requests: [{approval_id: 'apr-1', tool_call_id: 'call-1', arguments_format: 1}],
+      },
+    ]);
 
     await recordApproval(session, 'apr-1', approved);
     await runtime.send(session, '');

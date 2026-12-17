@@ -39,10 +39,11 @@ function mode(maxSteps: number): ModeRegistry {
   return new ModeRegistry({ default: 'guarded', modes: { guarded: { system_prompt: 'Careful.', tools: ['echo', 'free'], max_steps: maxSteps, requires_approval: ['echo'] } } });
 }
 
-function session(): Session {
+function session(runtime: AgentRuntime): Session {
   const harness = new PrismHarness({
     drivers: { memory: () => new MemorySessionStore(), durable: () => new DurableMemory() },
     stores: { ephemeral: 'memory', durable: 'durable' },
+    runtime,
   });
   return harness.for({ type: 'User', id: 1 }).session('stored-arguments');
 }
@@ -95,10 +96,10 @@ const SHAPES: [string, JsonValue | null, JsonValue][] = [
 describe('G-397: an approved call runs once, whatever form its arguments are stored in', () => {
   for (const [label, earlier, parked] of SHAPES) {
     it(`${label}; the run's steps are spent, so no resume calls the model`, async () => {
-      const s = session();
       const ran: number[] = [];
       let model = 0;
       const agent = new AgentRuntime({ modes: mode(1), tools: tools(ran), client: async (): Promise<LlmResponse> => { model += 1; return { text: 'done', finishReason: 'stop' }; } });
+      const s = session(agent);
       await thread(s, earlier, parked);
       await recordApproval(s, 'apr_s', true);
       for (let i = 0; i < 3; i += 1) await agent.send(s, '');
@@ -109,9 +110,9 @@ describe('G-397: an approved call runs once, whatever form its arguments are sto
     });
 
     it(`${label}; the provider fails after each resolution`, async () => {
-      const s = session();
       const ran: number[] = [];
       const agent = new AgentRuntime({ modes: mode(6), tools: tools(ran), client: async (): Promise<LlmResponse> => { throw new Error('The provider is down (scripted).'); } });
+      const s = session(agent);
       await thread(s, earlier, parked);
       await recordApproval(s, 'apr_s', true);
       for (let i = 0; i < 3; i += 1) await expect(agent.send(s, '')).rejects.toThrow('scripted');
@@ -121,9 +122,9 @@ describe('G-397: an approved call runs once, whatever form its arguments are sto
     });
 
     it(`${label}; the model answers after the resolution: one run, one outcome`, async () => {
-      const s = session();
       const ran: number[] = [];
       const agent = new AgentRuntime({ modes: mode(6), tools: tools(ran), client: async (): Promise<LlmResponse> => ({ text: 'done', finishReason: 'stop' }) });
+      const s = session(agent);
       await thread(s, earlier, parked);
       await recordApproval(s, 'apr_s', true);
       for (let i = 0; i < 3; i += 1) await agent.send(s, '');
@@ -134,9 +135,9 @@ describe('G-397: an approved call runs once, whatever form its arguments are sto
 
     if (earlier !== null) {
       it(`${label}, written by a HOST: the re-asked step is a copy (G-472 F2), its approval is refused, and nothing runs`, async () => {
-        const s = session();
         const ran: number[] = [];
         const agent = new AgentRuntime({ modes: mode(6), tools: tools(ran), client: async (): Promise<LlmResponse> => ({ text: 'done', finishReason: 'stop' }) });
+        const s = session(agent);
         await thread(s, earlier, parked, true);
         await expect(recordApproval(s, 'apr_s', true)).rejects.toMatchObject({ code: 'approval_not_pending' });
         for (let i = 0; i < 3; i += 1) await agent.send(s, '');

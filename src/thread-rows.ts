@@ -1,6 +1,6 @@
 import type { JsonObject, JsonValue } from './json.js';
 import { createHash } from 'node:crypto';
-import { UNUSABLE_ARGUMENTS_RECORD, usableArguments } from './tool-arguments.js';
+import { UNUSABLE_ARGUMENTS_RECORD, phpArgumentsJson, usableArguments } from './tool-arguments.js';
 import { canonicalJson } from './tool-policy.js';
 
 /**
@@ -193,14 +193,17 @@ export function unusableCallRecord(call: ToolCallRow): ToolCallRow {
 
 /**
  * The item types that carry a call the harness runs (G-494), and the
- * top-level fields its arguments are read from. A nested `function.arguments`
- * is read too, on every one of them.
+ * top-level fields its arguments are read from (the fields that DECIDE the
+ * call). A nested `function.arguments` is read too, on every one of them.
  */
 const CALL_ITEMS: Readonly<Record<string, readonly string[]>> = {
   function_call: ['arguments'],
   tool_use: ['input', 'partial_json'],
   function: [],
 };
+
+/** Every top-level field an item can carry a call's arguments in (G-503). */
+const ARGUMENT_FIELDS = ['arguments', 'input', 'partial_json'] as const;
 
 /** The provider-native lists of a row's additional content. */
 const ITEM_LISTS = ['output_items', 'content_blocks', 'tool_calls'] as const;
@@ -210,23 +213,33 @@ type SealCall = { id: string; result_id: string | null; arguments: unknown; argu
 
 /**
  * An assistant row's calls and provider-native content as STORED (G-472,
- * thr-0056; G-494), the reference's UnusableArguments::sealed() spelled the
- * same: what ran, never the model's text, and never decided by matching values.
+ * thr-0056; G-494, G-503), the reference's UnusableArguments::sealed()
+ * spelled the same: what ran, never the model's text, and never decided by
+ * matching values. Only the three item lists are read (`output_items`,
+ * `content_blocks`, `tool_calls`).
  *
- * Only the items that carry a call the harness runs are read (a Responses
- * `function_call`, an Anthropic `tool_use`, a Chat Completions `function`
- * entry), each tied to its call the way its provider ties them: a Responses
- * item by `call_id` (the call's result id), then `id`; a block or a Chat entry
- * by `id`; when calls repeat an identity, the first one no earlier item took.
- * Every arguments field such an item carries, a nested `function.arguments`
- * included, holds its call's stored form in the form the provider carries it
- * (JSON text where the field is text, the object where it is an object), or
- * UNUSABLE_ARGUMENTS_RECORD when the call is refused. An item no call claims
- * is sealed on its own value. Every other item (a custom tool's free-text
- * `input`, any unrelated `{}`) is kept exactly as written.
+ * A CALL ITEM (a Responses `function_call`, an Anthropic `tool_use`, a Chat
+ * Completions `function` entry) is tied to its call the way its provider ties
+ * them: a Responses item by `call_id` (the call's result id), then `id`; a
+ * block or a Chat entry by `id`; when calls repeat an identity, the first one
+ * no earlier item took, and once every such call is taken, the first of them
+ * (so one call carried in several lists, or a streamed block beside its final
+ * one, is sealed in each). Every argument field it carries (`arguments`,
+ * `input`, `partial_json`, a nested `function.arguments`; a null field is
+ * skipped) holds its call's stored form in the form the provider carries it:
+ * the reference core's argumentsAsJson() text where the field is text, the
+ * object where it is an object, UNUSABLE_ARGUMENTS_RECORD when the call is
+ * refused. An item no call claims is sealed field by field on its own value.
+ *
+ * IDENTITY BEATS THE LABEL for a refused call (G-503): an item of any other
+ * type (a case-varied or unknown label, a custom tool's item, a label that is
+ * not text) whose `call_id` names a refused call's result id, or whose `id`
+ * names its id (never crossed), has every argument field sealed with the
+ * marker. Any other item (a custom tool's free-text `input` naming no refused
+ * call, any unrelated `{}`) is kept exactly as written.
  *
  * A call is refused when its own arguments are unusable, when it is already
- * flagged, or when an item names it and carries refused arguments in the
+ * flagged, or when a call item names it and carries refused arguments in a
  * field its call is read from (a nested `function.arguments` decides only on
  * a `function` entry). `refused` lists those calls by index.
  * @internal
@@ -235,18 +248,23 @@ export function sealedCalls<T extends SealCall>(calls: readonly T[], content: Js
   const refused = new Set<number>();
   calls.forEach((call, k) => { if (call.arguments_malformed === true || usableArguments(call.arguments) === null) refused.add(k); });
   if (content === null) return { refused, content };
+  // The calls an item names, by its own identity: call_id to a result id, id to an id.
+  const named = (item: JsonObject): number[] => calls.flatMap((call, k) => ((typeof item.call_id === 'string' && item.call_id !== '' && call.result_id === item.call_id)
+    || (typeof item.id === 'string' && item.id !== '' && call.id === item.id) ? [k] : []));
   const claimed = new Set<number>();
   const slots: { list: string; at: number; path: string[]; owner: number | null; value: JsonValue; usable: JsonObject | null }[] = [];
+  const others: { list: string; at: number; item: JsonObject }[] = [];
   for (const list of ITEM_LISTS) {
     const items = content[list];
     if (!Array.isArray(items)) continue;
     items.forEach((item, at) => {
-      if (!isObject(item) || typeof item.type !== 'string' || !Object.hasOwn(CALL_ITEMS, item.type)) return;
+      if (!isObject(item)) return;
+      if (typeof item.type !== 'string' || !Object.hasOwn(CALL_ITEMS, item.type)) { others.push({ list, at, item }); return; }
       const type = item.type;
       const owner = itemOwner(item, type, calls, claimed);
       const fields: [string[], JsonValue, boolean][] = [];
-      for (const field of CALL_ITEMS[type]!) {
-        if (Object.hasOwn(item, field) && item[field] !== null) fields.push([[field], item[field]!, true]);
+      for (const field of ARGUMENT_FIELDS) {
+        if (Object.hasOwn(item, field) && item[field] !== null) fields.push([[field], item[field]!, CALL_ITEMS[type]!.includes(field)]);
       }
       if (isObject(item.function) && Object.hasOwn(item.function, 'arguments') && item.function.arguments !== null) {
         // A Chat Completions entry's call is read from here; on any other
@@ -257,25 +275,33 @@ export function sealedCalls<T extends SealCall>(calls: readonly T[], content: Js
         const usable = usableArguments(value);
         if (decides && usable === null) {
           if (owner !== null) refused.add(owner);
-          for (const name of [item.id, item.call_id]) {
-            if (typeof name !== 'string' || name === '') continue;
-            calls.forEach((call, k) => { if (call.id === name || call.result_id === name) refused.add(k); });
-          }
+          for (const k of named(item)) refused.add(k);
         }
         slots.push({ list, at, path, owner, value, usable });
       }
     });
+  }
+  // Identity beats the label for a refused call (G-503).
+  for (const { list, at, item } of others) {
+    if (!named(item).some((k) => refused.has(k))) continue;
+    for (const field of ARGUMENT_FIELDS) {
+      if (Object.hasOwn(item, field) && item[field] !== null) slots.push({ list, at, path: [field], owner: null, value: item[field]!, usable: null });
+    }
+    if (isObject(item.function) && Object.hasOwn(item.function, 'arguments') && item.function.arguments !== null) {
+      slots.push({ list, at, path: ['function', 'arguments'], owner: null, value: item.function.arguments!, usable: null });
+    }
   }
   if (slots.length === 0) return { refused, content };
 
   const out: JsonObject = { ...content };
   for (const list of ITEM_LISTS) if (Array.isArray(content[list])) out[list] = [...(content[list] as JsonValue[])];
   for (const { list, at, path, owner, value, usable } of slots) {
-    const source = owner !== null ? usableArguments(calls[owner]!.arguments) : usable;
+    const given: unknown = owner !== null ? calls[owner]!.arguments : value;
+    const source = owner !== null ? usableArguments(given) : usable;
     const form: JsonValue = (owner !== null && refused.has(owner)) || source === null
       ? UNUSABLE_ARGUMENTS_RECORD
       // What ran, in the form the provider carries it.
-      : typeof value === 'string' ? JSON.stringify(source) : source;
+      : typeof value === 'string' ? phpArgumentsJson(given) ?? UNUSABLE_ARGUMENTS_RECORD : source;
     const items = out[list] as JsonValue[];
     const item = items[at] as JsonObject;
     items[at] = path.length === 1 ? { ...item, [path[0]!]: form } : { ...item, function: { ...(item.function as JsonObject), arguments: form } };
@@ -590,21 +616,17 @@ export function withoutCopiedCalls(rows: readonly JsonObject[]): JsonObject[] {
 }
 
 /**
- * The arguments part of a copy key (round 18, coordinator ruling on callKey):
- * a stored string that decodes to a JSON object or list IS that value; no
- * arguments at all are {}; any other scalar, or a string that does not
- * decode, is keyed by a marker and its raw value, never as {} (two calls
- * whose arguments are unreadable strings are different calls unless the
- * strings are equal). An empty string is no arguments, so {} (fifth edition,
- * thr-0056): a call stored as "" and its copy stored as {} are one call.
+ * The arguments part of a copy key (round 18, coordinator ruling on callKey;
+ * G-472, thr-0065): a call is keyed as WHAT RAN, the object core runs it
+ * with ("", "0", "null", null, [] and {} all as {}), so a host {} copy of a
+ * call an earlier build stored with its raw "0" or "null" is a copy. A call
+ * core refuses is keyed by a marker and its stored value, never as {} (two
+ * refused calls stored with different raw text are different calls; stored
+ * as "]", they are one).
  */
 function argumentsKey(value: JsonValue | undefined): string {
-  if (value === undefined || value === null || value === '') return '{}';
-  let decoded: JsonValue | undefined = value;
-  if (typeof value === 'string') {
-    try { decoded = JSON.parse(value) as JsonValue; } catch { decoded = undefined; }
-  }
-  if (decoded !== undefined && decoded !== null && typeof decoded === 'object') return sortedJson(decoded);
+  const usable = usableArguments(value);
+  if (usable !== null) return sortedJson(usable);
   return `\u0000raw:${JSON.stringify(value)}`;
 }
 
@@ -1107,6 +1129,65 @@ function unansweredUngatedCalls$(rows: readonly JsonObject[], needsApproval: (na
 }
 
 /** The interrupted answer for a stored call (the replay's, as stored). @internal */
+/**
+ * The key on a step's row naming its calls whose tool no source supplied when
+ * the step parked (G-493; the reference's Thread::UNSUPPLIED_AT_PARK): each
+ * by IDENTITY, `{ tool_call_id, approval_id? }` (the approval its request
+ * asks, when it has one), never by position, since a reader's view of the
+ * step drops a host's copied calls and a position would shift onto another
+ * call. Written only by Thread.record(), with the park row, from the
+ * harness's own reading of the offer, never from anything the writer passed:
+ * a call it names never runs, whatever is decided or registered later. A step
+ * stored without it (an earlier build) is read as E2 reads it, by the offer
+ * at the resume. @internal
+ */
+export const UNSUPPLIED_AT_PARK_KEY = 'harness_unsupplied';
+
+/**
+ * Whether a call of `row` (its id, and the approval it is paired with when it
+ * has one) had no tool supplied when the step parked (G-493): never for a
+ * row stored without the flag; named by the flag (by call id, and by approval
+ * id when both sides carry one); and always for a flag that is not a list of
+ * such names (fail closed). @internal
+ */
+export function unsuppliedAtPark(row: JsonObject | undefined): (callId: string, approvalId?: string) => boolean {
+  if (row === undefined || !Object.hasOwn(row, UNSUPPLIED_AT_PARK_KEY)) return () => false;
+  const flag = row[UNSUPPLIED_AT_PARK_KEY];
+  const named = (entry: JsonValue): entry is JsonObject => isObject(entry) && typeof entry.tool_call_id === 'string'
+    && (!Object.hasOwn(entry, 'approval_id') || typeof entry.approval_id === 'string');
+  if (!Array.isArray(flag) || !flag.every(named)) return () => true;
+  const names = flag as JsonObject[];
+  return (callId, approvalId) => names.some((entry) => entry.tool_call_id === callId
+    && (typeof entry.approval_id !== 'string' || approvalId === undefined || entry.approval_id === approvalId));
+}
+
+/**
+ * The flag a parking step stores (G-493): each call whose tool `served` does
+ * not hold, by its id and the approval its request asks (paired as the
+ * readers pair them: the first request naming its id no earlier call took).
+ * @internal
+ */
+export function unsuppliedNames(message: JsonObject, served: ReadonlySet<string>): JsonObject[] {
+  const calls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
+  const requests = (Array.isArray(message.tool_approval_requests) ? message.tool_approval_requests : []).filter(isObject);
+  const taken = new Set<number>();
+  const out: JsonObject[] = [];
+  for (const call of calls) {
+    const id = isObject(call) ? text(call.id) : '';
+    const at = requests.findIndex((request, index) => !taken.has(index) && text(request.tool_call_id) === id);
+    if (at !== -1) taken.add(at);
+    if (isObject(call) && typeof call.name === 'string' && call.name !== '' && served.has(call.name)) continue;
+    const approval = at === -1 ? undefined : requests[at]!.approval_id;
+    out.push(typeof approval === 'string' ? { tool_call_id: id, approval_id: approval } : { tool_call_id: id });
+  }
+  return out;
+}
+
+/** The answer to a paused call whose tool is not offered (G-472 E2, G-493). @internal */
+export function notOfferedEntry(call: JsonObject): ToolResultEntry {
+  return { ...interruptedEntry(call), result: NOT_OFFERED_RESULT };
+}
+
 export function interruptedEntry(call: JsonObject): ToolResultEntry {
   return {
     tool_call_id: text(call.id),

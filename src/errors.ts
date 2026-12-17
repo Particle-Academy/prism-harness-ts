@@ -32,6 +32,12 @@ export type HarnessErrorCode =
    */
   | 'session_lock_lost'
   /**
+   * A step that parks (asks for approval) was recorded through a thread with
+   * no runtime to ask which of its calls' tools are offered (G-493). Nothing
+   * was written. Register the runtime: new PrismHarness({ ..., runtime }).
+   */
+  | 'offer_probe_required'
+  /**
    * A resume was refused because another run on the session still holds an
    * unexpired run lease (G-387 round 18 A10). Nothing was written; resume
    * again once that run has ended or its lease has lapsed.
@@ -130,7 +136,7 @@ export type HarnessErrorCode =
  * refusal codes are added where they are defined (failures.ts).
  */
 export const HARNESS_ERROR_CODES = [
-  'session_locked', 'session_lock_lost', 'run_live', 'unsafe_state_configuration', 'unknown_store_driver', 'tool_not_available', 'run_not_permitted', 'parked_elsewhere',
+  'session_locked', 'session_lock_lost', 'offer_probe_required', 'run_live', 'unsafe_state_configuration', 'unknown_store_driver', 'tool_not_available', 'run_not_permitted', 'parked_elsewhere',
   'child_binding_missing', 'plan_budget_exhausted', 'model_step_failed', 'unmappable_content', 'no_agent_runtime',
   'mode_not_configured', 'mode_malformed', 'unsafe_authorization_configuration', 'call_not_authorized',
   'tool_policy_refused', 'skill_path_refused', 'approval_not_pending', 'duplicate_task_id', 'task_identifier_blank',
@@ -231,6 +237,12 @@ export class HarnessError extends Error {
 
   static runNotPermitted(reason: string): HarnessError {
     return new HarnessError('run_not_permitted', reason);
+  }
+
+  /** A parking step recorded with no runtime to ask what is offered (G-493): nothing was written. */
+  static offerProbeRequired(): HarnessError {
+    return new HarnessError('offer_probe_required',
+      'offer_probe_required: a step that asks for approval needs the runtime to record which of its tools are offered. Register it: new PrismHarness({ ..., runtime }). Nothing was written.');
   }
 
   /** The reference's text, exactly. */

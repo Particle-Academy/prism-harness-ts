@@ -40,10 +40,6 @@ interface Rig {
 }
 
 function rig(first: { id: string; n: number }[] = []): Rig {
-  const harness = new PrismHarness({
-    drivers: { memory: () => new MemorySessionStore(), durable: () => new DurableMemory() },
-    stores: { ephemeral: 'memory', durable: 'durable' },
-  });
   const ran: number[] = [];
   let model = 0;
   const agent = new AgentRuntime({
@@ -52,6 +48,11 @@ function rig(first: { id: string; n: number }[] = []): Rig {
     client: async (): Promise<LlmResponse> => (++model === 1 && first.length > 0
       ? { text: '', finishReason: 'tool_calls', toolCalls: first.map((call) => ({ id: call.id, name: 'echo', arguments: { n: call.n } })) }
       : { text: 'done', finishReason: 'stop' }),
+  });
+  const harness = new PrismHarness({
+    drivers: { memory: () => new MemorySessionStore(), durable: () => new DurableMemory() },
+    stores: { ephemeral: 'memory', durable: 'durable' },
+    runtime: agent,
   });
   return { session: harness.for({ type: 'User', id: 1 }).session('mark'), agent, ran };
 }
