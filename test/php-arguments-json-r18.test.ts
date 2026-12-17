@@ -45,4 +45,10 @@ describe('a stored text arguments field is the reference core\'s argumentsAsJson
       expect(item.arguments).toBe(vector.malformed ? ']' : vector.json);
     });
   });
+
+  it('leaves DEL (U+007F) raw, as json_encode does: only controls below U+0020 and code points above U+007F are escaped', () => {
+    const del = String.fromCharCode(0x7f);
+    expect(phpArgumentsJson(JSON.stringify({ a: `x${del}y` }))).toBe(`{"a":"x${del}y"}`);
+    expect(phpArgumentsJson({ a: `x${del}y` })).toBe(`{"a":"x${del}y"}`);
+  });
 });
