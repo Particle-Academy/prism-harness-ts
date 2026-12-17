@@ -2321,8 +2321,9 @@ export class AgentRuntime {
    * (tool_not_available), as before.
    */
   async #resolveForTurn(names: readonly string[], session: Session, resume: boolean, listed: readonly string[]): Promise<Map<string, ResolvedTool>> {
+    let resolved: Map<string, ResolvedTool>;
     try {
-      return await this.#tools.resolveDetailed(names, session);
+      resolved = await this.#tools.resolveDetailed(names, session);
     } catch (error) {
       if (!(error instanceof HarnessError) || error.code !== 'tool_not_available') throw error;
       const supplied = new Map<string, ResolvedTool>();
@@ -2335,6 +2336,14 @@ export class AgentRuntime {
       }
       return supplied;
     }
+    // The root registry leaves out a name nothing supplies (an agent
+    // namespace refuses it, above): a name the caller added that the mode
+    // does not list is refused here, as before.
+    if (!resume && !names.includes('*')) {
+      const refused = names.find((name) => !resolved.has(name) && !listed.includes(name));
+      if (refused !== undefined) throw HarnessError.toolNotAvailable(refused, [...new Set([...this.#tools.names(), ...resolved.keys()])].sort());
+    }
+    return resolved;
   }
 
   async #resolveApprovals(
