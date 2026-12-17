@@ -44,7 +44,8 @@
   approval id; a tool call id; a tool result's tool name and call result
   id), when it is present and not null, must be a primitive string: an
   object standing in for one (a `String` object included), a Symbol, a
-  number or a boolean is refused the same way. A model
+  number or a boolean is refused the same way. It is checked on the row as
+  it is stored, whatever the value looked like in memory. A model
   client's tool call with no JSON form is refused the same way, unless only
   its arguments have none (those are recorded as unusable and never run).
 - A tool result with no JSON form (a BigInt, a cycle, a `toJSON()` that

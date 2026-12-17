@@ -3,7 +3,7 @@ import type { JsonObject, JsonValue } from './json.js';
 import { isJsonObject, jsonForm } from './json.js';
 import { ANSWERS_STEP_KEY, CALL_BINDING_KEY, ENDED_BY_START_KEY, NOT_RUN_KEY, REPLACED_STEP_KEY, STARTED_KEY, SUPERSEDED_KEY, markedOwners, onlyACopy, storedAsRun, UNSUPPLIED_AT_PARK_KEY, unsuppliedNames, pausedStepIndex, supersededRow, supersedes, withBoundRequests, withoutCopiedCalls } from './thread-rows.js';
 import { HarnessError } from './errors.js';
-import { assertRowAgrees } from './host-values.js';
+import { assertRowAgrees, assertStoredIdentifiers } from './host-values.js';
 
 /**
  * How the RUNTIME records a row (G-404, BRIEF-R14). @internal Never a host's:
@@ -646,6 +646,8 @@ function storedRows(messages: readonly JsonObject[]): JsonObject[] {
     // A row whose own fields disagree with that form (on the fields the
     // harness reads) is refused, with nothing written (host-values.ts).
     assertRowAgrees(message, row);
+    // And every identifier as stored, whatever the in-memory shape.
+    assertStoredIdentifiers(row);
     return row;
   });
 }

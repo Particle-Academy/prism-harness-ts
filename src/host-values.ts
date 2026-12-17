@@ -112,6 +112,29 @@ export function assertRowAgrees(row: unknown, form: JsonObject): void {
 }
 
 /**
+ * Every identifier in a row's STORED form (`form`, the JSON form taken once):
+ * each list of ROW_LISTS the form holds, item by item, whatever the
+ * in-memory row looked like (a list whose toJSON() is another list, a row
+ * whose toJSON() is another row). An identifier present and not null that
+ * is not a string is refused with inconsistent_host_value, so one check
+ * covers what is stored.
+ */
+export function assertStoredIdentifiers(form: JsonObject): void {
+  for (const [key, kind, fields] of ROW_LISTS) {
+    const formed = form[key];
+    if (!Array.isArray(formed)) continue;
+    for (const item of formed) {
+      if (!isJsonObject(item)) continue;
+      for (const field of fields) {
+        if (!IDENTIFIERS.has(field)) continue;
+        const value = item[field];
+        if (value !== null && value !== undefined && typeof value !== 'string') throw HarnessError.inconsistentHostValue(kind);
+      }
+    }
+  }
+}
+
+/**
  * A model client's tool call: its fields read once, checked against the
  * call's JSON form (fail closed). A call with no JSON form is refused, with
  * ONE exception: a plain call (no toJSON) whose only field with no JSON form
