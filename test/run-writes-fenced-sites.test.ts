@@ -201,7 +201,11 @@ describe('a child start written by the parent run, fenced by the parent\'s lease
 
     expect(await outcome(a.runtime.send(a.session(), 'from A'))).toBe('session_lock_lost');
     expect(leftByB).toContain('child_provisional');
-    expect(await bytes(w.durable, `${childKey}:durable`)).toBe(leftByB);
+    // What the confirmation writes (the provisional marks) is as B left it.
+    // The child's own later settle is the child run's write, under its own
+    // lease, so the record is compared on the marks alone.
+    const marks = (text: string) => { const stored = JSON.parse(text) as JsonObject; return JSON.stringify([stored.child_provisional, stored.child_confirmed_refs ?? null]); };
+    expect(marks(await bytes(w.durable, `${childKey}:durable`))).toBe(marks(leftByB));
   });
 
   it('undoChildStart: a parent that lost its lease does not undo the start; its records stay provisional', async () => {

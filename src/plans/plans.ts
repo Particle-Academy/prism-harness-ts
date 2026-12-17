@@ -6,6 +6,7 @@ import type { JsonObject } from '../json.js';
 import type { ModeRegistry } from '../modes.js';
 import type { AgentResponse, AgentRuntime } from '../runtime.js';
 import type { ChildRefs, Session } from '../session.js';
+import { writeAsRun, type RunWriteFence } from '../lease-write.js';
 import { StepChannel, type RunStep } from '../steps.js';
 import type { SessionStore } from '../stores/session-store.js';
 import { RunTrees } from '../run-trees.js';
@@ -490,13 +491,16 @@ export class Plans {
    * Drop the hold planTurn() took for a run that did not go ahead (a runner
    * start refused while it committed), unspent. Isolated: a failed release
    * leaves the hold, which is charged in full once it expires.
+   *
+   * A REFUND, fenced by the lease of the run whose turn made the start
+   * (`fence`): a stale one writes nothing and is reported quietly.
    */
-  async release(session: Session, runId: string): Promise<void> {
+  async release(session: Session, runId: string, fence: RunWriteFence | null = null): Promise<void> {
     const turn = this.#budgetTurns.get(runId);
     if (turn === undefined || turn.session !== session.key()) return;
     this.#budgetTurns.delete(runId);
     try {
-      await this.#budgetWriteAt(session.planStore(), turn.ledger, turn.plan, this.budgetSettings(), (state) => [PlanBudget.settle(state, runId, 0, 0), null]);
+      await this.#budgetWriteAt(session.planStore(), turn.ledger, turn.plan, this.budgetSettings(), (state) => [PlanBudget.settle(state, runId, 0, 0), null], fence);
     } catch (error) {
       reportQuietly(error);
     }
@@ -560,7 +564,7 @@ export class Plans {
     return record !== null && record.planId === planId ? record as unknown as PlanBudgetState : null;
   }
 
-  /** Replace a finished turn's hold with what it spent. */
+  /** Replace a finished turn's hold with what it spent: a REFUND, fenced by that run's own lease. */
   async #settleTurn(session: Session): Promise<void> {
     const run = await session.run();
     const turn = run === null ? undefined : this.#budgetTurns.get(run.id);
@@ -570,7 +574,7 @@ export class Plans {
     const steps = ledger.steps - turn.steps;
     const cost = ledger.unmeteredRuns > turn.unmetered ? null : PlanBudget.micros(Math.max(0, ledger.costUsd - turn.cost));
     try {
-      await this.#budgetWriteAt(session.planStore(), turn.ledger, turn.plan, this.budgetSettings(), (state) => [PlanBudget.settle(state, run.id, steps, cost), null]);
+      await this.#budgetWriteAt(session.planStore(), turn.ledger, turn.plan, this.budgetSettings(), (state) => [PlanBudget.settle(state, run.id, steps, cost), null], session.runFence(run.id));
     } catch (error) {
       // The hold stays and is charged in full once it expires.
       reportQuietly(error);
@@ -594,6 +598,8 @@ export class Plans {
     planId: string,
     settings: PlanBudgetSettings,
     change: (state: PlanBudgetState) => [PlanBudgetState, T],
+    /** A refund's fence (the spending run's lease); a debit passes none. */
+    fence: RunWriteFence | null = null,
   ): Promise<[PlanBudgetState, T]> {
     const name = budgetKey(sessionKey);
 
@@ -601,7 +607,8 @@ export class Plans {
       const stored = await store.get(name);
       const state = stored !== null && stored.planId === planId ? stored as unknown as PlanBudgetState : PlanBudget.open(planId, settings);
       const [next, result] = change(state);
-      await store.put(name, next as unknown as JsonObject);
+      if (fence === null) await store.put(name, next as unknown as JsonObject);
+      else await writeAsRun(store, name, next as unknown as JsonObject, fence);
 
       return [next, result] as [PlanBudgetState, T];
     }, 10, 5);

@@ -4,6 +4,8 @@ import { markRefused } from './refusals.js';
 import { authorizedTool } from './tools.js';
 import type { HarnessTool, ToolAuthorizer, ToolFactory } from './tools.js';
 import { isTerminalState } from './tasks.js';
+import { activeRunFence } from './runtime.js';
+import { StoreTaskSource } from './store-task-source.js';
 import type { AgentTask, AgentTaskSource, LeasedAgentTask, TaskOutcome } from './tasks.js';
 
 export interface CompletionToolOptions {
@@ -162,7 +164,15 @@ export function agentCompletionTool(options: CompletionToolOptions): ToolFactory
       throw HarnessError.taskLeaseNotHeld(task.id(), worker, 'it is not held by this worker');
     }
 
-    await source.release(task, worker, outcome);
+    // The run's own write, fenced by the lease of the turn calling the tool:
+    // a run that lost it closes nothing. A source of another kind cannot
+    // condition its write on the lease, so the lease is checked just before.
+    const fence = activeRunFence();
+    if (source instanceof StoreTaskSource) await source.releaseAsRun(task, worker, outcome, fence);
+    else {
+      if (fence !== null && !(await fence.session.holdsRunLease(fence.token))) throw HarnessError.sessionLockLost();
+      await source.release(task, worker, outcome);
+    }
 
     return { id: task.id(), state: outcome };
   }

@@ -162,6 +162,8 @@ export class SubagentRunner {
       RunTrees.startingChild(context.forChild(subagent, parentRunId, binding), turn?.runId ?? null, parent.key()),
       subagent.mode,
       host,
+      // The calling turn's own lease: the start's writes are that run's.
+      turn?.fence ?? null,
     );
 
     // Built, never written: a refused start reads the child and leaves it as it was.
