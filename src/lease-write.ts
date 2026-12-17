@@ -14,6 +14,10 @@ import { warnUnconditioned } from './thread.js';
 export interface RunWriteFence {
   session: Session;
   token: string;
+  /** The run whose lease entry must be unexpired. */
+  runId: string;
+  /** The clock that lease was written with. */
+  clock: () => number;
 }
 
 /**
@@ -33,6 +37,11 @@ export interface RunWriteFence {
  *   for a payload, is told once (warnUnconditioned) and gets the lease checked
  *   just before an ordinary write.
  *
+ * Every fenced write first asserts, on the clock the lease was written with,
+ * that the run's own entry is unexpired: a lapsed lease is refused even when
+ * no other worker took it. The conditioned write then catches a takeover
+ * atomically, through the token.
+ *
  * A refused write writes NOTHING and throws session_lock_lost.
  *
  * @internal
@@ -43,6 +52,7 @@ export async function writeAsRun(store: SessionStore, key: string, write: JsonOb
     else await store.put(key, write, ttlSeconds);
     return;
   }
+  if (!(await fence.session.holdsRunLease(fence.token, fence.runId, fence.clock()))) throw HarnessError.sessionLockLost();
   const condition = fence.session.leaseConditionIn(store);
   if (condition !== null && write === 'forget') {
     const forgotten = await store.withLock(`${condition}-lock`, async () => {
@@ -58,7 +68,6 @@ export async function writeAsRun(store: SessionStore, key: string, write: JsonOb
     return;
   }
   warnUnconditioned(store);
-  if (!(await fence.session.holdsRunLease(fence.token))) throw HarnessError.sessionLockLost();
   if (write === 'forget') await store.forget(key);
   else await store.put(key, write, ttlSeconds);
 }

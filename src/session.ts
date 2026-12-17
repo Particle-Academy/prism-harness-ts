@@ -178,7 +178,7 @@ export class Session {
    * F1/F2): its thread rows and its run state are written only while the
    * stored lease still holds it.
    */
-  readonly #runLeases = new Map<string, string>();
+  readonly #runLeases = new Map<string, { token: string; clock: () => number }>();
   /**
    * The runner start THIS Session object is running (G-387 round 11), from
    * its commit (b) until its run ends: the start's own reads see what it
@@ -316,7 +316,7 @@ export class Session {
     // The thread asks this session's offer which tools a step it parks can be
     // served by (G-493); a session with no runtime has no offer to ask.
     const runtime = this.#runtime;
-    return new Thread(store, `${this.key()}:thread`, (runId) => this.#runLeases.get(runId) ?? null,
+    return new Thread(store, `${this.key()}:thread`, (runId) => this.#runLeases.get(runId)?.token ?? null,
       runtime === null ? null : (names) => runtime.offersNow(this, names));
   }
 
@@ -1408,7 +1408,8 @@ export class Session {
 
   /**
    * Take this session's run lease for `runId`, until `now + seconds` (whole
-   * Unix seconds on the runtime's clock). @internal
+   * Unix seconds on the runtime's clock, `clock`: every later check of this
+   * run's lease reads that same clock). @internal
    *
    * The record is `<sessionKey>:lease` in the store the session locks in:
    * `{ token, until, runs: { <runId>: <until> } }`. `token` (32 lowercase hex)
@@ -1422,7 +1423,7 @@ export class Session {
    * after a reaper's bump) the next run takes a NEW token, so every run still
    * holding the old one finds its writes refused.
    */
-  async takeRunLease(runId: string, seconds: number, now: number, resume: boolean): Promise<string> {
+  async takeRunLease(runId: string, seconds: number, now: number, resume: boolean, clock: () => number = systemSeconds): Promise<string> {
     // Under the THREAD lock too: a run's own write checks its fence inside
     // that lock, so a takeover (a new token) waits for a write already past
     // its fence, and the lease never changes hands in the middle of one.
@@ -1435,7 +1436,7 @@ export class Session {
       await this.#mirrorLease(token);
       return { record: leaseRecord(token, { ...live, [runId]: now + seconds }), value: token };
     }));
-    this.#runLeases.set(runId, token);
+    this.#runLeases.set(runId, { token, clock });
     return token;
   }
 
@@ -1471,8 +1472,8 @@ export class Session {
    * write, or a run that has released it). @internal
    */
   runFence(runId: string): RunWriteFence | null {
-    const token = this.#runLeases.get(runId);
-    return token === undefined ? null : { session: this, token };
+    const held = this.#runLeases.get(runId);
+    return held === undefined ? null : { session: this, token: held.token, runId, clock: held.clock };
   }
 
   /** @internal The shared fenced write (lease-write.ts), on Session for its callers. */
@@ -1521,12 +1522,16 @@ export class Session {
   }
 
   /**
-   * Renew `runId`'s entry to `now + seconds`, or throw session_lock_lost
-   * (writing nothing) when the lease is no longer the one it took. @internal
+   * Renew `runId`'s entry to `now + seconds`, as ONE conditional write under
+   * the lease's own lock: only while the lease is still the one it took AND
+   * its own entry is unexpired at `now`. Otherwise it throws
+   * session_lock_lost and writes nothing: a lapsed lease is never brought
+   * back, whether or not another worker took it since. `seconds` is the ttl
+   * the lease was taken with. @internal
    */
   async renewRunLease(runId: string, token: string, seconds: number, now: number): Promise<void> {
     await this.#withLease(async (record) => {
-      if (record === null || record.token !== token) throw HarnessError.sessionLockLost();
+      if (record === null || !ownsUnexpired(record, token, runId, now)) throw HarnessError.sessionLockLost();
       return { record: leaseRecord(token, { ...liveRuns(record.runs, now, runId), [runId]: now + seconds }), value: undefined };
     });
   }
@@ -1557,17 +1562,20 @@ export class Session {
   }
 
   /**
-   * Whether the lease is still the one `token` names: the fence every row the
-   * runtime writes as a run's own passes, inside the thread write. A lapsed
-   * lease nobody has taken since is still held. @internal
+   * Whether `runId` still holds the lease `token` names at `now`: the token
+   * is still the stored one AND the run's own entry is unexpired, on the
+   * clock the lease was written with. The fence every write a run makes as
+   * its own passes just before its conditioned write. A lapsed entry is not
+   * held, even when nobody has taken the lease since. @internal
    */
-  async holdsRunLease(token: string): Promise<boolean> {
-    return parseLease(await this.#lockStore.get(this.#leaseKey()))?.token === token;
+  async holdsRunLease(token: string, runId: string, now: number): Promise<boolean> {
+    const record = parseLease(await this.#lockStore.get(this.#leaseKey()));
+    return record !== null && ownsUnexpired(record, token, runId, now);
   }
 
   /** End `runId`'s entry when the turn ends, if the lease is still the one it took. @internal */
   async releaseRunLease(runId: string, token: string): Promise<void> {
-    if (this.#runLeases.get(runId) === token) this.#runLeases.delete(runId);
+    if (this.#runLeases.get(runId)?.token === token) this.#runLeases.delete(runId);
     await this.#withLease(async (record) => {
       if (record === null || record.token !== token || !Object.hasOwn(record.runs, runId)) return { record: null, value: undefined };
       const { [runId]: _ended, ...rest } = record.runs;
@@ -1649,7 +1657,7 @@ export class Session {
         // A run's own write that finds nothing to change still asserts its
         // lease: a run that lost it learns so here, and announces nothing,
         // rather than reading the slot another worker now holds as "not mine".
-        if (fence !== null && !(await fence.session.holdsRunLease(fence.token))) throw HarnessError.sessionLockLost();
+        if (fence !== null && !(await fence.session.holdsRunLease(fence.token, fence.runId, fence.clock()))) throw HarnessError.sessionLockLost();
         return;
       }
       await writeAsRun(this.#ephemeral, name, next, fence, this.#ttlSeconds);
@@ -1870,6 +1878,16 @@ function parseLease(value: JsonObject | null): Lease | null {
 /** Every entry but `except`'s that is still unexpired at `now`. */
 function liveRuns(runs: Record<string, number>, now: number, except: string | null): Record<string, number> {
   return Object.fromEntries(Object.entries(runs).filter(([id, until]) => id !== except && until > now));
+}
+
+/** Whether `record` is still `token`'s lease with `runId`'s own entry unexpired at `now`. */
+function ownsUnexpired(record: Lease, token: string, runId: string, now: number): boolean {
+  return record.token === token && Object.hasOwn(record.runs, runId) && record.runs[runId]! > now;
+}
+
+/** Whole Unix seconds, the clock a lease taken with none is read on. */
+function systemSeconds(): number {
+  return Math.floor(Date.now() / 1000);
 }
 
 function leaseRecord(token: string, runs: Record<string, number>): JsonObject {

@@ -170,7 +170,7 @@ export function agentCompletionTool(options: CompletionToolOptions): ToolFactory
     const fence = activeRunFence();
     if (source instanceof StoreTaskSource) await source.releaseAsRun(task, worker, outcome, fence);
     else {
-      if (fence !== null && !(await fence.session.holdsRunLease(fence.token))) throw HarnessError.sessionLockLost();
+      if (fence !== null && !(await fence.session.holdsRunLease(fence.token, fence.runId, fence.clock()))) throw HarnessError.sessionLockLost();
       await source.release(task, worker, outcome);
     }
 

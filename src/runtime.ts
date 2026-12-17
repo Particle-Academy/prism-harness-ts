@@ -1222,10 +1222,14 @@ export class AgentRuntime {
     try {
       // Inside this try (round 13): a start that committed (b) and fails
       // here, before its run began, ends its own view and is undone too.
-      const taken = await session.takeRunLease(runId, holdTtl, this.#clock(), prompt === '' && started === null);
+      const clock = this.#clock;
+      const taken = await session.takeRunLease(runId, holdTtl, clock(), prompt === '' && started === null, clock);
       lease = taken;
-      runFence = { session, token: taken };
-      unfence = fenceRun(runId, async () => { if (!(await session.holdsRunLease(taken))) throw HarnessError.sessionLockLost(); }, session.runLeaseCondition(taken));
+      runFence = { session, token: taken, runId, clock };
+      // The fence asserts the run's own entry is unexpired on the runtime's
+      // clock, as the lease was written with it, just before every
+      // conditioned write; the store's conditioned write catches a takeover.
+      unfence = fenceRun(runId, async () => { if (!(await session.holdsRunLease(taken, runId, clock()))) throw HarnessError.sessionLockLost(); }, session.runLeaseCondition(taken));
       this.#leases.set(runId, async () => { await session.renewRunLease(runId, taken, holdTtl, this.#clock()); });
       if (steps !== undefined && stepping?.watchPlan === true) unwatchPlan = await this.#watchPlan(session, steps);
       // A runner start wrote the child's mode with its records (b).
@@ -2222,6 +2226,8 @@ export class AgentRuntime {
           // The started row, written only while the call is still open on its
           // step: a call a superseding write already answered (it was denied
           // as replaced while an earlier call ran) never runs.
+          // Renewed before an approved call starts (its started row included).
+          await this.#leases.get(runId)?.();
           const start = await this.#start(thread, runId, work.position, at, input, approvalId);
           if (start === 'answered') continue;
           if (start !== true) {

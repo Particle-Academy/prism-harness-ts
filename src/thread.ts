@@ -248,12 +248,15 @@ export class Thread {
     // itself as a window; the host is told once (warnUnconditioned).
     const owned = async (conditioned: ((leaseKey: string, token: string) => Promise<boolean>) | undefined, plain: () => Promise<void>): Promise<void> => {
       if (fence === undefined) return plain();
+      // The lease is asserted (its run's entry unexpired, for a run's fence)
+      // immediately before the store's conditioned write, which then catches
+      // a takeover atomically through the token.
+      await fence.check();
       if (conditioned !== undefined) {
         if (!(await conditioned(fence.lease.key, fence.lease.token))) throw HarnessError.sessionLockLost();
         return;
       }
       warnUnconditioned(store);
-      await fence.check();
       await plain();
     };
     const forced = inRun !== null && options.supersede === true;
