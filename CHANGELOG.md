@@ -32,6 +32,9 @@
   thinking `signature` are kept byte for byte.
 - The layout is built once per run and each model call gets one copy; a
   layout that cannot be built sends nothing and records nothing.
+- A `cache.marks_dropped` event, once per run that drops any of the
+  harness's own cache marks, with the same `{ mark, reason }` codes as
+  `layout.dropped` and no prompt text. A run that drops none emits nothing.
 
 ### Added: durable cross-process cancel (G-285)
 

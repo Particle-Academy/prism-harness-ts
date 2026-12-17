@@ -87,7 +87,7 @@ export class CachePolicy {
 }
 
 export interface HostMark { at: 'tools' | 'messages' | 'last' | 'auto'; ttl: CacheTtl }
-export interface DroppedMark { mark: 'system' | 'conversation'; reason: string }
+export interface DroppedMark { mark: 'system' | 'conversation'; reason: 'budget' | 'ttl_order' | 'host_automatic' | 'verified_budget' }
 export interface SystemBlock { text: string; stable: boolean; cacheTtl: CacheTtl | null }
 export interface ContextEntry { text: string; stable: boolean }
 

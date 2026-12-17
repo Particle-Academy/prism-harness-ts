@@ -47,6 +47,7 @@ export type {
 
 export { HarnessEvents } from './events.js';
 export type {
+  CacheMarksDropped,
   HarnessAgentTag,
   HarnessEvent,
   HarnessListener,
