@@ -580,8 +580,8 @@ const COPY_EMPTIED = new WeakSet<JsonObject>();
  * identical calls in ONE row are both calls. A copied call is removed from the
  * row's tool_calls (the list shape stays), with every approval request that
  * names it and no kept call; a row that lost a call loses its output_items
- * and content_blocks, and a row left with no call and no text is no row
- * (COPY_EMPTIED). Rows the runtime wrote are never changed.
+ * and content_blocks, and a row left with no tool_calls entry at all and no
+ * text is no row (COPY_EMPTIED). Rows the runtime wrote are never changed.
  *
  * @internal
  */
@@ -608,7 +608,10 @@ export function withoutCopiedCalls(rows: readonly JsonObject[]): JsonObject[] {
     changed = true;
     const keptIds = new Set(kept.filter(isObject).map((call) => text(call.id)));
     const next: JsonObject = { ...row, tool_calls: kept };
-    if (!kept.some(isObject)) COPY_EMPTIED.add(next);
+    // No entry at all left (the reference's `$kept === []`): a non-object
+    // entry the row kept is still an entry, so a row that mixed them with a
+    // copy reads as an assistant row without calls, and ends the step before it.
+    if (kept.length === 0) COPY_EMPTIED.add(next);
     if (Array.isArray(row.tool_approval_requests)) {
       next.tool_approval_requests = row.tool_approval_requests.filter((request) => !isObject(request)
         || typeof request.tool_call_id !== 'string' || !removed.includes(request.tool_call_id) || keptIds.has(request.tool_call_id));

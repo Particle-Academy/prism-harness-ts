@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Fixed: a host row that keeps non-object entries beside a copied call
+
+- A host assistant row whose `tool_calls` hold an exact copy of an earlier
+  call beside non-object entries (`['x', copy, null, 1]`) keeps those
+  entries when the copy is removed, as the PHP and Python harnesses do: it
+  reads as an assistant row without calls, so the step before it reads
+  replaced and its call is never run. Only a row left with no entry at all
+  and no text is read as no row.
+
 ### Added: a person's message at the next step (G-391.4)
 
 - `session.inject(runId, message)` gives a running run a person's message from
