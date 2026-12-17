@@ -4855,9 +4855,9 @@
       "rows": {
         "php": "[{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"fc_1\",\"name\":\"clock\",\"arguments\":\"]\",\"arguments_malformed\":true,\"result_id\":\"call_1\",\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{\"output_items\":[{\"id\":\"fc_1\",\"type\":\"Function_Call\",\"status\":\"completed\",\"call_id\":\"call_1\",\"name\":\"clock\",\"arguments\":\"]\",\"input\":\"]\"},{\"id\":\"ctc_other\",\"type\":\"custom_tool_call\",\"call_id\":\"call_other\",\"name\":\"grammar\",\"input\":\"free text kept { [ as written\"}]},\"tool_approval_requests\":[]}]",
         "ts": "[{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"fc_1\",\"name\":\"clock\",\"arguments\":\"]\",\"arguments_malformed\":true,\"result_id\":\"call_1\",\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{\"output_items\":[{\"id\":\"fc_1\",\"type\":\"Function_Call\",\"status\":\"completed\",\"call_id\":\"call_1\",\"name\":\"clock\",\"arguments\":\"]\",\"input\":\"]\"},{\"id\":\"ctc_other\",\"type\":\"custom_tool_call\",\"call_id\":\"call_other\",\"name\":\"grammar\",\"input\":\"free text kept { [ as written\"}]},\"tool_approval_requests\":[]}]",
-        "py": null
+        "py": "[{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"fc_1\",\"name\":\"clock\",\"arguments\":\"]\",\"arguments_malformed\":true,\"result_id\":\"call_1\",\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{\"output_items\":[{\"id\":\"fc_1\",\"type\":\"Function_Call\",\"status\":\"completed\",\"call_id\":\"call_1\",\"name\":\"clock\",\"arguments\":\"]\",\"input\":\"]\"},{\"id\":\"ctc_other\",\"type\":\"custom_tool_call\",\"call_id\":\"call_other\",\"name\":\"grammar\",\"input\":\"free text kept { [ as written\"}]},\"tool_approval_requests\":[]}]"
       },
-      "agrees": false,
+      "agrees": true,
       "notes": "G-503 (coordinator ruling: for a MALFORMED call, identity beats the type label). A host writes an assistant row whose call core refuses, beside provider items as the host passed them. Any item whose id or call_id names the refused call holds its arguments, whatever its type says, and every field that can carry arguments (arguments, input, partial_json, function.arguments) is stored as the marker \"]\"; a call item carries its call's stored form in every such field, not only the one its type implies; an item that names no call (here a separate custom tool item, `ctc_other`) is the provider's own record and is stored exactly as written. No row stores the raw text."
     },
     {
@@ -4895,9 +4895,9 @@
       "rows": {
         "php": "[{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"toolu_1\",\"name\":\"clock\",\"arguments\":\"]\",\"arguments_malformed\":true,\"result_id\":\"toolu_1\",\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{\"content_blocks\":[{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"clock\",\"input\":\"]\",\"arguments\":\"]\",\"function\":{\"name\":\"clock\",\"arguments\":\"]\"}}]},\"tool_approval_requests\":[]}]",
         "ts": "[{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"toolu_1\",\"name\":\"clock\",\"arguments\":\"]\",\"arguments_malformed\":true,\"result_id\":\"toolu_1\",\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{\"content_blocks\":[{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"clock\",\"input\":\"]\",\"arguments\":\"]\",\"function\":{\"name\":\"clock\",\"arguments\":\"]\"}}]},\"tool_approval_requests\":[]}]",
-        "py": null
+        "py": "[{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"toolu_1\",\"name\":\"clock\",\"arguments\":\"]\",\"arguments_malformed\":true,\"result_id\":\"toolu_1\",\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{\"content_blocks\":[{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"clock\",\"input\":\"]\",\"arguments\":\"]\",\"function\":{\"name\":\"clock\",\"arguments\":\"]\"}}]},\"tool_approval_requests\":[]}]"
       },
-      "agrees": false,
+      "agrees": true,
       "notes": "G-503 (coordinator ruling: for a MALFORMED call, identity beats the type label). A host writes an assistant row whose call core refuses, beside provider items as the host passed them. Any item whose id or call_id names the refused call holds its arguments, whatever its type says, and every field that can carry arguments (arguments, input, partial_json, function.arguments) is stored as the marker \"]\"; a call item carries its call's stored form in every such field, not only the one its type implies; an item that names no call (here a separate custom tool item, `ctc_other`) is the provider's own record and is stored exactly as written. No row stores the raw text."
     },
     {
@@ -4947,10 +4947,47 @@
       "rows": {
         "php": "[{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"fc_1\",\"name\":\"clock\",\"arguments\":\"]\",\"arguments_malformed\":true,\"result_id\":\"call_1\",\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{\"output_items\":[{\"id\":\"fc_1\",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"call_1\",\"name\":\"clock\",\"arguments\":\"]\"},{\"id\":\"ctc_1\",\"type\":\"custom_tool_call\",\"status\":\"completed\",\"call_id\":\"call_1\",\"name\":\"clock\",\"input\":\"]\"},{\"id\":\"ctc_other\",\"type\":\"custom_tool_call\",\"call_id\":\"call_other\",\"name\":\"grammar\",\"input\":\"free text kept { [ as written\"}]},\"tool_approval_requests\":[]}]",
         "ts": "[{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"fc_1\",\"name\":\"clock\",\"arguments\":\"]\",\"arguments_malformed\":true,\"result_id\":\"call_1\",\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{\"output_items\":[{\"id\":\"fc_1\",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"call_1\",\"name\":\"clock\",\"arguments\":\"]\"},{\"id\":\"ctc_1\",\"type\":\"custom_tool_call\",\"status\":\"completed\",\"call_id\":\"call_1\",\"name\":\"clock\",\"input\":\"]\"},{\"id\":\"ctc_other\",\"type\":\"custom_tool_call\",\"call_id\":\"call_other\",\"name\":\"grammar\",\"input\":\"free text kept { [ as written\"}]},\"tool_approval_requests\":[]}]",
-        "py": null
+        "py": "[{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"fc_1\",\"name\":\"clock\",\"arguments\":\"]\",\"arguments_malformed\":true,\"result_id\":\"call_1\",\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{\"output_items\":[{\"id\":\"fc_1\",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"call_1\",\"name\":\"clock\",\"arguments\":\"]\"},{\"id\":\"ctc_1\",\"type\":\"custom_tool_call\",\"status\":\"completed\",\"call_id\":\"call_1\",\"name\":\"clock\",\"input\":\"]\"},{\"id\":\"ctc_other\",\"type\":\"custom_tool_call\",\"call_id\":\"call_other\",\"name\":\"grammar\",\"input\":\"free text kept { [ as written\"}]},\"tool_approval_requests\":[]}]"
       },
-      "agrees": false,
+      "agrees": true,
       "notes": "G-503 (coordinator ruling: for a MALFORMED call, identity beats the type label). A host writes an assistant row whose call core refuses, beside provider items as the host passed them. Any item whose id or call_id names the refused call holds its arguments, whatever its type says, and every field that can carry arguments (arguments, input, partial_json, function.arguments) is stored as the marker \"]\"; a call item carries its call's stored form in every such field, not only the one its type implies; an item that names no call (here a separate custom tool item, `ctc_other`) is the provider's own record and is stored exactly as written. No row stores the raw text."
+    },
+    {
+      "id": "thr-0069",
+      "title": "a tool_use block naming a malformed call only through the crossed identity (its id is the call's result id): sealed",
+      "since": "0.9.0",
+      "input": {
+        "write": "assistant",
+        "content": "",
+        "tool_calls": [
+          {
+            "id": "c1",
+            "name": "clock",
+            "arguments": "RAW-TEXT not json {",
+            "result_id": "r1"
+          }
+        ],
+        "additional_content": {
+          "content_blocks": [
+            {
+              "type": "tool_use",
+              "id": "r1",
+              "name": "clock",
+              "input": {
+                "q": "RAW-TEXT crossed"
+              }
+            }
+          ]
+        },
+        "approval_requests": []
+      },
+      "rows": {
+        "php": "[{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"name\":\"clock\",\"arguments\":\"]\",\"arguments_malformed\":true,\"result_id\":\"r1\",\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{\"content_blocks\":[{\"type\":\"tool_use\",\"id\":\"r1\",\"name\":\"clock\",\"input\":\"]\"}]},\"tool_approval_requests\":[]}]",
+        "ts": "[{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"name\":\"clock\",\"arguments\":\"]\",\"arguments_malformed\":true,\"result_id\":\"r1\",\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{\"content_blocks\":[{\"type\":\"tool_use\",\"id\":\"r1\",\"name\":\"clock\",\"input\":\"]\"}]},\"tool_approval_requests\":[]}]",
+        "py": "[{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"name\":\"clock\",\"arguments\":\"]\",\"arguments_malformed\":true,\"result_id\":\"r1\",\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{\"content_blocks\":[{\"type\":\"tool_use\",\"id\":\"r1\",\"name\":\"clock\",\"input\":\"]\"}]},\"tool_approval_requests\":[]}]"
+      },
+      "agrees": true,
+      "notes": "G-503 (crossed identity). ANY item whose id or call_id equals a call core refuses by that call's id OR result id is sealed in every argument field, whatever its type, a call type included: here a tool_use block whose id is the refused call's RESULT id, which is not how a block is tied to its call, so it would otherwise be read as a call item of its own and keep its input. Ownership for a usable call is not crossed. No row stores the raw text."
     }
   ],
   "divergence_note": "thr-0001..thr-0013 agree across PHP, TypeScript and Python. thr-0016 and thr-0017 (0.5.0) pin the replay fold for same-id calls and for a step whose result rows are not consecutive; the ports agree once they fold by id, tool name and arguments, once per segment. thr-0015 (0.4.0) pins how the ended mark is READ on a step whose call ids repeat; it agrees once each port reads every result row of the step, not only the first that carries the call id. thr-0014 (0.3.0) pins the ended mark, which the three languages wrote in three different shapes before it; it agrees once each port records the PHP reference's row. Seven did not on the first run: the reference stored an empty provider state as an empty list, [], where the ports store an empty map, {}, and the reference moved. Agreement here means a run stored by one language has the same rows, and replays as the same messages, in the others. It does not mean the decisions in those rows were authorised. User rows are out of scope here by decision; a draft of thr-0013 that carried them found PHP writing additional_content and additional_attributes as empty LISTS where both ports write neither key, recorded under G-58 rather than pinned in a suite that says it does not cover them."

@@ -178,8 +178,8 @@ describe('harness-thread-rows corpus', () => {
 
   it('is the whole suite, not a subset someone trimmed to green', () => {
     // 0.8.0 (round 18): thr-0042..thr-0053 added, thr-0020 changed (G-418); 5th edition: thr-0054..thr-0056;
-    // 0.9.0: thr-0057..thr-0065 (G-472, a model call stored as what ran); thr-0066..thr-0068 (G-503).
-    expect(corpus.cases).toHaveLength(68);
+    // 0.9.0: thr-0057..thr-0065 (G-472, a model call stored as what ran); thr-0066..thr-0069 (G-503).
+    expect(corpus.cases).toHaveLength(69);
   });
 
   it.each(corpus.cases.map((testCase) => [testCase.id, testCase] as const))('%s stores and replays the rows the corpus records for this port', (_id, testCase) => {
@@ -187,11 +187,9 @@ describe('harness-thread-rows corpus', () => {
   });
 
   it('agrees with the reference and the Python port on every row', () => {
-    // Rows the Python port has not recorded yet (0.9.0, G-503): named, so a
-    // new gap fails here, and removed once prism-parity carries their rows.
-    const pendingPython = ['thr-0066', 'thr-0067', 'thr-0068'];
-    expect(corpus.cases.filter((testCase) => testCase.rows.py === null).map((testCase) => testCase.id)).toEqual(pendingPython);
-    for (const testCase of corpus.cases.filter((candidate) => !pendingPython.includes(candidate.id))) {
+    // Every row is recorded in all three languages (0.9.0 included): none may be missing.
+    expect(corpus.cases.filter((testCase) => testCase.rows.py === null || testCase.rows.ts === null).map((testCase) => testCase.id)).toEqual([]);
+    for (const testCase of corpus.cases) {
       expect([testCase.rows.ts, testCase.rows.py], testCase.id).toEqual([testCase.rows.php, testCase.rows.php]);
       expect(testCase.agrees, testCase.id).toBe(true);
     }
