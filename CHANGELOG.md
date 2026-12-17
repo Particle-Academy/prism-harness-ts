@@ -21,6 +21,9 @@
   result, and the continuation is offered only the tools the step asked
   about, each needing a person. A new message still replaces the step.
 - `offer_probe_required` now has one meaning: this refusal.
+- A resume answers only the paused step it judged: when the paused step read
+  under the session lock is not that step, the resume is refused
+  `offer_probe_required`, with nothing written and nothing run.
 
 ### Added: durable cross-process cancel (G-285)
 
