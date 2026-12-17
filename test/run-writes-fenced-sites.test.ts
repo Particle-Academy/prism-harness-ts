@@ -229,6 +229,23 @@ describe('a child start written by the parent run, fenced by the parent\'s lease
     expect(await bytes(w.durable, `${childKey}:durable`)).toBe(leftByB);
     expect(types(a, childKey)).not.toContain('run.started');
   });
+
+  it('undoChildStart: the refusal is session_lock_lost and keeps the child\'s own start failure as its cause', async () => {
+    let b: Worker | null = null;
+    const w = rig(async (_name, request) => isParent(request)
+      ? (JSON.stringify(request).includes('"d1"') ? { text: 'parent done', finishReason: 'stop' } : delegate)
+      : { text: 'child done', finishReason: 'stop' });
+    const a = w.make('A');
+    b = w.make('B');
+    const childKey = a.session(CHILD_SCOPE).key();
+    const startFailure = new Error('lease store down');
+    w.ephemeral.hook((k) => k === `${childKey}:lease-lock`, async () => { throw startFailure; });
+    w.durable.hook((k) => k === `${childKey}:durable`, async () => { await takeover(w, b!); }, 1);
+
+    const thrown = await a.runtime.send(a.session(), 'from A').then(() => null, (error: unknown) => error);
+    expect(codeOf(thrown)).toBe('session_lock_lost');
+    expect((thrown as { cause?: unknown }).cause).toBe(startFailure);
+  });
 });
 
 describe('budget: refunds are fenced by the spending run\'s lease, debits are not', () => {
