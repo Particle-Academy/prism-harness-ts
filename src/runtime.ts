@@ -51,7 +51,7 @@ import {
 import { usableArguments } from './tool-arguments.js';
 import { admitAttachments } from './attachments.js';
 import { HarnessError } from './errors.js';
-import { errorCode, failureName, runFailure } from './failures.js';
+import { className, errorCode, failureName, runFailure } from './failures.js';
 import type { HarnessEvents, ToolDecisionEvent } from './events.js';
 import { ToolPolicy, argsDigest } from './tool-policy.js';
 import type { AgentMode, ModeRegistry } from './modes.js';
@@ -1457,7 +1457,7 @@ export class AgentRuntime {
         return { passed: failure, partialText: null, stoppedBy: 'late answer', costUsd: cost };
       }
       if (!isDeadlineFailure(failure, controller.signal.reason)) throw failure;
-      const stoppedBy = failureName(failure);
+      const stoppedBy = className(failure);
       console.warn(`A model step was stopped by its ${deadline.bound} deadline (${stoppedBy}).`);
       return { passed: failure, partialText: partialTextOf(failure), stoppedBy, costUsd: null };
     } finally {

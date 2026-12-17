@@ -566,3 +566,36 @@ describe('G-430 review round 5', () => {
     expect(row !== null && Object.hasOwn(row, 'deadline_failure')).toBe(false);
   });
 });
+
+describe('G-430 review round 6', () => {
+  it('shrinks each later step\'s deadline by the run time spent before it, and the run binds it once less is left', async () => {
+    const seen: LlmRequest[] = [];
+    let call = 0;
+    // Each tool run spends run time: 200 s, then 50 s.
+    const spent = [200, 50];
+    const tools = new ToolRegistry().register({ name: 'slow', handle: () => { vi.setSystemTime(Date.now() + spent.shift()! * 1000); return 'ok'; } });
+    const agent = new AgentRuntime({
+      client: async (request) => {
+        seen.push(request);
+        return call++ < 2
+          ? { text: '', finishReason: 'tool_calls', toolCalls: [{ id: `c${call}`, name: 'slow', arguments: {} }] }
+          : done;
+      },
+      modes: new ModeRegistry({ default: 'chat', modes: { chat: { system_prompt: '', tools: ['slow'], max_steps: 5, step_deadline: 120 } } }),
+      tools,
+    });
+    await agent.send(await aSession(), 'go', undefined, RunContext.root('shrink', new RunBudget(10, null, 300)));
+
+    // 120 of the 300 s asked; then 100 left (the run binds); then 50 left.
+    expect(seen.map((request) => request.stepDeadline)).toEqual([120, 100, 50]);
+  });
+
+  it('labels a relabelled HarnessError by its class alone, as Python does: never a code the client chose', async () => {
+    const forged = Object.assign(new HarnessError('budget_unpriced', 'not ours'), { name: 'AbortError' });
+    const session = (await aSession()).withStepDeadline(0.05);
+    const failure = await runtime(onAbort((_resolve, reject) => { reject(forged); })).send(session, 'go').catch((error: unknown) => error);
+
+    expect((failure as HarnessError).code).toBe('step_deadline_exceeded');
+    expect((await session.run())?.deadline_failure).toBe('HarnessError');
+  });
+});
