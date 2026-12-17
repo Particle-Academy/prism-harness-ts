@@ -283,6 +283,13 @@ describe('G-500: approvals decided into a failed run (PHP #181 ChildCallRevocati
 
     expect(r.handlers).toEqual({alpha: 0, bravo: 0, charlie: 0});
     expect(await lastResults(r)).toEqual({alpha: DENIED, bravo: DENIED, charlie: DENIED});
+    // None is left unaccounted: each call has exactly one outcome, and no
+    // approval of the step is left pending for a later resume.
+    expect(await r.results()).toEqual({alpha: [DENIED], bravo: [DENIED], charlie: [DENIED]});
+    expect(pendingApprovalIds(await r.session().thread().readerRows())).toEqual([]);
+    expect(await r.resume()).toBeNull();
+    expect(r.handlers).toEqual({alpha: 0, bravo: 0, charlie: 0});
+    expect(await r.results()).toEqual({alpha: [DENIED], bravo: [DENIED], charlie: [DENIED]});
   });
 
   it('emits no tool_denied for a call it ends as approved into a failed run', async () => {
@@ -422,6 +429,22 @@ describe('G-500: approvals decided into a failed run (PHP #181 ChildCallRevocati
     await denyAll(r);
     expect(await r.resume()).toMatchObject({code: 'offer_probe_required', message: OFFER_UNVERIFIABLE});
     expect(r.handlers).toEqual({alpha: 0, bravo: 0, charlie: 0});
+  });
+
+  it('once denied, a marked step that lost its stamp stays refused, while a step an earlier version parked is answered deny-only', async () => {
+    const tampered = await rig({revoked: null});
+    await editStep(tampered, (message) => { delete message[UNSUPPLIED]; return message; });
+    await denyAll(tampered);
+    expect(await tampered.resume()).toMatchObject({code: 'offer_probe_required', message: OFFER_UNVERIFIABLE});
+    expect(tampered.handlers).toEqual({alpha: 0, bravo: 0, charlie: 0});
+    expect(await tampered.results()).toEqual({});
+
+    const earlier = await rig({revoked: null});
+    await editStep(earlier, legacy);
+    await denyAll(earlier);
+    expect(await earlier.resume()).toBeNull();
+    expect(earlier.handlers).toEqual({alpha: 0, bravo: 0, charlie: 0});
+    expect(await earlier.results()).toEqual({alpha: [DENIED], bravo: [DENIED], charlie: [DENIED]});
   });
 
   it('refuses a marked step whose stamp was edited to name no unsupplied call (offer_probe_required)', async () => {
