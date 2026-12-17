@@ -14,6 +14,7 @@ import {
   type Session,
   type SessionStore,
 } from '../src/index.js';
+import { pendingApprovalIds } from '../src/thread-rows.js';
 import { PROVIDERS, body, unanswered } from './support/sent-requests.js';
 
 // G-493 (round 18, fail closed; the reference's CarryHostStepWithoutOfferTest
@@ -24,7 +25,7 @@ import { PROVIDERS, body, unanswered } from './support/sent-requests.js';
 // never runs: a resume answers it "not offered" and runs no handler, even once
 // a person approved it and the tool was registered before the resume. A new
 // message is accepted and supersedes the step. Nothing a host passes (a flag
-// it claims, an offer it claims, a thread reached without its session) makes
+// it claims, an offer it claims) makes
 // such a call runnable. A step stored without the flag (an earlier build)
 // keeps E2: read by the offer at the resume. Offline; stores in memory.
 
@@ -48,7 +49,7 @@ class Store extends MemorySessionStore {
   }
 }
 
-function rig() {
+function rig(registered = true) {
   const ran: string[] = [];
   const requests: LlmRequest[] = [];
   const queue: LlmResponse[] = [];
@@ -65,7 +66,7 @@ function rig() {
   } as ConstructorParameters<typeof AgentRuntime>[0]);
   const durable = new Store('durable');
   const ephemeral = new Store('volatile');
-  const harness = new PrismHarness({ drivers: { ephemeral: () => ephemeral, durable: () => durable }, stores: { ephemeral: 'ephemeral', durable: 'durable' }, runtime });
+  const harness = new PrismHarness({ drivers: { ephemeral: () => ephemeral, durable: () => durable }, stores: { ephemeral: 'ephemeral', durable: 'durable' }, ...(registered ? { runtime } : {}) });
   const session = (): Session => harness.for({ type: 'User', id: 1 }).session('chat') as unknown as Session;
   const registerPhantom = (): void => { tools.register({ name: 'phantom', handle: async (args: JsonObject) => { ran.push(`phantom:${String(args.city)}`); return 'boo'; } }); };
   return { ran, requests, queue, tools, session, runtime, durable, ephemeral, registerPhantom, onModel: (hook: () => void) => { onModel = hook; } };
@@ -96,11 +97,53 @@ async function unsuppliedPark(r: ReturnType<typeof rig>, write: (step: JsonObjec
 }
 
 describe('G-493: a call whose tool no source supplied when its step parked never runs (fail closed)', () => {
-  it('the park write records which calls no source supplies: the host step\'s phantom call, by position', async () => {
+  it('the park write records which calls no source supplies by identity (call id and approval id), never by position', async () => {
     const r = rig();
     await r.session().thread().record([{ type: 'user', content: 'Weather?' }, hostStep()]);
     const step = (await r.session().thread().messages()).map(({ message }) => message).find((message) => message.type === 'assistant')!;
-    expect(step[FLAG]).toEqual([0]);
+    expect(step[FLAG]).toEqual([{ tool_call_id: 'h1', approval_id: 'apr_h' }]);
+  });
+
+  it('a parking step recorded with no runtime to ask what is offered is refused, offer_probe_required, and nothing is written', async () => {
+    for (const write of ['a harness with no runtime registered', 'a thread reached without its session'] as const) {
+      const r = rig(false);
+      await r.session().thread().record([{ type: 'user', content: 'Weather?' }]);
+      const thread = write === 'a harness with no runtime registered' ? r.session().thread() : new Thread(r.durable as SessionStore, `${r.session().key()}:thread`);
+      const refused = await thread.record([hostStep()]).then(() => 'recorded', (error: { code?: string }) => String(error.code));
+
+      expect(refused, write).toBe('offer_probe_required');
+      expect((await r.session().thread().messages()).map(({ message }) => message.type), write).toEqual(['user']);
+      expect(pendingApprovalIds(await r.session().thread().readerRows()), write).toEqual([]);
+    }
+  });
+
+  it('a session a runtime serves records the flag even when its harness registered none', async () => {
+    const r = rig(false);
+    const session = r.session();
+    await r.runtime.send(session, 'Hi');
+    await session.thread().record([hostStep()]);
+    const step = (await session.thread().messages()).map(({ message }) => message).find((message) => message.type === 'assistant' && Array.isArray(message.tool_calls) && message.tool_calls.length > 0)!;
+    expect(step[FLAG]).toEqual([{ tool_call_id: 'h1', approval_id: 'apr_h' }]);
+  });
+
+  it('keyed by identity: a host step [an exact copy of an earlier answered call, a later call to an unsupplied tool] never runs the later call once its tool is registered and approved', async () => {
+    const r = rig();
+    const copy = { id: 'c1', name: 'echo', arguments: { n: 1 } };
+    await r.session().thread().record([
+      { type: 'user', content: 'Weather?' },
+      { type: 'assistant', content: '', additional_content: {}, tool_calls: [copy], tool_approval_requests: [{ approval_id: 'apr_c1', tool_call_id: 'c1', arguments_format: 1 }] },
+      { type: 'tool_result', tool_results: [{ tool_call_id: 'c1', tool_name: 'echo', args: { n: 1 }, result: 'ok', tool_call_result_id: null, artifacts: [] }],
+        tool_approval_responses: [{ approval_id: 'apr_c1', approved: true, reason: null }] },
+      { type: 'assistant', content: '', additional_content: {},
+        tool_calls: [copy, { id: 'l1', name: 'phantom', arguments: { city: 'Rome' } }],
+        tool_approval_requests: [{ approval_id: 'apr_l', tool_call_id: 'l1', arguments_format: 1 }] },
+    ]);
+    r.registerPhantom();
+    await recordApproval(r.session(), 'apr_l', true);
+    await r.runtime.send(r.session(), '');
+
+    expect(r.ran).toEqual([]);
+    expect(await outcomes(r.session(), 'l1')).toEqual([NOT_OFFERED]);
   });
 
   for (const then of ['(i) a resume', '(ii) a new message'] as const) {
@@ -116,20 +159,15 @@ describe('G-493: a call whose tool no source supplied when its step parked never
     });
   }
 
-  for (const write of ['a claimed flag and a claimed offer', 'a thread reached without its session'] as const) {
-    it(`(a) nothing a host passes makes an unsupplied-at-park call runnable: ${write}`, async () => {
-      const r = rig();
-      await unsuppliedPark(r, write === 'a claimed flag and a claimed offer'
-        // The host claims the call was supplied, and claims an offer that names its tool.
-        ? (step) => r.session().thread().record([{ ...step, [FLAG]: [], harness_tool_names: ['echo', 'phantom'], harness: true }])
-        // The host reaches the thread without its session: nothing can tell it was supplied.
-        : (step) => new Thread(r.durable as SessionStore, `${r.session().key()}:thread`).record([step]));
-      await r.runtime.send(r.session(), '');
+  it('(a) nothing a host passes makes an unsupplied-at-park call runnable: a claimed flag and a claimed offer', async () => {
+    const r = rig();
+    // The host claims the call was supplied, and claims an offer that names its tool.
+    await unsuppliedPark(r, (step) => r.session().thread().record([{ ...step, [FLAG]: [], harness_tool_names: ['echo', 'phantom'], harness: true }]));
+    await r.runtime.send(r.session(), '');
 
-      expect(await outcomes(r.session(), 'h1')).toEqual([NOT_OFFERED]);
-      expect(r.ran).toEqual([]);
-    });
-  }
+    expect(await outcomes(r.session(), 'h1')).toEqual([NOT_OFFERED]);
+    expect(r.ran).toEqual([]);
+  });
 
   it('(a) a host row that parks nothing keeps no flag it claims', async () => {
     const r = rig();
@@ -180,12 +218,12 @@ describe('G-493: a call whose tool no source supplied when its step parked never
     });
   }
 
-  it('a flag that is not a list of positions fails closed: every call of the step reads unsupplied', async () => {
+  it('a flag that is not a list of call identities (a position, here) fails closed: every call of the step reads unsupplied', async () => {
     const r = rig();
     r.registerPhantom();
     await r.durable.put(`${r.session().key()}:thread`, { messages: [
       { position: 1, message: { type: 'user', content: 'Weather?' }, run_id: null, recorded_at: '2026-01-01T00:00:00.000Z' },
-      { position: 2, message: hostStep({ [FLAG]: 'none' }), run_id: null, recorded_at: '2026-01-01T00:00:00.000Z' },
+      { position: 2, message: hostStep({ [FLAG]: [0] }), run_id: null, recorded_at: '2026-01-01T00:00:00.000Z' },
     ] });
     await recordApproval(r.session(), 'apr_h', true);
     await r.runtime.send(r.session(), '');
