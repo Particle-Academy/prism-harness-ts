@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -76,6 +76,12 @@ class Rig {
   events: HarnessEvent[] = [];
   readonly ran = { search: 0, weather: 0 };
   readonly during: { search?: () => Promise<void> } = {};
+  /**
+   * Called (once, until it returns true) when a store of this rig reads a
+   * session's durable cancel flag, before the read: the moment a run checks
+   * for a cancel. Nothing else of the harness is changed.
+   */
+  onCancelRead: (() => Promise<boolean>) | null = null;
   onRequest: ((request: number) => Promise<void>) | null = null;
   readonly runtime: AgentRuntime;
   readonly harness: PrismHarness;
@@ -173,7 +179,7 @@ class Rig {
     return new PrismHarness({
       drivers: {
         eph: () => new FileSessionStore(join(directory, 'ephemeral')),
-        dur: () => new FileSessionStore(join(directory, 'durable')),
+        dur: () => new CancelReadStore(join(directory, 'durable'), this),
       },
       stores: { ephemeral: 'eph', durable: 'dur' },
       ...(runtime === undefined ? {} : { runtime }),
@@ -265,6 +271,37 @@ class Rig {
   names(): string[] {
     return this.events.map((event) => event.type);
   }
+}
+
+/** A file store that lets the rig act at the moment a run reads its cancel flag. */
+class CancelReadStore extends FileSessionStore {
+  constructor(directory: string, private readonly rig: Rig) { super(directory); }
+
+  override async get(key: string): Promise<JsonObject | null> {
+    const hook = this.rig.onCancelRead;
+    if (hook !== null && key.endsWith(':cancel')) {
+      this.rig.onCancelRead = null;
+      if (!(await hook())) this.rig.onCancelRead = hook;
+    }
+
+    return super.get(key);
+  }
+}
+
+/** Every stored file of the rig's two stores, by path, as bytes (lock files aside). */
+async function storedBytes(directory: string): Promise<Record<string, string>> {
+  const out: Record<string, string> = {};
+  for (const part of ['ephemeral', 'durable']) {
+    const root = join(directory, part);
+    const entries = await readdir(root, { recursive: true, withFileTypes: true }).catch(() => []);
+    for (const entry of entries) {
+      if (!entry.isFile() || /lock/i.test(entry.name)) continue;
+      const path = join(entry.parentPath, entry.name);
+      out[path.slice(directory.length)] = (await readFile(path)).toString('base64');
+    }
+  }
+
+  return out;
 }
 
 async function drain(stream: AsyncGenerator<RunStep, unknown, undefined>): Promise<RunStep[]> {
@@ -1203,6 +1240,48 @@ describe('durable cancel under the run lease (G-285 with G-414)', () => {
     // Not ended by a worker that no longer holds the session, and not announced.
     expect((await r.web().run())?.status).toBe('running');
     expect(r.names()).toEqual(['run.cancel_requested']);
+  });
+
+  // The runtime's cancel path, entered as the real caller enters it: a person
+  // cancels during a tool, the tool's result row lands under the run's lease,
+  // and at the run's next cancel check (before its next model step) another
+  // worker takes the session's lease. The run stops on the cancel, and its
+  // cancelled end is refused by the fence: it writes nothing, the new
+  // holder's lease and state stay byte-identical, the caller gets the lease
+  // loss, and no run.cancelled is announced.
+  it('writes and announces nothing when the lease is lost between the cancel and the cancelled end', async () => {
+    const r = await Rig.make();
+    let before: Record<string, string> | null = null;
+    r.during.search = async () => {
+      expect(await cancel(r.web(), await r.runId())).toBe('ok');
+      r.onCancelRead = async () => {
+        // Only once the tool's own result row is in the thread: from here the
+        // next write the run makes is its cancelled end.
+        if (!(await r.threadText()).includes('Found it')) return false;
+        await r.web().takeRunLease('run_new_holder', 5, Math.floor(Date.now() / 1000) + 3600, false);
+        before = await storedBytes(r.directory);
+
+        return true;
+      };
+    };
+    r.calls([['search', { query: 'tigers' }]]);
+    r.text('This step must never be asked for.');
+
+    const failure = await r.turn('send');
+
+    // (3) The refusal is the lease loss, rethrown by the cancel path, and only
+    // the cancel request was announced.
+    expect(before, 'the lease changed hands at the cancel check').not.toBeNull();
+    expect(code(failure)).toBe('session_lock_lost');
+    expect(r.names()).toEqual(['run.cancel_requested']);
+    expect(r.ran).toEqual({ search: 1, weather: 0 });
+    expect(r.requests).toHaveLength(1);
+    // (1) and (2): nothing written after the lease changed hands; the run
+    // has no cancelled end, and the new holder's lease record is untouched.
+    expect(await storedBytes(r.directory)).toEqual(before);
+    const run = (await r.web().state()).run as JsonObject;
+    expect(run.status).toBe('running');
+    expect(run).not.toHaveProperty('finished_at');
   });
 
   it('keeps a field another worker changed while the run was cancelled', async () => {
