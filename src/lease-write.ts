@@ -82,9 +82,12 @@ export async function writeAsRun(store: SessionStore, key: string, write: JsonOb
     else await store.put(key, write, ttlSeconds);
     return;
   }
-  if (!(await fence.session.holdsRunLease(fence.token, fence.runId, fence.clock()))) throw HarnessError.sessionLockLost();
   const condition = fence.session.leaseConditionIn(store);
   await underAncestors(fence, async () => {
+    // Judged once every lease above it is held, immediately before the
+    // conditioned write: a lease that lapsed while the write waited for an
+    // ancestor's lock is refused.
+    if (!(await fence.session.holdsRunLease(fence.token, fence.runId, fence.clock()))) throw HarnessError.sessionLockLost();
     if (condition !== null && write === 'forget') {
       const forgotten = await store.withLock(`${condition}-lock`, async () => {
         if ((await store.get(condition))?.token !== fence.token) return false;
@@ -99,7 +102,6 @@ export async function writeAsRun(store: SessionStore, key: string, write: JsonOb
       return;
     }
     warnUnconditioned(store);
-    if (!(await fence.session.holdsRunLease(fence.token, fence.runId, fence.clock()))) throw HarnessError.sessionLockLost();
     if (write === 'forget') await store.forget(key);
     else await store.put(key, write, ttlSeconds);
   });

@@ -1059,7 +1059,8 @@ export class Session {
         turn_id: tags.turnId ?? null,
       },
       run_history: history };
-    });
+      // The run's own write: it lands only while the run holds its lease.
+    }, id);
 
     return this;
   }
@@ -1263,6 +1264,13 @@ export class Session {
       const recorded = InjectedInput.alreadyRecorded(entries, rows);
       const fresh = entries.filter((entry) => !recorded.includes(entry.id));
       const delivered = fresh.length > 0 && await deliver(fresh);
+      // Not fenced by the run's lease, deliberately. A fresh entry is cleared
+      // only after `deliver` recorded its row, and that row is the run's own
+      // write, fenced by its lease: a run that lost it throws before this
+      // line and the inbox keeps the message. An entry whose row is already in
+      // the thread is cleared whoever clears it, so it is never delivered
+      // twice; clearing it changes nothing any reader sees. The inbox itself
+      // is written by the host (inject()), under the cancel lock held here.
       await this.#removeInjections([...recorded, ...(delivered ? fresh.map((entry) => entry.id) : [])]);
 
       return delivered ? fresh : [];
