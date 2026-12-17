@@ -4,21 +4,24 @@ import {join} from 'node:path';
 import {describe, expect, it} from 'vitest';
 import {AgentRuntime, FileSessionStore, HarnessEvents, MemorySessionStore, ModeRegistry, PrismHarness, RunBudget, RunContext,
   SubagentRunner, ToolAuthorizer, ToolRegistry, recordApproval, type HarnessEvent, type JsonObject, type LlmResponse, type Session} from '../src/index.js';
-import {assistantRow} from '../src/thread-rows.js';
-import {recordingInRunLeased} from './support/run-own-rows.js';
 
 /*
- * G-500, the widened design (PHP #181): an approval decided into a run that
- * ended failed never runs. Its run is the run that ASKED it (the step's run
- * id) or a run that took up resolving it (`resolves`, recorded durably before
- * its first approved call runs); `ended: 'failed'` is recorded on the run's
- * durable record. Fail closed: an asking run the record does not hold, and
- * that is not the current run, ends its approvals too. The record merges
- * into a known run id and keeps at most ONE pinned failed resolver per parked
- * asking run. Top-level and child sessions alike.
+ * G-500, the reference's final design (PHP #181): an approval decided into a
+ * run that ended failed never runs. Its run is the run that ASKED it (the
+ * runtime-written step's run id) or a run that took up resolving it
+ * (`resolves` on the resolver, `resolved_by` on the asking run, recorded
+ * durably before its first approved call runs); `ended: 'failed'` is recorded
+ * on the run's durable record. Backstop: an asking run with no record is
+ * refused unless the resuming run provably continues it (`continues`, the run
+ * the slot held when that run had stopped), and a run another run already
+ * took up is refused. The record merges into a known run id and keeps ONE
+ * pinned failed resolver per parked asking run, the newest. Top-level and
+ * child sessions alike; no tool_denied for either refusal. Test names mirror
+ * the reference's ChildCallRevocationTest.
  */
 
 const FAILED = 'Not run: the run this call was approved in ended failed.';
+const UNACCOUNTED = 'Not run: the run this call was approved in cannot be accounted for.';
 const names = ['alpha', 'bravo', 'charlie'] as const;
 type Name = typeof names[number];
 
@@ -102,118 +105,189 @@ async function rig(options: {child?: boolean; revoked?: Name | null} = {}) {
   return {handlers, state, store, runtime, session, seen, approvals, approveAll, resume, records, results};
 }
 
-describe('G-500: approvals decided into a failed run', () => {
-  it('an answers write that fails, then 21 resumes that each fail too, then recovery: nothing approved into the failed run runs', async () => {
+/** Set `fields` aside: what the record holds now, edited by `edit` (null removes it). */
+async function editRecord(r: Rig, edit: (stored: JsonObject) => JsonObject | null): Promise<void> {
+  const key = `${r.session().key()}:run-trees`;
+  const next = edit(structuredClone((await r.store.get(key)) ?? {}));
+  if (next === null) await r.store.forget(key);
+  else await r.store.put(key, next);
+}
+
+function runsOf(stored: JsonObject): Record<string, JsonObject> {
+  return (stored.runs ?? {}) as Record<string, JsonObject>;
+}
+
+/**
+ * The child's refusal fails with its answers unrecorded (bravo revoked; alpha
+ * ran), then `resumes` more failing resumes. `beforeDecide` runs at the park.
+ */
+async function failed(r: Rig, resumes = 0, beforeDecide?: (asked: string) => Promise<void>): Promise<{asked: string; failed: string}> {
+  const asked = (await r.session().run())!.id;
+  if (beforeDecide !== undefined) await beforeDecide(asked);
+  r.state.granted = false;
+  await r.approveAll();
+  r.store.fault = text => text.includes('Not run:');
+  expect(await r.resume()).not.toBeNull();
+  const run = (await r.session().run())!;
+  expect(run.status).toBe('failed');
+  for (let i = 0; i < resumes; i++) await r.resume();
+  r.store.fault = null;
+
+  return {asked, failed: run.id};
+}
+
+type Rig = Awaited<ReturnType<typeof rig>>;
+
+/** The last result each tool's call reads. */
+async function lastResults(r: Rig): Promise<Record<string, string>> {
+  const out: Record<string, string> = {};
+  for (const [name, all] of Object.entries(await r.results())) out[name] = all[all.length - 1]!;
+  return out;
+}
+
+/** Continue once; the tool_denied events of that turn. */
+async function continued(r: Rig): Promise<HarnessEvent[]> {
+  const mark = r.seen.length;
+  await r.resume();
+  return r.seen.slice(mark).filter(event => event.type === 'tool_denied');
+}
+
+describe('G-500: approvals decided into a failed run (PHP #181 ChildCallRevocationTest)', () => {
+  for (const prompt of ['', 'next']) {
+    it(`never runs an approval decided into a run that ended failed, even when its answers were not recorded (${prompt === '' ? 'continue' : 'new message'})`, async () => {
+      const r = await rig();
+      await failed(r);
+      await r.resume(prompt);
+
+      expect(r.handlers).toEqual({alpha: 1, bravo: 0, charlie: 0});
+    });
+  }
+
+  it('never runs an approval decided into a failed run, after more runs than the run record keeps', async () => {
     const r = await rig();
-    r.state.granted = false;
-    await r.approveAll();
-    r.store.fault = text => text.includes('Not run:');
-    expect(await r.resume()).not.toBeNull();
+    await failed(r, 21);
     expect(r.handlers).toEqual({alpha: 1, bravo: 0, charlie: 0});
-    for (let i = 0; i < 21; i++) await r.resume();
     expect(await r.approvals()).not.toEqual([]);
-    r.store.fault = null;
     await r.resume();
 
     expect(r.handlers).toEqual({alpha: 1, bravo: 0, charlie: 0});
-    expect((await r.results()).charlie).toEqual([FAILED]);
-    // Bounded: 20 kept, plus the parked asking run and its ONE failed resolver.
-    expect(Object.keys(await r.records()).length).toBeLessThanOrEqual(22);
   });
 
-  it('a top-level run that failed resolving an approval ends it too', async () => {
+  const edits: [string, (stored: JsonObject, asked: string, failed: string) => JsonObject | null][] = [
+    // Q2
+    ['lost record', () => null],
+    ['trimmed: the asking and the failed run gone', (s, asked, failed) => { delete runsOf(s)[asked]; delete runsOf(s)[failed]; return s; }],
+    ['trimmed: the failed run gone', (s, _asked, failed) => { delete runsOf(s)[failed]; return s; }],
+    ['removed failed mark', (s, _asked, failed) => { delete runsOf(s)[failed]!.ended; return s; }],
+    // Q1
+    ['pre-upgrade rows: no ended or resolves anywhere', (s) => {
+      for (const entry of Object.values(runsOf(s))) { delete entry.ended; delete entry.resolves; }
+      return s;
+    }],
+  ];
+  for (const [name, edit] of edits) {
+    it(`never runs an approval whose run record was lost, trimmed or edited (${name})`, async () => {
+      const r = await rig();
+      const ids = await failed(r);
+      await editRecord(r, stored => edit(stored, ids.asked, ids.failed));
+      await continued(r);
+
+      expect(r.handlers).toEqual({alpha: 1, bravo: 0, charlie: 0});
+      expect([FAILED, UNACCOUNTED]).toContain((await lastResults(r)).charlie);
+    });
+  }
+
+  it('never runs an approval once the failed run id is begun again (Q3)', async () => {
+    const r = await rig();
+    const ids = await failed(r);
+    await r.session().beginRun(ids.failed, 'work', 'anthropic', 'm', 'none', 0);
+
+    // The entry is merged, never replaced: its marks survive.
+    expect((await r.records())[ids.failed]).toMatchObject({ended: 'failed'});
+    await continued(r);
+
+    expect(r.handlers).toEqual({alpha: 1, bravo: 0, charlie: 0});
+  });
+
+  for (const dropAll of [false, true]) {
+    it(`still resumes the current parked run when it never had a run record (${dropAll ? 'no record at all' : 'its own entry missing'})`, async () => {
+      const r = await rig({revoked: null});
+      const asked = (await r.session().run())!.id;
+      // Written before the run record existed.
+      await editRecord(r, s => { if (dropAll) return null; delete runsOf(s)[asked]; return s; });
+      await r.approveAll();
+
+      expect(await r.resume()).toBeNull();
+      expect(r.handlers).toEqual({alpha: 1, bravo: 1, charlie: 1});
+    });
+  }
+
+  it('refuses a parked run that never had a run record once the run resuming it does not continue it', async () => {
+    const r = await rig();
+    const ids = await failed(r, 0, async asked => editRecord(r, s => { delete runsOf(s)[asked]; return s; }));
+    await editRecord(r, s => { delete runsOf(s)[ids.asked]; delete runsOf(s)[ids.failed]; return s; });
+    await continued(r);
+
+    expect(r.handlers).toEqual({alpha: 1, bravo: 0, charlie: 0});
+    expect((await lastResults(r)).charlie).toBe(UNACCOUNTED);
+  });
+
+  it('emits no tool_denied for a call it ends as approved into a failed run', async () => {
+    const r = await rig();
+    await failed(r);
+    const denied = await continued(r);
+
+    // Pinned, as the reference: the call reads FAILED_RUN_APPROVAL, and no
+    // tool_denied is emitted for it.
+    expect((await lastResults(r)).charlie).toBe(FAILED);
+    expect(denied).toEqual([]);
+  });
+
+  it('keeps the pinned runs bounded however many failed resumes follow', async () => {
+    const r = await rig();
+    const ids = await failed(r, 25);
+    const runs = await r.records();
+    const resolvers = Object.keys(runs).filter(id => (runs[id] as JsonObject).resolves !== undefined);
+
+    // Refused resumes never become resolvers: the asking run and the one run
+    // that took its approvals up are all that outlive the newest twenty.
+    expect(resolvers).toEqual([ids.failed]);
+    expect(Object.keys(runs).length).toBeLessThanOrEqual(22);
+    expect(Object.keys(runs)).toContain(ids.asked);
+  });
+
+  it('keeps ONE pinned failed resolver per parked run under a forged flood (Q5)', async () => {
+    const r = await rig();
+    const ids = await failed(r);
+    for (let i = 0; i < 100; i++) {
+      await r.session().beginRun(`forge_${i}`, 'work', 'anthropic', 'm', 'none', 0);
+      await r.session().failRun(`forge_${i}`, 'x');
+      await r.session().rememberResolving(`forge_${i}`, ids.asked);
+    }
+    await r.session().beginRun('run_after_forge', 'work', 'anthropic', 'm', 'none', 0);
+    const runs = await r.records();
+    const failedResolvers = Object.values(runs).filter(entry => (entry as JsonObject).ended === 'failed' && (entry as JsonObject).resolves !== undefined);
+    const old = Object.keys(runs).filter(id => !id.startsWith('forge_') && id !== 'run_after_forge');
+
+    // The newest twenty, the parked asking run, and one pinned resolver.
+    expect(Object.keys(runs).length).toBeLessThanOrEqual(22);
+    expect(Object.keys(runs)).toContain(ids.asked);
+    expect(failedResolvers.length).toBeLessThanOrEqual(21);
+    expect(old).toEqual([ids.asked]);
+  }, 120_000);
+
+  it('ends a top-level approval with a run that failed resolving it (Q7)', async () => {
     const r = await rig({child: false, revoked: null});
     await r.approveAll();
-    // bravo's started row fails to record: alpha ran, the run fails, and
-    // bravo and charlie are left approved and open.
+    // bravo's started row fails to record: alpha ran, and the resuming run
+    // ends failed with bravo and charlie approved and open.
     r.store.fault = text => text.includes('harness_started') && text.includes('"tool_name":"bravo"');
     expect(await r.resume()).not.toBeNull();
     r.store.fault = null;
+    await r.resume();
+
+    // A behaviour change: before G-500 the continue ran bravo and charlie.
     expect(r.handlers).toEqual({alpha: 1, bravo: 0, charlie: 0});
-    await r.resume();
-
-    expect(r.handlers).toEqual({alpha: 1, bravo: 0, charlie: 0});
-    expect((await r.results()).charlie).toEqual([FAILED]);
+    expect((await lastResults(r)).charlie).toBe(FAILED);
   });
-
-  it('pre-upgrade rows: a step naming a run the record does not hold is refused (the backstop)', async () => {
-    const r = await rig({revoked: null});
-    // A later step, written in a run no record holds (an earlier release's).
-    const row = assistantRow('', [{id: 'u-alpha', name: 'alpha', arguments: {}}], {}, [{approval_id: 'apr_old', tool_call_id: 'u-alpha', arguments_format: 1}]);
-    await r.resume('next');
-    const owner = r.session();
-    await recordingInRunLeased(owner, 'run-before-the-record', () => owner.thread().record([row], 'run-before-the-record'));
-    await recordApproval(r.session(), 'apr_old', true);
-    const before = r.handlers.alpha;
-    await r.resume();
-
-    expect(r.handlers.alpha).toBe(before);
-    expect((await r.results()).alpha).toContain(FAILED);
-  });
-
-  it('a lost record: the run record is gone, and the approvals of the failed run still never run', async () => {
-    const r = await rig();
-    r.state.granted = false;
-    await r.approveAll();
-    r.store.fault = text => text.includes('Not run:');
-    await r.resume();
-    r.store.fault = null;
-    await r.store.forget(`${r.session().key()}:run-trees`);
-    await r.resume();
-
-    expect(r.handlers).toEqual({alpha: 1, bravo: 0, charlie: 0});
-  });
-
-  it('a removed mark: the failed resolver’s record alone is removed, and its started rows still end the approvals', async () => {
-    const r = await rig();
-    r.state.granted = false;
-    await r.approveAll();
-    r.store.fault = text => text.includes('Not run:');
-    await r.resume();
-    r.store.fault = null;
-    const key = `${r.session().key()}:run-trees`;
-    const stored = (await r.store.get(key))!;
-    const runs = {...(stored.runs as JsonObject)};
-    for (const [id, entry] of Object.entries(runs)) if ((entry as JsonObject).ended === 'failed') delete runs[id];
-    await r.store.put(key, {...stored, runs});
-    await r.resume();
-
-    expect(r.handlers).toEqual({alpha: 1, bravo: 0, charlie: 0});
-  });
-
-  it('a new run reusing the failed run’s id keeps its failed mark', async () => {
-    const r = await rig();
-    r.state.granted = false;
-    await r.approveAll();
-    r.store.fault = text => text.includes('Not run:');
-    await r.resume();
-    r.store.fault = null;
-    const failed = Object.entries(await r.records()).find(([, entry]) => (entry as JsonObject).ended === 'failed')![0];
-    await r.session().beginRun(failed, 'work', 'anthropic', 'm', 'none', 0);
-
-    expect((await r.records())[failed]).toMatchObject({ended: 'failed'});
-    await r.resume();
-    expect(r.handlers).toEqual({alpha: 1, bravo: 0, charlie: 0});
-  });
-
-  it('a forged flood of failed resolvers stays bounded: one pinned per parked asking run', async () => {
-    const r = await rig();
-    const key = `${r.session().key()}:run-trees`;
-    const stored = (await r.store.get(key))!;
-    const asked = Object.keys(stored.runs as JsonObject)[0]!;
-    const runs: JsonObject = {...(stored.runs as JsonObject)};
-    for (let i = 0; i < 60; i++) runs[`forged-${i}`] = {tree: 'none', depth: 0, seq: 1, ended: 'failed', resolves: asked};
-    await r.store.put(key, {seq: (stored.seq as number) + 1, runs});
-    await r.session().beginRun('a-new-run', 'work', 'anthropic', 'm', 'none', 0);
-
-    // The 20 newest runs, the parked asking run, and ONE pinned failed
-    // resolver beyond them: never the 60.
-    const kept = await r.records();
-    expect(Object.keys(kept).length).toBeLessThanOrEqual(22);
-    expect(Object.keys(kept)).toContain(asked);
-  });
-
-  // PENDING on the reference (a3b10aa measures it): whether a call refused
-  // with FAILED_RUN_APPROVAL emits a tool_denied, and with which decidedBy.
-  it.todo('FAILED_RUN_APPROVAL emits exactly what PHP emits (pending the value from a3b10aa)');
 });
