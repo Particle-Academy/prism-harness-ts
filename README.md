@@ -649,10 +649,12 @@ const outcome = await session.cancel(runId); // 'ok' | 'not-running' | 'no-turn'
   `run.cancelled` each end a run. A listener should treat the first one it
   receives for a `runId` as final and ignore any later one for the same id.
   During a deploy that mixes this release with TS harness ≤0.11.3, an old
-  process does not read the cancel flag and can write and announce its own end
-  after `cancelled`; `session.run()` keeps reading `cancelled` for that run,
-  because the cancel was recorded first. Drain every ≤0.11.3 process before
-  relying on cancel.
+  process does not read the cancel flag: its run continues, and can write and
+  announce its own end after `cancelled`; `session.run()` keeps reading
+  `cancelled` for that run, because the cancel was recorded first. Drain every
+  ≤0.11.3 process before relying on cancel. Until every older harness process
+  is drained, cancel does not stop runs on those processes: their tools keep
+  running to the run's own end.
 - **A run parked on an approval** is cancelled at once. Its approvals read
   `await session.approvalStatus(id) === 'cancelled'`, never `pending`, and
   `recordApproval()`, `recordDecisions()`, `runtime.decide()` and
