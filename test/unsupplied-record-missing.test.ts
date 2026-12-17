@@ -66,7 +66,10 @@ describe('a parked step with no record of its unsupplied calls', () => {
     await r.R1.send(r.session(), 'go');
     await r.editPark((row) => { delete row.harness_unsupplied; delete row.harness_tool_names; });
     await approveAll(r.session);
-    expect(await r.R2.send(r.session(), '').then(() => 'ok', errCode)).toBe('offer_probe_required');
+    await expect(r.R2.send(r.session(), '')).rejects.toMatchObject({
+      code: 'offer_probe_required',
+      message: 'This run may not resume (offer_probe_required): the step it resumes has no offer record the harness can verify, so none of its calls may run.',
+    });
     expect(r.ran).toEqual([]);
   });
 

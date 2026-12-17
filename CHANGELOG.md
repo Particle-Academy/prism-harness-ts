@@ -5,8 +5,12 @@
 ### Changed: stored row forms and the registered runtime are checked when parking approvals
 
 - `thread().record()` classifies, records and stores each row in its JSON
-  form, taken once, the form every reader reads. A row with no JSON object
-  form is refused with a `TypeError`, and nothing is written.
+  form, taken once, the form every reader reads. A row holding a value with
+  no JSON form (a BigInt, a cycle, a `toJSON()` that throws) is refused with
+  `unserialisable_value` and the text "A value in this message cannot be
+  stored as JSON, so the message was not recorded."; a row that is not a
+  JSON object once serialised is refused with a `TypeError`. Nothing is
+  written in either case.
 - Which tools were offered when a step parked is answered only by the runtime
   registered with the harness (or the one the session was bound to by the
   runtime that first served it), at the park and again at the resume. A
@@ -15,7 +19,13 @@
   the offer the harness recorded on it, and the resuming runtime's offer is
   never used in its place.
 - An approved call on a paused step that carries no recorded tool offer now
-  refuses with `offer_probe_required`; denying it still clears the step.
+  refuses with `offer_probe_required` and the text "This run may not resume
+  (offer_probe_required): the step it resumes has no offer record the
+  harness can verify, so none of its calls may run."; denying it still
+  clears the step. Upgrading: a child parked by a released 0.11.x whose
+  parked row carries no harness flag can no longer be approved after
+  upgrading, only denied. The same holds for approvals recorded in the rows
+  0.3.0 wrote.
 - The record of a host step is made against the step as it is read, without
   the copies of earlier calls it carries.
 - Host-supplied values are copied once, as plain data, where they enter: a

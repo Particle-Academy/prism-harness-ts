@@ -2235,7 +2235,7 @@ export class AgentRuntime {
       // Denials and unanswered calls need no offer, and are answered as before.
       if (!work.recorded && work.scope?.legacy !== false
         && work.approvalIds.some((id) => id !== undefined && work.decisions.get(id)?.approved === true)) {
-        throw HarnessError.offerProbeRequired();
+        throw HarnessError.offerRecordMissing();
       }
 
       // Work can change while waiting. Its calls, decisions AND scope must

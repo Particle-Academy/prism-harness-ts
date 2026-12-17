@@ -638,8 +638,9 @@ function storedRows(messages: readonly JsonObject[]): JsonObject[] {
     let row: JsonValue | undefined;
     try {
       row = jsonForm(message);
-    } catch (error) {
-      throw new TypeError(`Thread row ${index} has no JSON form.`, { cause: error });
+    } catch {
+      // The cause is not kept: its text can hold the value.
+      throw HarnessError.unserialisableValue();
     }
     if (!isJsonObject(row)) throw new TypeError(`Thread row ${index} is not a JSON object once serialised.`);
     // A row whose own fields disagree with that form (on the fields the
