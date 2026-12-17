@@ -324,6 +324,29 @@ export class FileSessionStore implements SessionStore, AppendLogStore {
     }
   }
 
+  /**
+   * G-472 W2b: the lease check and the put under `<leaseKey>-lock`, the lock
+   * the harness holds to change that lease record, so the token cannot change
+   * between them. Nothing is written when it is not the run's.
+   */
+  async putIfLease(key: string, payload: JsonObject, leaseKey: string, token: string, ttlSeconds: number | null = null): Promise<boolean> {
+    return this.#ifLease(leaseKey, token, () => this.put(key, payload, ttlSeconds));
+  }
+
+  /** G-472 W2b: appendLog() under the same lease check as putIfLease. */
+  async appendLogIfLease(key: string, entries: readonly JsonObject[], leaseKey: string, token: string): Promise<boolean> {
+    return this.#ifLease(leaseKey, token, () => this.appendLog(key, entries));
+  }
+
+  async #ifLease(leaseKey: string, token: string, write: () => Promise<void>): Promise<boolean> {
+    return this.withLock(`${leaseKey}-lock`, async () => {
+      const stored = await this.get(leaseKey);
+      if (stored === null || stored.token !== token) return false;
+      await write();
+      return true;
+    }, 10, 5);
+  }
+
   async withLock<T>(
     key: string,
     callback: () => T | Promise<T>,
