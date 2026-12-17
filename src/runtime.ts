@@ -96,9 +96,9 @@ export interface LlmRequest {
   provider: string;
   model: string;
   /**
-   * The mode's `provider_options`, unchanged. A client passes them to its
-   * provider call (for prism-ts, `withProviderOptions()`); the harness does not
-   * interpret them.
+   * The mode's `provider_options`, as a frozen JSON copy shared with no
+   * caller. A client passes them to its provider call (for prism-ts,
+   * `withProviderOptions()`); the harness does not interpret them.
    */
   providerOptions: Readonly<JsonObject>;
   /**

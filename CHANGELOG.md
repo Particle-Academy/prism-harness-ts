@@ -23,11 +23,14 @@ BREAKING CHANGE: LlmRequest.tools carries read-only tool descriptors (name, desc
   built, and a structured turn's schema when `sendStructured()` is called. A
   client that changes them changes neither the configuration nor the next run.
 - Every such copy holds plain objects, arrays and JSON scalars only, at most 64
-  levels deep and 1 MiB of JSON. A cycle, deeper nesting, a larger value, a
-  number that is not finite (NaN, Infinity), a function, symbol or bigint, or a
-  non-plain object is refused with the new code `json_value_refused`
-  (`mode_malformed` for a mode's `provider_options`). A `__proto__` key is
-  dropped, and a property holding `undefined` is left out.
+  levels deep and 1 MiB of compact UTF-8 JSON (exactly 1 MiB is accepted). A
+  cycle, deeper nesting, a larger value, a number that is not finite (NaN,
+  Infinity), a lone surrogate in a string or key, a function, symbol or bigint,
+  a non-plain object, or a value that throws while it is read is refused with
+  the new code `json_value_refused` (`mode_malformed` for a mode's
+  `provider_options`). A `__proto__` key is dropped, a Symbol key is dropped,
+  and a property holding `undefined` is left out. Numbers are measured as
+  JavaScript writes them, so the size limit is a bound, not the wire bytes.
 - Migration: a client that read `tool.handle`, or any other field of the tool
   object, reads the descriptor instead. A client built on an SDK that executes
   tool calls itself (for example `prism-ts` with `withMaxSteps()` above 1) must
