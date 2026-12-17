@@ -1,0 +1,195 @@
+import { createHash } from 'node:crypto';
+import { HarnessError } from './errors.js';
+import type { JsonObject, JsonValue } from './json.js';
+
+/**
+ * Wire ids (harness-thread-rows 0.10.0; the shared vectors in prism-parity
+ * tools/harness-wire-ids): the request view sends every call under an id no
+ * earlier row of the request used, so a provider that requires unique tool
+ * call ids accepts every request of the session.
+ *
+ * One USED set per request, filled oldest row first with every id the
+ * request emits: call ids, result ids, Responses item ids and call ids. The
+ * first occurrence of an id is sent as stored. A later call whose id is in
+ * USED is sent under the first candidate not in USED, for n = 1, 2, 3, ...:
+ * `<id>_<n>` when the id is entirely in [A-Za-z0-9_-] and the candidate is at
+ * most 64 characters; otherwise `<p>_<h>` (see candidate()). A call whose
+ * result id equals its id keeps the two equal; a Responses item id and call
+ * id are each renamed by the same rule, so the item id keeps its `fc_`
+ * prefix. Each result is sent with its call's wire ids: same-id results
+ * answer that id's calls of the turn in order. A result pairs only with the
+ * calls of the latest turn: a run of assistant rows with tool calls that only
+ * a tool-result row ends (an assistant message between two of them does not;
+ * the shared Responses vectors' rule). A result naming no call of its turn is sent under its own
+ * id unless an earlier row used it. An ambiguous pairing (a turn's id with
+ * fewer or more results than calls, or a result naming an earlier turn's
+ * call) is refused with `duplicate_tool_call_id`, before anything is sent.
+ *
+ * Provider content replayed from storage follows its call: a `tool_use`
+ * block, and a Responses `function_call` item (its id and call_id), is sent
+ * under the wire ids of the call it carries; an approval request names its
+ * call's wire id.
+ *
+ * Only the request changes. The rows given are never modified (a row that
+ * changes is a new object), the rows as stored keep the original ids, and an
+ * approval stays bound to the stored call. A wire id depends only on earlier
+ * rows, so request k is sent again unchanged inside request k+1.
+ *
+ * @internal
+ */
+export function withWireIds(rows: readonly JsonObject[]): JsonObject[] {
+  const used = new Set<string>();
+  const claim = (id: string): string => {
+    if (!used.has(id)) {
+      used.add(id);
+      return id;
+    }
+    for (let n = 1; ; n += 1) {
+      const next = candidate(id, n);
+      if (!used.has(next)) {
+        used.add(next);
+        return next;
+      }
+    }
+  };
+
+  let turn: TurnCall[] = [];
+  let taken = new Map<string, number>();
+  // Whether a tool-result row has ended the current turn.
+  let ended = true;
+  const closeTurn = (): void => {
+    for (const [id, count] of taken) {
+      const calls = turn.filter((call) => call.id === id).length;
+      if (count > 0 && count < calls) throw HarnessError.duplicateToolCallId();
+    }
+  };
+
+  const out = rows.map((row): JsonObject => {
+    if (row.type === 'assistant') {
+      const calls = Array.isArray(row.tool_calls) ? row.tool_calls : [];
+      const named = calls.filter((call): call is JsonObject => isObject(call) && typeof call.id === 'string');
+      if (named.length === 0) return row;
+      if (ended) {
+        closeTurn();
+        turn = [];
+        taken = new Map();
+        ended = false;
+      }
+
+      const own: TurnCall[] = [];
+      const sentCalls = calls.map((call): JsonValue => {
+        if (!isObject(call) || typeof call.id !== 'string') return call;
+        const wire = claim(call.id);
+        const resultId = typeof call.result_id === 'string' ? call.result_id : null;
+        const wireResult = resultId === null ? null : resultId === call.id ? wire : claim(resultId);
+        own.push({ id: call.id, resultId, wire, wireResult });
+        if (wire === call.id && wireResult === resultId) return call;
+        return { ...call, id: wire, ...(resultId === null ? {} : { result_id: wireResult }) };
+      });
+      turn.push(...own);
+
+      const changed = own.some((call) => call.wire !== call.id || call.wireResult !== call.resultId);
+      if (!changed) return row;
+      const next: JsonObject = { ...row, tool_calls: sentCalls };
+      if (Array.isArray(row.tool_approval_requests)) {
+        next.tool_approval_requests = row.tool_approval_requests.map((request) => {
+          if (!isObject(request) || typeof request.tool_call_id !== 'string') return request;
+          const call = own.find((candidate) => candidate.id === request.tool_call_id);
+          return call === undefined || call.wire === call.id ? request : { ...request, tool_call_id: call.wire };
+        });
+      }
+      if (isObject(row.additional_content)) next.additional_content = withReplayedIds(row.additional_content, own);
+      return next;
+    }
+
+    if (row.type === 'tool_result' && Array.isArray(row.tool_results)) {
+      ended = true;
+      let changed = false;
+      const results = row.tool_results.map((result): JsonValue => {
+        if (!isObject(result) || typeof result.tool_call_id !== 'string') return result;
+        const id = result.tool_call_id;
+        const calls = turn.filter((call) => call.id === id);
+        if (calls.length === 0) {
+          // A result naming no call of its turn: its own id, unless an
+          // earlier row used it (a late result: ambiguous).
+          if (used.has(id)) throw HarnessError.duplicateToolCallId();
+          used.add(id);
+          if (typeof result.tool_call_result_id === 'string' && result.tool_call_result_id !== id) used.add(result.tool_call_result_id);
+          return result;
+        }
+        const index = taken.get(id) ?? 0;
+        if (index >= calls.length) throw HarnessError.duplicateToolCallId();
+        taken.set(id, index + 1);
+        const call = calls[index]!;
+        const resultId = result.tool_call_result_id;
+        const wireResult = typeof resultId === 'string' && resultId === call.resultId ? call.wireResult : resultId;
+        if (call.wire === id && wireResult === resultId) return result;
+        changed = true;
+        return { ...result, tool_call_id: call.wire, tool_call_result_id: wireResult ?? null };
+      });
+      return changed ? { ...row, tool_results: results } : row;
+    }
+
+    return row;
+  });
+  closeTurn();
+  return out;
+}
+
+interface TurnCall {
+  id: string;
+  resultId: string | null;
+  wire: string;
+  wireResult: string | null;
+}
+
+/** The wire alphabet. */
+const ALPHABET = /^[A-Za-z0-9_-]+$/;
+const OUTSIDE = /[^A-Za-z0-9_-]/g;
+
+/**
+ * The n-th candidate for a repeated id: `<id>_<n>` when the id is entirely in
+ * [A-Za-z0-9_-] and that is at most 64 characters; otherwise `<p>_<h>`, where
+ * `<h>` is the first 16 lowercase hex characters of SHA-256 over the UTF-8
+ * bytes of the id, U+000A and decimal n, and `<p>` is the id with every
+ * character outside [A-Za-z0-9_-] removed, cut to its first 47 characters,
+ * or `id` when nothing is left.
+ */
+function candidate(id: string, n: number): string {
+  const plain = `${id}_${n}`;
+  if (ALPHABET.test(id) && plain.length <= 64) return plain;
+  const hash = createHash('sha256').update(`${id}\n${n}`, 'utf8').digest('hex').slice(0, 16);
+  const prefix = id.replace(OUTSIDE, '').slice(0, 47);
+  return `${prefix === '' ? 'id' : prefix}_${hash}`;
+}
+
+/**
+ * Provider content replayed with a row, each tool call it carries named by
+ * that call's wire ids: the n-th `tool_use` block with an id answers the
+ * n-th call with that id; a `function_call` item likewise, by its id, with
+ * its call_id renamed as its call's result id.
+ */
+function withReplayedIds(additional: JsonObject, calls: readonly TurnCall[]): JsonObject {
+  const rename = (list: JsonValue | undefined, type: string): JsonValue | undefined => {
+    if (!Array.isArray(list)) return list;
+    const seen = new Map<string, number>();
+    return list.map((item) => {
+      if (!isObject(item) || item.type !== type || typeof item.id !== 'string') return item;
+      const index = seen.get(item.id) ?? 0;
+      seen.set(item.id, index + 1);
+      const call = calls.filter((candidate) => candidate.id === item.id)[index];
+      if (call === undefined) return item;
+      const next: JsonObject = { ...item, id: call.wire };
+      if (type === 'function_call' && typeof item.call_id === 'string' && item.call_id === call.resultId) next.call_id = call.wireResult;
+      return next;
+    });
+  };
+  const next: JsonObject = { ...additional };
+  if (Array.isArray(additional.content_blocks)) next.content_blocks = rename(additional.content_blocks, 'tool_use')!;
+  if (Array.isArray(additional.output_items)) next.output_items = rename(additional.output_items, 'function_call')!;
+  return next;
+}
+
+function isObject(value: unknown): value is JsonObject {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}

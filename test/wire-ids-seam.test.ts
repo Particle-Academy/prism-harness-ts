@@ -1,0 +1,175 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  AgentRuntime,
+  MemorySessionStore,
+  ModeRegistry,
+  PrismHarness,
+  ToolRegistry,
+  recordApproval,
+  type JsonObject,
+  type LlmResponse,
+} from '../src/index.js';
+import { withWireIds } from '../src/wire-ids.js';
+
+// What each model request SENDS, read as output only: no request carries a
+// tool call id (or a Responses call id) twice, every call is answered by the
+// result written for ITS arguments, and request k is sent again unchanged
+// inside request k+1. The rows as stored keep the original ids. Offline;
+// every store is in memory.
+
+const network = vi.fn(() => { throw new Error('A test tried to use the network.'); });
+beforeEach(() => { vi.stubGlobal('fetch', network); });
+afterEach(() => { expect(network).not.toHaveBeenCalled(); vi.unstubAllGlobals(); });
+
+class Durable extends MemorySessionStore {
+  override durability(): 'durable' { return 'durable'; }
+}
+
+let counter = 0;
+function rig(steps: LlmResponse[], gated: string[] = []) {
+  const harness = new PrismHarness({ drivers: { m: () => new MemorySessionStore(), d: () => new Durable() }, stores: { ephemeral: 'm', durable: 'd' } });
+  counter += 1;
+  const session = harness.for({ type: 'User', id: 1 }).session(`wire-${counter}`);
+  const ran: JsonObject[] = [];
+  const requests: JsonObject[][] = [];
+  const queue = [...steps];
+  const agent = new AgentRuntime({
+    modes: new ModeRegistry({ default: 'm', modes: { m: { system_prompt: 'W.', tools: ['weather'], max_steps: 6, requires_approval: gated } } }),
+    tools: new ToolRegistry().register({ name: 'weather', handle: (args: JsonObject) => { ran.push(args); return `weather in ${String(args.city)}`; } }),
+    client: async (request): Promise<LlmResponse> => {
+      requests.push(JSON.parse(JSON.stringify(request.messages)) as JsonObject[]);
+      return queue.shift() ?? { text: 'Done.', finishReason: 'stop' };
+    },
+  });
+  return { session, agent, ran, requests };
+}
+
+const call = (id: string, city: string, resultId: string | null = null) => ({ id, name: 'weather', arguments: { city }, resultId });
+
+/** Every id a request sends for a call, and each result's call it names, with the arguments of both. */
+function wire(messages: readonly JsonObject[]): { ids: string[]; pairs: [string, string, string][] } {
+  const ids: string[] = [];
+  const args = new Map<string, string>();
+  const pairs: [string, string, string][] = [];
+  for (const row of messages) {
+    if (row.type === 'assistant' && Array.isArray(row.tool_calls)) {
+      for (const sent of row.tool_calls as JsonObject[]) {
+        ids.push(sent.id as string);
+        if (typeof sent.result_id === 'string' && sent.result_id !== sent.id) ids.push(sent.result_id);
+        args.set(sent.id as string, JSON.stringify(sent.arguments));
+      }
+    }
+    if (row.type === 'tool_result' && Array.isArray(row.tool_results)) {
+      for (const result of row.tool_results as JsonObject[]) pairs.push([result.tool_call_id as string, args.get(result.tool_call_id as string) ?? '?', JSON.stringify(result.args)]);
+    }
+  }
+  return { ids, pairs };
+}
+
+function expectClean(requests: readonly JsonObject[][]): void {
+  requests.forEach((messages, at) => {
+    const { ids, pairs } = wire(messages);
+    expect(new Set(ids).size, `request ${at + 1}: ${ids.join(', ')}`).toBe(ids.length);
+    for (const [id, sent, answered] of pairs) expect(answered, `request ${at + 1}: ${id} is answered for its own arguments`).toBe(sent);
+  });
+}
+
+function expectPrefixes(requests: readonly JsonObject[][]): void {
+  for (let at = 1; at < requests.length; at += 1) {
+    const earlier = requests[at - 1]!;
+    expect(requests[at]!.slice(0, earlier.length), `request ${at} is the start of request ${at + 1}`).toEqual(earlier);
+  }
+}
+
+describe('each same-id call is sent under its own wire id, with its own result', () => {
+  it('two calls the model emits in one step with one id: both run, and the next request answers each', async () => {
+    const r = rig([{ text: '', finishReason: 'tool_calls', toolCalls: [call('c1', 'Paris'), call('c1', 'Rome')] }]);
+    await r.agent.send(r.session, 'Paris and Rome?');
+
+    expect(r.ran).toEqual([{ city: 'Paris' }, { city: 'Rome' }]);
+    expect(wire(r.requests[1]!).ids).toEqual(['c1', 'c1_1']);
+    expectClean(r.requests);
+    const stored = (await r.session.thread().messages()).map((entry) => entry.message).filter((row) => row.type === 'assistant');
+    expect((stored[0]!.tool_calls as JsonObject[]).map((sent) => sent.id)).toEqual(['c1', 'c1']);
+  });
+
+  it('a later step the model emits reusing an answered id', async () => {
+    const r = rig([
+      { text: '', finishReason: 'tool_calls', toolCalls: [call('c1', 'Paris')] },
+      { text: '', finishReason: 'tool_calls', toolCalls: [call('c1', 'Rome')] },
+    ]);
+    await r.agent.send(r.session, 'Paris, then Rome?');
+
+    expect(wire(r.requests.at(-1)!).ids).toEqual(['c1', 'c1_1']);
+    expectClean(r.requests);
+    expectPrefixes(r.requests);
+  });
+
+  it('a Responses call reused by a later step: the item id keeps its fc_ prefix and the call id is renamed too', async () => {
+    const r = rig([
+      { text: '', finishReason: 'tool_calls', toolCalls: [call('fc_1', 'Paris', 'call_1')] },
+      { text: '', finishReason: 'tool_calls', toolCalls: [call('fc_1', 'Rome', 'call_1')] },
+    ]);
+    await r.agent.send(r.session, 'Paris, then Rome?');
+
+    expect(wire(r.requests.at(-1)!).ids).toEqual(['fc_1', 'call_1', 'fc_1_1', 'call_1_1']);
+    const results = r.requests.at(-1)!.filter((row) => row.type === 'tool_result').flatMap((row) => row.tool_results as JsonObject[]);
+    expect(results.map((result) => [result.tool_call_id, result.tool_call_result_id])).toEqual([['fc_1', 'call_1'], ['fc_1_1', 'call_1_1']]);
+    expectClean(r.requests);
+  });
+
+  it('an item id equal to its call id stays equal when renamed', async () => {
+    const r = rig([
+      { text: '', finishReason: 'tool_calls', toolCalls: [call('c1', 'Paris', 'c1')] },
+      { text: '', finishReason: 'tool_calls', toolCalls: [call('c1', 'Rome', 'c1')] },
+    ]);
+    await r.agent.send(r.session, 'Paris, then Rome?');
+
+    const calls = r.requests.at(-1)!.filter((row) => row.type === 'assistant' && Array.isArray(row.tool_calls) && (row.tool_calls as JsonObject[]).length > 0).flatMap((row) => row.tool_calls as JsonObject[]);
+    expect(calls.map((sent) => [sent.id, sent.result_id])).toEqual([['c1', 'c1'], ['c1_1', 'c1_1']]);
+  });
+
+  for (const order of ['A', 'B'] as const) {
+    for (const shape of ['changed-args', 'original-and-changed'] as const) {
+      it(`a host copy of the parked step (${shape}, order ${order}): no request sends c1 twice, and each call is answered for its own arguments`, async () => {
+        const r = rig([{ text: '', finishReason: 'tool_calls', toolCalls: [call('c1', 'Paris')] }], ['weather']);
+        const first = await r.agent.send(r.session, 'go');
+        const approval = first.pendingApprovals[0]!.id;
+        const decide = async () => { await recordApproval(r.session, approval, true).catch(() => undefined); };
+        if (order === 'A') await decide();
+        const parked = (await r.session.thread().messages()).map((entry) => entry.message).find((row) => row.type === 'assistant' && Array.isArray(row.tool_calls) && (row.tool_calls as JsonObject[]).length > 0)!;
+        const copy = JSON.parse(JSON.stringify(parked)) as JsonObject;
+        const original = (copy.tool_calls as JsonObject[])[0]!;
+        const changed = { ...original, arguments: { city: 'Rome' } };
+        copy.tool_calls = shape === 'changed-args' ? [changed] : [original, changed];
+        await r.session.thread().record([copy]);
+        if (order === 'B') await decide();
+        for (let resume = 0; resume < 3; resume += 1) await r.agent.send(r.session, '').catch(() => undefined);
+        await r.agent.send(r.session, 'next').catch(() => undefined);
+
+        expect(r.requests.length).toBeGreaterThan(1);
+        expectClean(r.requests);
+        // Stored: both steps still name c1.
+        const stored = (await r.session.thread().messages()).map((entry) => entry.message).filter((row) => row.type === 'assistant' && Array.isArray(row.tool_calls));
+        expect(stored.flatMap((row) => (row.tool_calls as JsonObject[]).filter((sent) => sent !== null && typeof sent === 'object').map((sent) => sent.id)).every((id) => id === 'c1')).toBe(true);
+      });
+    }
+  }
+});
+
+describe('one turn per run of call rows', () => {
+  const step = (calls: [string, string][]): JsonObject => ({ type: 'assistant', content: '', tool_calls: calls.map(([id, city]) => ({ id, name: 'weather', arguments: { city }, result_id: null, reasoning_id: null, reasoning_summary: null })), additional_content: {}, tool_approval_requests: [] });
+  const results = (entries: [string, string][]): JsonObject => ({ type: 'tool_result', tool_results: entries.map(([id, city]) => ({ tool_call_id: id, tool_name: 'weather', args: { city }, result: city, tool_call_result_id: null, artifacts: [] })), tool_approval_responses: [] });
+  const text: JsonObject = { type: 'assistant', content: 'And Rome.', tool_calls: [], additional_content: {}, tool_approval_requests: [] };
+
+  it('a text-only assistant row between two call rows does not end the turn: their results pair in order', () => {
+    const sent = withWireIds([step([['c1', 'Paris']]), text, step([['c1', 'Rome']]), results([['c1', 'Paris'], ['c1', 'Rome']])]);
+    expect(wire(sent).ids).toEqual(['c1', 'c1_1']);
+    expect(wire(sent).pairs).toEqual([['c1', '{"city":"Paris"}', '{"city":"Paris"}'], ['c1_1', '{"city":"Rome"}', '{"city":"Rome"}']]);
+  });
+
+  it('a tool-result row ends the turn: a result for the earlier turn after the next turn\'s calls is refused', () => {
+    expect(() => withWireIds([step([['c1', 'Paris']]), results([['c1', 'Paris']]), step([['c2', 'Rome']]), results([['c2', 'Rome'], ['c1', 'Paris']])]))
+      .toThrow(expect.objectContaining({ code: 'duplicate_tool_call_id' }));
+  });
+});

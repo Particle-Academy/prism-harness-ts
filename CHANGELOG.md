@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+### Changed: each tool call is sent to the provider under an id no earlier row of the request used
+
+- The request a model is sent names every tool call by a wire id that no
+  earlier row of the same request used: the first use of an id is sent as
+  stored, and a later call with that id is sent as `<id>_<n>`, or, when the
+  id has characters outside `[A-Za-z0-9_-]` or would pass 64 characters, as
+  a prefix of it and a 16-character hash. A Responses item id and call id
+  are renamed the same way (the item id keeps its `fc_` prefix); a call
+  whose item id equals its call id keeps the two equal.
+- Each result is sent with its own call's wire ids; results that share an id
+  answer that id's calls in order. Provider content replayed with a step
+  (`tool_use` blocks, `function_call` items) and the step's approval
+  requests name the same wire ids.
+- A request whose results cannot be paired with exactly one call each is
+  refused with the new code `duplicate_tool_call_id`, before anything is
+  sent.
+- Only the request changes: the rows as stored keep the original ids, and an
+  approval stays bound to the stored call. A wire id depends only on earlier
+  rows, so each request is sent again unchanged at the start of the next.
+- Shared corpus: harness-thread-rows 0.10.0 and the harness wire-id vectors
+  (prism-parity).
+
 ### Added: a person's message at the next step (G-391.4)
 
 - `session.inject(runId, message)` gives a running run a person's message from

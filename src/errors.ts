@@ -117,6 +117,7 @@ export type HarnessErrorCode =
   | 'attachment_empty'
   /** Attachments were offered with an empty prompt, which sends no user message. */
   | 'attachment_without_prompt'
+  | 'duplicate_tool_call_id'
   /** A structured turn came back with text holding no readable document. */
   | 'structured_unreadable'
   /** A structured turn returned a document its schema refuses. */
@@ -147,7 +148,7 @@ export const HARNESS_ERROR_CODES = [
   'mode_not_configured', 'mode_malformed', 'unsafe_authorization_configuration', 'call_not_authorized',
   'tool_policy_refused', 'skill_path_refused', 'approval_not_pending', 'duplicate_task_id', 'task_identifier_blank',
   'task_lease_invalid', 'task_not_found', 'task_already_terminal', 'task_lease_not_held', 'task_outcome_invalid',
-  'attachment_by_reference', 'attachment_not_media', 'attachment_empty', 'attachment_without_prompt',
+  'attachment_by_reference', 'attachment_not_media', 'attachment_empty', 'attachment_without_prompt', 'duplicate_tool_call_id',
   'structured_unreadable', 'structured_schema_violation', 'budget_unpriced', 'agent_spend_ceiling_exceeded',
   'plan.disabled',
 ] as const satisfies readonly HarnessErrorCode[];
@@ -568,6 +569,17 @@ export class HarnessError extends Error {
     return new HarnessError(
       'attachment_empty',
       `Attachment [${index}] carries nothing to send: no bytes, no file id and no chunks.`,
+    );
+  }
+
+  /**
+   * A tool result in a request cannot be paired with exactly one call (wire
+   * ids, wire-ids.ts): nothing was sent. Core's text for the same refusal.
+   */
+  static duplicateToolCallId(): HarnessError {
+    return new HarnessError(
+      'duplicate_tool_call_id',
+      'Two tool calls or two tool results in this request would be sent with the same id, so they could not be told apart.',
     );
   }
 

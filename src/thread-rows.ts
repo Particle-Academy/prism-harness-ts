@@ -1,3 +1,4 @@
+import { withWireIds } from './wire-ids.js';
 import type { JsonObject, JsonValue } from './json.js';
 import { createHash } from 'node:crypto';
 import { UNUSABLE_ARGUMENTS_RECORD, phpArgumentsJson, usableArguments } from './tool-arguments.js';
@@ -529,7 +530,9 @@ export function turnSteps(rows: readonly JsonObject[]): number {
  * @internal
  */
 function requestView$(rows: readonly JsonObject[]): JsonObject[] {
-  return threadView(withoutRepeatedItemIds(placedRows(rows).map((row) => (row.harness === true || row.type !== 'assistant' ? row : withoutHostToolItems(row)))));
+  // Last, on the rows as sent (G-540): every call under a wire id no earlier
+  // row of the request used (wire-ids.ts). The rows as stored are unchanged.
+  return withWireIds(threadView(withoutRepeatedItemIds(placedRows(rows).map((row) => (row.harness === true || row.type !== 'assistant' ? row : withoutHostToolItems(row))))));
 }
 
 /**

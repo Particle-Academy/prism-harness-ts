@@ -224,10 +224,16 @@ describe('G-397: a parked step a later tool-call step replaced', () => {
     // the reader rows), where each step is answered in its own result run:
     // the later step's 'a' with ran:3, the replaced step's 'a' with its denial.
     const sent = requestView(await r.session.thread().readerRows());
-    const answerFor = (n: number): unknown[] => sent.flatMap((row, at) => (row.type === 'assistant' && (row.tool_calls as JsonObject[]).some((call) => (call.arguments as JsonObject).n === n)
-      ? (sent[at + 1]?.tool_results as JsonObject[] ?? []).filter((entry) => entry.tool_call_id === 'a').map((entry) => entry.result) : []));
+    // Each step's call is answered under the id it is SENT with (G-540: the
+    // later step's reused 'a' goes on the wire as a_1).
+    const answerFor = (n: number): unknown[] => sent.flatMap((row, at) => {
+      const own = row.type === 'assistant' ? (row.tool_calls as JsonObject[]).find((call) => (call.arguments as JsonObject).n === n) : undefined;
+      return own === undefined ? [] : (sent[at + 1]?.tool_results as JsonObject[] ?? []).filter((entry) => entry.tool_call_id === own.id).map((entry) => entry.result);
+    });
     expect(answerFor(3)).toEqual(['ran:3']);
     expect(answerFor(1)).toEqual([REPLACED]);
+    const sentIds = sent.flatMap((row) => (row.type === 'assistant' ? (row.tool_calls as JsonObject[]).map((call) => call.id) : []));
+    expect(sentIds).toEqual(['a', 'a_1']);
   });
 });
 

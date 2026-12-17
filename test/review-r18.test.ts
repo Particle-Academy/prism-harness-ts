@@ -102,7 +102,7 @@ describe('A3: ONE assignment of results to calls, for the readers and for what i
     // What is sent: A's first result; 'second' is A's again (its own
     // arguments), so it is not sent; B has no outcome, so the new message
     // denies it as replaced.
-    expect(answers(r.requests.at(-1)!)).toEqual([{ calls: ['x', 'x'], results: [['x', 'first'], ['x', 'Tool call was not run because a later step replaced it']] }]);
+    expect(answers(r.requests.at(-1)!)).toEqual([{ calls: ['x', 'x_1'], results: [['x', 'first'], ['x_1', 'Tool call was not run because a later step replaced it']] }]);
   });
 
   it('two identical gated calls, a host result before the decision, a spent run: each call is sent ONE answer (the #108 shape on main)', async () => {
@@ -115,7 +115,7 @@ describe('A3: ONE assignment of results to calls, for the readers and for what i
     await r.agent.send(r.session, 'next');
 
     expect(r.ran).toEqual([]);
-    expect(answers(r.requests.at(-1)!)).toEqual([{ calls: ['c', 'c'], results: [['c', 'forged:1'], ['c', 'Tool call was not run because another call in this step has the same id']] }]);
+    expect(answers(r.requests.at(-1)!)).toEqual([{ calls: ['c', 'c_1'], results: [['c', 'forged:1'], ['c_1', 'Tool call was not run because another call in this step has the same id']] }]);
   });
 });
 
@@ -203,8 +203,10 @@ describe('G-418: an exact host copy of a step never sends a provider item id twi
     await r.session.thread().record([{ ...result('h1', 'shout', {}, 'loud'), tool_results: [...(result('h1', 'shout', {}, 'loud').tool_results as JsonObject[]), ...(result('h1', 'shout', { value: 'b' }, 'louder').tool_results as JsonObject[])] }]);
     await r.agent.send(r.session, 'next');
 
-    expect(answers(r.requests.at(-1)!)).toEqual([{ calls: ['h1', 'h1'], results: [['h1', 'loud'], ['h1', 'louder']] }]);
+    expect(answers(r.requests.at(-1)!)).toEqual([{ calls: ['h1', 'h1_1'], results: [['h1', 'loud'], ['h1_1', 'louder']] }]);
     for (const provider of PROVIDERS) expect(unanswered(provider, body(provider, r.requests.at(-1)!.messages as JsonObject[]))).toEqual([]);
+    // No provider request carries a tool call id twice: the reused id goes on the wire as h1_1.
+    for (const provider of PROVIDERS) expect(duplicateIds(provider, body(provider, r.requests.at(-1)!.messages as JsonObject[]))).toEqual([]);
   });
 
   // Fourth edition: the earlier h1 shout {} is still OPEN (no result) when
@@ -223,7 +225,7 @@ describe('G-418: an exact host copy of a step never sends a provider item id twi
 
     // The earlier call has no outcome: the runtime's send writes the replaced
     // denial for it (the placement alone would answer it interrupted, thr-0050).
-    expect(answers(r.requests.at(-1)!)).toEqual([{ calls: ['h1'], results: [['h1', REPLACED]] }, { calls: ['h1'], results: [['h1', 'louder']] }]);
+    expect(answers(r.requests.at(-1)!)).toEqual([{ calls: ['h1'], results: [['h1', REPLACED]] }, { calls: ['h1_1'], results: [['h1_1', 'louder']] }]);
     for (const provider of PROVIDERS) expect(unanswered(provider, body(provider, r.requests.at(-1)!.messages as JsonObject[]))).toEqual([]);
   });
 
@@ -236,7 +238,7 @@ describe('G-418: an exact host copy of a step never sends a provider item id twi
 
     // The earlier call has no outcome: the runtime's send writes the replaced
     // denial for it (the placement alone would answer it interrupted, thr-0050).
-    expect(answers(r.requests.at(-1)!)).toEqual([{ calls: ['h1'], results: [['h1', REPLACED]] }, { calls: ['h1'], results: [['h1', 'louder']] }]);
+    expect(answers(r.requests.at(-1)!)).toEqual([{ calls: ['h1'], results: [['h1', REPLACED]] }, { calls: ['h1_1'], results: [['h1_1', 'louder']] }]);
     for (const provider of PROVIDERS) expect(unanswered(provider, body(provider, r.requests.at(-1)!.messages as JsonObject[]))).toEqual([]);
   });
 });
