@@ -473,6 +473,10 @@ export class RunReaper {
     let ended: 'failed' | 'cancelled' | 'gone' = 'gone';
     let finished: JsonObject | null = null;
     let stale = false;
+    // Read before the locks: the lease is bumped below only while it is still
+    // this one, so a reaper that stalls past its lock never takes (and then
+    // ends the run of) a lease another holder took meanwhile.
+    const prior = await this.#leaseToken(sessionKey);
     // The session's cancel lock, in every store it may be kept in: a session
     // takes it where it locks (the durable store for an indexed session whose
     // durable store locks better), and runs and cancels end under it.
@@ -501,7 +505,7 @@ export class RunReaper {
         // The fence first: the lease's token, and every copy of it a
         // conditioned write checks, change only while the token read here
         // still holds. Taken over meanwhile: nothing is written.
-        const fence = await this.#bumpLease(sessionKey);
+        const fence = await this.#bumpLease(sessionKey, prior);
         if (fence === null) { stale = true; return; }
         // The end, conditioned on the new token: a holder that took the lease
         // since keeps its run.
@@ -544,14 +548,15 @@ export class RunReaper {
    * session with no lease record gets one with the new token, written only
    * while there is still none, so a holder that takes it after is not ended.
    */
-  async #bumpLease(sessionKey: string): Promise<Map<SessionStore, { key: string; token: string }> | null> {
+  async #bumpLease(sessionKey: string, prior: unknown): Promise<Map<SessionStore, { key: string; token: string }> | null> {
     const { ephemeral, durable } = this.#o;
     const leaseKey = `${sessionKey}:lease`;
     const mirrorKey = `${sessionKey}:lease-mirror`;
     const fenced = new Map<SessionStore, { key: string; token: string }>();
-    const lock = (await ephemeral.get(leaseKey)) !== null || durable === ephemeral ? ephemeral
-      : (await durable.get(leaseKey)) !== null ? durable : ephemeral;
+    const lock = await this.#leaseStore(sessionKey);
     const record = await lock.get(leaseKey);
+    // Taken over since the reap began: it is the new holder's lease.
+    if ((record === null ? null : record.token) !== prior) return null;
     const token = randomBytes(16).toString('hex');
     if (record === null) {
       const created = await lock.withLock(`${leaseKey}-lock`, async () => {
@@ -573,6 +578,20 @@ export class RunReaper {
     if (!(await swapToken(lock, leaseKey, from, token))) return null;
     fenced.set(lock, { key: leaseKey, token });
     return fenced;
+  }
+
+  /** The store the session's run lease record is kept in: the one holding it, else the ephemeral store. */
+  async #leaseStore(sessionKey: string): Promise<SessionStore> {
+    const { ephemeral, durable } = this.#o;
+    const leaseKey = `${sessionKey}:lease`;
+    return (await ephemeral.get(leaseKey)) !== null || durable === ephemeral ? ephemeral
+      : (await durable.get(leaseKey)) !== null ? durable : ephemeral;
+  }
+
+  /** The run lease's token now, or null when there is no record. */
+  async #leaseToken(sessionKey: string): Promise<unknown> {
+    const record = await (await this.#leaseStore(sessionKey)).get(`${sessionKey}:lease`);
+    return record === null ? null : record.token;
   }
 
   #emit(type: 'run.reaped' | 'run.suspect' | 'run.cancelled', sessionKey: string, runId: string, run: JsonObject | null, agent: string | null, reason: string): void {

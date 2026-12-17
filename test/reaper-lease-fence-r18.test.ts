@@ -40,11 +40,26 @@ type Hook = (() => Promise<void>) | null;
 /** Runs `onStateWrite` once, INSIDE the next write of a `:ephemeral` key (put or putIfLease). */
 class Store extends MemorySessionStore {
   onStateWrite: Hook = null;
+  /** Runs once, after the next read of a `:ephemeral` key made while this store's lock on that session is held. */
+  onLockedStateRead: Hook = null;
+  readonly #held = new Set<string>();
   constructor(private readonly kind: Durability) { super(); }
   override durability(): Durability { return this.kind; }
   async #fire(key: string): Promise<void> {
     const hook = key.endsWith(':ephemeral') ? this.onStateWrite : null;
     if (hook !== null) { this.onStateWrite = null; await hook(); }
+  }
+  override async withLock<T>(key: string, callback: () => Promise<T>, ttl?: number, wait?: number): Promise<T> {
+    return super.withLock(key, async () => {
+      this.#held.add(key);
+      try { return await callback(); } finally { this.#held.delete(key); }
+    }, ttl, wait);
+  }
+  override async get(key: string): Promise<JsonObject | null> {
+    const value = await super.get(key);
+    const hook = key.endsWith(':ephemeral') && this.#held.has(key.slice(0, -':ephemeral'.length)) ? this.onLockedStateRead : null;
+    if (hook !== null) { this.onLockedStateRead = null; await hook(); }
+    return value;
   }
   override async put(key: string, payload: JsonObject, ttl?: number | null): Promise<void> {
     await this.#fire(key);
@@ -144,6 +159,29 @@ describe('G-391.6 checklist item 4: the run reaper bumps the R18 lease mirror th
     expect(await r.token(r.durable, 'lease')).toBeNull();
     expect(await r.token(r.durable, 'lease-mirror')).toBe(B);
     expect(decisions).not.toContain('reaped:host_expired');
+    expect(r.seen).toEqual([]);
+  });
+
+  it('a reaper that stalls after reading the run never takes, nor ends, a lease another holder took meanwhile', async () => {
+    const r = new Rig();
+    const runId = `run_${'a'.repeat(24)}`;
+    await r.session().beginRun(runId, 'chat', 'openai', 'gpt-4o', undefined, undefined, false, {}, 300);
+    const key = r.session().key();
+    // The reaper's lock lapses while it is stalled after reading the run
+    // under it, and another holder takes the lease before it resumes.
+    r.ephemeral.onLockedStateRead = async () => {
+      const current = (await r.ephemeral.get(`${key}:lease`)) ?? {};
+      await r.ephemeral.put(`${key}:lease`, { ...current, token: B });
+      await r.durable.put(`${key}:lease-mirror`, { token: B });
+    };
+
+    const decisions = verdicts(await r.reaper().sweep());
+
+    const run = (await r.session().run())!;
+    expect({ status: run.status, reaped: run.reaped ?? null }).toEqual({ status: 'running', reaped: null });
+    expect(await r.token(r.ephemeral, 'lease')).toBe(B);
+    expect(await r.token(r.durable, 'lease-mirror')).toBe(B);
+    expect(decisions).toEqual(['held:host_expired']);
     expect(r.seen).toEqual([]);
   });
 });
