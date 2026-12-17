@@ -476,6 +476,20 @@ answers it, with an error result) it sends with empty arguments beside that
 result. A client of your own should do the same, or refuse. An empty arguments
 string is not malformed: it is sent as `{}`.
 
+A step's provider items (`output_items`, `content_blocks` and `tool_calls` in
+`additional_content`) are stored sealed the same way. Every argument field of
+an item that belongs to a refused call holds `"]"`, matched by the call's
+identity (its id or its result id), whatever the item's type, so two items
+with one label never share a fate. A usable call's string arguments are stored
+as the PHP reference writes them with `json_encode`: `\/` for a slash,
+non-ASCII as lowercase `\uXXXX`, whole floats without `.0`. An integer up to
+the 64-bit range keeps every digit when it arrives as text; a number the
+JavaScript side already holds as a value is exact only up to 2^53.
+
+**`additional_content` beyond `output_items`, `content_blocks` and `tool_calls`
+is persisted exactly as supplied. Do not put raw provider responses there;
+they can carry the unvalidated text of refused tool calls.**
+
 Consecutive tool result rows reach the client as one, so each call's result is
 sent to the provider once. Return a call's provider ids as `resultId`,
 `reasoningId` and `reasoningSummary`, and provider state for the turn as
@@ -615,9 +629,28 @@ person's approval for every call in the run, whatever the mode or the host
 approval.
 
 A paused call whose tool the mode lists but nothing supplies to the session
-(or your authorizer does not offer) is answered "Tool call was not run because
-its tool is not offered" when the run resumes, whatever was decided. That is
-its one outcome: registering a tool under that name later never runs it.
+(or your authorizer does not offer) when its step is parked is answered "Tool
+call was not run because its tool is not offered" when the run resumes,
+whatever was decided. That is its one outcome: registering a tool under that
+name later never runs it. The step records which of its calls were not
+offered, by call id and approval id, so the outcome follows the call and not
+its position in the step. A new message instead of the resume is accepted and
+replaces the step. A tool the mode lists that nothing supplies is simply not
+offered, on any turn; a tool you add by name that the mode does not list is
+still refused with `tool_not_available`.
+
+**Register the runtime with the harness.** A step that asks for approval needs
+the runtime to record which of its tools are offered, and it can only do that
+for a session it serves:
+
+```ts
+const harness = new PrismHarness({ drivers, stores, runtime });
+```
+
+A step that asks for approval, written through a session whose harness has no
+runtime and which no runtime has served, is refused with
+`offer_probe_required`, and nothing is written. A session the runtime has
+already run a turn on is served by it too.
 
 A step you record yourself that asks a call again under an earlier call's id,
 tool and arguments is a copy, whether the earlier call is still open or was

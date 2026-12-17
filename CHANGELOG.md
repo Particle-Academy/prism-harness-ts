@@ -55,8 +55,25 @@
   (or the authorizer does not offer) is answered "Tool call was not run because
   its tool is not offered" when the run resumes. That is its one outcome
   whatever was decided, and registering a tool under that name later does not
-  run it. A resume no longer fails on such a tool; any other turn still
-  refuses it with `tool_not_available`.
+  run it. The parked step records those calls by call id and approval id, so
+  the outcome follows the call, not its position; a step written before this
+  version keeps its earlier outcome. A new message instead of the resume is
+  accepted and replaces the step. A tool the mode lists that nothing supplies
+  is not offered on any turn; a tool added by name that the mode does not list
+  is still refused with `tool_not_available`.
+- **BREAKING:** a step that asks for approval is written only when a runtime
+  can record which of its tools are offered. Through a session whose harness
+  has no runtime and which no runtime has served, it is refused with the new
+  code `offer_probe_required`, and nothing is written. Register the runtime:
+  `new PrismHarness({ ..., runtime })`.
+- A refused call's provider items are sealed by the call's identity (its id
+  or its result id, either way round), whatever the item's type, in
+  `output_items`, `content_blocks` and `tool_calls`; each argument field holds
+  `"]"`. A usable call's string arguments are stored in the PHP reference's
+  `json_encode` form.
+- `additional_content` beyond `output_items`, `content_blocks` and
+  `tool_calls` is persisted exactly as supplied. Do not put raw provider
+  responses there; they can carry the unvalidated text of refused tool calls.
 - Each result answers one call, assigned strictest first (id, tool and
   arguments; then id and tool; then id), the same for the readers and for
   what a provider is sent; a result paired by id alone is sent under its
