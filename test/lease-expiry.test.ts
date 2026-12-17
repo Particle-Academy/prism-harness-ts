@@ -159,15 +159,15 @@ describe('renewal chains up the run tree', () => {
     });
     const harness = (): PrismHarness => new PrismHarness({ drivers: { e: () => ephemeral, d: () => durable }, stores: { ephemeral: 'e', durable: 'd' }, runtime });
     const session = (scope = 'chat') => harness().for({ type: 'User', id: 1 }).session(scope);
-    const leaseKey = `${session().key()}:lease`;
+    const leaseKey = (): string => `${session().key()}:lease`;
     let left = '';
     // Inside the child's tool call: another worker takes the parent's lease
     // (a new token, its own entry), as a takeover or the run reaper does.
     const tools = new ToolRegistry().register({ name: 'step', handle: async () => {
-      await ephemeral.withLock(`${leaseKey}-lock`, async () => {
-        await ephemeral.put(leaseKey, { token: 'b'.repeat(32), until: clock.now + TTL, runs: { run_b: clock.now + TTL } });
+      await ephemeral.withLock(`${leaseKey()}-lock`, async () => {
+        await ephemeral.put(leaseKey(), { token: 'b'.repeat(32), until: clock.now + TTL, runs: { run_b: clock.now + TTL } });
       });
-      left = JSON.stringify(await ephemeral.get(leaseKey));
+      left = JSON.stringify(await ephemeral.get(leaseKey()));
       return 'stepped';
     } });
     let child = 0;
@@ -194,7 +194,7 @@ describe('renewal chains up the run tree', () => {
     const childRows = JSON.stringify(await durable.get(`${session('chat::sub::research').key()}:thread`));
     expect(childRows).not.toContain('child done');
     expect(left).toContain('run_b');
-    expect(JSON.stringify(await ephemeral.get(leaseKey))).toBe(left);
+    expect(JSON.stringify(await ephemeral.get(leaseKey()))).toBe(left);
   });
 
   it("a child of two 40-second calls keeps its parent's 60-second lease: the whole run completes", async () => {
