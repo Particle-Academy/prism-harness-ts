@@ -13,6 +13,7 @@ import {
   type Session,
 } from '../src/index.js';
 import { ARGUMENTS_AS_SENT } from '../src/thread-rows.js';
+import { parkAsRuntime } from './support/run-own-rows.js';
 
 // A call's result belongs to the step that asked for it, even when another
 // tool-call step was recorded while the call ran: the harness's result row
@@ -44,11 +45,7 @@ interface Rig {
 }
 
 function rig(first: LlmToolCall[], maxSteps = 6): Rig {
-  const harness = new PrismHarness({
-    drivers: { memory: () => new MemorySessionStore(), durable: () => new DurableMemory() },
-    stores: { ephemeral: 'memory', durable: 'durable' },
-  });
-  const r: Rig = { session: harness.for({ type: 'User', id: 1 }).session('own-step'), agent: undefined as unknown as AgentRuntime, ran: [], freeRan: [], during: null };
+  const r: Rig = { session: undefined as unknown as Session, agent: undefined as unknown as AgentRuntime, ran: [], freeRan: [], during: null };
   const once = async (): Promise<void> => {
     const during = r.during;
     r.during = null;
@@ -62,6 +59,12 @@ function rig(first: LlmToolCall[], maxSteps = 6): Rig {
       .register({ name: 'free', handle: async (args: JsonObject) => { r.freeRan.push(Number(args.n)); await once(); return `free:${String(args.n)}`; } }),
     client: async (): Promise<LlmResponse> => (++model === 1 ? { text: '', finishReason: 'tool_calls', toolCalls: first } : { text: 'done', finishReason: 'stop' }),
   });
+  const harness = new PrismHarness({
+    drivers: { memory: () => new MemorySessionStore(), durable: () => new DurableMemory() },
+    stores: { ephemeral: 'memory', durable: 'durable' },
+    runtime: r.agent,
+  });
+  r.session = harness.for({ type: 'User', id: 1 }).session('own-step');
   return r;
 }
 
@@ -101,9 +104,9 @@ describe('a tool-call step recorded while an approved call runs', () => {
     });
   }
 
-  it('the host records a step reusing an ungated call\'s id while that call runs, when the step is taken: the ungated call keeps its result, and the later call is decided by its own approval', async () => {
+  it('another run parks a step reusing an ungated call\'s id while that call runs, when the step is taken: the ungated call keeps its result, and the later call is decided by its own approval', async () => {
     const r = rig([{ id: 'c1', name: 'free', arguments: { n: 1 } }, { id: 'c2', name: 'echo', arguments: { n: 2 } }]);
-    r.during = async () => { await r.session.thread().record([hostStep([['c1', 3, 'apr_later']])]); };
+    r.during = async () => { await parkAsRuntime(r.session, [hostStep([['c1', 3, 'apr_later']])], ['echo', 'free']); };
     await r.agent.send(r.session, 'go');
     await recordApproval(r.session, 'apr_later', true);
     for (let i = 0; i < 2; i += 1) await r.agent.send(r.session, '');

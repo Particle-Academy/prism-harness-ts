@@ -12,6 +12,7 @@ import {
   type Session,
 } from '../src/index.js';
 import { ARGUMENTS_AS_SENT, toolResultRow } from '../src/thread-rows.js';
+import { parkAsRuntime } from './support/run-own-rows.js';
 
 // G-408: one rule decides which rows are tool-call steps, for every reader:
 // an assistant row with at least one tool call that is an object. A row whose
@@ -83,7 +84,7 @@ describe('G-408: an assistant row whose tool_calls hold no objects is not a tool
     for (const requests of [true, false]) {
       it(`after the approval, the host records a copy of the parked step whose tool_calls are ${label}${requests ? ', keeping its approval requests' : ', with no requests'}: the approved call runs at most once, has exactly one outcome, and later resumes answer nothing again`, async () => {
         const r = spent();
-        await r.session.thread().record([{ type: 'user', content: 'go' }, parkedStep], 'run_x');
+        await parkAsRuntime(r.session, [{ type: 'user', content: 'go' }, parkedStep], ['echo', 'free'], 'run_x');
         await recordApproval(r.session, 'apr_s', true);
         await r.session.thread().record([{
           type: 'assistant', content: '', tool_calls: junk, additional_content: {},
@@ -110,7 +111,7 @@ describe('G-408: an assistant row whose tool_calls hold no objects is not a tool
 
   it('a host copy of the parked step that mixes non-objects with a NEW call and keeps the approval request: the request asks for nothing, so the approval never runs the new call', async () => {
     const r = spent();
-    await r.session.thread().record([{ type: 'user', content: 'go' }, parkedStep], 'run_x');
+    await parkAsRuntime(r.session, [{ type: 'user', content: 'go' }, parkedStep], ['echo', 'free'], 'run_x');
     await recordApproval(r.session, 'apr_s', true);
     await r.session.thread().record([{
       type: 'assistant', content: '', additional_content: {}, harness_tool_names: ['echo', 'free'],
@@ -127,7 +128,7 @@ describe('G-408: an assistant row whose tool_calls hold no objects is not a tool
 
   it('a parked step whose tool_calls mix an object call with non-objects is a step: its object call is decided, once', async () => {
     const r = spent();
-    await r.session.thread().record([{ type: 'user', content: 'go' }, { ...parkedStep, tool_calls: ['x', ...(parkedStep.tool_calls as JsonObject[]), null, 3] }], 'run_x');
+    await parkAsRuntime(r.session, [{ type: 'user', content: 'go' }, { ...parkedStep, tool_calls: ['x', ...(parkedStep.tool_calls as JsonObject[]), null, 3] }], ['echo', 'free'], 'run_x');
     await recordApproval(r.session, 'apr_s', true);
     for (let i = 0; i < 3; i += 1) await r.agent.send(r.session, '').catch(() => undefined);
 

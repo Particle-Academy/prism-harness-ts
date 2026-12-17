@@ -22,7 +22,7 @@ import {
 } from '../src/index.js';
 import { endedByStart, REPEATED_CALL_ID, REPEATED_CALL_ID_RESULT } from '../src/thread-rows.js';
 import { approvalDecisions, pendingApprovalCalls } from '../src/plans/thread.js';
-import { recordingInRunLeased } from './support/run-own-rows.js';
+import { parkAsRuntime, recordingInRunLeased } from './support/run-own-rows.js';
 
 // G-387 round 13: the round-12 review findings, at the public seams (the
 // subagent TOOL inside a parent turn, SubagentRunner.run, send,
@@ -782,13 +782,13 @@ describe('G-399: a row between the results does not hide one', () => {
     const r = new Rig();
     const root = r.session('g399-stored');
     await root.usingMode('work');
-    await root.thread().record([
+    await parkAsRuntime(root, [
       { type: 'user', content: 'Go' },
       { ...assistantRowOf([{ id: 'c1', name: 'echo', arguments: { n: 1 } }], [{ approval_id: 'apr_1', tool_call_id: 'c1', arguments_format: 1 }]), harness_tool_names: ['echo', 'free'] },
       { type: 'system', content: 'Note 1.' },
       { type: 'tool_result', tool_results: [], tool_approval_responses: [{ approval_id: 'apr_1', approved: true, reason: null }] },
       { type: 'system', content: 'Note 2.' },
-    ]);
+    ], ['echo', 'free']);
     for (let resume = 0; resume < 3; resume += 1) {
       await r.runtime.send(root, '', undefined, noStep(resume));
       await root.thread().record([{ type: 'system', content: `After ${resume}.` }]);
@@ -988,7 +988,7 @@ describe('release-line alignment', () => {
     const first = await r.runtime.send(root, 'Go');
     const old = first.pendingApprovals[0]!.id;
     // A later tool-call step another writer recorded: it is the step decided now.
-    await root.thread().record([{ type: 'assistant', content: '', tool_calls: [{ id: 'b', name: 'echo', arguments: { n: 2 } }], additional_content: {}, tool_approval_requests: [{ approval_id: 'apr_later', tool_call_id: 'b', arguments_format: 1 }], harness_tool_names: ['echo', 'free'] }]);
+    await parkAsRuntime(root, [{ type: 'assistant', content: '', tool_calls: [{ id: 'b', name: 'echo', arguments: { n: 2 } }], additional_content: {}, tool_approval_requests: [{ approval_id: 'apr_later', tool_call_id: 'b', arguments_format: 1 }], harness_tool_names: ['echo', 'free'] }], ['echo', 'free']);
     const before = (await root.thread().messages()).length;
     await expect(recordDecisions(root, [{ approvalId: 'apr_later', approved: true }, { approvalId: old, approved: true }])).rejects.toMatchObject({ code: 'approval_not_pending' });
     expect((await root.thread().messages()).length).toBe(before);

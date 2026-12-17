@@ -23,6 +23,7 @@ import {
   type ModeConfig,
   type RuntimeConfig,
 } from '../src/index.js';
+import { parkAsRuntime } from './support/run-own-rows.js';
 // G-387 round 10: the round-9 review findings, at the public seams (the
 // subagent TOOL inside a parent turn, SubagentRunner.run, send, decide,
 // recordApproval, a host ToolProvider, the plan). No network; every store is
@@ -184,10 +185,9 @@ async function deadChild(r: Rig): Promise<void> {
   const child = r.child();
   await child.rememberChildRefs({ tree: { session: r.session().key(), run: 'run_root' }, planLedger: null });
   await child.usingMode('work');
-  await child.thread().record([{ type: 'user', content: 'Work.' }], 'run_child');
   const row = assistantRow('', [{ id: 'e1', name: 'echo', arguments: {} }], {}, [{ approval_id: 'apr_dead', tool_call_id: 'e1', arguments_format: 1 }]) as unknown as JsonObject;
   row.harness_tool_names = ['echo'];
-  await child.thread().record([row], 'run_child');
+  await parkAsRuntime(child, [{ type: 'user', content: 'Work.' }, row], ['echo'], 'run_child');
   await expect(recordApproval(r.child(), 'apr_dead', true)).rejects.toMatchObject({ code: 'child_binding_missing' });
 }
 
@@ -637,6 +637,10 @@ describe("item 5: a host tool provider may read the child's session state while 
     const r = new Rig();
     await r.session().usingMode('lead');
     await deadChild(r);
+    // The run the child had before the start (its runtime park): a provisional
+    // start's run reads as absent, so the provider reads this one.
+    const prior = (await r.child().run())?.id ?? null;
+    expect(prior).toBe('run_child');
     failChildRegistry();
     failUndo();
     await r.run(ROOT(), 'Start over');
@@ -648,7 +652,7 @@ describe("item 5: a host tool provider may read the child's session state while 
     }, 'host', 'host_probe');
 
     await expect(r.runtime.effectiveTools(r.child())).resolves.toBeDefined();
-    expect(read).toEqual([null, null]);
+    expect(read).toEqual([prior, null]);
   });
 });
 

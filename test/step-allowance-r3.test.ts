@@ -326,8 +326,11 @@ describe('a child a released version parked (item 3)', () => {
     const echoes = r.ran.echo ?? 0;
 
     // Parked with no offer record the harness can verify: an approval is
-    // refused, with nothing run.
-    await recordApproval(r.child('worker'), id!, true);
+    // refused before it is recorded, and so is a resume, with nothing run.
+    const rows = await rowCount(r.child('worker'));
+    await expect(recordApproval(r.child('worker'), id!, true)).rejects.toMatchObject({ code: 'offer_probe_required' });
+    expect(await rowCount(r.child('worker'))).toBe(rows);
+    expect(await r.pending(r.child('worker'))).toEqual([id]);
     await expect(r.runtime.send(r.child('worker'), '')).rejects.toMatchObject({ code: 'offer_probe_required' });
     await recordApproval(r.child('worker'), id!, false);
     await r.runtime.send(r.child('worker'), '');

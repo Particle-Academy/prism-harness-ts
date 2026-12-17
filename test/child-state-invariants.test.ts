@@ -999,7 +999,7 @@ export const EXPECTED_R15: Record<string, Record<string, string>> = {
 
 describe('G-387 round 15: the matrix, every superseding write while an approved call runs (the started row)', () => {
   for (const kind of Object.keys(EXPECTED_R15)) {
-    it(`a host resumes an approved child; while its call runs: ${kind}`, async () => {
+    it(`a host resumes an approved child; while its call runs: ${kind}${kind === 'host_step_request' ? ' (the host step refuses an approval and is denied)' : ''}`, async () => {
       const r = new Rig();
       await r.session().usingMode('lead');
       await r.delegate('First task', () => r.calls([['echo', { n: 1 }]]));
@@ -1037,6 +1037,13 @@ describe('G-387 round 15: the matrix, every superseding write while an approved 
         if (error.code !== 'parked_elsewhere') throw error;
         got.resume = error.code;
       });
+      if (kind === 'host_step_request') {
+        // The host's step has no offer record the harness can verify: an
+        // approval of it is refused, nothing recorded, and it can only be
+        // denied before the run resumes.
+        expect(await approve(r.child(), 'apr_host')).toBe('offer_probe_required');
+        await recordApproval(r.child(), 'apr_host', false);
+      }
       for (let resume = 0; resume < 2; resume += 1) { r.text('Again.'); await r.runtime.send(r.child(), ''); }
 
       const rows = await r.child().thread().readerRows();
@@ -1057,6 +1064,12 @@ describe('G-387 round 15: the matrix, every superseding write while an approved 
       got.decided = approvalDecisions(rows).get(parked) === true ? 'approved' : 'not approved';
       got.pending = pausedApprovalIds(rows).filter((id) => id === parked).join(',');
       expect(got).toEqual(EXPECTED_R15[kind]);
+      if (kind === 'host_step_request') {
+        // Denied, the host's call never ran: one outcome, its denial.
+        const hostOutcomes = rows.flatMap((row) => (row.type === 'tool_result' ? row.tool_results as JsonObject[] : []))
+          .filter((entry) => entry.tool_call_id === 'host_call').map((entry) => String(entry.result));
+        expect(hostOutcomes).toEqual(['User denied tool execution']);
+      }
     });
   }
 });

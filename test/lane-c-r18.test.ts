@@ -8,6 +8,7 @@ import {
   ToolPolicy,
   ToolRegistry,
   recordApproval,
+  recordDecisions,
   type Durability,
   type JsonObject,
   type LlmRequest,
@@ -16,6 +17,7 @@ import {
 } from '../src/index.js';
 import { pendingApprovalIds, unresolvedApprovalIds } from '../src/thread-rows.js';
 import { body, unanswered } from './support/sent-requests.js';
+import { parkAsRuntime } from './support/run-own-rows.js';
 
 // G-387 round 18, Lane C (BRIEF-R18 A15, A16, A18): the turn's verdict when a
 // NEWER step waits, and the runtime's own step read by identity. Ported from
@@ -85,7 +87,7 @@ describe('A15 / A17: the turn\'s verdict when a NEWER step was approved while it
     const r = new Rig();
     r.queue.push(r.calls([['free', { n: 1 }, 'u1'], ['echo', { n: 2 }, 'c2']]));
     r.during.free = async () => {
-      await r.session().thread().record([r.hostStep('h9', 'echo', 9, 'apr_h9')]);
+      await parkAsRuntime(r.session(), [r.hostStep('h9', 'echo', 9, 'apr_h9')], ['echo', 'free']);
       await recordApproval(r.session(), 'apr_h9', true);
     };
     const outer = await r.runtime.send(r.session(), 'Go');
@@ -119,11 +121,11 @@ describe('A16 / A18: a newer step with an OPEN call or a DECIDED approval stops 
     });
   }
 
-  it('A18: a host step whose request was approved (decided, not started) while the outer tool runs: the run stops, and the person\'s approval is never voided', async () => {
+  it('A18: a newer step (another run\'s park) whose request was approved (decided, not started) while the outer tool runs: the run stops, and the person\'s approval is never voided', async () => {
     const r = new Rig();
     r.queue.push(r.calls([['free', { n: 1 }, 'u1']]));
     r.during.free = async () => {
-      await r.session().thread().record([r.hostStep('h7', 'echo', 7, 'apr_h7')]);
+      await parkAsRuntime(r.session(), [r.hostStep('h7', 'echo', 7, 'apr_h7')], ['echo', 'free']);
       await recordApproval(r.session(), 'apr_h7', true);
     };
     r.queue.push(r.calls([['free', { n: 2 }, 'u2']]));
@@ -241,14 +243,18 @@ describe('A2: a tool asked about on a step with no trusted offer needs a person 
     expect(resumed.pendingApprovals.map((approval) => approval.toolCallId)).toEqual(['e2']);
   });
 
-  it('an approved host request runs once; the continuation\'s second call to the same tool still parks', async () => {
+  it('an approval of a host request is refused; denied, it never runs, and the continuation\'s call to the same tool still parks', async () => {
     const r = new Rig();
     await r.session().thread().record([{ type: 'user', content: 'Go' }, r.hostStep('h1', 'free', 1, 'apr_h1')]);
-    await recordApproval(r.session(), 'apr_h1', true);
+    await expect(recordApproval(r.session(), 'apr_h1', true)).rejects.toMatchObject({ code: 'offer_probe_required' });
+    expect(pendingApprovalIds(await r.rows())).toEqual(['apr_h1']);
+    await recordApproval(r.session(), 'apr_h1', false);
     r.queue.push(r.calls([['free', { n: 2 }, 'f2']]));
     const resumed = await r.runtime.send(r.session(), '');
 
-    expect(r.freed).toEqual([1]);
+    expect(r.freed).toEqual([]);
+    const h1 = (await r.rows()).flatMap((row) => (row.type === 'tool_result' ? row.tool_results as JsonObject[] : [])).filter((entry) => entry.tool_call_id === 'h1');
+    expect(h1.map((entry) => String(entry.result))).toEqual(['User denied tool execution']);
     expect(resumed.finishReason).toBe('awaiting_approval');
     expect(resumed.pendingApprovals.map((approval) => approval.toolCallId)).toEqual(['f2']);
   });
@@ -362,19 +368,26 @@ describe('A14: a decision, or a concurrent resume, in the window while the turn\
 
 describe('A2 (PHP shape, F3): a denied or unanswered tool of a step with no trusted offer', () => {
   for (const echo of ['denied', 'unanswered'] as const) {
-    it(`${echo}: is offered for its resolution, answered as decided, and the continuation's call to it parks and never runs`, async () => {
+    it(`${echo}: its step refuses an approval alone; is offered for its resolution, answered as decided, and the continuation's call to it parks and never runs`, async () => {
       const r = new Rig();
       await r.session().thread().record([{ type: 'user', content: 'Go' }, {
         type: 'assistant', content: '', additional_content: {},
         tool_calls: [{ id: 'h1', name: 'free', arguments: { n: 1 } }, { id: 'h2', name: 'echo', arguments: { n: 2 } }],
         tool_approval_requests: [{ approval_id: 'apr_1', tool_call_id: 'h1', arguments_format: 1 }, { approval_id: 'apr_2', tool_call_id: 'h2', arguments_format: 1 }],
       }]);
-      await recordApproval(r.session(), 'apr_2', true);
-      if (echo === 'denied') await recordApproval(r.session(), 'apr_1', false);
+      // A step with no offer record the harness can verify: an approval with
+      // no denial beside it is refused, nothing recorded; in a batch with a
+      // denial it is recorded as a denial, by policy.
+      await expect(recordApproval(r.session(), 'apr_2', true)).rejects.toMatchObject({ code: 'offer_probe_required' });
+      expect(pendingApprovalIds(await r.rows())).toEqual(['apr_1', 'apr_2']);
+      if (echo === 'denied') await recordDecisions(r.session(), [{ approvalId: 'apr_1', approved: false }, { approvalId: 'apr_2', approved: true }]);
+      else await recordApproval(r.session(), 'apr_2', false);
       r.queue.push(r.calls([['free', { n: 3 }, 'f3']]));
       const resumed = await r.runtime.send(r.session(), '');
 
-      expect(r.echoed).toEqual([2]);
+      expect(r.echoed).toEqual([]);
+      const h2 = (await r.rows()).flatMap((row) => (row.type === 'tool_result' ? row.tool_results as JsonObject[] : [])).filter((entry) => entry.tool_call_id === 'h2');
+      expect(h2.map((entry) => String(entry.result))).toEqual([echo === 'denied' ? 'Tool call was not run because its step has no offer record the harness can verify' : 'User denied tool execution']);
       expect(r.freed).toEqual([]);
       expect(r.requests[0]!.tools.map((tool) => tool.name).sort()).toEqual(['echo', 'free']);
       const h1 = (await r.rows()).flatMap((row) => (row.type === 'tool_result' ? row.tool_results as JsonObject[] : [])).filter((entry) => entry.tool_call_id === 'h1');
@@ -391,13 +404,15 @@ describe('A9 (decided): the first stored result of a host step\'s ungated call s
     .flatMap((row) => (row.type === 'tool_result' ? row.tool_results as JsonObject[] : []))
     .find((entry) => entry.tool_call_id === id)?.result as string | undefined;
 
-  it('a host result recorded BEFORE the resume is the call\'s outcome and is sent', async () => {
+  it('a host result recorded BEFORE the resume is the call\'s outcome and is sent (the step denied: a host step can only be denied)', async () => {
     const r = new Rig();
     await r.session().thread().record([{ type: 'user', content: 'Go' },
       { type: 'assistant', content: '', additional_content: {}, tool_calls: [{ id: 'u1', name: 'free', arguments: { n: 1 } }, { id: 'c2', name: 'echo', arguments: { n: 2 } }],
         tool_approval_requests: [{ approval_id: 'apr_h', tool_call_id: 'c2', arguments_format: 1 }] },
       { type: 'tool_result', tool_results: [{ tool_call_id: 'u1', tool_name: 'free', args: { n: 1 }, result: 'free:1 (host)' }] }]);
-    await recordApproval(r.session(), 'apr_h', true);
+    // A host's step can only be denied: an approval of it is refused.
+    await expect(recordApproval(r.session(), 'apr_h', true)).rejects.toMatchObject({ code: 'offer_probe_required' });
+    await recordApproval(r.session(), 'apr_h', false);
     await r.runtime.send(r.session(), '');
 
     expect(r.freed).toEqual([]);
@@ -405,12 +420,14 @@ describe('A9 (decided): the first stored result of a host step\'s ungated call s
     everyCallAnswered(r);
   });
 
-  it('a host result recorded AFTER the resume answered the call interrupted is not sent: the first stored result stands', async () => {
+  it('a host result recorded AFTER the resume answered the call interrupted is not sent: the first stored result stands (the step denied: a host step can only be denied)', async () => {
     const r = new Rig();
     await r.session().thread().record([{ type: 'user', content: 'Go' },
       { type: 'assistant', content: '', additional_content: {}, tool_calls: [{ id: 'u1', name: 'free', arguments: { n: 1 } }, { id: 'c2', name: 'echo', arguments: { n: 2 } }],
         tool_approval_requests: [{ approval_id: 'apr_h', tool_call_id: 'c2', arguments_format: 1 }] }]);
-    await recordApproval(r.session(), 'apr_h', true);
+    // A host's step can only be denied: an approval of it is refused.
+    await expect(recordApproval(r.session(), 'apr_h', true)).rejects.toMatchObject({ code: 'offer_probe_required' });
+    await recordApproval(r.session(), 'apr_h', false);
     await r.runtime.send(r.session(), '');
     expect(sentFor(r.requests.at(-1)!, 'u1')).toBe('Tool call was interrupted, it may have run');
 

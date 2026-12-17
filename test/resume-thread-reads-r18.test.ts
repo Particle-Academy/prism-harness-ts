@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { AgentRuntime, MemorySessionStore, ModeRegistry, PrismHarness, ToolRegistry, recordApproval, type Durability, type JsonObject } from '../src/index.js';
+import { parkAsRuntime } from './support/run-own-rows.js';
 
 // G-387 round 18, A10: a resume with no parked run tree (it holds no session
 // lock) reads the whole thread for that decision ONCE, in send(), and its
@@ -26,9 +27,9 @@ it('an unlocked resume reads the stored thread no more often than the turn needs
   });
   const session = () => new PrismHarness({ drivers: { m: () => new MemorySessionStore(), d: () => durable }, stores: { ephemeral: 'm', durable: 'd' }, runtime })
     .for({ type: 'User', id: 1 }).session('reads');
-  // A host's step: no run tree is parked, so the resume takes no session lock.
-  await session().thread().record([{ type: 'user', content: 'go' }, { type: 'assistant', content: '', tool_calls: [{ id: 'h1', name: 'echo', arguments: { n: 1 } }],
-    tool_approval_requests: [{ approval_id: 'apr_h1', tool_call_id: 'h1', arguments_format: 1 }] }]);
+  // A step parked in no run tree, so the resume takes no session lock.
+  await parkAsRuntime(session(), [{ type: 'user', content: 'go' }, { type: 'assistant', content: '', tool_calls: [{ id: 'h1', name: 'echo', arguments: { n: 1 } }],
+    tool_approval_requests: [{ approval_id: 'apr_h1', tool_call_id: 'h1', arguments_format: 1 }] }], ['echo']);
   await recordApproval(session(), 'apr_h1', true);
   expect(await session().resumedRunTree()).toBeNull();
   durable.reads = 0;

@@ -24,6 +24,7 @@ import {
   type ModeConfig,
   type RuntimeConfig,
 } from '../src/index.js';
+import { parkAsRuntime } from './support/run-own-rows.js';
 // G-387 round 9: a runner start's child records are PROVISIONAL until its
 // task row exists, so no second write is needed to make a failed start safe;
 // and a runner start acts on no recorded decision. At the public seams (the
@@ -167,10 +168,9 @@ async function deadChild(r: Rig): Promise<void> {
   const child = r.child();
   await child.rememberChildRefs({ tree: { session: r.session().key(), run: 'run_root' }, planLedger: null });
   await child.usingMode('work');
-  await child.thread().record([{ type: 'user', content: 'Work.' }], 'run_child');
   const row = assistantRow('', [{ id: 'e1', name: 'echo', arguments: {} }], {}, [{ approval_id: 'apr_dead', tool_call_id: 'e1', arguments_format: 1 }]) as unknown as JsonObject;
   row.harness_tool_names = ['echo'];
-  await child.thread().record([row], 'run_child');
+  await parkAsRuntime(child, [{ type: 'user', content: 'Work.' }, row], ['echo'], 'run_child');
   await expect(recordApproval(r.child(), 'apr_dead', true)).rejects.toMatchObject({ code: 'child_binding_missing' });
 }
 

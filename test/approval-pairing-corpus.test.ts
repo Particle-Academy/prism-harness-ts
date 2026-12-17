@@ -144,6 +144,22 @@ async function record(row: PairingCase): Promise<unknown> {
   });
   const session = harness.for({ type: 'User', id: 1 }).session('corpus');
   const runtime = new AgentRuntime({ client, modes, tools });
+  // 0.10.0: a batch of decisions the harness refuses to record, and a
+  // resume it refuses to start, are recorded by their code, in order, and
+  // the row goes on.
+  const decisionRefusals: string[] = [];
+  const resumeRefusals: string[] = [];
+  const refusedWith = (error: unknown): string => {
+    if (error instanceof HarnessError && error.code === 'offer_probe_required') return error.code;
+    throw error;
+  };
+  const decideAll = async (ids: readonly string[], approved: boolean): Promise<void> => {
+    await recordDecisions(session, ids.map((approvalId) => ({ approvalId, approved })))
+      .catch((error: unknown) => { decisionRefusals.push(refusedWith(error)); });
+  };
+  const resume = async (prompt = ''): Promise<void> => {
+    await runtime.send(session, prompt).then(() => undefined, (error: unknown) => { resumeRefusals.push(refusedWith(error)); });
+  };
 
   if (inWindow) {
     durable.decide = async (ids) => { await recordDecisions(session, ids.map((approvalId) => ({ approvalId, approved: row.supersede === 'approved_in_window' }))); };
@@ -240,9 +256,9 @@ async function record(row: PairingCase): Promise<unknown> {
   // decision path with no resume, echo registered, then one resume or a new
   // message.
   if (unsupplied) {
-    await recordDecisions(session, pending.map((approval) => ({ approvalId: approval.id, approved: true })));
+    await decideAll(pending.map((approval) => approval.id), true);
     registerEcho();
-    await runtime.send(session, row.supersede === 'unsupplied_at_park_new_message' ? 'Something else.' : '');
+    await resume(row.supersede === 'unsupplied_at_park_new_message' ? 'Something else.' : '');
   }
   const later = row.later;
   const laterIds: string[] = [];
@@ -276,9 +292,9 @@ async function record(row: PairingCase): Promise<unknown> {
       if (!(error instanceof HarnessError && error.code === 'approval_not_pending')) throw error;
       refusals.push(error.code);
     }
-    await runtime.send(session, '');
+    await resume();
   }
-  for (let resume = 0; resume < (later?.resumes ?? 0); resume += 1) await runtime.send(session, '');
+  for (let again = 0; again < (later?.resumes ?? 0); again += 1) await resume();
 
   // The decision the thread RECORDED for each approval the first step issued,
   // in issue order (0.2.0): the first answer, or null when none was recorded;
@@ -314,6 +330,8 @@ async function record(row: PairingCase): Promise<unknown> {
   // 0.6.0: every request the fake model received answers every call of
   // every step it carries, exactly once, in that step's own result run.
   if (row.supersede === 'concurrent_user' || row.supersede === 'concurrent_text') outcome.sent = sent.every((request) => answersInOwnRun(request.messages));
+  if (decisionRefusals.length > 0) outcome.decision_refusals = decisionRefusals;
+  if (resumeRefusals.length > 0) outcome.resume_refusals = resumeRefusals;
   // 0.7.0: the parking turn's own response.
   if (turn !== undefined) outcome.turn = turn;
   // 0.9.0: per call, the answer the model was SENT: its function_call_output

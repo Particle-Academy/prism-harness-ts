@@ -16,7 +16,7 @@ import {
   type Session,
 } from '../src/index.js';
 import { ARGUMENTS_AS_SENT, assistantRow, requestView, threadView, toolResultEntry, toolResultRow } from '../src/thread-rows.js';
-import { recordingInRunLeased } from './support/run-own-rows.js';
+import { parkAsRuntime, recordingInRunLeased } from './support/run-own-rows.js';
 
 // G-392 / G-397, two rules for every resolver:
 //  - a parked step followed by a later tool-call step is REPLACED: each of its
@@ -74,14 +74,14 @@ function rig(calls: LlmToolCall[]): Rig {
 
 const echo = (id: string, n: number): LlmToolCall => ({ id, name: 'echo', arguments: { n } });
 
-/** A later tool-call step, recorded onto the thread as another writer can: [call, approval id] pairs. */
+/** A later tool-call step, parked by another run of the runtime (an offer record it can verify): [call, approval id] pairs. */
 async function recordStep(session: Session, calls: [LlmToolCall, string | null][]): Promise<void> {
-  await session.thread().record([{
+  await parkAsRuntime(session, [{
     ...assistantRow('', calls.map(([call]) => call), {}, calls.flatMap(([call, approval]) => (approval === null ? [] : [{
       approval_id: approval, tool_call_id: call.id, arguments_format: ARGUMENTS_AS_SENT,
     }]))),
     harness_tool_names: ['echo', 'free'],
-  }]);
+  }], ['echo', 'free']);
 }
 
 async function drain(stream: AsyncGenerator<RunStep, AgentResponse, undefined>): Promise<AgentResponse> {

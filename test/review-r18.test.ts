@@ -14,6 +14,7 @@ import {
 } from '../src/index.js';
 import { ARGUMENTS_AS_SENT, pendingApprovalIds, stepAnswers } from '../src/thread-rows.js';
 import { PROVIDERS, body, duplicateIds, unanswered, type Provider } from './support/sent-requests.js';
+import { parkAsRuntime } from './support/run-own-rows.js';
 
 // G-387 round 18 (BRIEF-R18, r18-READY.txt), at the public seams: send,
 // recordApproval, a host's thread().record(). Every check of what the model
@@ -249,7 +250,7 @@ describe('G-418 fourth edition: a host repeat is a copy only when its row shows 
     // no step: nothing is pending, a decision on its request is refused, it
     // never runs, and its id goes out once in every request a provider gets.
     const r = rig({ tools: ['echo'], gated: ['echo'] });
-    await r.session.thread().record([{ type: 'user', content: 'go' }, hostStep([['echo', 'echo', { n: 1 }, 'apr_1']])]);
+    await parkAsRuntime(r.session, [{ type: 'user', content: 'go' }, hostStep([['echo', 'echo', { n: 1 }, 'apr_1']])], ['echo']);
     await recordApproval(r.session, 'apr_1', true);
     r.queue.push({ text: 'Done once.', finishReason: 'stop' });
     await r.agent.send(r.session, '');

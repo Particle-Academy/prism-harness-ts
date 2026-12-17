@@ -22,6 +22,7 @@ import {
   type ModeRegistryConfig,
   type RuntimeConfig,
 } from '../src/index.js';
+import { parkAsRuntime } from './support/run-own-rows.js';
 
 // G-387 round 7: ONE start gate for a runner start. A runner start reads every
 // stop condition first (writing nothing), asks one gate, and only on "start"
@@ -527,10 +528,9 @@ describe('a committed start (BRIEF-R7 step 3 c)', () => {
     const child = r.child();
     await child.rememberChildRefs({ tree: { session: r.session().key(), run: 'run_root' }, planLedger: null });
     await child.usingMode('work');
-    await child.thread().record([{ type: 'user', content: 'Work.' }], 'run_child');
     const row = assistantRow('', [{ id: 'e1', name: 'echo', arguments: {} }], {}, [{ approval_id: 'apr_dead', tool_call_id: 'e1', arguments_format: 1 }]) as unknown as JsonObject;
     row.harness_tool_names = ['echo'];
-    await child.thread().record([row], 'run_child');
+    await parkAsRuntime(child, [{ type: 'user', content: 'Work.' }, row], ['echo'], 'run_child');
     await expect(recordApproval(r.child(), 'apr_dead', true)).rejects.toMatchObject({ code: 'child_binding_missing' });
     const context = RunContext.root('root', new RunBudget(8));
     // Cancelled once the start committed (the run is being begun).
