@@ -544,11 +544,12 @@ Provider content the harness stores and replays (`content_blocks`,
 `thinking_blocks`, `provider_tool_results`) never keeps a cache mark of its
 own: a block's `cache_control`, and that of each block in a result's
 `content` (whatever the result's type is called), is removed when the row is written and whenever it is read, so a
-replayed step never carries a mark nobody placed. The key in any ASCII case
-(`Cache_Control`, `CACHE_CONTROL`) is a mark too, because a decoder that
-ignores case reads it as one. Nothing else changes: a
-tool call's `input` (an argument named `cache_control` included) and a
-thinking `signature` are kept byte for byte.
+replayed step never carries a mark nobody placed. A `cache_control` key in
+any ASCII letter case (`Cache_Control`, `CACHE_CONTROL`) on replayed content
+is stripped the same way and never sent, because a decoder that ignores case
+reads it as the mark. A tool call's `input` is never touched: an argument
+named `cache_control`, in any case, is kept byte for byte, as is a thinking
+`signature`.
 
 Each request carries its own copy of the layout, so a client may change it
 freely. A client that predates the layout reads `systemPrompt` and is unchanged.
