@@ -755,6 +755,53 @@ answered, and refuse the whole batch when any one decision is like that. Nothing
 is written and nothing is sent, so a made-up id cannot cancel a real one, and a
 decision with nothing pending starts no model turn.
 
+## Reaping runs whose worker died
+
+A worker killed mid-run (a SIGKILL at a job timeout, an out-of-memory kill, a lost host) leaves
+its run reading `running`. The run reaper ends such runs. It is off until you name this
+deployment:
+
+```ts
+const harness = new PrismHarness({ /* stores, runtime */ runs: { installationId: 'billing-prod' } });
+
+// On one host, on a schedule:
+await harness.runReaper({ events }).sweep();             // or sweep({ dryRun: true })
+
+// On EVERY worker host, as its own scheduled process (never inside a worker):
+await harness.beatWorkers();
+```
+
+Each run records its owner when it begins: the installation id, host, pid, the process's start
+identity, a lease id, and when its lease ends (the agent's `lock_ttl`, default 300 s). The
+reaper ends a run only when **all** of these hold: it is still `running` and **this
+installation's**; it is **not parked** on a person's decision (a parked run here reads
+`running`, and is never reaped); its lease ended more than `skewMargin` (30 s) ago on the
+reaper's clock; there is a **positive death signal** (on the reaper's own host, the recorded
+`{pid, process start}` pair is gone, so a reused pid never counts, and a pid merely hidden by a
+`/proc` mounted with `hidepid` is never read as gone; on another host, that host's
+heartbeat lapsed or your `WorkerRegistry` says the worker is gone); and the session lock can be
+taken without waiting. Anything else whose lease ended is **suspect**: `run.suspect` is
+emitted, and the run is never ended.
+
+A reaped run reads status `failed`, failure `reaped`, and `run.reaped` is emitted instead of
+`run.failed`. A run whose cancel was already requested ends `cancelled` with `run.cancelled`.
+A worker that wakes after its run was reaped cannot overwrite that end: its run throws
+`HarnessError` `session_lock_lost`. Approvals and spend are never changed by the reaper. It
+settles records only: nothing here signals or kills a process. The clock, `RunProbe` and
+`WorkerRegistry` are all injectable.
+
+The reaper finds runs through an index of running runs, kept in the same durable store as the
+session's own state: a named agent's session is indexed like any other, and a session on a
+harness with stores of its own is reaped by a `RunReaper` built over those same stores. The
+index holds at most 5000 runs (`RUN_INDEX_MAX`). Past that, the oldest entries are dropped, and
+a dropped run is never reaped. That is never silent: the next sweep emits
+`run.index_overflowed` once, with `dropped` (how many runs were dropped since the last
+announcement), `max` (the cap) and `sessionKey` (the index's own record key).
+
+A run whose index write fails still runs, but is never reaped. It is logged with `console.warn`
+under the key `prism-harness.run_index_write_failed` (`RUN_INDEX_WRITE_FAILED_LOG`), with
+`session_key`, `run_id` and `error` (the error's name, never its message): alert on that key.
+
 ## Cancelling a run
 
 A run executing in one process can be stopped from another: a web request

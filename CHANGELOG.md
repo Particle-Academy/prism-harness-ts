@@ -169,6 +169,31 @@
   run and sent as a list; any other shape that is not a list is refused
   before anything is stored.
 - An unlocked resume reads the stored thread once fewer.
+### Added: a reaper for runs whose worker died (G-391.5)
+
+- Every run records its owner when it begins (`run.owner`: installation id,
+  host, pid, process start identity, lease id, lease end).
+- `PrismHarness({ runs: { installationId } })`, `harness.runReaper().sweep()`
+  and `harness.beatWorkers()`. A `running` run is ended only when it is this
+  installation's, not parked, past its lease by more than the skew margin, has
+  a positive death signal, and its session lock is free; it then reads
+  `failed` / `reaped` with `run.reaped` (or `cancelled` with `run.cancelled`
+  when a cancel was requested). Otherwise it is `suspect` (`run.suspect`) and
+  never ended. Off until an installation id is set.
+- A run the reaper ended is never overwritten: a worker that wakes after it
+  throws `session_lock_lost`, and writes no failure and emits no `run.failed`.
+- A pid the reaper cannot see because `/proc` is mounted with `hidepid` is
+  never read as a dead worker (`unknown`, so the run stays `suspect`).
+- The run index never overflows silently: entries past the 5000 cap are
+  counted, and the next sweep emits `run.index_overflowed` once
+  (`{ sessionKey, dropped, max }`). Runs that ended on their own leave the
+  index in one write per sweep.
+- A run that could not be indexed is logged at warning under the stable key
+  `prism-harness.run_index_write_failed` (`{ session_key, run_id, error }`,
+  the error's name only). Such a run is never reaped: alert on the key.
+- On an installation that reaps, a run's end is read and written under the
+  session's cancel lock, the lock the reaper ends a run under, so a worker
+  finishing while the reaper sweeps ends the run exactly once.
 
 ### Fixed: every request a provider is sent answers every call, in its own step (G-387 round 17)
 

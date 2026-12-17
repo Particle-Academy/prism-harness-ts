@@ -21,10 +21,12 @@ export { Thread } from './thread.js';
 export type { ThreadMessage } from './thread.js';
 
 export { AgentHarness, PendingSession, PrismHarness } from './harness.js';
+export { ProcRunProbe, RUN_INDEX_DROPPED_KEY, RUN_INDEX_KEY, RUN_INDEX_MAX, RUN_INDEX_WRITE_FAILED_LOG, RunIndex, RunOwners, RunReaper, StoreWorkerRegistry, decide as decideReap, hidesPids, runOwnerFrom } from './runs.js';
+export type { ProcessIdentity, ReapDecision, ReapVerdict, RunOwner, RunProbe, RunReaperOptions, WorkerRegistry } from './runs.js';
 export { ParticipantAdapters, ParticipantRef, SessionAddress } from './address.js';
 export { AddressLimitExceeded, IndexLockScopeUnsupported, IndexRecoveryRequired, StoreAddressIndex } from './address-index.js';
 export type { AddressIndexPage } from './address-index.js';
-export type { AgentHarnessConfig, HarnessOptions } from './harness.js';
+export type { AgentHarnessConfig, HarnessOptions, RunsConfig } from './harness.js';
 
 export { AgentMode, ModeRegistry } from './modes.js';
 export type { ModeConfig, ModeRegistryConfig } from './modes.js';
@@ -52,9 +54,12 @@ export type {
   RunCancelled,
   RunFailed,
   RunFinished,
+  RunReaped,
   RunResumed,
   RunStarted,
   RunStepped,
+  RunSuspect,
+  RunIndexOverflowed,
   ToolApprovalAsked,
   ToolApprovalExpired,
   ToolApproved,
