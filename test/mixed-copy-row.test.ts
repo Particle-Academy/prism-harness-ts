@@ -71,7 +71,9 @@ describe('a host row mixing non-objects with an exact copy of the parked call', 
           type: 'assistant', content: '', tool_calls: calls, additional_content: {},
           tool_approval_requests: requests ? [{ ...request }] : [], harness_tool_names: ['echo'],
         }]);
-        await recordApproval(r.session, 'apr_s', true);
+        // The step the decision was asked for has been replaced: the
+        // record-only decision asks for nothing pending.
+        await expect(recordApproval(r.session, 'apr_s', true)).rejects.toMatchObject({ code: 'approval_not_pending' });
         await r.agent.send(r.session, '').catch(() => undefined);
         await r.agent.send(r.session, '').catch(() => undefined);
 
