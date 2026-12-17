@@ -1047,7 +1047,9 @@ describe('upgrade: a thread the 0.11.x line wrote', () => {
       [{ type: 'user', content: 'Go' }, null],
       [{ type: 'assistant', content: '', tool_calls: [{ id: 'a', name: 'echo', arguments: { n: 1 } }, { id: 'b', name: 'echo', arguments: { n: 2 } }], additional_content: {}, tool_approval_requests: [{ approval_id: 'apr_s1a', tool_call_id: 'a', arguments_format: 1 }, { approval_id: 'apr_s1b', tool_call_id: 'b', arguments_format: 1 }], harness_tool_names: ['echo', 'free'] }, 'run-x'],
       [{ type: 'tool_result', tool_results: [], tool_approval_responses: [{ approval_id: 'apr_s1a', approved: true, reason: null }] }, null],
-      [{ type: 'assistant', content: '', tool_calls: [{ id: 'a', name: 'echo', arguments: { n: 3 } }], additional_content: {}, tool_approval_requests: [{ approval_id: 'apr_s2a', tool_call_id: 'a', arguments_format: 1 }], harness_tool_names: ['echo', 'free'] }, null],
+      // S2 carries its record of the calls not offered at the park (none):
+      // without one, an approved call on a host step refuses (G-493).
+      [{ type: 'assistant', content: '', tool_calls: [{ id: 'a', name: 'echo', arguments: { n: 3 } }], additional_content: {}, tool_approval_requests: [{ approval_id: 'apr_s2a', tool_call_id: 'a', arguments_format: 1 }], harness_tool_names: ['echo', 'free'], harness_unsupplied: [] }, null],
     ];
     if (answered) {
       // 0.11.x's own answer to S1 (position 2), byte for byte as that line writes it.

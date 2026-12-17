@@ -32,30 +32,22 @@ const CALL_FIELDS: readonly string[] = ['id', 'name', 'arguments', 'resultId', '
 /** The fields of a decision the harness reads. */
 export const DECISION_FIELDS: readonly string[] = ['approvalId', 'approved', 'reason'];
 
-/** A value's JSON form as stable text (keys sorted); null when it has none. */
-function formText(value: unknown): string | null {
-  let form: JsonValue | undefined;
-  try {
-    form = jsonForm(value);
-  } catch {
-    return null;
-  }
-  return form === undefined ? '' : sorted(form);
-}
-
-function sorted(value: JsonValue): string {
-  if (Array.isArray(value)) return `[${value.map(sorted).join(',')}]`;
-  if (isJsonObject(value)) {
-    return `{${Object.keys(value).sort().filter((key) => value[key] !== undefined)
-      .map((key) => `${JSON.stringify(key)}:${sorted(value[key] as JsonValue)}`).join(',')}}`;
-  }
-  return JSON.stringify(value);
-}
-
-/** Whether a field as read agrees with the same field of the JSON form. */
+/**
+ * Whether a field as read agrees with the same field of the JSON form: the
+ * two serialise to the same text. The form was taken from the same value by
+ * the same serialiser, so an honest value always agrees, key order included;
+ * a value that serialises differently each time it is asked does not, and is
+ * refused. Compared as one string each, never element by element, so a long
+ * argument list costs two serialisations and nothing per element.
+ */
 function agrees(read: unknown, form: JsonValue | undefined): boolean {
-  const text = formText(read);
-  return text !== null && text === (form === undefined ? '' : sorted(form));
+  let text: string | undefined;
+  try {
+    text = JSON.stringify(read);
+  } catch {
+    return false;
+  }
+  return text === JSON.stringify(form);
 }
 
 /** Each of `fields`, read once from `value`. */

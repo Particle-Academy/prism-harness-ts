@@ -1792,7 +1792,9 @@ export class AgentRuntime {
         // (the boundary rule), and checked again as that form, so the host
         // policy, the digest, the stored row and the run read one value.
         const checked = refusedByItems.has(at) ? null : usableArguments(call.arguments);
-        const plain = checked === null ? undefined : plainArguments(checked);
+        // Arguments decoded from a string are already the parse's own plain
+        // data; only an object the client handed over is copied.
+        const plain = checked === null ? undefined : typeof call.arguments === 'string' ? checked : plainArguments(checked);
         const usable = plain === undefined ? null : usableArguments(plain);
         if (usable !== null) return { ...call, arguments: usable };
         const recorded: LlmToolCall = { ...call, arguments: {} };
