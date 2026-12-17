@@ -2470,7 +2470,9 @@ export class AgentRuntime {
       }
       if (text === undefined) {
         return {
-          entry: toolResultEntry(call, `The tool failed: ${RESULT_NOT_SERIALISABLE}`),
+          // The bare text, stored and sent as it is (no failure prefix): the
+          // same bytes in every language.
+          entry: toolResultEntry(call, RESULT_NOT_SERIALISABLE),
           outcome: settled.refused ? REFUSED_CALL : { ok: false, code: 'tool_failed', refused: false },
         };
       }

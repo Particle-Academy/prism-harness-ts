@@ -1071,6 +1071,13 @@ recently.
 
 ## Drivers
 
+The session store is trusted storage. The harness checks what reaches it
+through its own API, but it reads back whatever the store holds. Anyone who
+can write the store directly can forge what a stored thread records, including
+the tools offered when a step parked and the approvals given, and the harness
+does not defend against that. Give the store the same access controls as the
+data it holds.
+
 - **`MemorySessionStore`** — volatile, and says so. Right for the ephemeral slot
   in a test or a single-process tool. Its lock is real but process-local.
 - **`FileSessionStore`** — durable. Payload writes remain atomic. Cross-process

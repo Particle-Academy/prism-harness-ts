@@ -179,7 +179,7 @@ describe('a tool result with no JSON form', () => {
   // Detected only after the handler ran: the call's ONE outcome is the tool
   // failing, with a fixed text (nothing of the value, and no error text, is
   // stored), never "interrupted"; the run goes on as after any failure.
-  const FAILED = "The tool failed: The tool's result could not be serialised, so it was not recorded.";
+  const FAILED = "The tool's result could not be serialised, so it was not recorded.";
   const cyclic = (): unknown => { const o: Record<string, unknown> = {}; o.self = o; return o; };
   for (const [label, value] of [
     ['a BigInt', () => 10n],
@@ -201,6 +201,10 @@ describe('a tool result with no JSON form', () => {
       expect(response.text).toBe('Done.');
       const results = (await session.thread().messages()).flatMap(({ message }) => (message.type === 'tool_result' ? message.tool_results as JsonObject[] : []));
       expect(results.map((entry) => entry.result)).toEqual([FAILED]);
+      // Sent as stored, the bare text.
+      const next = JSON.stringify(sent.at(-1)!.messages);
+      expect(next).toContain(JSON.stringify(FAILED).slice(1, -1));
+      expect(next).not.toContain('The tool failed:');
       expect(JSON.stringify(await session.thread().messages())).not.toContain('secret 42');
     });
   }
