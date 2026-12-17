@@ -28,6 +28,15 @@
   0.3.0 wrote.
 - The record of a host step is made against the step as it is read, without
   the copies of earlier calls it carries.
+- A resume acts only on the paused step it found before taking the session
+  lock. When another writer has recorded a different paused step by the
+  time the lock is held, the resume refuses with `offer_probe_required` and
+  writes nothing. The skills the parking run read, recorded on its parked
+  row, are read from the step as the lock holds it.
+- A call of a tool the run holds back until a skill is read, made before
+  that skill was read, is answered in the same run with the PHP reference's
+  text "Tool (<name>) not found". It is never parked or put to a person,
+  never runs, and the run continues.
 - Host-supplied values are copied once, as plain data, where they enter: a
   model client's response (each tool call's fields, its arguments, its
   provider content), a turn's attachments (checked as they will be stored),
@@ -55,6 +64,30 @@
 - When a provider response item's identifiers name both a usable and a
   refused call, both calls are refused. A step is sealed once, as it is
   written, and sealing its own output again changes nothing.
+
+### Changed: the public tool registry drops a name nothing supplies
+
+- `ToolRegistry.resolve()` and `resolveDetailed()` leave a name nothing
+  supplies out of the result, never granting anything for it, as the PHP
+  reference does; they no longer throw `tool_not_available` for it. An agent
+  namespace's registry (`forAgent(name)`) still refuses a name it does not
+  register, as the reference's does. A turn is unchanged: a tool the mode
+  lists that nothing supplies is not offered, and a name the caller adds
+  that the mode does not list is still refused with `tool_not_available`.
+
+### Fixed: host rows that copy calls read as the PHP reference reads them
+
+- A host assistant row whose `tool_calls` hold an exact copy of an earlier
+  call beside non-object entries (`['x', copy, null, 1]`) keeps those
+  entries when the copy is removed, as the PHP and Python harnesses do: it
+  reads as an assistant row without calls, so the step before it reads
+  replaced and its call is never run.
+- A host row left with no `tool_calls` entry at all once its copies are
+  removed is read as no row (it neither replaces the step before it nor is
+  sent) when its text is empty as PHP's `trim()` reads it, or when it
+  re-carries an approval id or provider item id an earlier row carries; it
+  is then a copy of that whole row. With text and no re-carried id, it is a
+  text row.
 
 ### Added: a person's message at the next step (G-391.4)
 
@@ -235,6 +268,31 @@
   run and sent as a list; any other shape that is not a list is refused
   before anything is stored.
 - An unlocked resume reads the stored thread once fewer.
+### Added: a reaper for runs whose worker died (G-391.5)
+
+- Every run records its owner when it begins (`run.owner`: installation id,
+  host, pid, process start identity, lease id, lease end).
+- `PrismHarness({ runs: { installationId } })`, `harness.runReaper().sweep()`
+  and `harness.beatWorkers()`. A `running` run is ended only when it is this
+  installation's, not parked, past its lease by more than the skew margin, has
+  a positive death signal, and its session lock is free; it then reads
+  `failed` / `reaped` with `run.reaped` (or `cancelled` with `run.cancelled`
+  when a cancel was requested). Otherwise it is `suspect` (`run.suspect`) and
+  never ended. Off until an installation id is set.
+- A run the reaper ended is never overwritten: a worker that wakes after it
+  throws `session_lock_lost`, and writes no failure and emits no `run.failed`.
+- A pid the reaper cannot see because `/proc` is mounted with `hidepid` is
+  never read as a dead worker (`unknown`, so the run stays `suspect`).
+- The run index never overflows silently: entries past the 5000 cap are
+  counted, and the next sweep emits `run.index_overflowed` once
+  (`{ sessionKey, dropped, max }`). Runs that ended on their own leave the
+  index in one write per sweep.
+- A run that could not be indexed is logged at warning under the stable key
+  `prism-harness.run_index_write_failed` (`{ session_key, run_id, error }`,
+  the error's name only). Such a run is never reaped: alert on the key.
+- On an installation that reaps, a run's end is read and written under the
+  session's cancel lock, the lock the reaper ends a run under, so a worker
+  finishing while the reaper sweeps ends the run exactly once.
 
 ### Fixed: every request a provider is sent answers every call, in its own step (G-387 round 17)
 

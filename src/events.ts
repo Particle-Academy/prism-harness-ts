@@ -26,6 +26,9 @@ export type HarnessEvent =
   | RunResumed
   | RunFinished
   | RunFailed
+  | RunReaped
+  | RunSuspect
+  | RunIndexOverflowed
   | RunCancelRequested
   | RunCancelled
   | RunStepped
@@ -162,6 +165,50 @@ export interface RunFinished extends HarnessAgentTag {
   injectionsCarried: number;
 }
 
+/**
+ * The run reaper ended a `running` run whose worker is provably dead
+ * (G-391.5). Terminal, INSTEAD of `run.failed`: the record reads status
+ * `failed`, failure `reaped`. `reason`: `process_gone`, `host_expired` or
+ * `worker_gone`.
+ */
+export interface RunReaped extends HarnessAgentTag {
+  type: 'run.reaped';
+  sessionKey: string;
+  runId: string;
+  parentRunId: string | null;
+  rootRunId: string | null;
+  turnId: string | null;
+  reason: string;
+}
+
+/**
+ * A `running` run's lease has ended with NO positive death signal (G-391.5):
+ * reported, never ended. `reason`: `process_alive`, `process_unknown`,
+ * `host_live` or `host_unknown`.
+ */
+export interface RunSuspect extends Omit<RunReaped, 'type'> {
+  type: 'run.suspect';
+}
+
+/**
+ * The run reaper's index was full (G-391.5): `dropped` running runs were pushed
+ * out of it since the last sweep that said so, and the reaper will never look
+ * at them. Emitted once per sweep that finds any, so the cap is never silent.
+ * `max` is the index's cap (5000). Not a run's event: no run lineage.
+ * `sessionKey` is the index's own record key (`prism-harness:runs:running`),
+ * so every event in the union still carries a `sessionKey`.
+ */
+export interface RunIndexOverflowed {
+  type: 'run.index_overflowed';
+  sessionKey: string;
+  dropped: number;
+  max: number;
+}
+
+/**
+ * A run ended cancelled (G-285's shape). The reaper emits it, instead of
+ * `run.reaped`, for a dead run whose cancel had been requested.
+ */
 export interface RunFailed extends HarnessAgentTag {
   type: 'run.failed';
   runId: string;
