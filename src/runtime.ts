@@ -409,6 +409,8 @@ export class AgentRuntime {
   readonly #clock: Clock;
   /** Each live turn's lease renewal, by run id (G-387 round 18). */
   readonly #leases = new Map<string, () => Promise<void>>();
+  /** Each live turn's lease condition, by run id: what a person's delivered row is written under. */
+  readonly #leaseConditions = new Map<string, { key: string; token: string }>();
   /**
    * The tools a resumed run must gate whatever its mode says (round 18, A2),
    * by run id: `person` (the resumed step had no trusted offer) need a
@@ -823,15 +825,19 @@ export class AgentRuntime {
     // A cheap read first: no lock at a boundary with nothing queued.
     if ((await session.pendingInjections()).length === 0) return false;
     const step = run.ledger.steps;
+    const lease = this.#leaseConditions.get(runId);
+    if (lease === undefined) throw HarnessError.sessionLockLost();
     const delivered = await session.deliverInjections(async (fresh) => {
       if (pendingApprovalIds(await session.thread().readerRows()).length > 0) return false;
       // Outside recordingInRun: the row carries this run's id, never the
-      // harness's trust flag.
+      // harness's trust flag. Conditioned on the run's lease all the same: a
+      // run that lost it writes nothing (session_lock_lost), and the inbox
+      // keeps the message, since it is cleared only after this returns true.
       await session.thread().record(fresh.map((entry): JsonObject => ({
         type: 'user',
         content: entry.text,
         [InjectedInput.ROW_KEY]: { id: entry.id, origin: 'person', injected_at: entry.injected_at, after_step: step },
-      })), runId);
+      })), runId, { fence: lease });
 
       return true;
     });
@@ -1343,6 +1349,7 @@ export class AgentRuntime {
     const endLease = async (): Promise<void> => {
       unfence();
       this.#leases.delete(runId);
+      this.#leaseConditions.delete(runId);
       const held = lease;
       lease = null;
       if (held !== null) {
@@ -1360,6 +1367,7 @@ export class AgentRuntime {
       lease = taken;
       unfence = fenceRun(runId, async () => { if (!(await session.holdsRunLease(taken))) throw HarnessError.sessionLockLost(); }, session.runLeaseCondition(taken));
       this.#leases.set(runId, async () => { await session.renewRunLease(runId, taken, holdTtl, this.#clock()); });
+      this.#leaseConditions.set(runId, session.runLeaseCondition(taken));
       if (steps !== undefined && stepping?.watchPlan === true) unwatchPlan = await this.#watchPlan(session, steps);
       // A runner start wrote the child's mode with its records (b).
       // A runner start's run is provisional until its task row (round 9).
@@ -1831,7 +1839,11 @@ export class AgentRuntime {
       // Then a person's injected messages, recorded as theirs before the
       // request that carries them. Not on a structured turn: its entries
       // wait for the next text turn.
-      const request = schema === undefined && await this.#deliver(session, runId, run) ? await thread.readerRows() : sent;
+      const delivered = schema === undefined && await this.#deliver(session, runId, run);
+      // Proved again after a delivery and before the request: a run that
+      // lost its lease meanwhile sends nothing.
+      if (delivered) await this.#leases.get(runId)?.();
+      const request = delivered ? await thread.readerRows() : sent;
 
       steps?.stepStart();
       const response = await this.#client({

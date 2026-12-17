@@ -38,6 +38,7 @@ interface WorldOptions {
   skills?: string[];
   skillRegistry?: boolean;
   injection?: JsonObject;
+  clock?: () => number;
 }
 
 function world(options: WorldOptions = {}) {
@@ -83,6 +84,7 @@ function world(options: WorldOptions = {}) {
       } } }),
       ...(options.skillRegistry === false ? {} : { skills: new SkillRegistry(SKILLS) }),
       ...(options.injection === undefined ? {} : { injection: options.injection }),
+      ...(options.clock === undefined ? {} : { clock: options.clock }),
     } as ConstructorParameters<typeof AgentRuntime>[0]);
   };
   const drivers = { drivers: { e: () => stores.ephemeral, d: () => stores.durable }, stores: { ephemeral: 'e', durable: 'd' } };
@@ -142,7 +144,7 @@ function world(options: WorldOptions = {}) {
 
   const rows = async (): Promise<JsonObject[]> => await web().thread().readerRows();
 
-  return { dying, ran, during, hooks, offers, requests, queue, events, runtime, session, web, runId, shape, rows, calls, text, turn, activated };
+  return { stores, dying, ran, during, hooks, offers, requests, queue, events, runtime, session, web, runId, shape, rows, calls, text, turn, activated };
 }
 
 function w_shape(request: LlmRequest): string[] {
@@ -529,6 +531,69 @@ describe('G-391.4 A: a person\'s message at the next step', () => {
     await expect(w.turn('send')).rejects.toThrow();
     expect(outcome).toBe('not-running');
     expect(await w.web().pendingInjections()).toEqual([]);
+  });
+});
+
+/** What another worker taking the session (or the run reaper) does: a new lease token, in the record and every mirror. */
+async function takeOver(w: ReturnType<typeof world>, live: Session): Promise<void> {
+  for (const store of [w.stores.ephemeral, w.stores.durable]) {
+    for (const name of [`${live.key()}:lease`, `${live.key()}:lease-mirror`]) {
+      const held = await store.get(name);
+      if (held !== null) await store.put(name, { ...held, token: 'f'.repeat(32) });
+    }
+  }
+}
+
+describe('G-391.4 A: a person\'s message is delivered only while the run holds its lease', () => {
+  it.each(PERSON_PATHS)('records nothing, sends nothing and keeps the message when the lease is taken over as the delivery starts (%s)', async (path) => {
+    const w = world();
+    const live = await w.session();
+    w.during.search = async () => { expect(await w.web().inject(await w.runId(), 'PERSON-TEXT-XYZ')).toBe('queued'); };
+    const original = live.deliverInjections.bind(live);
+    live.deliverInjections = async (deliver) => { await takeOver(w, live); return await original(deliver); };
+    w.calls(['search', { query: 'tigers' }]);
+    w.text('never');
+
+    await expect(w.turn(path, 'go', undefined, live)).rejects.toMatchObject({ code: 'session_lock_lost' });
+    expect((await w.rows()).some((row) => row.content === 'PERSON-TEXT-XYZ')).toBe(false);
+    expect(JSON.stringify(w.requests.map((request) => request.messages))).not.toContain('PERSON-TEXT-XYZ');
+    expect(w.requests).toHaveLength(1);
+    expect(await w.web().pendingInjections()).toHaveLength(1);
+  });
+
+  it.each(PERSON_PATHS)('sends no request when the lease is taken over after the delivery recorded the message (%s)', async (path) => {
+    const w = world();
+    const live = await w.session();
+    w.during.search = async () => { expect(await w.web().inject(await w.runId(), 'PERSON-TEXT-XYZ')).toBe('queued'); };
+    const original = live.deliverInjections.bind(live);
+    live.deliverInjections = async (deliver) => { const delivered = await original(deliver); await takeOver(w, live); return delivered; };
+    w.calls(['search', { query: 'tigers' }]);
+    w.text('never');
+
+    await expect(w.turn(path, 'go', undefined, live)).rejects.toMatchObject({ code: 'session_lock_lost' });
+    // Recorded while the run held the lease, as the person's row; never sent.
+    expect((await w.rows()).filter((row) => row.content === 'PERSON-TEXT-XYZ').map((row) => row.harness)).toEqual([undefined]);
+    expect(w.requests).toHaveLength(1);
+  });
+
+  it('renews the run lease at the step boundary, before the request', async () => {
+    let now = 1_000;
+    const w = world({ clock: () => now });
+    const live = await w.session();
+    // The tool call outlives every renewal before it.
+    w.during.search = async () => { now += 100_000; };
+    const until: number[] = [];
+    w.hooks.onRequest = async (index) => {
+      if (index !== 1) return;
+      const lease = (await w.stores.ephemeral.get(`${live.key()}:lease`)) ?? (await w.stores.durable.get(`${live.key()}:lease`));
+      until.push(...Object.values((lease?.runs ?? {}) as Record<string, number>));
+    };
+    w.calls(['search', { query: 'tigers' }]);
+    w.text('done');
+
+    await w.turn('send', 'go', undefined, live);
+    expect(until).toHaveLength(1);
+    expect(until[0]).toBeGreaterThan(now);
   });
 });
 
