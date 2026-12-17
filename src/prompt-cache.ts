@@ -337,8 +337,9 @@ const REPLAYED_PROVIDER_LISTS = ['content_blocks', 'thinking_blocks', 'provider_
  * sensitive mode's conversation before a cache mark. Applied when a row is
  * written and whenever one is read, so rows stored earlier are cleaned too.
  *
- * Only marks are removed: a block's own `cache_control`, and that of each
- * block in its `content` list (a result's blocks: a provider-tool result, a
+ * Only marks are removed: a block's own `cache_control` (in any ASCII case,
+ * since a decoder that ignores case reads `Cache_Control` as the mark), and
+ * that of each block in its `content` list (a result's blocks: a provider-tool result, a
  * `tool_result`, any entry of `provider_tool_results`, whatever its type is
  * called; the position decides, not the type). Nothing inside a block's
  * other fields is touched: a tool call's `input` is what the model sent and
@@ -360,7 +361,23 @@ export function withoutReplayedCacheMarks(message: JsonObject): JsonObject {
 }
 
 const isBlock = (value: unknown): value is JsonObject => typeof value === 'object' && value !== null && !Array.isArray(value);
-const hasOwnMark = (block: JsonObject): boolean => Object.prototype.hasOwnProperty.call(block, 'cache_control');
+/**
+ * Whether `key` is the mark key in any ASCII case (`Cache_Control` too): a
+ * decoder that matches keys without regard to case reads any of them as the
+ * mark, so each is removed where the mark is, as the core removes it. A-Z
+ * alone is lowered; a key holding anything else is data.
+ */
+function isMarkKey(key: string): boolean {
+  if (key.length !== 13) return false;
+  let lowered = '';
+  for (let at = 0; at < key.length; at += 1) {
+    const code = key.charCodeAt(at);
+    lowered += String.fromCharCode(code >= 0x41 && code <= 0x5a ? code + 0x20 : code);
+  }
+  return lowered === 'cache_control';
+}
+
+const hasOwnMark = (block: JsonObject): boolean => Object.keys(block).some(isMarkKey);
 /**
  * A block whose `content` is a list of blocks: a result of any type. A tool
  * call keeps its arguments in `input`, which is never read here.
@@ -375,7 +392,11 @@ function markedBlock(value: unknown): boolean {
 
 function withoutOwnMark(block: JsonObject): JsonObject {
   if (!hasOwnMark(block)) return block;
-  const { cache_control: _mark, ...rest } = block;
+  const rest: JsonObject = {};
+  for (const [key, value] of Object.entries(block)) {
+    // Defined, not assigned: a key named `__proto__` stays a key.
+    if (!isMarkKey(key)) Object.defineProperty(rest, key, { value, enumerable: true, writable: true, configurable: true });
+  }
   return rest;
 }
 

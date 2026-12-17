@@ -27,7 +27,8 @@
   `provider_tool_results`) keeps no cache mark of its own: a block's
   `cache_control`, and that of each block in a result's `content` (whatever
   the result's type is called), is removed when the row is written and whenever a row is read, so a replayed
-  step never carries a mark nobody placed. A tool call's `input` and a
+  step never carries a mark nobody placed. The key in any ASCII case
+  (`Cache_Control`) is a mark too. A tool call's `input` and a
   thinking `signature` are kept byte for byte.
 - The layout is built once per run and each model call gets one copy; a
   layout that cannot be built sends nothing and records nothing.
