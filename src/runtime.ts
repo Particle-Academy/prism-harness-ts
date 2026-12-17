@@ -66,7 +66,7 @@ import type { HarnessTool, ToolAuthorizer, ToolRegistry } from './tools.js';
 import { settleWithRefusalScope } from './refusals.js';
 import { RunStepTagger, StepChannel, type RunStep, type ToolCallOutcome } from './steps.js';
 import { planApprovalGate } from './plans/tools.js';
-import { LateStepAnswer, isDeadlineFailure, isLateStepAnswer, partialTextOf, stepDeadlineFor, stepDeadlineSeconds, type StepDeadline } from './step-deadline.js';
+import { LateStepAnswer, finiteCostOf, isDeadlineFailure, isLateStepAnswer, partialTextOf, stepDeadlineFor, stepDeadlineSeconds, type StepDeadline } from './step-deadline.js';
 
 /**
  * The step deadline errors this runtime threw itself, by identity, with the
@@ -1543,7 +1543,8 @@ export class AgentRuntime {
       }
 
       run.ledger.recordSteps(1);
-      run.ledger.recordCost(response.costUsd ?? null, session.agent);
+      // The same check as a late answer's: not a finite number is unmetered.
+      run.ledger.recordCost(finiteCostOf(response), session.agent);
       text = response.text;
       finishReason = response.finishReason;
 

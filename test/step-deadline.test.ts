@@ -599,3 +599,34 @@ describe('G-430 review round 6', () => {
     expect((await session.run())?.deadline_failure).toBe('HarnessError');
   });
 });
+
+describe('G-430 an on-time answer\'s cost (parity with Python)', () => {
+  it.each([
+    ['NaN', Number.NaN], ['Infinity', Infinity], ['-Infinity', -Infinity], ['a bigint', 10n ** 400n], ['a bool', true], ['a string', '0.1'],
+  ] as const)('charges an on-time cost that is %s as unmetered', async (_label, cost) => {
+    const run = RunContext.root('on-time-cost', new RunBudget(10, 1, null));
+    const response = await runtime(async () => ({ text: 'done', finishReason: 'stop', costUsd: cost as unknown as number }))
+      .send(await aSession(), 'go', undefined, run);
+
+    expect(response.text).toBe('done');
+    expect(run.ledger.unmeteredRuns).toBe(1);
+    expect(run.ledger.costUsd).toBe(0);
+  });
+
+  it('charges an on-time cost whose getter throws as unmetered, and the run still answers', async () => {
+    const run = RunContext.root('on-time-getter', new RunBudget(10, 1, null));
+    const answer = { text: 'done', finishReason: 'stop', get costUsd(): number { throw new Error('hostile'); } } as LlmResponse;
+    const response = await runtime(async () => answer).send(await aSession(), 'go', undefined, run);
+
+    expect(response.text).toBe('done');
+    expect(run.ledger.unmeteredRuns).toBe(1);
+  });
+
+  it('charges a finite on-time cost as it is', async () => {
+    const run = RunContext.root('on-time-ok', new RunBudget(10, 1, null));
+    await runtime(async () => ({ text: 'done', finishReason: 'stop', costUsd: 0.25 })).send(await aSession(), 'go', undefined, run);
+
+    expect(run.ledger.unmeteredRuns).toBe(0);
+    expect(run.ledger.costUsd).toBe(0.25);
+  });
+});

@@ -25,6 +25,10 @@
   `partialText`) is relabelled; a late 401 still fails the run. A relabelled
   error's class is warned and written on the run row as `deadline_failure`,
   never its message, and only on the row of the run that stopped.
+- An answer's cost that is not a finite number (NaN, Infinity, a bigint, a
+  bool, a string, a getter that throws) is charged as unmetered, on time as
+  well as late, so a cost cap fails closed on it rather than staying open; the
+  ledger itself refuses such a value.
 
 ### Fixed: every request a provider is sent answers every call, in its own step (G-387 round 17)
 

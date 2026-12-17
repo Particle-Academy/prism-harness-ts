@@ -45,6 +45,21 @@ export function stepDeadlineFor(requested: number | null, run: RunContext): Step
   return { seconds: capped, bound: remaining !== null && capped === remaining ? 'run' : 'step' };
 }
 
+/**
+ * The cost an answer reports, on time or late, when it is a finite number;
+ * anything else (NaN, Infinity, a bigint, a string, a getter that throws) is
+ * no cost at all: charged as unmetered, never 0.
+ */
+export function finiteCostOf(answer: unknown): number | null {
+  try {
+    const cost: unknown = typeof answer === 'object' && answer !== null ? (answer as { costUsd?: unknown }).costUsd : null;
+
+    return typeof cost === 'number' && Number.isFinite(cost) ? cost : null;
+  } catch {
+    return null;
+  }
+}
+
 /** The text a client that streams had received when its step was stopped, if its rejection says. */
 export function partialTextOf(failure: unknown): string | null {
   if (typeof failure !== 'object' || failure === null) return null;
@@ -109,13 +124,7 @@ export class LateStepAnswer extends Error {
   constructor(answer: unknown) {
     super('The model step answered after its deadline.');
     this.name = 'LateStepAnswer';
-    let cost: unknown = null;
-    try {
-      cost = typeof answer === 'object' && answer !== null ? (answer as { costUsd?: unknown }).costUsd : null;
-    } catch {
-      cost = null;
-    }
-    this.costUsd = typeof cost === 'number' && Number.isFinite(cost) ? cost : null;
+    this.costUsd = finiteCostOf(answer);
     LATE_ANSWERS.add(this);
   }
 }
