@@ -237,3 +237,65 @@ describe('the mark key in any ASCII case is a mark where marks are removed', () 
 function isObject(value: unknown): value is JsonObject {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
+
+describe('a provider tool call entry is replayed without marks, its call input kept', () => {
+  // provider_tool_calls keeps each server tool's use and its result as an
+  // entry whose `data` is the raw block. The entry's own mark goes, and its
+  // `data` block is read as any replayed block: a use keeps its input, a
+  // result loses every mark at any depth, its content an object or a list.
+  const KEPT = { cache_control: 'kept', url: 'https://example.invalid/a' };
+  const use = (): JsonObject => ({ type: 'server_tool_use', id: 'srv_1', name: 'web_fetch', input: KEPT, cache_control: MARK });
+  const fetched = (): JsonObject => ({
+    type: 'web_fetch_tool_result', tool_use_id: 'srv_1', cache_control: MARK,
+    content: { type: 'web_fetch_result', url: 'https://example.invalid/a', Cache_Control: MARK,
+      content: { type: 'document', source: { type: 'text', media_type: 'text/plain', data: 'Fetched.' }, cache_control: MARK } },
+  });
+  const step = (): JsonObject => ({ type: 'assistant', content: 'Read it.', tool_calls: [], tool_approval_requests: [], additional_content: {
+    provider_tool_calls: [
+      { id: 'srv_1', type: 'server_tool_use', status: 'in_progress', data: use(), cache_control: MARK },
+      { id: 'srv_1', type: 'web_fetch_tool_result', status: 'result_received', data: fetched(), CACHE_CONTROL: MARK },
+    ],
+  } });
+  const expected: JsonObject = {
+    provider_tool_calls: [
+      { id: 'srv_1', type: 'server_tool_use', status: 'in_progress', data: { type: 'server_tool_use', id: 'srv_1', name: 'web_fetch', input: KEPT } },
+      { id: 'srv_1', type: 'web_fetch_tool_result', status: 'result_received', data: {
+        type: 'web_fetch_tool_result', tool_use_id: 'srv_1',
+        content: { type: 'web_fetch_result', url: 'https://example.invalid/a',
+          content: { type: 'document', source: { type: 'text', media_type: 'text/plain', data: 'Fetched.' } } } } },
+    ],
+  };
+
+  it('provider_tool_calls: stripped on write and on read, the call input kept', async () => {
+    const { session, durable } = rig(() => ({ text: 'Done.', finishReason: 'stop' }));
+    await session.thread().record([{ type: 'user', content: 'Hi' }, step()]);
+    const raw = (await durable.get(`${session.key()}:thread`)) as { messages: Array<{ message: JsonObject }> };
+    expect(JSON.stringify(raw.messages[1]!.message.additional_content)).toBe(JSON.stringify(expected));
+
+    await durable.put(`${session.key()}:thread`, { messages: [
+      { position: 1, message: { type: 'user', content: 'Hi' }, run_id: null, recorded_at: '2026-01-01T00:00:00.000Z' },
+      { position: 2, message: step(), run_id: 'run-old', recorded_at: '2026-01-01T00:00:00.000Z', harness: true },
+    ] });
+    expect(JSON.stringify((await session.thread().messages())[1]!.message.additional_content)).toBe(JSON.stringify(expected));
+    const row = (await session.thread().readerRows()).find((candidate) => candidate.type === 'assistant')!;
+    expect(JSON.stringify(row.additional_content)).toBe(JSON.stringify(expected));
+  });
+
+  it('provider_tool_calls: a marked web_fetch answer reaches no later request and is not stored', async () => {
+    const { requests, runtime, session, durable } = rig((call) => call === 1
+      ? { text: 'Read it.', finishReason: 'stop', additionalContent: step().additional_content as JsonObject }
+      : { text: 'ok', finishReason: 'stop' });
+
+    await runtime.send(session, 'What does it say?');
+    await runtime.send(session, 'Thanks');
+
+    const replay = JSON.stringify(requests[1]!.messages);
+    expect(replay).toContain('Fetched.');
+    expect(replay).toContain('"cache_control":"kept"');
+    expect(marks(requests[1]!.messages)).toBe(1);
+    expect(replay).not.toContain('ephemeral');
+    const stored = JSON.stringify(await durable.get(`${session.key()}:thread`));
+    expect(marks(await durable.get(`${session.key()}:thread`))).toBe(1);
+    expect(stored).not.toContain('ephemeral');
+  });
+});
