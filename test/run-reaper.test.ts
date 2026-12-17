@@ -108,7 +108,7 @@ class Rig {
   /** A worker that began a run and was killed: beginRun is the real writer of the record. */
   async crashed(): Promise<string> {
     const runId = `run_${'a'.repeat(24)}`;
-    await this.session().beginRun(runId, 'chat', 'openai', 'gpt-4o', undefined, undefined, false, 300);
+    await this.session().beginRun(runId, 'chat', 'openai', 'gpt-4o', undefined, undefined, false, {}, 300);
     return runId;
   }
 
@@ -333,7 +333,7 @@ describe('G-391.5 the run reaper', () => {
     const r = new Rig();
     const agentSession = (): Session => r.harness.forAgent('scout').for({ type: 'User', id: 1 }).session('chat') as unknown as Session;
     const runId = `run_${'b'.repeat(24)}`;
-    await agentSession().beginRun(runId, 'chat', 'openai', 'gpt-4o', undefined, undefined, false, 300);
+    await agentSession().beginRun(runId, 'chat', 'openai', 'gpt-4o', undefined, undefined, false, {}, 300);
 
     expect(verdicts(await r.reaper(LATE, registryOf('live')).sweep())).toEqual(['suspect:host_live']);
     expect(verdicts(await r.reaper(LATE, registryOf('expired')).sweep())).toEqual(['reaped:host_expired']);
@@ -351,7 +351,7 @@ describe('G-391.5 the run reaper', () => {
       runs: { installationId: 'inst-a', now: () => T0, process: { host: 'host-a', pid: 4242, processStartedAt: WORKER_START } },
     });
     const session = (): Session => theirs.for({ type: 'User', id: 1 }).session('chat') as unknown as Session;
-    await session().beginRun(`run_${'c'.repeat(24)}`, 'chat', 'openai', 'gpt-4o', undefined, undefined, false, 300);
+    await session().beginRun(`run_${'c'.repeat(24)}`, 'chat', 'openai', 'gpt-4o', undefined, undefined, false, {}, 300);
 
     expect(verdicts(await r.reaper(LATE, registryOf('expired')).sweep())).toEqual([]);
     const reaper = new RunReaper({ ephemeral, durable, installationId: 'inst-a', now: () => LATE, probe: probeOf({}), registry: registryOf('expired'), host: 'host-b', skewMargin: 30, events: r.events });
@@ -400,7 +400,7 @@ describe('G-391.5 the run reaper', () => {
     const session = theirs.for({ type: 'User', id: 1 }).session('chat') as unknown as Session;
     const runId = `run_${'d'.repeat(24)}`;
     // The run still begins: the index is a candidate list, never the run's state.
-    await session.beginRun(runId, 'chat', 'openai', 'gpt-4o', undefined, undefined, false, 300);
+    await session.beginRun(runId, 'chat', 'openai', 'gpt-4o', undefined, undefined, false, {}, 300);
 
     expect((await session.run())!.status).toBe('running');
     expect(warn.mock.calls).toEqual([['prism-harness.run_index_write_failed', { session_key: session.key(), run_id: runId, error: 'RangeError' }]]);

@@ -473,8 +473,17 @@ export class RunReaper {
     let ended: 'failed' | 'cancelled' | 'gone' = 'gone';
     let finished: JsonObject | null = null;
     let stale = false;
-    const underLocks = async (): Promise<void> => {
+    // The session's cancel lock, in every store it may be kept in: a session
+    // takes it where it locks (the durable store for an indexed session whose
+    // durable store locks better), and runs and cancels end under it.
+    const underCancelLock = async (work: () => Promise<void>): Promise<void> => {
       await ephemeral.withLock(`${sessionKey}:cancel-lock`, async () => {
+        if (durable !== ephemeral) await durable.withLock(`${sessionKey}:cancel-lock`, work, 10, 10);
+        else await work();
+      }, 10, 10);
+    };
+    const underLocks = async (): Promise<void> => {
+      await underCancelLock(async () => {
         const state = (await ephemeral.get(`${sessionKey}:ephemeral`)) ?? {};
         const run = isJsonObject(state.run) ? state.run : null;
         const current = runOwnerFrom(run?.owner);
@@ -505,7 +514,7 @@ export class RunReaper {
         }
         finished = ending;
         ended = cancelled ? 'cancelled' : 'failed';
-      }, 10, 10);
+      });
     };
     try {
       // Never waits: a lease still held is the run's (or a resume's).
@@ -569,7 +578,7 @@ export class RunReaper {
   #emit(type: 'run.reaped' | 'run.suspect' | 'run.cancelled', sessionKey: string, runId: string, run: JsonObject | null, agent: string | null, reason: string): void {
     const tag = (key: string): string | null => (run !== null && typeof run[key] === 'string' ? run[key] as string : null);
     const base = { sessionKey, runId, parentRunId: tag('parent_run_id'), rootRunId: tag('root_run_id'), turnId: tag('turn_id'), ...(agent !== null ? { harnessAgent: agent } : {}) };
-    this.#o.events?.emit(type === 'run.cancelled' ? { type, ...base } : { type, ...base, reason });
+    this.#o.events?.emit(type === 'run.cancelled' ? { type, ...base, at: new Date(this.#o.now() * 1000).toISOString() } : { type, ...base, reason });
   }
 
   async #storedRun(sessionKey: string): Promise<JsonObject | null> {

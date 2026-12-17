@@ -125,7 +125,7 @@ describe('G-391.6 checklist item 4: the run reaper bumps the R18 lease mirror th
   it('a stale reaper whose lease was taken over inside its own write writes nothing', async () => {
     const r = new Rig();
     const runId = `run_${'a'.repeat(24)}`;
-    await r.session().beginRun(runId, 'chat', 'openai', 'gpt-4o', undefined, undefined, false, 300);
+    await r.session().beginRun(runId, 'chat', 'openai', 'gpt-4o', undefined, undefined, false, {}, 300);
     const key = r.session().key();
     // Inside the reaper's write of the run's end, another holder takes the
     // lease, as takeRunLease writes it: the record and the thread store's mirror.

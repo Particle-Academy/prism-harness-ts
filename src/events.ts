@@ -29,6 +29,7 @@ export type HarnessEvent =
   | RunReaped
   | RunSuspect
   | RunIndexOverflowed
+  | RunCancelRequested
   | RunCancelled
   | RunStepped
   | ToolAutoAllowed
@@ -204,15 +205,6 @@ export interface RunIndexOverflowed {
  * A run ended cancelled (G-285's shape). The reaper emits it, instead of
  * `run.reaped`, for a dead run whose cancel had been requested.
  */
-export interface RunCancelled extends HarnessAgentTag {
-  type: 'run.cancelled';
-  sessionKey: string;
-  runId: string;
-  parentRunId: string | null;
-  rootRunId: string | null;
-  turnId: string | null;
-}
-
 export interface RunFailed extends HarnessAgentTag {
   type: 'run.failed';
   runId: string;
@@ -225,6 +217,47 @@ export interface RunFailed extends HarnessAgentTag {
    */
   failure: string;
   steps: number;
+  at: string;
+}
+
+/**
+ * A person asked for a run to stop, and the flag is now durable (G-285).
+ *
+ * Emitted by `Session.cancel()` the moment the flag is written, in the process
+ * that wrote it, once, and always BEFORE the run's `run.cancelled`. The run
+ * may be executing in another process: it stops at its next step or tool, and
+ * that process emits `run.cancelled`. A tool call already running is not
+ * interrupted. The tags are the ones the run recorded when it began.
+ */
+export interface RunCancelRequested extends HarnessAgentTag {
+  type: 'run.cancel_requested';
+  runId: string;
+  sessionKey: string;
+  parentRunId: string | null;
+  rootRunId: string | null;
+  /** The ACP turn the run serves, when it serves one. */
+  turnId: string | null;
+  /** `running`: the run stops at its next check. `parked`: it was waiting on a person and is now settled. */
+  state: 'running' | 'parked';
+  at: string;
+}
+
+/**
+ * A run ended because a person cancelled it, or the run tree it belongs to
+ * (G-285). Terminal: the run never resumes, and any approval it was waiting
+ * on reads as settled-cancelled.
+ *
+ * Emitted INSTEAD of `run.finished` or `run.failed`, never beside them, and
+ * after its `run.cancel_requested`. A run parked on a person is settled by
+ * `Session.cancel()`, which emits both.
+ */
+export interface RunCancelled extends HarnessAgentTag {
+  type: 'run.cancelled';
+  runId: string;
+  sessionKey: string;
+  parentRunId: string | null;
+  rootRunId: string | null;
+  turnId: string | null;
   at: string;
 }
 

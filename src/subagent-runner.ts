@@ -138,6 +138,10 @@ export class SubagentRunner {
       const code = errorCode(error);
       if (code === 'agent_spend_ceiling_exceeded') return refused(subagent.name, runId, parentRunId, 'exhausted', "its agent's spend ceiling is reached");
       if (code === 'budget_unpriced') return refused(subagent.name, runId, parentRunId, 'exhausted', "its agent's spend cannot be metered (a cost was not reported)");
+      // A child a person's cancel stopped (G-285), its own or its tree's,
+      // was stopped, not broken: reported as cancelled, so the parent does
+      // not retry it.
+      if (code === 'run_cancelled') return refused(subagent.name, runId, parentRunId, 'cancelled', startRefusalText('cancelled', MAX_DEPTH));
 
       return refused(subagent.name, runId, parentRunId, 'failed', `it failed (${failureName(error, code)})`);
     }

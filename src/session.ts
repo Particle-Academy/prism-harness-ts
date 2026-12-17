@@ -9,7 +9,10 @@ import { StoreTaskSource } from './store-task-source.js';
 import type { StoreTaskSourceOptions } from './store-task-source.js';
 import { HarnessError } from './errors.js';
 import { Thread, forgetThreadSnapshot, warnUnconditioned } from './thread.js';
-import { pausedApprovalIds, stepRequests, storedBinding } from './thread-rows.js';
+import { endedByStart, pausedApprovalIds, pendingApprovalIds, revocableApprovalIds, standingDecisions, stepRequests, storedBinding, supersededApprovals, unresolvedApprovalIds } from './thread-rows.js';
+import type { ThreadMessage } from './thread.js';
+import type { HarnessEvent } from './events.js';
+import { RunTrees } from './run-trees.js';
 import { RunIndex, RunOwners } from './runs.js';
 import type { ModelBinding } from './subagents.js';
 import type { AgentRuntime } from './runtime.js';
@@ -39,7 +42,7 @@ const RUN_HISTORY = 20;
 
 export interface RunState extends JsonObject {
   id: string;
-  status: 'running' | 'completed' | 'failed';
+  status: 'running' | 'completed' | 'failed' | 'cancelled';
   mode?: string;
   provider?: string;
   model?: string;
@@ -50,6 +53,69 @@ export interface RunState extends JsonObject {
   depth?: number;
   /** The last run step `seq` this run emitted, so a resumed stream continues it. */
   last_seq?: number;
+  /** The run's tags, so a cancel from another process carries them (G-285). */
+  parent_run_id?: string | null;
+  root_run_id?: string | null;
+  turn_id?: string | null;
+  /**
+   * When the run stopped on an approval (G-285). A parked run in this port
+   * stays `running` (send() returns `awaiting_approval` without closing it);
+   * this says no process is executing it.
+   */
+  parked_at?: string;
+  /** What a run a person cancelled would otherwise have ended as (G-285). */
+  ended_as?: string;
+}
+
+/** The run tags `beginRun()` records (G-285), so a cancel from another process carries them. */
+export interface RunTags {
+  parentRunId?: string | null;
+  rootRunId?: string | null;
+  turnId?: string | null;
+}
+
+/**
+ * What `Session.cancel()` did (G-285). The same wire strings in every port.
+ *
+ * - `ok`: the cancel flag is set. A running run stops at its next step or
+ *   tool; a run parked on a person is settled now. A repeat cancel of a run
+ *   still running is `ok` too, and announces nothing a second time.
+ * - `not-running`: one of this session's runs (the current one, or one of
+ *   its last 20) that has ended, or whose cancel was already settled.
+ *   Nothing changed.
+ * - `no-turn`: this session has no run at all. Nothing changed.
+ * - `unsupported`: this session cannot hold a cancel another process can see
+ *   (it was built without a runtime, or its lock store cannot lock).
+ *   Nothing changed.
+ * - `refused`: the id is not one of this session's runs: malformed, padded,
+ *   made up, or another session's. Nothing changed.
+ */
+export type CancelOutcome = 'ok' | 'not-running' | 'no-turn' | 'unsupported' | 'refused';
+
+/** Where an approval stands (G-285). See `Session.approvalStatus()`. */
+export type ApprovalStatus = 'pending' | 'approved' | 'denied' | 'cancelled' | 'superseded' | 'unknown';
+
+/**
+ * This port's run id: a lowercase RFC 4122 v4 UUID, as `randomUUID()` writes
+ * it (the reference's ids are `run_` and 24 hex). Matched against the WHOLE
+ * string with nothing trimmed or folded: JavaScript's `$` without the `m`
+ * flag does not accept a trailing newline, and every character class here is
+ * ASCII, so a padded, upper-cased or look-alike id is refused.
+ */
+const RUN_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+/**
+ * The run that asked for an approval id (G-285): the run id stored with the
+ * tool-call step that FIRST asked for it (the G-408 rule), or null when no
+ * step issued it. The run id is the thread's own column, written by
+ * whoever recorded the step; it only ever names a run to LOOK UP, never one
+ * this session may act on (cancel() takes its runs from the run slot and the
+ * run history alone).
+ */
+function approvalRunId(entries: readonly ThreadMessage[], approvalId: string): string | null {
+  const issued = entries.find((entry) => stepRequests(entry.message).some((request) => request.approval_id === approvalId));
+
+  return typeof issued?.runId === 'string' && issued.runId !== '' ? issued.runId : null;
 }
 
 export interface SessionOptions {
@@ -886,10 +952,30 @@ export class Session {
    * task row leaves the parked or finished run current, with no second write.
    */
   async run(): Promise<RunState | null> {
+    const run = await this.#currentRun();
+
+    return run === null ? null : await this.#withCancel(run);
+  }
+
+  /**
+   * A run that is not executing (ended, or parked on a person) whose cancel
+   * is set reads `cancelled` (G-285): the cancel is durable even though no
+   * process wrote it into the run.
+   */
+  async #withCancel(run: RunState): Promise<RunState> {
+    const idle = run.status !== 'running' || typeof run.parked_at === 'string';
+    // Why it ended, as for a run a cancel stopped while running (ruling R5).
+    if (idle && run.status !== 'cancelled' && await this.cancelRequestedFor(run.id)) return { ...run, status: 'cancelled', failure: 'cancelled' };
+
+    return run;
+  }
+
+  /** The current run by the provisional rule (G-387 round 9), as stored: never the cancel mask. */
+  async #currentRun(): Promise<RunState | null> {
     return this.#runIn(await this.state());
   }
 
-  /** The run `state` holds, read as run() reads it. */
+  /** The run `state` holds, by the provisional rule, as stored (no cancel mask). */
   async #runIn(state: JsonObject): Promise<RunState | null> {
     const run = state.run;
     if (!isJsonObject(run) || typeof run.id !== 'string') return null;
@@ -909,30 +995,341 @@ export class Session {
    *   (RunTrees.membership): a tree of this runtime, `host` or `none` (G-381)
    * @param depth the depth it runs at, from the same decision
    */
-  async beginRun(id: string, mode: string, provider: string, model: string, tree?: { session: string; run: string } | 'host' | 'none', depth?: number, provisional = false, leaseSeconds = 300): Promise<this> {
+  async beginRun(id: string, mode: string, provider: string, model: string, tree?: { session: string; run: string } | 'host' | 'none', depth?: number, provisional = false, tags: RunTags = {}, leaseSeconds = 300): Promise<this> {
     // A runner start's run (G-387 round 9) is provisional until its task
     // row: it keeps the run the session had, which run() reads until then.
-    const prior = provisional ? await this.run() : null;
+    const prior = provisional ? await this.#currentRun() : null;
     if (tree !== undefined) await this.#rememberRunTree(id, typeof tree === 'object' ? { session: tree.session, run: tree.run } : tree, depth ?? 0, provisional);
-
-    // Who owns the run, and until when (G-391.5): read by the run reaper.
+    // The run ids this session issued (G-285), newest last, so cancel() can
+    // tell one of its own earlier runs (`not-running`) from an id it never
+    // issued (`refused`). Read from the stored state under its lock (G-472
+    // W2a), so a history another worker extended meanwhile is kept.
+    this.#assertWritable();
     const owner = this.#runOwners.owner(leaseSeconds);
-    await this.#write('run', {
-      ...(provisional ? { provisional: id, prior: prior === null ? null : { ...prior } } : {}),
-      id,
-      status: 'running',
-      mode,
-      owner: { ...owner },
-      provider,
-      model,
-      started_at: new Date().toISOString(),
-      ...(tree === undefined ? {} : { tree: typeof tree === 'object' ? { session: tree.session, run: tree.run } : tree }),
-      ...(depth === undefined ? {} : { depth }),
+    await this.#changeState((state) => {
+      const earlier = Array.isArray(state.run_history) ? state.run_history.filter((entry): entry is string => typeof entry === 'string') : [];
+      const history = [...new Set([...earlier.filter((entry) => entry !== id), id])].slice(-RUN_HISTORY);
+
+      return { ...state, run: {
+        ...(provisional ? { provisional: id, prior: prior === null ? null : { ...prior } } : {}),
+        id,
+        status: 'running',
+        mode,
+        // Who owns the run, and until when (G-391.5): read by the run reaper.
+        owner: { ...owner },
+        provider,
+        model,
+        started_at: new Date().toISOString(),
+        ...(tree === undefined ? {} : { tree: typeof tree === 'object' ? { session: tree.session, run: tree.run } : tree }),
+        ...(depth === undefined ? {} : { depth }),
+        // The run's tags, so a cancel from another process carries them.
+        parent_run_id: tags.parentRunId ?? null,
+        root_run_id: tags.rootRunId ?? null,
+        turn_id: tags.turnId ?? null,
+      },
+      run_history: history };
     });
     // A candidate for the reaper, only on an installation that reaps.
     if (this.#runOwners.enabled()) await RunIndex.add(this.#rawDurable, this.key(), id, this.agent);
 
     return this;
+  }
+
+  /**
+   * Ask this session's run to stop (G-285), from any process.
+   *
+   * The flag is DURABLE: written to the session's durable store, so a worker
+   * running the run sees it at its next check even when the caller is a
+   * different process. The run checks it before every model step and before
+   * every tool call, and stops at the first check after the flag is set. A
+   * tool call already executing is NOT interrupted: it finishes, its result
+   * is recorded, and the next step or tool is refused. The run then ends
+   * `cancelled`, with `run.cancelled`, and never resumes. Cancelling a run
+   * stops the whole run tree it belongs to: its subagents' child runs too,
+   * parked ones included.
+   *
+   * A run parked on a person (undecided approvals, or decisions no resume
+   * has acted on yet) is cancelled at once: every approval it is waiting on
+   * reads as settled-cancelled (`approvalStatus()`), deciding one is
+   * refused, and an empty-prompt turn that would continue it is refused.
+   *
+   * The id must be this session's run, matched exactly: its current run or
+   * one of its last 20. Any other id is `refused`, whatever session it
+   * belongs to. Nothing a thread row or a tool result says can set the flag:
+   * only this method writes it.
+   *
+   * WHO MAY CANCEL IS THE APPLICATION'S DECISION, as for approvals: the
+   * session is scoped to a participant, but whether this user may stop THIS
+   * run is a question only the host can answer. Authorize before calling.
+   */
+  async cancel(runId: string): Promise<CancelOutcome> {
+    this.#assertWritable();
+    const runtime = this.#runtime;
+    if (runtime === null || this.#lockStore.lockScope?.() === 'unsupported') return 'unsupported';
+    if (typeof runId !== 'string' || !RUN_ID.test(runId)) return 'refused';
+
+    const events: HarnessEvent[] = [];
+    const outcome = await this.#underCancelLock(async (): Promise<CancelOutcome> => {
+      // Read fresh: the run is written by whichever process executes it.
+      this.#cachedState = null;
+      const state = await this.state();
+      const stored = isJsonObject(state.run) && typeof state.run.id === 'string' ? state.run as RunState : null;
+      // A runner start still running before its task row (G-387): its own
+      // run is the one executing, so it is the one a cancel of its id stops.
+      const run = stored !== null && stored.id === runId && Object.hasOwn(stored, 'provisional') && stored.status === 'running'
+        ? stored : await this.#currentRun();
+      if (run === null) return 'no-turn';
+      if (run.id !== runId) {
+        const history = Array.isArray(state.run_history) ? state.run_history : [];
+
+        return history.includes(runId) ? 'not-running' : 'refused';
+      }
+      const tags = {
+        runId,
+        sessionKey: this.key(),
+        parentRunId: typeof run.parent_run_id === 'string' ? run.parent_run_id : null,
+        rootRunId: typeof run.root_run_id === 'string' ? run.root_run_id : null,
+        turnId: typeof run.turn_id === 'string' ? run.turn_id : null,
+        ...(this.agent === null ? {} : { harnessAgent: this.agent }),
+      };
+      const requested = await this.cancelRequestedFor(runId);
+      // A run an earlier build parked (ruling 2026-12-16): that build wrote
+      // no parked_at, so its parked run still reads `running`. It is parked,
+      // not executing, when it carries none of the tags this build writes at
+      // begin, is not live in this process, and its thread ends on approvals
+      // it issued. A run of this build always has the tags, so an executing
+      // one is never settled here: it stops at its own next check.
+      const legacyParked = run.status === 'running' && typeof run.parked_at !== 'string'
+        && !Object.hasOwn(run, 'root_run_id') && RunTrees.memberOf(runId) === null
+        && await this.#parkedOn(runId);
+      if (run.status === 'running' && typeof run.parked_at !== 'string' && !legacyParked) {
+        // Twice is harmless: the flag is already set, and the run stops
+        // once. Only the first cancel announces it.
+        if (!requested) {
+          await this.#recordCancel(runId);
+          await this.#cancelTreeOf(runId);
+          events.push({ type: 'run.cancel_requested', ...tags, state: 'running', at: new Date().toISOString() });
+        }
+
+        return 'ok';
+      }
+      if (requested || run.status === 'cancelled' || !(legacyParked || await this.#parkedOn(runId))) return 'not-running';
+      // Parked on a person: no process is running it, so it is settled here.
+      // Its approvals now read as cancelled and cannot be decided.
+      await this.#recordCancel(runId);
+      await this.#cancelTreeOf(runId);
+      const at = new Date().toISOString();
+      // An earlier build's parked run still reads `running` in its slot, so
+      // the flag alone would not show it ended: it is closed here, under the
+      // cancel lock every slot write of this build takes (ruling R5).
+      // Only the slot that holds it: a runner start's provisional run is
+      // never overwritten by the run it replaced.
+      // Written through the run's fenced state write (G-472 W2b F2), from the
+      // slot as stored at the write.
+      if (legacyParked && stored !== null && stored.id === runId && !Object.hasOwn(stored, 'provisional')) {
+        await this.#changeState((now) => {
+          const slot = now.run;
+          if (!isJsonObject(slot) || slot.id !== runId || Object.hasOwn(slot, 'provisional') || slot.status !== 'running') return null;
+
+          return { ...now, run: { ...slot, status: 'cancelled', failure: 'cancelled', ended_as: 'awaiting_approval', finished_at: at } };
+        }, runId);
+      }
+      events.push({ type: 'run.cancel_requested', ...tags, state: 'parked', at });
+      events.push({ type: 'run.cancelled', ...tags, at });
+
+      return 'ok';
+    });
+    // After the lock, in this process, in order.
+    for (const event of events) runtime.announce(event);
+
+    return outcome;
+  }
+
+  /**
+   * Where an approval stands (G-285): `pending`, `approved`, `denied`,
+   * `cancelled` (its run was cancelled before anyone decided, or it was
+   * approved and never started when its run was cancelled: it never ran and
+   * never will), `superseded` (a later turn or a runner start ended it), or
+   * `unknown` (this thread never issued it). An approval in a cancelled run
+   * never reads `pending`. A read: allowed in a read-only resolution view.
+   */
+  async approvalStatus(approvalId: string): Promise<ApprovalStatus> {
+    if (!(await this.#threadOf().exists())) return 'unknown';
+    const entries = await this.#threadOf().messages();
+    const runId = approvalRunId(entries, approvalId);
+    if (runId === null) return 'unknown';
+    const rows = await this.#threadOf().readerRows();
+    const decided = standingDecisions(rows).get(approvalId);
+    if (decided !== undefined) {
+      if (supersededApprovals(rows).has(approvalId) || endedByStart(rows).has(approvalId)) return 'superseded';
+      // Approved, never started, in a run a person then cancelled: it never
+      // ran and now never will, so it is not `approved`.
+      if (decided.approved && revocableApprovalIds(rows).includes(approvalId) && await this.cancelRequestedFor(runId)) return 'cancelled';
+
+      return decided.approved ? 'approved' : 'denied';
+    }
+    if (await this.cancelRequestedFor(runId)) return 'cancelled';
+
+    return pendingApprovalIds(rows).includes(approvalId) ? 'pending' : 'superseded';
+  }
+
+  /**
+   * Whether a person cancelled this run (G-285): its id is in this session's
+   * durable cancel flag, or the durable run tree it began in is marked
+   * cancelled. Read from the stores every time, never cached.
+   *
+   * @internal Read by the runtime's cancel checks.
+   */
+  async cancelRequestedFor(runId: string): Promise<boolean> {
+    const record = await this.#durable.get(this.#cancelKey());
+    const runs = isJsonObject(record?.runs) ? record.runs : {};
+    if (Object.hasOwn(runs, runId)) return true;
+
+    // A run of a run tree a person cancelled is cancelled with it, whichever
+    // session the cancel was made on: the tree the run began in, and
+    // nothing else (G-381).
+    return RunTrees.treeCancelled(this, await this.runTree(runId));
+  }
+
+  /**
+   * Whether an approval id belongs to a run a person cancelled (G-285).
+   *
+   * @internal Read by the decision writer.
+   */
+  async approvalCancelled(approvalId: string): Promise<boolean> {
+    const runId = approvalRunId(await this.#threadOf().messages(), approvalId);
+
+    return runId !== null && await this.cancelRequestedFor(runId);
+  }
+
+  /**
+   * Whether an empty-prompt turn would continue a run parked on approvals a
+   * person cancelled (G-285). Such a turn is refused: a cancelled run never
+   * resumes.
+   *
+   * @internal
+   */
+  async resumesCancelledRun(prompt: string): Promise<boolean> {
+    if (prompt !== '') return false;
+    const entries = await this.#threadOf().messages();
+    for (const approvalId of pausedApprovalIds(await this.#threadOf().readerRows())) {
+      const runId = approvalRunId(entries, approvalId);
+      if (runId !== null && await this.cancelRequestedFor(runId)) return true;
+    }
+    // ONE rule for every cancelled run (ruling R1', 2026-12-16): an empty
+    // prompt continues the current run, and a run a person cancelled, parked
+    // or stopped while running, is never continued. Refused before anything
+    // begins; a new message is a new turn and runs.
+    const current = (await this.run())?.id;
+
+    return typeof current === 'string' && await this.cancelRequestedFor(current);
+  }
+
+  /**
+   * End a run as cancelled (G-285).
+   *
+   * @internal Called by the runtime when a cancel stopped the run.
+   */
+  async cancelRun(id: string): Promise<this> {
+    return this.#finishRun(id, 'cancelled', { failure: 'cancelled' });
+  }
+
+  /**
+   * Whether this run ended cancelled (G-285), read from the run slot as
+   * stored (a provisional run that ended is still this run).
+   *
+   * @internal
+   */
+  async runWasCancelled(id: string): Promise<boolean> {
+    const stored = (await this.state()).run;
+    if (!isJsonObject(stored) || stored.id !== id) return false;
+
+    return (await this.#withCancel(stored as RunState)).status === 'cancelled';
+  }
+
+  /**
+   * Note that this run stopped on a person, under the cancel lock (G-285).
+   * False, and the run ended cancelled, when a cancel was already set: a
+   * cancel that returned `ok` is never followed by a run left waiting.
+   *
+   * @internal Called by the runtime as a run parks.
+   */
+  async parkRun(id: string): Promise<boolean> {
+    this.#assertWritable();
+
+    return this.#underCancelLock(async () => {
+      // The cancel flag is read under the cancel lock, before the state lock
+      // (never the other way round); the slot is read as stored at the write,
+      // and written only while the run still holds its lease (G-472 W2b F2).
+      const cancelled = await this.cancelRequestedFor(id);
+      let parked = true;
+      await this.#changeState(async (state) => {
+        const current = await this.#runIn(state);
+        if (current === null || current.id !== id) return null;
+        const at = new Date().toISOString();
+        parked = !cancelled;
+
+        return { ...state, run: cancelled
+          ? { ...current, status: 'cancelled', failure: 'cancelled', ended_as: 'awaiting_approval', finished_at: at }
+          : { ...current, parked_at: at } };
+      }, id);
+
+      return parked;
+    });
+  }
+
+  #cancelKey(): string {
+    return `${this.key()}:cancel`;
+  }
+
+  /**
+   * Whether this run's thread rows end on approvals it is still parked on:
+   * ones nobody has decided yet, or decided ones no resume has acted on (the
+   * call has no outcome). Both are a run waiting on a person: a cancel
+   * settles it, or the next empty-prompt turn would run an approved call of
+   * a run the person stopped (G-285 v2).
+   */
+  async #parkedOn(runId: string): Promise<boolean> {
+    const entries = await this.#threadOf().messages();
+    const rows = await this.#threadOf().readerRows();
+
+    return [...pendingApprovalIds(rows), ...unresolvedApprovalIds(rows)].some((approvalId) => approvalRunId(entries, approvalId) === runId);
+  }
+
+  /**
+   * Mark the run tree a cancelled run belongs to, so the other runs of it,
+   * parked in other sessions or running in other processes, stop too: the
+   * tree it began in (G-381). A run in the host's tree, or in none, marks
+   * nothing; only its own flag is set.
+   */
+  async #cancelTreeOf(runId: string): Promise<void> {
+    const tree = await this.runTree(runId);
+    if (tree !== null) await RunTrees.cancelTree(this, tree);
+  }
+
+  /** `{"runs": {"<runId>": "<iso8601>"}}`, the newest 20 kept in insertion order: the reference's shape. */
+  async #recordCancel(runId: string): Promise<void> {
+    const record = await this.#durable.get(this.#cancelKey());
+    const runs: JsonObject = isJsonObject(record?.runs) ? { ...record.runs } : {};
+    delete runs[runId];
+    runs[runId] = new Date().toISOString();
+    // Bounded: the newest flags are the ones a run or an approval can still ask about.
+    await this.#durable.put(this.#cancelKey(), { runs: Object.fromEntries(Object.entries(runs).slice(-RUN_HISTORY)) });
+  }
+
+  /**
+   * Run a cancel decision, or a run's end, under this session's cancel lock,
+   * so a cancel racing a run's last step cannot both return `ok` and leave
+   * the run `completed`: whichever takes the lock second sees the other.
+   *
+   * Its own key (`<sessionKey>:cancel-lock`, 10 s ttl, 10 s wait), never the
+   * session lock, which a running run may hold. The order is always session
+   * lock, then cancel lock, so they cannot deadlock.
+   */
+  async #underCancelLock<T>(work: () => Promise<T>): Promise<T> {
+    if (this.#lockStore.lockScope?.() === 'unsupported') return work();
+
+    return this.#lockStore.withLock(`${this.key()}:cancel-lock`, work, 10, 10);
   }
 
   /**
@@ -1252,52 +1649,50 @@ export class Session {
     return this;
   }
 
-  async #finishRun(id: string, status: 'completed' | 'failed', extra: JsonObject): Promise<this> {
+  async #finishRun(id: string, status: 'completed' | 'failed' | 'cancelled', extra: JsonObject): Promise<this> {
     this.#assertWritable();
-    // On an installation that reaps (G-391.5), the read and the write of the
-    // run's end happen under the session's cancel lock, the lock the reaper
-    // ends a run under: a reaper can never write between them, so a run is
-    // ended exactly once, by the worker or by the reaper, never both.
-    if (!this.#runOwners.enabled()) {
-      if (await this.#endRun(id, status, extra)) await this.#afterRunEnded(id);
-      return this;
-    }
-    let ended = false;
-    await this.#rawEphemeral.withLock(`${this.key()}:cancel-lock`, async () => { ended = await this.#endRun(id, status, extra); }, 10, 10);
-    if (ended) await this.#afterRunEnded(id);
-    return this;
-  }
-
-  /** Write the run's end; false when it is not this run's to end. Throws session_lock_lost for a reaped run. */
-  async #endRun(id: string, status: 'completed' | 'failed', extra: JsonObject): Promise<boolean> {
+    // Under the cancel lock (G-285): a cancel that set the flag before this
+    // point ends the run cancelled, even when its last step had already
+    // finished, so a cancel that returned `ok` is never followed by a run
+    // that reads `completed`. Whichever takes the lock second sees the other.
+    // The cancel lock is taken FIRST and the state lock inside it, never the
+    // other way round.
+    //
+    // The run reaper (G-391.5) ends a run under this same cancel lock, so a
+    // run is ended exactly once, by its worker or by the reaper, never both.
+    //
     // Decided from the STORED state, under its lock, and written only while
     // the run still holds its lease (G-472 W2b F2): a run that lost its lease
-    // writes nothing, so it never ends the run another worker began.
+    // writes nothing, so it never ends the run another worker began, and a
+    // cancelled end is no exception.
     let written = false;
-    await this.#changeState(async (state) => {
-      const current = await this.#runIn(state);
-      // A run that is not the one in flight does not overwrite it. A late worker
-      // reporting on a superseded run would otherwise mark the live one finished.
-      if (current !== null && current.id !== id) return null;
-      // Nor does a runner start that never recorded its task row (G-387
-      // round 9): it stays absent, and the run before it stays current.
-      if (current === null && isJsonObject(state.run) && state.run.id === id && Object.hasOwn(state.run, 'provisional')) return null;
-      // A run the reaper ended (G-391.5) is never overwritten: a worker that
-      // wakes after it was reaped no longer owns its run.
-      if (current !== null && isJsonObject(current.reaped)) throw HarnessError.sessionLockLost();
-      written = true;
-      return { ...state, run: { ...(current ?? { id }), id, status, finished_at: new Date().toISOString(), ...extra } };
-    }, id);
+    await this.#underCancelLock(async (): Promise<void> => {
+      const requested = status !== 'cancelled' && await this.cancelRequestedFor(id);
+      await this.#changeState(async (state) => {
+        const current = await this.#runIn(state);
+        // A run that is not the one in flight does not overwrite it. A late worker
+        // reporting on a superseded run would otherwise mark the live one finished.
+        if (current !== null && current.id !== id) return null;
+        // Nor does a runner start that never recorded its task row (G-387
+        // round 9): it stays absent, and the run before it stays current.
+        if (current === null && isJsonObject(state.run) && state.run.id === id && Object.hasOwn(state.run, 'provisional')) return null;
+        // A run the reaper ended (G-391.5) is never overwritten: a worker that
+        // wakes after it was reaped no longer owns its run.
+        if (current !== null && isJsonObject(current.reaped)) throw HarnessError.sessionLockLost();
+        const details = requested ? { failure: 'cancelled', ended_as: status } : extra;
+        written = true;
 
-    return written;
-  }
-
-  async #afterRunEnded(id: string): Promise<void> {
+        return { ...state, run: { ...(current ?? { id }), ...details, id, status: requested ? 'cancelled' : status, finished_at: new Date().toISOString() } };
+      }, id);
+    });
+    if (!written) return this;
     if (this.#runOwners.enabled()) await RunIndex.remove(this.#rawDurable, this.key(), id);
 
     // G-360: when the run is over, the plan reads the thread it left: the
     // approvals the run staged, and the ones a new message ended.
     await this.#plans?.afterTurn(this);
+
+    return this;
   }
 }
 

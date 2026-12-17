@@ -860,7 +860,8 @@ describe('round 10: new channels considered', () => {
     expect(uses.filter((line) => line.trim() === 'return this.#threadOf();')).toHaveLength(1);
     const reads = uses.filter((line) => line.trim() !== 'return this.#threadOf();');
     expect(reads.length).toBeGreaterThan(0);
-    for (const line of reads) expect(line).toMatch(/#threadOf\(\)\.messages\(\)/);
+    // Reads only: messages(), and the G-285 cancel reads exists() and readerRows(). Never a write, and never handed out.
+    for (const line of reads) expect(line).toMatch(/#threadOf\(\)\.(messages|readerRows|exists)\(\)/);
   });
 
   it("a tool result that only copies a start's ended text is not read as ended unless it is the start's own row", async () => {
