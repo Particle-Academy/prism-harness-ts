@@ -5,7 +5,11 @@ import {
   MemorySessionStore,
   ModeRegistry,
   PrismHarness,
+  RunBudget,
+  RunContext,
+  SubagentRunner,
   ToolRegistry,
+  type ModeConfig,
   type Durability,
   type HarnessEvent,
   type LlmRequest,
@@ -138,5 +142,48 @@ describe('how long a run holds its session', () => {
     const retaken = await a.renewRunLease('run_a', token, TTL, now + TTL + 3).then(() => 'renewed', (error: unknown) => codeOf(error));
     expect(retaken).toBe('session_lock_lost');
     expect(await w.lease()).toBe(retakenBefore);
+  });
+});
+
+describe('renewal chains up the run tree', () => {
+  it("a child of two 40-second calls keeps its parent's 60-second lease: the whole run completes", async () => {
+    const clock = { now: 1_800_000_000 };
+    const ephemeral = new Store('volatile');
+    const durable = new Store('durable');
+    const modes = new ModeRegistry({
+      default: 'chat',
+      modes: {
+        chat: { system_prompt: 'Parent.', tools: ['research'], max_steps: 6, subagents: { research: { mode: 'research' } } } as ModeConfig,
+        research: { system_prompt: 'Child.', tools: ['step'], max_steps: 6 } as ModeConfig,
+      },
+    });
+    const tools = new ToolRegistry().register({ name: 'step', handle: () => 'stepped' });
+    let child = 0, parent = 0;
+    const runtime = new AgentRuntime({
+      clock: () => clock.now,
+      config: { lock_ttl: TTL, lock_wait: 0 },
+      modes,
+      tools,
+      client: async (request: LlmRequest): Promise<LlmResponse> => {
+        if (JSON.stringify(request).includes('Child.')) {
+          clock.now += 40;
+          child += 1;
+          return child === 1 ? toolStep('c1') : { text: 'child done', finishReason: 'stop' };
+        }
+        parent += 1;
+        return parent === 1
+          ? { text: '', finishReason: 'tool_calls', toolCalls: [{ id: 'd1', name: 'research', arguments: { task: 'dig' } }] }
+          : { text: 'parent done', finishReason: 'stop' };
+      },
+    } as ConstructorParameters<typeof AgentRuntime>[0]);
+    const harness = new PrismHarness({ drivers: { e: () => ephemeral, d: () => durable }, stores: { ephemeral: 'e', durable: 'd' }, runtime });
+    const session = () => harness.for({ type: 'User', id: 1 }).session('chat');
+    tools.register(new SubagentRunner(harness, runtime).tool(modes.resolve('chat').subagents.research!, session(), RunContext.root('host', new RunBudget(100)), 'host_run'));
+
+    const response = await runtime.send(session(), 'go');
+
+    expect(child).toBe(2);
+    expect(response.text).toBe('parent done');
+    expect((await session().run())?.status).toBe('completed');
   });
 });
