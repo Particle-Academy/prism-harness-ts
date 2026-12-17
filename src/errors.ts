@@ -262,6 +262,16 @@ export class HarnessError extends Error {
   }
 
   /** A parking step recorded with no runtime to ask what is offered (G-493): nothing was written. */
+  /**
+   * A resume whose paused step carries a park mark its run's record holds,
+   * but whose offer record is not the one that park stored (or a mark with no
+   * offer record at all): none of its calls may run. The reference's text.
+   */
+  static offerUnverifiable(): HarnessError {
+    return new HarnessError('offer_probe_required',
+      'This run may not resume (offer_probe_required): the step it resumes has no offer record the harness can verify, so none of its calls may run.');
+  }
+
   static offerProbeRequired(): HarnessError {
     return new HarnessError('offer_probe_required',
       'offer_probe_required: a step that asks for approval needs the runtime to record which of its tools are offered. Register it: new PrismHarness({ ..., runtime }). Nothing was written.');

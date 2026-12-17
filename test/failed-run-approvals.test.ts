@@ -498,6 +498,11 @@ describe('the offer digest', () => {
     [{harness_unsupplied: [{tool_call_id: 'c1', approval_id: null}], harness_tool_names: ['alpha']}, '664d5ccb117b3c4f087ad0a40fa7d09298ec36952235b1749e48d8e75d69834b'],
     [{}, '95cb9b4f84ceff132cc7a875d8c192bf4997016a939ee64141c1fd628c0e8738'],
     [{harness_unsupplied: [{tool_call_id: 'c/2', approval_id: 'apr_1'}], harness_tool_names: ['pr\u00e9/vue', '\u30c4\u30fc\u30eb']}, '83c50755d5661ab9c4ab59fcfe73cd4c4a0f9a4f466f381100c0af7828b686f8'],
+    // An empty object encodes as the reference's decoded array, and U+2028
+    // stays escaped as PHP escapes it.
+    [{harness_unsupplied: {}, harness_tool_names: ['a\u2028b']}, '10d050a79110920d27d8c128a83056d66aaa06206f410ea3bbe77f5e2feb3f1a'],
+    // A record PHP cannot encode (a lone surrogate) has no digest.
+    [{harness_tool_names: ['\ud800']}, ''],
   ] as [JsonObject, string][])('%j digests as the reference does', (message, hex) => {
     expect(offerDigest(message)).toBe(hex);
   });

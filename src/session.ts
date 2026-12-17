@@ -916,7 +916,7 @@ export class Session {
       const seq = typeof stored.seq === 'number' && Number.isSafeInteger(stored.seq) ? stored.seq + 1 : 1;
       // MERGED into a record the run id already has: a run continued under
       // its own id never drops its marks (`ended`, `resolves`,
-      // `resolved_by`, `continues`, `park_mark`, `park_stamp`); a new
+      // `resolved_by`, `continues`, `park_mark`, `park_offer`); a new
       // `continues` replaces one, and only a provisional begin is provisional.
       const known = runs[id];
       const marks: JsonObject = {};
@@ -1499,7 +1499,7 @@ export class Session {
   /**
    * Record DURABLY the mark of the step run `runId` parked on, the same mark
    * the step row carries, and the digest of the offer the parking write
-   * stored (parkStamp).
+   * stored (offerDigest).
    *
    * Written only while `runId` is the run in the slot, still running, into
    * the record its begin wrote: never a record that is gone, so a lost
@@ -1507,12 +1507,12 @@ export class Session {
    *
    * @internal Written by the runtime when its own write parks.
    */
-  async rememberParkMark(runId: string, mark: string, stamp: string | null = null): Promise<void> {
+  async rememberParkMark(runId: string, mark: string, offer: string | null = null): Promise<void> {
     const slot = (await this.state()).run;
     if (!isJsonObject(slot) || slot.id !== runId || slot.status !== 'running') return;
     const entry = (await this.#runRecords())[runId];
-    if (!isJsonObject(entry) || (entry.park_mark === mark && entry.park_stamp === stamp)) return;
-    await this.#updateRunRecord(runId, stamp === null ? { park_mark: mark } : { park_mark: mark, park_stamp: stamp });
+    if (!isJsonObject(entry) || (entry.park_mark === mark && entry.park_offer === offer)) return;
+    await this.#updateRunRecord(runId, offer === null ? { park_mark: mark } : { park_mark: mark, park_offer: offer });
   }
 
   /**
@@ -1521,14 +1521,14 @@ export class Session {
    *
    * @internal Read by the runtime before an approved call runs.
    */
-  async parkRecord(askedRunId: string): Promise<{ mark: string | null; stamp: string | null } | null> {
+  async parkRecord(askedRunId: string): Promise<{ mark: string | null; offer: string | null } | null> {
     const runs = await this.#runRecords();
     const entry = Object.hasOwn(runs, askedRunId) ? runs[askedRunId] : undefined;
     if (!isJsonObject(entry)) return null;
 
     return {
       mark: typeof entry.park_mark === 'string' ? entry.park_mark : null,
-      stamp: typeof entry.park_stamp === 'string' ? entry.park_stamp : null,
+      offer: typeof entry.park_offer === 'string' ? entry.park_offer : null,
     };
   }
 

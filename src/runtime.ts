@@ -64,7 +64,7 @@ import {
   interruptedEntry,
   PARK_MARK_KEY,
   UNSUPPLIED_AT_PARK_KEY,
-  parkStamp,
+  offerDigest,
 } from './thread-rows.js';
 import { usableArguments } from './tool-arguments.js';
 import { admitAttachments } from './attachments.js';
@@ -1830,7 +1830,7 @@ export class AgentRuntime {
       // thread.
       const parkMark = recordedStep?.message[PARK_MARK_KEY];
       if (recordedStep !== undefined && typeof parkMark === 'string' && parkMark !== '') {
-        await session.rememberParkMark(runId, parkMark, parkStamp(recordedStep.message));
+        await session.rememberParkMark(runId, parkMark, offerDigest(recordedStep.message));
       }
       // Every result row the harness writes for this step names it (round
       // 15): a tool-call step another writer records while a call runs never
@@ -2192,11 +2192,11 @@ export class AgentRuntime {
         stamped: Object.hasOwn(stored, UNSUPPLIED_AT_PARK_KEY) || Object.hasOwn(stored, PARK_MARK_KEY),
       };
       if (stored !== undefined && Object.hasOwn(stored, PARK_MARK_KEY) && !Object.hasOwn(stored, UNSUPPLIED_AT_PARK_KEY)) {
-        throw HarnessError.offerProbeRequired();
+        throw HarnessError.offerUnverifiable();
       }
       if (stored !== undefined && asked !== null && stepMark?.mark != null) {
         const parked = await live.parkRecord(asked);
-        if (parked !== null && parked.mark === stepMark.mark && parked.stamp !== parkStamp(stored)) throw HarnessError.offerProbeRequired();
+        if (parked !== null && parked.mark === stepMark.mark && parked.offer !== offerDigest(stored)) throw HarnessError.offerUnverifiable();
       }
       let resolving = false;
 
