@@ -79,6 +79,7 @@ import { settleWithRefusalScope } from './refusals.js';
 import { RunStepTagger, StepChannel, type RunStep, type ToolCallOutcome } from './steps.js';
 import { planApprovalGate } from './plans/tools.js';
 import { buildPromptLayout, contextIndex, hostMarksFromOptions, refuseSensitiveMarks, type PromptLayoutShape } from './prompt-cache.js';
+import { providerToolMarks, providerToolsForRun, type ProviderToolDeclaration } from './provider-tools.js';
 
 /**
  * What the runtime needs from a model, and NOTHING MORE.
@@ -106,6 +107,14 @@ export interface LlmRequest {
    * interpret them.
    */
   providerOptions: Readonly<JsonObject>;
+  /**
+   * The provider tools this step carries (Anthropic's `web_fetch`, for one):
+   * the mode's `provider_tools`, narrowed by the session. Empty unless the
+   * mode declares some. A client passes them to its provider call (for
+   * prism-ts, `withProviderTools()`, a `ProviderTool` per entry) and counts a
+   * `cache_control` in their options as a cache mark; the harness already has.
+   */
+  providerTools: ProviderToolDeclaration[];
   /**
    * How to lay the request out for the provider's prompt cache (G-391.2), the
    * same JSON the PHP reference's `PromptLayout::toArray()` returns:
@@ -1128,6 +1137,10 @@ export class AgentRuntime {
       : (route.binding === 'runner' || route.binding === 'host' ? execution?.binding ?? null : null);
     const provider = await this.#choose(session, mode, binding, 'provider');
     const model = await this.#choose(session, mode, binding, 'model');
+    // The run's provider tools: the mode's, narrowed by the session. A name
+    // the mode does not declare is refused HERE, before the run begins and
+    // before anything of it is written.
+    const providerTools = providerToolsForRun(mode.providerTools, await session.providerTools());
     const runId = stepping?.runId ?? randomUUID();
     const tag = session.agent === null ? {} : { harnessAgent: session.agent };
     // G-381: which run tree this run belongs to, its budget route and its
@@ -1256,7 +1269,9 @@ export class AgentRuntime {
       // G-391.2: refused before anything is recorded when the session asks
       // for more caching than the mode allows.
       const cachePolicy = mode.cache.narrowedBy(await session.cachePolicy());
-      const hostMarks = hostMarksFromOptions(mode.providerOptions);
+      // Provider tools render first: a `cache_control` in their options is a
+      // mark the client sends, and counts against the four like any other.
+      const hostMarks = [...providerToolMarks(providerTools), ...hostMarksFromOptions(mode.providerOptions)];
       refuseSensitiveMarks(provider, mode.sensitive, hostMarks);
       // The plan tools, when the host and this mode turned plans on. They gate
       // themselves, so the mode's approval list and the host policy never
@@ -1454,7 +1469,7 @@ export class AgentRuntime {
           cachePolicy, offered.map((tool) => tool.name),
           hostMarks, mode.contextPosition, prompt !== '', mode.sensitive);
 
-        return this.#loop(session, mode, turn, runId, provider, model, offered, called, systemPrompt, layout, schema, steps, stored.length);
+        return this.#loop(session, mode, turn, runId, provider, model, offered, called, systemPrompt, layout, providerTools, schema, steps, stored.length);
       });
     } catch (error) {
       // THE MODEL'S OWN WORDS DO NOT BELONG IN A RUN ROW OR AN EVENT. A schema
@@ -1542,6 +1557,7 @@ export class AgentRuntime {
     called: string[],
     systemPrompt: string,
     layout: PromptLayoutShape,
+    providerTools: readonly ProviderToolDeclaration[],
     schema?: Readonly<JsonObject>,
     steps?: RunStepTagger,
     history = Number.POSITIVE_INFINITY,
@@ -1600,6 +1616,8 @@ export class AgentRuntime {
         provider,
         model,
         providerOptions: mode.providerOptions,
+        // Each request its own copy, as the layout.
+        providerTools: structuredClone(providerTools) as ProviderToolDeclaration[],
         ...(run.budget.maxOutputTokensPerCall === null ? {} : { maxOutputTokens: run.budget.maxOutputTokensPerCall }),
         ...(schema === undefined ? {} : { schema }),
       });

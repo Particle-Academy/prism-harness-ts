@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added: provider tools per mode
+
+- Provider tools per mode (`provider_tools`, such as Anthropic's `web_fetch`): off unless a mode declares them, carried on every model request of the run as `request.providerTools`; a session may narrow them by name (`usingProviderTools()`) and never add one, an undeclared name is refused with `provider_tool_undeclared`; a `cache_control` in their options counts against the four cache marks, and stored `provider_tool_calls` and every `*_tool_result`'s content keep no cache mark.
+
 ### Added: prompt caching as intent (G-391.2)
 
 - `CachePolicy` and the mode keys `cache`, `sensitive` and `context_position`.

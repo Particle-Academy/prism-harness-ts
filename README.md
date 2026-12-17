@@ -185,6 +185,61 @@ new ModeRegistry({
 A value that is not a map is refused when the mode is resolved, with
 `mode_malformed`.
 
+## Provider tools per mode
+
+Provider tools are tools the provider runs itself, such as Anthropic's `web_fetch`. A mode
+declares the ones its runs may use. Every model request in a run of that mode carries them
+as `request.providerTools`, a list of `{ type, name, options }`. Pass them to your provider
+call (with `prism-ts`, `withProviderTools()`, one `ProviderTool` per entry):
+
+```ts
+new ModeRegistry({
+  modes: {
+    research: {
+      system_prompt: '...',
+      provider_tools: [
+        { type: 'web_fetch_20250910', name: 'web_fetch', options: { max_uses: 5, allowed_domains: ['example.com'] } },
+      ],
+    },
+  },
+});
+
+// In your client:
+pending.withProviderTools(request.providerTools.map((tool) => new ProviderTool(tool.type, tool.name, tool.options)));
+```
+
+- **Off by default.** A mode that declares none sends `providerTools: []`. The harness has no
+  default provider tool.
+- **The mode's list is the only allow-list.** The `type` reaches your client as you declared
+  it, and the provider decides which types and versions it accepts. The harness keeps no list
+  of its own.
+- **A run can only narrow it.** Name the tools a session's runs keep:
+
+  ```ts
+  await session.usingProviderTools(['web_fetch']);
+  await session.usingProviderTools([]);   // none for this session's runs
+  await session.usingProviderTools(null); // back to everything the mode declares
+  ```
+
+  A run names tools; it cannot pass a declaration, so it cannot add a tool or change one's
+  options. A name the mode does not declare is refused with a `HarnessError` coded
+  `provider_tool_undeclared` before anything is sent or recorded: "The provider tool
+  [code_execution] is not declared by this mode. A run may narrow its mode's provider tools,
+  never add one." Names are matched exactly, so `'web_fetch '` or `'Web_Fetch'` is refused,
+  not matched.
+- A tool is identified by its `name`, or by its `type` when it has none. Declaring the same
+  one twice, a malformed entry, options that are not plain data, or `type` or `name` inside
+  `options` is refused with `mode_malformed` when the mode is resolved.
+- **Declarations are copied.** The harness copies what you declare to plain data when the
+  registry and the mode are built, and hands each request its own copy. Changing your own
+  object afterwards, or the request you were handed, changes nothing.
+- **Cache marks count.** A `cache_control` in a provider tool's options is a cache mark, and
+  it counts against Anthropic's four like any other (see Prompt caching). When the marks you
+  set leave no room, the harness leaves its own marks out.
+- **Results are stored like any reply.** A `web_fetch` result your client returns in
+  `additionalContent` is kept with the assistant turn like any other provider content, with
+  every cache mark removed, and replayed from there.
+
 ## Provider and model per mode, subagent and agent
 
 `request.provider` and `request.model` are resolved field by field. For a run:

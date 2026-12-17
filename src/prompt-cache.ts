@@ -325,9 +325,11 @@ export function contextIndex(layout: PromptLayoutShape, messages: readonly JsonO
 
 /**
  * The stored provider lists a row replays to the provider: Anthropic's
- * content and thinking blocks, and provider-tool results.
+ * content and thinking blocks, provider-tool results, and provider-tool calls
+ * (a server tool's use AND its result block, each kept as an entry whose
+ * `data` is the raw block).
  */
-const REPLAYED_PROVIDER_LISTS = ['content_blocks', 'thinking_blocks', 'provider_tool_results'] as const;
+const REPLAYED_PROVIDER_LISTS = ['content_blocks', 'thinking_blocks', 'provider_tool_results', 'provider_tool_calls'] as const;
 
 /**
  * A stored row without the STRUCTURAL cache marks of the provider content it
@@ -337,14 +339,16 @@ const REPLAYED_PROVIDER_LISTS = ['content_blocks', 'thinking_blocks', 'provider_
  * sensitive mode's conversation before a cache mark. Applied when a row is
  * written and whenever one is read, so rows stored earlier are cleaned too.
  *
- * Only marks are removed: a block's own `cache_control`, and that of each
- * block in its `content` list (a result's blocks: a provider-tool result, a
- * `tool_result`, any entry of `provider_tool_results`, whatever its type is
- * called; the position decides, not the type). Nothing inside a block's
- * other fields is touched: a tool call's `input` is what the model sent and
- * what ran, and an argument named `cache_control` there is kept byte for
- * byte, as is every other field (a thinking `signature` included). The row
- * is returned as it is when there is nothing to remove.
+ * Removed: a block's own `cache_control`, and every one inside a result's
+ * `content` at any depth (a provider-tool result, a `tool_result`, any entry
+ * of `provider_tool_results`, whatever its type is called; a block whose
+ * `content` is a list, or whose type ends in `_tool_result`, is a result).
+ * A provider-tool call entry's `data` block is read the same way. Tool
+ * output is the provider's data, never the caller's mark. Nothing else is
+ * touched: a tool call's `input` is what the model sent and what ran, and an
+ * argument named `cache_control` there is kept byte for byte, as is every
+ * other field (a thinking `signature` included). The row is returned as it
+ * is when there is nothing to remove.
  */
 export function withoutReplayedCacheMarks(message: JsonObject): JsonObject {
   const content = message.additional_content;
@@ -352,9 +356,11 @@ export function withoutReplayedCacheMarks(message: JsonObject): JsonObject {
   let changed: JsonObject | null = null;
   for (const list of REPLAYED_PROVIDER_LISTS) {
     const value = (content as JsonObject)[list];
-    if (!Array.isArray(value) || !value.some(markedBlock)) continue;
+    if (!Array.isArray(value)) continue;
+    const unmarked = value.map(list === 'provider_tool_calls' ? unmarkedCall : unmarkedBlock);
+    if (unmarked.every((entry, at) => entry === value[at])) continue;
     changed ??= { ...(content as JsonObject) };
-    changed[list] = value.map(unmarkedBlock);
+    changed[list] = unmarked;
   }
   return changed === null ? message : { ...message, additional_content: changed };
 }
@@ -362,16 +368,12 @@ export function withoutReplayedCacheMarks(message: JsonObject): JsonObject {
 const isBlock = (value: unknown): value is JsonObject => typeof value === 'object' && value !== null && !Array.isArray(value);
 const hasOwnMark = (block: JsonObject): boolean => Object.prototype.hasOwnProperty.call(block, 'cache_control');
 /**
- * A block whose `content` is a list of blocks: a result of any type. A tool
- * call keeps its arguments in `input`, which is never read here.
+ * A result: a block whose `content` is a list of blocks, or whose type ends
+ * in `_tool_result` (a `web_fetch_tool_result` holds one object). A tool call
+ * keeps its arguments in `input`, which is never read here.
  */
-const isToolResultBlock = (block: JsonObject): boolean => Array.isArray(block.content);
-
-function markedBlock(value: unknown): boolean {
-  if (!isBlock(value)) return false;
-  if (hasOwnMark(value)) return true;
-  return isToolResultBlock(value) && Array.isArray(value.content) && value.content.some((inner) => isBlock(inner) && hasOwnMark(inner));
-}
+const isToolResultBlock = (block: JsonObject): boolean =>
+  Array.isArray(block.content) || (typeof block.type === 'string' && block.type.endsWith('_tool_result'));
 
 function withoutOwnMark(block: JsonObject): JsonObject {
   if (!hasOwnMark(block)) return block;
@@ -379,9 +381,37 @@ function withoutOwnMark(block: JsonObject): JsonObject {
   return rest;
 }
 
+/** Every mark inside tool output, at any depth. The same value back when there is none. */
+function withoutMarksDeep(value: JsonValue): JsonValue {
+  if (Array.isArray(value)) {
+    const mapped = value.map(withoutMarksDeep);
+    return mapped.every((entry, at) => entry === value[at]) ? value : mapped;
+  }
+  if (!isBlock(value)) return value;
+  let changed = hasOwnMark(value);
+  const copy: JsonObject = {};
+  for (const [key, child] of Object.entries(value)) {
+    if (key === 'cache_control' || child === undefined) continue;
+    const mapped = withoutMarksDeep(child);
+    if (mapped !== child) changed = true;
+    copy[key] = mapped;
+  }
+  return changed ? copy : value;
+}
+
 function unmarkedBlock(value: JsonValue): JsonValue {
   if (!isBlock(value)) return value;
   const block = withoutOwnMark(value);
-  if (!isToolResultBlock(block) || !Array.isArray(block.content)) return block;
-  return { ...block, content: block.content.map((inner) => (isBlock(inner) ? withoutOwnMark(inner) : inner)) };
+  if (!isToolResultBlock(block) || block.content === undefined) return block;
+  const content = withoutMarksDeep(block.content);
+  return content === block.content ? block : { ...block, content };
+}
+
+/** A provider-tool call entry: its own mark, and its `data` block read as any other. */
+function unmarkedCall(value: JsonValue): JsonValue {
+  if (!isBlock(value)) return value;
+  const entry = withoutOwnMark(value);
+  if (!isBlock(entry.data)) return entry;
+  const data = unmarkedBlock(entry.data);
+  return data === entry.data ? entry : { ...entry, data };
 }

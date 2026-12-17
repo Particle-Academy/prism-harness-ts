@@ -125,6 +125,8 @@ export type HarnessErrorCode =
   | 'agent_spend_ceiling_exceeded'
   /** A run asked for more prompt caching than its mode allows (G-391.2). The same code in every language. */
   | 'cache_policy_widened'
+  /** A run named a provider tool its mode does not declare, or named them in a malformed way. The same code in every language. */
+  | 'provider_tool_undeclared'
   /** An agent plan operation was refused (G-360); the same codes in every language. */
   | import('./plans/refusal.js').PlanRefusalCode
   /** Plans are off for this session: the host config or the mode does not turn them on (G-360). */
@@ -145,7 +147,7 @@ export const HARNESS_ERROR_CODES = [
   'task_lease_invalid', 'task_not_found', 'task_already_terminal', 'task_lease_not_held', 'task_outcome_invalid',
   'attachment_by_reference', 'attachment_not_media', 'attachment_empty', 'attachment_without_prompt',
   'structured_unreadable', 'structured_schema_violation', 'budget_unpriced', 'agent_spend_ceiling_exceeded',
-  'cache_policy_widened', 'plan.disabled',
+  'cache_policy_widened', 'provider_tool_undeclared', 'plan.disabled',
 ] as const satisfies readonly HarnessErrorCode[];
 
 // Every non-plan code in the type is in the list: a code added to the type

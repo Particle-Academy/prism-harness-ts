@@ -14,6 +14,7 @@ import { pausedApprovalIds, stepRequests, storedBinding } from './thread-rows.js
 import type { ModelBinding } from './subagents.js';
 import type { AgentRuntime } from './runtime.js';
 import { PlansDisabled } from './plans/refusal.js';
+import { requestedProviderTools } from './provider-tools.js';
 import type { PlanHandle, Plans } from './plans/plans.js';
 
 /**
@@ -229,6 +230,33 @@ export class Session {
 
   async usingCache(policy: CachePolicy | null): Promise<this> {
     return this.#write('cache', policy === null ? null : policy.toArray());
+  }
+
+  /**
+   * The provider tools this session's runs keep, by name, or null for all
+   * the mode declares. A run may NARROW its mode's provider tools and never
+   * add one: a name the mode does not declare is refused with
+   * `provider_tool_undeclared` when the run starts.
+   */
+  async providerTools(): Promise<string[] | null> {
+    const names = (await this.state()).provider_tools;
+    if (names === undefined || names === null) return null;
+    try {
+      return requestedProviderTools(names);
+    } catch {
+      // A stored list that no longer reads is the narrowest one, never the mode's.
+      return [];
+    }
+  }
+
+  /**
+   * Narrow the provider tools this session's runs send to the ones named;
+   * null for all the mode declares. Names only: a run cannot supply a
+   * declaration, so it cannot add a tool or widen one's options. Refused
+   * with `provider_tool_undeclared` when it is not a list of names.
+   */
+  async usingProviderTools(names: readonly string[] | null): Promise<this> {
+    return this.#write('provider_tools', requestedProviderTools(names));
   }
 
   async state(): Promise<JsonObject> {
