@@ -61,6 +61,21 @@ describe('a host-recorded value with no JSON form', () => {
     });
   }
 
+  for (const [label, row] of [
+    ['a row whose toJSON() returns a string', () => ({ type: 'user', content: 'hi', toJSON: () => 'a row' })],
+    ['a row whose toJSON() returns a list', () => ({ type: 'user', content: 'hi', toJSON: () => [1] })],
+  ] as [string, () => JsonObject][]) {
+    it(`a row that is not a JSON object once serialised is refused with a TypeError, and nothing is written: ${label}`, async () => {
+      const s = session();
+      await s.thread().record([{ type: 'user', content: 'before' }]);
+      const before = await s.thread().messages();
+
+      await expect(s.thread().record([{ type: 'user', content: 'with it' }, row()])).rejects.toBeInstanceOf(TypeError);
+
+      expect(await s.thread().messages()).toEqual(before);
+    });
+  }
+
   it('control: the same rows with plain values are recorded', async () => {
     const s = session();
     await s.thread().record([{ type: 'user', content: 'hi', additional_content: { n: 10 } }]);

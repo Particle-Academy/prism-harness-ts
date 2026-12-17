@@ -572,7 +572,7 @@
 
 ## 0.12.0
 
-Includes every fix released on the 0.11 line in 0.11.1 and 0.11.2.
+Includes every fix released on the 0.11 line in 0.11.1, 0.11.2 and 0.11.3.
 
 ### Changed: one authority for a run's step allowance (G-387)
 
