@@ -670,19 +670,44 @@ harness run no longer owns the session lock."), and it records no failure of
 its own. A call it had started reads "Tool call was interrupted, it may have
 run". Set `lock_ttl` above your longest tool call.
 
-A resume (an empty prompt) while another run on the session still holds its
-lease is refused with a `HarnessError` coded `run_live` ("This run may not
+A resume (an empty prompt, or `streamDecision()`) while another run on the
+session still holds its lease, the same parked run resumed by another worker
+included, is refused with a `HarnessError` coded `run_live` ("This run may not
 resume (run_live): another run on its session is still live."), and nothing is
-written; this is the TypeScript port's name for the refusal of a concurrent
-resume. Resume again once
+written: `streamDecision()` records no decision first. This is the TypeScript
+port's name for the refusal of a concurrent resume. Resume again once
 that run has ended. A new message during a live run is not refused. Writes you
 make yourself through `thread().record()` are never refused. The lease is
 timed by the runtime's `clock` option (whole Unix seconds; the system clock by
-default). The lease is checked again immediately before each of the run's own
-writes, so a store whose locks expire cannot let a write land after another
-worker took the session. Renewing the lease writes only the lease record, and
-the run's own state writes start from what is stored at that moment, so a
-model, mode or capability another worker sets during a run is kept.
+default). Renewing the lease writes only the lease record, and the run's own
+state writes start from what is stored at that moment, so a model, mode or
+capability another worker sets during a run is kept, and a run that no longer
+holds its lease does not end the run another worker began.
+
+Each of the run's own writes (its thread rows and its run state) is made only
+while the lease is still the one it took. The built-in stores check that and
+write in ONE step: `SessionStore` has two optional methods,
+
+```ts
+putIfLease?(key: string, payload: JsonObject, leaseKey: string, token: string, ttlSeconds?: number | null): Promise<boolean>;
+appendLogIfLease?(key: string, entries: readonly JsonObject[], leaseKey: string, token: string): Promise<boolean>; // on an append-log store
+```
+
+Each reads `leaseKey` in the same store, and writes only when it holds an
+object whose `token` is `token`, returning true; otherwise it writes nothing
+and returns false (it never throws for a lost lease). The check and the write
+must not be separable: hold `<leaseKey>-lock` (your `withLock`) across both, as
+`MemorySessionStore` and `FileSessionStore` do, or use a transaction. The
+harness keeps the lease token where each store can read it: the lease record
+in the store it locks in, and a copy at `<sessionKey>:lease-mirror` in any
+other store.
+
+A store of your own without these methods still works. The harness then checks
+the lease just before an ordinary `put` or `appendLog`, which leaves a window:
+another worker that takes the session while that one store call is in flight
+can have the write land anyway. It says so once per store, through
+`console.warn`. Implement `putIfLease` (and `appendLogIfLease` on an append-log
+store) to close it.
 
 A decision must answer an approval the session is waiting on. `recordApproval()`,
 `recordDecisions()` and `streamDecision()` reject with a `HarnessError` coded

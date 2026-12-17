@@ -25,12 +25,25 @@
   is no row. A reused id under another tool or with other arguments is
   another call, and two identical calls in one row both stay. A host row's
   provider content that is not its own is not sent.
-- The run lease is proved again immediately before each of the run's own
-  writes, so a write is refused when the session changed hands while the write
-  was being prepared (a store whose locks expire).
+- Each of the run's own writes, its thread rows and its run state (its end
+  and its step sequence included), is made only while the lease is still the
+  one it took, so a write is refused when the session changed hands while the
+  write was being prepared or made (a store whose locks expire). New optional
+  `SessionStore.putIfLease()` and `appendLogIfLease()` make the check and the
+  write one step; `MemorySessionStore` and `FileSessionStore` implement them.
+  A store without them is still supported, with a narrower check and a
+  one-time `console.warn` (README, "The run lease").
+- A resume of the same parked run on another worker while the first is still
+  live is refused with `run_live`, and `streamDecision()` refuses it before it
+  records any decision.
 - Session state the run writes (its run record) is changed from what is
   stored at that moment, under the state's lock, so a model, provider, mode or
-  capability another worker changed during the run is kept.
+  capability another worker changed during the run is kept; so is the mode a
+  sub-agent start writes, confirms or puts back.
+- A host's exact copy of a parked step does not end that step: its approvals
+  stay pending and its calls run once.
+- A result recorded for a call whose arguments are not a JSON object carries
+  `{}` as its `args`.
 - A paused call whose tool the mode lists but nothing supplies to the session
   (or the authorizer does not offer) is answered "Tool call was not run because
   its tool is not offered" when the run resumes. That is its one outcome
