@@ -1549,10 +1549,23 @@ export class AgentRuntime {
       // the cleanup; a host's error with that code fails the run as any other.
       const lost = HarnessError.isLeaseLost(error);
 
+      // A failed end the fence refuses (the lease was lost after the error)
+      // is the same lease loss: nothing is announced, and the caller gets it,
+      // as on the cancel path above.
+      let endLost: unknown = null;
       try {
         if (!lost) await session.failRun(runId, failure);
-      } catch {
-        // The event is still emitted and the error still reaches the caller.
+      } catch (refusal) {
+        if (HarnessError.isLeaseLost(refusal)) endLost = refusal;
+        // Otherwise the event is still emitted and the error still reaches the caller.
+      }
+      if (endLost !== null) {
+        try {
+          await releaseHolds();
+        } catch {
+          // Each settle reports its own failure.
+        }
+        throw endLost;
       }
       // A cancel set before the run's end turned it cancelled (G-285): its
       // end is announced as one, never as run.failed.

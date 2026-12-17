@@ -1114,8 +1114,10 @@ export class Session {
       // cancel lock every slot write of this build takes (ruling R5).
       // Only the slot that holds it: a runner start's provisional run is
       // never overwritten by the run it replaced.
-      // Written through the run's fenced state write (G-472 W2b F2), from the
-      // slot as stored at the write.
+      // A guarded plain put, not a fenced one: a parked run holds no lease,
+      // so there is none to assert. It is decided from the slot as stored at
+      // the write, under the state lock, and writes nothing unless that slot
+      // is still this run's, still running.
       if (legacyParked && stored !== null && stored.id === runId && !Object.hasOwn(stored, 'provisional')) {
         await this.#changeState((now) => {
           const slot = now.run;
@@ -1599,7 +1601,13 @@ export class Session {
     const token = runId === undefined ? undefined : this.#runLeases.get(runId);
     await this.#ephemeral.withLock(name, async () => {
       const next = await change((await this.#ephemeral.get(name)) ?? {});
-      if (next === null) return;
+      if (next === null) {
+        // A run's own write that finds nothing to change still asserts its
+        // lease: a run that lost it learns so here, and announces nothing,
+        // rather than reading the slot another worker now holds as "not mine".
+        if (token !== undefined && !(await this.holdsRunLease(token))) throw HarnessError.sessionLockLost();
+        return;
+      }
       if (token === undefined) {
         await this.#ephemeral.put(name, next, this.#ttlSeconds);
       } else if (this.#ephemeral.putIfLease !== undefined) {
