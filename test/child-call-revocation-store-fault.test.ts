@@ -37,9 +37,10 @@ class FaultyStore extends FileSessionStore {
   }
 }
 
-async function world(later: LlmResponse[], options: {fault?: boolean; deny?: Name[]} = {}) {
-  const state = {granted: true, requests: 0, handlers: {lookup: 0, other: 0, extra: 0} as Record<Name, number>};
-  const names: Name[] = ['lookup', 'other', 'extra'];
+async function world(later: LlmResponse[], options: {fault?: boolean; deny?: Name[]; names?: string[]; revoked?: string} = {}) {
+  const names = (options.names ?? ['lookup', 'other', 'extra']) as Name[];
+  const revokedName = options.revoked ?? 'lookup';
+  const state = {granted: true, requests: 0, handlers: Object.fromEntries(names.map(name => [name, 0])) as Record<Name, number>};
   const client = async (): Promise<LlmResponse> => {
     state.requests += 1;
     if (state.requests === 1) return {text: '', finishReason: 'tool_calls', costUsd: 0, toolCalls: names.map(name => ({id: `c-${name}`, name, arguments: {}}))};
@@ -54,7 +55,7 @@ async function world(later: LlmResponse[], options: {fault?: boolean; deny?: Nam
   });
   const tools = new ToolRegistry();
   for (const name of names) tools.register({name, handle: () => { state.handlers[name] += 1; return `ran:${name}`; }});
-  const authorizer = new ToolAuthorizer({enabled: true, offer: () => true, call: (_s, tool) => tool.name !== 'lookup' || state.granted});
+  const authorizer = new ToolAuthorizer({enabled: true, offer: () => true, call: (_s, tool) => tool.name !== revokedName || state.granted});
   const directory = await mkdtemp(join(tmpdir(), 'g500-'));
   const store = new FaultyStore(directory);
   const harness = new PrismHarness({drivers: {memory: () => new MemorySessionStore(), files: () => store}, stores: {ephemeral: 'files', durable: 'files'}});
@@ -88,7 +89,7 @@ async function world(later: LlmResponse[], options: {fault?: boolean; deny?: Nam
   }
   store.armed = false;
 
-  return {state, store, runtime, child, ids, first, seen, resumed: seen.slice(mark)};
+  return {state, store, runtime, child, ids, first, seen, resumed: seen.slice(mark), directory};
 }
 
 describe('G-500: approvals a failed run consumed never run, even when its answers were never written', () => {
@@ -111,7 +112,7 @@ describe('G-500: approvals a failed run consumed never run, even when its answer
       // supersedes the paused step (DECISION B) and denies them as replaced.
       if (prompt === '') {
         const rows = JSON.stringify((await w.child().thread().messages()).map(entry => entry.message));
-        expect(rows).toContain('Not run: the run this approval was decided into ended failed.');
+        expect(rows).toContain('Not run: the run this call was approved in ended failed.');
       }
     });
   }
@@ -137,6 +138,64 @@ describe('G-500: a person denial in the failed step stays a person denial', () =
     const results = (await w.child().thread().messages()).map(entry => entry.message)
       .flatMap(row => (Array.isArray(row.tool_results) ? row.tool_results : []) as {tool_name?: string; result?: string}[]);
     expect(results.find(result => result.tool_name === 'other')?.result).toBe('not this one');
+  });
+});
+
+/*
+ * G-500: the record of the run an approval was decided into may be missing
+ * or aged out. Then the resume fails closed: the approval never runs.
+ */
+describe('G-500: a missing run record fails closed', () => {
+  it('the records of the failed run are gone: C and D still never run', async () => {
+    const w = await world([]);
+    expect(w.store.faults).toBeGreaterThan(0);
+    // Every durable record of a run's status or membership, gone (aged out).
+    const key = w.child().key();
+    await w.store.forget(`${key}:failed-runs`);
+    await w.store.forget(`${key}:run-trees`);
+    await w.runtime.send(w.child(), '').catch(() => undefined);
+
+    expect(w.state.handlers).toEqual({lookup: 0, other: 0, extra: 0});
+    const rows = JSON.stringify((await w.child().thread().messages()).map(entry => entry.message));
+    expect(rows).toContain('Not run: the run this call was approved in ended failed.');
+  });
+});
+
+/*
+ * Finding 2, the scenario of the reference: alpha approved, bravo approved
+ * then revoked, charlie denied by the host, delta approved. The resume is a
+ * NEW run that fails: only delta gets a policy tool_denied; bravo gets no
+ * tool_denied, and charlie keeps the person denial.
+ */
+describe('G-500 finding 2: alpha / bravo / charlie / delta', () => {
+  it('results, the events of the resume run, and the policy payload', async () => {
+    const w = await world([], {fault: false, names: ['alpha', 'bravo', 'charlie', 'delta'], revoked: 'bravo', deny: ['charlie' as Name]});
+    const parked = w.seen.filter(event => 'runId' in event && event.type === 'run.started').map(event => (event as {runId: string}).runId);
+    const failed = w.resumed.find(event => event.type === 'run.failed') as {runId: string} | undefined;
+
+    expect((w.first as {code?: string}).code).toBe('call_not_authorized');
+    expect(failed).toBeDefined();
+    expect(parked.slice(0, 1)).not.toContain(failed!.runId);
+    const results = Object.fromEntries((await w.child().thread().messages()).map(entry => entry.message)
+      .flatMap(row => (Array.isArray(row.tool_results) ? row.tool_results : []) as {tool_name: string; result: string}[])
+      .map(result => [result.tool_name, result.result]));
+    expect(results).toEqual({
+      alpha: 'ran:alpha',
+      bravo: 'Not run: this call to bravo is not authorized.',
+      charlie: 'not this one',
+      delta: 'Not run: an earlier call in this step was refused by the tool authorization policy, and the subagent run ended.',
+    });
+    const denied = w.resumed.filter(event => event.type === 'tool_denied') as unknown as {tool: string; decidedBy: string}[];
+    expect(denied.filter(event => event.tool === 'bravo')).toEqual([]);
+    expect(denied.filter(event => event.decidedBy === 'policy').map(event => event.tool)).toEqual(['delta']);
+    const policy = w.resumed.find(event => event.type === 'tool_denied' && (event as {tool: string}).tool === 'delta');
+    expect(policy).toEqual({
+      type: 'tool_denied', runId: failed!.runId, sessionKey: w.child().key(), policyRevision: '', server: null, tool: 'delta',
+      argsDigest: expect.stringMatching(/^sha256:[0-9a-f]{64}$/), decidedBy: 'policy', harnessAgent: null,
+    });
+    expect(w.resumed.map(event => event.type).filter(type => type.startsWith('run.')).at(-1)).toBe('run.failed');
+    // For the report: every event of the resume run, in order.
+    console.log('G500-TS-RESUME ' + JSON.stringify(w.resumed.map(event => `${event.type}${'tool' in event ? ':' + String(event.tool) + ':' + String((event as {decidedBy?: string}).decidedBy) : ''}`)));
   });
 });
 
