@@ -77,6 +77,9 @@ const ROW_MARKS: readonly string[] = [ANSWERS_STEP_KEY, STARTED_KEY, ENDED_BY_ST
   // the session's own binding and tree, with the legacy tool scope, and none
   // of these is carried onto the runtime's next parked row.
   'harness_binding', 'harness_tool_names', 'harness_tree', 'harness_plan_ledger', 'harness_agent_spend',
+  // The skills the parking run read (G-391.4): only the runtime's own park
+  // releases held-back tools through it.
+  'harness_skills_read',
   // The reference's own marks (0.26.x replaced, its write-ahead journal):
   // never written here, read as absent on any row the runtime did not write.
   'harness_replaced', 'harness_journal'];

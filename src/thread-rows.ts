@@ -66,6 +66,9 @@ export type ApprovalRequestEntry = {
  */
 export const CALL_BINDING_KEY = 'harness_call';
 
+/** The skills the parking run read, on the row the runtime parked on (sorted, unique, written only when any). */
+export const SKILLS_READ_KEY = 'harness_skills_read';
+
 /** The digest a binding holds for a call's arguments, as stored (a JSON string decoded first). @internal */
 export function callArgsDigest(args: JsonValue | undefined): string {
   return `sha256:${createHash('sha256').update(canonicalJson(usableArguments(args) ?? {}), 'utf8').digest('hex')}`;
@@ -1631,6 +1634,24 @@ function revocableApprovalIds$(rows: readonly JsonObject[]): string[] {
 }
 
 /** Stored approval authority, kept separate from the provider replay view. */
+/**
+ * The skills the run that parked the paused step read, as the runtime
+ * recorded them on the row it parked on (SKILLS_READ_KEY): empty for a row
+ * the runtime did not write (its marks read as absent), a row with no
+ * record, or entries that are not non-empty strings.
+ *
+ * @internal
+ */
+export function pausedSkillsRead(rows: readonly JsonObject[]): string[] {
+  const step = pausedStepIndex(rows);
+  if (step === null) return [];
+  const row = rows[step]!;
+  if (row.harness !== true) return [];
+  const read = row[SKILLS_READ_KEY];
+  if (!Array.isArray(read)) return [];
+  return [...new Set(read.filter((skill): skill is string => typeof skill === 'string' && skill !== ''))];
+}
+
 function approvalToolScope$(rows: readonly JsonObject[]): { names: string[]; legacy: boolean; requested: string[] } | null {
   // The paused step (G-397), as stored, and the same row in the view (which
   // folds a 0.3.0 request row into the assistant row before it).

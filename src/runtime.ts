@@ -9,7 +9,7 @@ import type { Clock } from './store-task-source.js';
 import type { Thread, ThreadMessage } from './thread.js';
 import {
   assistantRow,
-  approvalToolScope, approvalRunSteps, pausedRunState, turnDecisions,
+  approvalToolScope, approvalRunSteps, pausedRunState, turnDecisions, pausedSkillsRead, SKILLS_READ_KEY,
   threadView,
   replayView,
   requestView,
@@ -1682,7 +1682,7 @@ export class AgentRuntime {
       // G-391.4: the tools the mode's skills declare are held back from the
       // resolved offer until a skill_read of the skill succeeds in this run.
       const toolOffer = new ToolOffer();
-      offered = toolOffer.settle(offered, this.#declared(mode), scoped);
+      offered = toolOffer.settle(offered, this.#declared(mode), scoped, scoped ? pausedSkillsRead(stored) : []);
       const called: string[] = [];
 
       // The tools this turn calls run inside it: a subagent tool reads the
@@ -2066,6 +2066,10 @@ export class AgentRuntime {
       // and items), so the runtime does not seal it a second time.
       if (requests.length > 0) {
         row.harness_tool_names = offered.map(tool => tool.name);
+        // The skills this run read (G-391.4), the parking run's a resume
+        // carried included: only these release a held-back tool on its resume.
+        const read = toolOffer?.skillsRead() ?? [];
+        if (read.length > 0) row[SKILLS_READ_KEY] = read;
         // The steps this run has used, its children's included, which its
         // resume continues from; and what it has left of its allowance, plan
         // narrowing included, which nothing reads to decide a budget (G-387).
