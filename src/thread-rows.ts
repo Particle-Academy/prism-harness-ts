@@ -493,32 +493,38 @@ export function threadView(rows: readonly JsonObject[]): JsonObject[] {
 const STORED_RESULT_NAMES = new WeakMap<ToolResultRow, readonly string[]>();
 
 /**
- * A step's results in the order of its calls (G-540), when its call ids
- * repeat and every result can be placed; the same rule in every language.
+ * A step's results in the order of its calls (G-540, reorder rule v2), when
+ * its call ids repeat and every result can be placed; the same rule in every
+ * language.
  *
- * A result is placed at the step's ONLY call with its id; where the id
- * repeats, at the ONLY call with that id and the tool name the result was
- * STORED with (the readers' fold gives each result its assigned call's
- * name, and that assignment may use arguments; arguments never decide the
- * order). If any result cannot be placed (no name, several same-id calls
- * with its name, no call with its id, or a call another result already
- * took), the whole step keeps its row order. A step whose call ids are all
- * distinct is never reordered. The sort is stable. The wire pairing then
- * pairs in order and refuses any contradiction (wire-ids.ts).
+ * A result whose id has one call in the step goes to that call. Where the id
+ * repeats, the results with that id and the tool name they were STORED with
+ * fill the step's calls with that id and name in row order (the readers'
+ * fold gives each result its assigned call's name, and that assignment may
+ * use arguments; arguments never decide the order). A result is unplaceable
+ * when its id repeats and it has no name, when no call has its id, or when
+ * its (id, name) group has more results than calls; then the whole step
+ * keeps its row order. A step whose call ids are all distinct is never
+ * reordered. The sort is stable. The wire pairing then pairs in order and
+ * refuses any contradiction (wire-ids.ts).
  */
 function inCallOrder(row: ToolResultRow, step: AssistantRow, stored: readonly string[] | undefined = STORED_RESULT_NAMES.get(row)): ToolResultRow {
   const calls = step.tool_calls;
   if (new Set(calls.map((call) => call.id)).size === calls.length) return row;
   if (stored === undefined) return row;
-  const taken = new Set<number>();
+  // By (id, name) group, how many of its calls earlier results filled.
+  const filled = new Map<string, number>();
   const places: number[] = [];
   for (const [k, entry] of row.tool_results.entries()) {
     const withId = calls.flatMap((call, at) => (call.id === entry.tool_call_id ? [at] : []));
     const name = stored[k] ?? '';
-    const named = withId.length === 1 ? withId : name === '' ? [] : withId.filter((at) => calls[at]!.name === name);
-    if (named.length !== 1 || taken.has(named[0]!)) return row;
-    taken.add(named[0]!);
-    places.push(named[0]!);
+    if (withId.length === 0 || (withId.length > 1 && name === '')) return row;
+    const group = withId.length === 1 ? withId : withId.filter((at) => calls[at]!.name === name);
+    const key = JSON.stringify([entry.tool_call_id, withId.length === 1 ? null : name]);
+    const next = filled.get(key) ?? 0;
+    if (next >= group.length) return row;
+    filled.set(key, next + 1);
+    places.push(group[next]!);
   }
   const order = places.map((place, k) => [place, k] as const).sort((a, b) => a[0] - b[0] || a[1] - b[1]);
   if (order.every(([, k], at) => k === at)) return row;
