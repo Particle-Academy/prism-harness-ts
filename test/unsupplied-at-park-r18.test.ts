@@ -104,16 +104,22 @@ describe('G-493: a call whose tool no source supplied when its step parked never
     expect(step[FLAG]).toEqual([{ tool_call_id: 'h1', approval_id: 'apr_h' }]);
   });
 
-  it('a parking step recorded with no runtime to ask what is offered is refused, offer_probe_required, and nothing is written', async () => {
+  it('a parking step recorded with no runtime to ask what is offered is recorded, and can only be denied', async () => {
     for (const write of ['a harness with no runtime registered', 'a thread reached without its session'] as const) {
       const r = rig(false);
       await r.session().thread().record([{ type: 'user', content: 'Weather?' }]);
       const thread = write === 'a harness with no runtime registered' ? r.session().thread() : new Thread(r.durable as SessionStore, `${r.session().key()}:thread`);
-      const refused = await thread.record([hostStep()]).then(() => 'recorded', (error: { code?: string }) => String(error.code));
+      const recorded = await thread.record([hostStep()]).then(() => 'recorded', (error: { code?: string }) => String(error.code));
 
-      expect(refused, write).toBe('offer_probe_required');
-      expect((await r.session().thread().messages()).map(({ message }) => message.type), write).toEqual(['user']);
-      expect(pendingApprovalIds(await r.session().thread().readerRows()), write).toEqual([]);
+      expect(recorded, write).toBe('recorded');
+      expect(pendingApprovalIds(await r.session().thread().readerRows()), write).toEqual(['apr_h']);
+      // A host's step: an approval of it is refused, nothing recorded.
+      await expect(recordApproval(r.session(), 'apr_h', true), write).rejects.toMatchObject({ code: 'offer_probe_required' });
+      await recordApproval(r.session(), 'apr_h', false);
+      r.registerPhantom();
+      await r.runtime.send(r.session(), '');
+      expect(r.ran, write).toEqual([]);
+      expect(await outcomes(r.session(), 'h1'), write).toEqual(['User denied tool execution']);
     }
   });
 
