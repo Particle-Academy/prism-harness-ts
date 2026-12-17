@@ -1130,7 +1130,7 @@
         "py": null
       },
       "agrees": false,
-      "notes": "G-387 round 15. A host records a later step reusing the running call's id and tool (other arguments) while the approved call runs; the call has its started row, so the step write denies nothing. The run's result row lands after the host's step and carries the harness mark naming the step it answers (position 2): the replay places it with that step, never with the later one, and the started row is never sent. 0.10.0 (G-540): the replay sends each call under a wire id no earlier row of the request used: a repeated id becomes <id>_<n>, its results follow it, and the rows as stored are unchanged. Provenance: php is the pinned expectation (the PHP replay before this change with the pinned form applied, or composed for an in_run row), not yet recorded from a PHP build that has the change; ts is recorded from prism-harness-ts (fix/request-wire-ids, src at 9516305); py is not yet recorded (null). agrees is false until every language records it."
+      "notes": "G-387 round 15. A host records a later step reusing the running call's id and tool (other arguments) while the approved call runs; the call has its started row, so the step write denies nothing. The run's result row lands after the host's step and carries the harness mark naming the step it answers (position 2): the replay places it with that step, never with the later one, and the started row is never sent. 0.10.0 (G-540): the replay sends each call under a wire id no earlier row of the request used: a repeated id becomes <id>_<n>, its results follow it, and the rows as stored are unchanged. Provenance (suites/harness-thread-rows/provenance.json): php is recorded from prism-harness 0341eff, which has the change; ts from prism-harness-ts 431db2b; py is not yet recorded (null). agrees is false until every language records it."
     },
     {
       "id": "thr-0019",
@@ -1536,7 +1536,7 @@
         "py": null
       },
       "agrees": false,
-      "notes": "G-401 (recommended option) and G-408 (G-387 round 15). An approval and then a denial for apr_1: the replay sends the DENIAL wherever a decision for apr_1 appears. A later step that repeats apr_1's request asks for nothing (an approval belongs to the step that first asked for it): it is replayed with no requests. The first step reads replaced. 0.10.0 (G-540): the replay sends each call under a wire id no earlier row of the request used: a repeated id becomes <id>_<n>, its results follow it, and the rows as stored are unchanged. Provenance: php is the pinned expectation (the PHP replay before this change with the pinned form applied, or composed for an in_run row), not yet recorded from a PHP build that has the change; ts is recorded from prism-harness-ts (fix/request-wire-ids, src at 9516305); py is not yet recorded (null). agrees is false until every language records it."
+      "notes": "G-401 (recommended option) and G-408 (G-387 round 15). An approval and then a denial for apr_1: the replay sends the DENIAL wherever a decision for apr_1 appears. A later step that repeats apr_1's request asks for nothing (an approval belongs to the step that first asked for it): it is replayed with no requests. The first step reads replaced. 0.10.0 (G-540): the replay sends each call under a wire id no earlier row of the request used: a repeated id becomes <id>_<n>, its results follow it, and the rows as stored are unchanged. Provenance (suites/harness-thread-rows/provenance.json): php is recorded from prism-harness 0341eff, which has the change; ts from prism-harness-ts 431db2b; py is not yet recorded (null). agrees is false until every language records it."
     },
     {
       "id": "thr-0025",
@@ -3977,7 +3977,7 @@
         "py": null
       },
       "agrees": false,
-      "notes": "G-387 round 18, A3. One assignment for the readers and for what is sent, row by row: row 1's result (other arguments) answers the first open call by id and tool, A; row 2's result carries A's own arguments, so it is A's again (a repeated result) and is not sent. B has no outcome and the host user row replaced it. Before: row 2's result was sent as B's. 0.10.0 (G-540): the replay sends each call under a wire id no earlier row of the request used: a repeated id becomes <id>_<n>, its results follow it, and the rows as stored are unchanged. Provenance: php is the pinned expectation (the PHP replay before this change with the pinned form applied, or composed for an in_run row), not yet recorded from a PHP build that has the change; ts is recorded from prism-harness-ts (fix/request-wire-ids, src at 9516305); py is not yet recorded (null). agrees is false until every language records it."
+      "notes": "G-387 round 18, A3. One assignment for the readers and for what is sent, row by row: row 1's result (other arguments) answers the first open call by id and tool, A; row 2's result carries A's own arguments, so it is A's again (a repeated result) and is not sent. B has no outcome and the host user row replaced it. Before: row 2's result was sent as B's. 0.10.0 (G-540): the replay sends each call under a wire id no earlier row of the request used: a repeated id becomes <id>_<n>, its results follow it, and the rows as stored are unchanged. Provenance (suites/harness-thread-rows/provenance.json): php is recorded from prism-harness 0341eff, which has the change; ts from prism-harness-ts 431db2b; py is not yet recorded (null). agrees is false until every language records it."
     },
     {
       "id": "thr-0050",
@@ -4071,7 +4071,7 @@
         "py": null
       },
       "agrees": false,
-      "notes": "G-387 round 18, coordinator ruling 6. The host step's first call is an exact copy of the runtime call, which is still OPEN (no result), so it is a copy and no call (G-418); the second (other arguments) is kept. Within a row, every result carrying its call's arguments is assigned first, then id and tool, then id: r2 answers the kept call, and r1 (computed for the dropped copy) answers no call and is not sent. 0.10.0 (G-540): the replay sends each call under a wire id no earlier row of the request used: a repeated id becomes <id>_<n>, its results follow it, and the rows as stored are unchanged. Provenance: php is the pinned expectation (the PHP replay before this change with the pinned form applied, or composed for an in_run row), not yet recorded from a PHP build that has the change; ts is recorded from prism-harness-ts (fix/request-wire-ids, src at 9516305); py is not yet recorded (null). agrees is false until every language records it."
+      "notes": "G-387 round 18, coordinator ruling 6. The host step's first call is an exact copy of the runtime call, which is still OPEN (no result), so it is a copy and no call (G-418); the second (other arguments) is kept. Within a row, every result carrying its call's arguments is assigned first, then id and tool, then id: r2 answers the kept call, and r1 (computed for the dropped copy) answers no call and is not sent. 0.10.0 (G-540): the replay sends each call under a wire id no earlier row of the request used: a repeated id becomes <id>_<n>, its results follow it, and the rows as stored are unchanged. Provenance (suites/harness-thread-rows/provenance.json): php is recorded from prism-harness 0341eff, which has the change; ts from prism-harness-ts 431db2b; py is not yet recorded (null). agrees is false until every language records it."
     },
     {
       "id": "thr-0051",
@@ -4248,7 +4248,7 @@
         "py": null
       },
       "agrees": false,
-      "notes": "G-387 round 18, G-418 (coordinator ruling 1). Only an EXACT copy is no call: a provider may reuse an id for another call (Gemini names a call by its function), so a host step reusing a runtime call's id with other arguments stays a step with its own request and result (G-392). 0.10.0 (G-540): the replay sends each call under a wire id no earlier row of the request used: a repeated id becomes <id>_<n>, its results follow it, and the rows as stored are unchanged. Provenance: php is the pinned expectation (the PHP replay before this change with the pinned form applied, or composed for an in_run row), not yet recorded from a PHP build that has the change; ts is recorded from prism-harness-ts (fix/request-wire-ids, src at 9516305); py is not yet recorded (null). agrees is false until every language records it."
+      "notes": "G-387 round 18, G-418 (coordinator ruling 1). Only an EXACT copy is no call: a provider may reuse an id for another call (Gemini names a call by its function), so a host step reusing a runtime call's id with other arguments stays a step with its own request and result (G-392). 0.10.0 (G-540): the replay sends each call under a wire id no earlier row of the request used: a repeated id becomes <id>_<n>, its results follow it, and the rows as stored are unchanged. Provenance (suites/harness-thread-rows/provenance.json): php is recorded from prism-harness 0341eff, which has the change; ts from prism-harness-ts 431db2b; py is not yet recorded (null). agrees is false until every language records it."
     },
     {
       "id": "thr-0053",
@@ -4435,7 +4435,7 @@
         "py": null
       },
       "agrees": false,
-      "notes": "G-387 round 18, coordinator ruling on string arguments. A stored arguments string that decodes to a JSON object or list IS that value, for the call key (G-418 copies, the exact-args pass) and for what is sent. Here the runtime call (Paris, still open) and the host call (Rome, same id) are two calls: the host step is kept and replaces the open runtime call. Before: both keyed as {} and the Rome call was dropped as a copy. 0.10.0 (G-540): the replay sends each call under a wire id no earlier row of the request used: a repeated id becomes <id>_<n>, its results follow it, and the rows as stored are unchanged. Provenance: php is the pinned expectation (the PHP replay before this change with the pinned form applied, or composed for an in_run row), not yet recorded from a PHP build that has the change; ts is recorded from prism-harness-ts (fix/request-wire-ids, src at 9516305); py is not yet recorded (null). agrees is false until every language records it."
+      "notes": "G-387 round 18, coordinator ruling on string arguments. A stored arguments string that decodes to a JSON object or list IS that value, for the call key (G-418 copies, the exact-args pass) and for what is sent. Here the runtime call (Paris, still open) and the host call (Rome, same id) are two calls: the host step is kept and replaces the open runtime call. Before: both keyed as {} and the Rome call was dropped as a copy. 0.10.0 (G-540): the replay sends each call under a wire id no earlier row of the request used: a repeated id becomes <id>_<n>, its results follow it, and the rows as stored are unchanged. Provenance (suites/harness-thread-rows/provenance.json): php is recorded from prism-harness 0341eff, which has the change; ts from prism-harness-ts 431db2b; py is not yet recorded (null). agrees is false until every language records it."
     },
     {
       "id": "thr-0055",
@@ -4497,7 +4497,7 @@
         "py": null
       },
       "agrees": false,
-      "notes": "G-387 round 18, coordinator ruling on string arguments. A string that does not decode, or any other scalar, is keyed as {\"$raw\": value}, never {}: the host's first call (the same raw value, the runtime call still open) is a copy and is dropped; its second (another raw value) is a call. 0.10.0 (G-540): the replay sends each call under a wire id no earlier row of the request used: a repeated id becomes <id>_<n>, its results follow it, and the rows as stored are unchanged. Provenance: php is the pinned expectation (the PHP replay before this change with the pinned form applied, or composed for an in_run row), not yet recorded from a PHP build that has the change; ts is recorded from prism-harness-ts (fix/request-wire-ids, src at 9516305); py is not yet recorded (null). agrees is false until every language records it."
+      "notes": "G-387 round 18, coordinator ruling on string arguments. A string that does not decode, or any other scalar, is keyed as {\"$raw\": value}, never {}: the host's first call (the same raw value, the runtime call still open) is a copy and is dropped; its second (another raw value) is a call. 0.10.0 (G-540): the replay sends each call under a wire id no earlier row of the request used: a repeated id becomes <id>_<n>, its results follow it, and the rows as stored are unchanged. Provenance (suites/harness-thread-rows/provenance.json): php is recorded from prism-harness 0341eff, which has the change; ts from prism-harness-ts 431db2b; py is not yet recorded (null). agrees is false until every language records it."
     },
     {
       "id": "thr-0056",
@@ -5070,7 +5070,7 @@
         "py": null
       },
       "agrees": false,
-      "notes": "G-540. Two calls of one step share an id. The first keeps it; the second is sent as c1_1, with its own result. Provenance: php is the pinned expectation (the PHP replay before this change with the pinned form applied, or composed for an in_run row), not yet recorded from a PHP build that has the change; ts is recorded from prism-harness-ts (fix/request-wire-ids, src at 9516305); py is not yet recorded (null). agrees is false until every language records it."
+      "notes": "G-540. Two calls of one step share an id. The first keeps it; the second is sent as c1_1, with its own result. Provenance (suites/harness-thread-rows/provenance.json): php is recorded from prism-harness 0341eff, which has the change; ts from prism-harness-ts 431db2b; py is not yet recorded (null). agrees is false until every language records it."
     },
     {
       "id": "thr-0071",
@@ -5173,7 +5173,7 @@
         "py": null
       },
       "agrees": false,
-      "notes": "G-540. An original c1_1 keeps its id; of the two c1 calls the first keeps c1 and the second moves past every used id to c1_2. Provenance: php is the pinned expectation (the PHP replay before this change with the pinned form applied, or composed for an in_run row), not yet recorded from a PHP build that has the change; ts is recorded from prism-harness-ts (fix/request-wire-ids, src at 9516305); py is not yet recorded (null). agrees is false until every language records it."
+      "notes": "G-540. An original c1_1 keeps its id; of the two c1 calls the first keeps c1 and the second moves past every used id to c1_2. Provenance (suites/harness-thread-rows/provenance.json): php is recorded from prism-harness 0341eff, which has the change; ts from prism-harness-ts 431db2b; py is not yet recorded (null). agrees is false until every language records it."
     },
     {
       "id": "thr-0072",
@@ -5271,7 +5271,7 @@
         "py": null
       },
       "agrees": false,
-      "notes": "G-540. A 64-character id is repeated by a later step. <id>_1 would pass 64 characters, so the repeat is sent in the hash form: the id's first 47 characters, an underscore and 16 hex characters of SHA-256. Provenance: php is the pinned expectation (the PHP replay before this change with the pinned form applied, or composed for an in_run row), not yet recorded from a PHP build that has the change; ts is recorded from prism-harness-ts (fix/request-wire-ids, src at 9516305); py is not yet recorded (null). agrees is false until every language records it."
+      "notes": "G-540. A 64-character id is repeated by a later step. <id>_1 would pass 64 characters, so the repeat is sent in the hash form: the id's first 47 characters, an underscore and 16 hex characters of SHA-256. Provenance (suites/harness-thread-rows/provenance.json): php is recorded from prism-harness 0341eff, which has the change; ts from prism-harness-ts 431db2b; py is not yet recorded (null). agrees is false until every language records it."
     },
     {
       "id": "thr-0073",
@@ -5369,7 +5369,7 @@
         "py": null
       },
       "agrees": false,
-      "notes": "G-540. call.x is outside the wire alphabet [A-Za-z0-9_-]: its first use is sent as stored, its repeat in the hash form (callx_ and 16 hex characters). Provenance: php is the pinned expectation (the PHP replay before this change with the pinned form applied, or composed for an in_run row), not yet recorded from a PHP build that has the change; ts is recorded from prism-harness-ts (fix/request-wire-ids, src at 9516305); py is not yet recorded (null). agrees is false until every language records it."
+      "notes": "G-540. call.x is outside the wire alphabet [A-Za-z0-9_-]: its first use is sent as stored, its repeat in the hash form (callx_ and 16 hex characters). Provenance (suites/harness-thread-rows/provenance.json): php is recorded from prism-harness 0341eff, which has the change; ts from prism-harness-ts 431db2b; py is not yet recorded (null). agrees is false until every language records it."
     },
     {
       "id": "thr-0074",
@@ -5467,7 +5467,7 @@
         "py": null
       },
       "agrees": false,
-      "notes": "G-540. A Responses call keeps its item id (fc_1) and call id (call_1) the first time; a later step's repeat is sent as fc_1_1 and call_1_1, and its output names call_1_1. Provenance: php is the pinned expectation (the PHP replay before this change with the pinned form applied, or composed for an in_run row), not yet recorded from a PHP build that has the change; ts is recorded from prism-harness-ts (fix/request-wire-ids, src at 9516305); py is not yet recorded (null). agrees is false until every language records it."
+      "notes": "G-540. A Responses call keeps its item id (fc_1) and call id (call_1) the first time; a later step's repeat is sent as fc_1_1 and call_1_1, and its output names call_1_1. Provenance (suites/harness-thread-rows/provenance.json): php is recorded from prism-harness 0341eff, which has the change; ts from prism-harness-ts 431db2b; py is not yet recorded (null). agrees is false until every language records it."
     },
     {
       "id": "thr-0075",
@@ -5605,7 +5605,7 @@
         "py": null
       },
       "agrees": false,
-      "notes": "G-540. Two different 63-character ids share their first 47 characters and are each repeated. Both repeats take the hash form, and the four wire ids are distinct. Provenance: php is the pinned expectation (the PHP replay before this change with the pinned form applied, or composed for an in_run row), not yet recorded from a PHP build that has the change; ts is recorded from prism-harness-ts (fix/request-wire-ids, src at 9516305); py is not yet recorded (null). agrees is false until every language records it."
+      "notes": "G-540. Two different 63-character ids share their first 47 characters and are each repeated. Both repeats take the hash form, and the four wire ids are distinct. Provenance (suites/harness-thread-rows/provenance.json): php is recorded from prism-harness 0341eff, which has the change; ts from prism-harness-ts 431db2b; py is not yet recorded (null). agrees is false until every language records it."
     },
     {
       "id": "thr-0076",
@@ -5668,7 +5668,7 @@
         "py": null
       },
       "agrees": false,
-      "notes": "G-540, prefix stability: request k. Its replay is the first rows of thr-0077's, byte for byte. Provenance: php is the pinned expectation (the PHP replay before this change with the pinned form applied, or composed for an in_run row), not yet recorded from a PHP build that has the change; ts is recorded from prism-harness-ts (fix/request-wire-ids, src at 9516305); py is not yet recorded (null). agrees is false until every language records it."
+      "notes": "G-540, prefix stability: request k. Its replay is the first rows of thr-0077's, byte for byte. Provenance (suites/harness-thread-rows/provenance.json): php is recorded from prism-harness 0341eff, which has the change; ts from prism-harness-ts 431db2b; py is not yet recorded (null). agrees is false until every language records it."
     },
     {
       "id": "thr-0077",
@@ -5773,7 +5773,7 @@
         "py": null
       },
       "agrees": false,
-      "notes": "G-540, prefix stability: request k+1. The rows thr-0076 sends are sent unchanged; only the new step's repeated id is renamed (c1_1). Provenance: php is the pinned expectation (the PHP replay before this change with the pinned form applied, or composed for an in_run row), not yet recorded from a PHP build that has the change; ts is recorded from prism-harness-ts (fix/request-wire-ids, src at 9516305); py is not yet recorded (null). agrees is false until every language records it."
+      "notes": "G-540, prefix stability: request k+1. The rows thr-0076 sends are sent unchanged; only the new step's repeated id is renamed (c1_1). Provenance (suites/harness-thread-rows/provenance.json): php is recorded from prism-harness 0341eff, which has the change; ts from prism-harness-ts 431db2b; py is not yet recorded (null). agrees is false until every language records it."
     },
     {
       "id": "thr-0078",
@@ -5815,7 +5815,7 @@
         "py": null
       },
       "agrees": false,
-      "notes": "G-540. A run whose model emits two calls with id c1 in one step (Paris, then Rome) runs both, and its next model request is built from the run's own messages, not from the stored history. That request, written as rows, must equal the history replay of the same rows (thr-0070 without its trailing user row): the second call is sent as c1_1 and each call is answered with its own result. A wire id is one function of the request's rows, whichever path built them. in_run.tool_results gives each call's result by its city argument; request is the 1-based model request whose messages are recorded. Provenance: php is the pinned expectation (the PHP replay before this change with the pinned form applied, or composed for an in_run row), not yet recorded from a PHP build that has the change; ts is recorded from prism-harness-ts (fix/request-wire-ids, src at 9516305); py is not yet recorded (null). agrees is false until every language records it. The ts row differs from php in the first row only: TypeScript stores a prompt-only user row as {\"type\":\"user\",\"content\":...}, without additional_content and additional_attributes; the wire ids and every other row are identical."
+      "notes": "G-540. A run whose model emits two calls with id c1 in one step (Paris, then Rome) runs both, and its next model request is built from the run's own messages, not from the stored history. That request, written as rows, must equal the history replay of the same rows (thr-0070 without its trailing user row): the second call is sent as c1_1 and each call is answered with its own result. A wire id is one function of the request's rows, whichever path built them. in_run.tool_results gives each call's result by its city argument; request is the 1-based model request whose messages are recorded. Provenance (suites/harness-thread-rows/provenance.json): php is recorded from prism-harness 0341eff, which has the change; ts from prism-harness-ts 431db2b; py is not yet recorded (null). agrees is false until every language records it. The ts row differs from php in the first row only: TypeScript stores a prompt-only user row as {\"type\":\"user\",\"content\":...}, without additional_content and additional_attributes; the wire ids and every other row are identical."
     },
     {
       "id": "thr-0079",
@@ -5863,7 +5863,7 @@
         "py": null
       },
       "agrees": false,
-      "notes": "G-540. A run whose model calls weather as w1 (it runs), then book as w1 (it needs approval, so the run stops at the request). Output: the call ids of the stored assistant rows and the tool_call_id of each stored approval request, in stored order. Both name w1: the wire id is a property of a request, never of storage, and the decision stays bound to the stored call. Approval ids are generated, so they are not part of the output. in_run.approval_required names the tools that need approval; observe stored_ids records the ids as stored instead of a model request. thr-0080 is the view of the same rows. Provenance: php is the pinned expectation (the PHP replay before this change with the pinned form applied, or composed for an in_run row), not yet recorded from a PHP build that has the change; ts is recorded from prism-harness-ts (fix/request-wire-ids, src at 9516305); py is not yet recorded (null). agrees is false until every language records it."
+      "notes": "G-540. A run whose model calls weather as w1 (it runs), then book as w1 (it needs approval, so the run stops at the request). Output: the call ids of the stored assistant rows and the tool_call_id of each stored approval request, in stored order. Both name w1: the wire id is a property of a request, never of storage, and the decision stays bound to the stored call. Approval ids are generated, so they are not part of the output. in_run.approval_required names the tools that need approval; observe stored_ids records the ids as stored instead of a model request. thr-0080 is the view of the same rows. Provenance (suites/harness-thread-rows/provenance.json): php is recorded from prism-harness 0341eff, which has the change; ts from prism-harness-ts 431db2b; py is not yet recorded (null). agrees is false until every language records it."
     },
     {
       "id": "thr-0080",
@@ -5944,7 +5944,7 @@
         "py": null
       },
       "agrees": false,
-      "notes": "G-540. The rows thr-0079 stores (its generated approval id written as apr_1). In the view the second w1 is sent as w1_1 and the approval request names w1_1 with it, so the view is self-consistent with the calls it sends; the stored rows (thr-0079) keep w1. Provenance: php is the pinned expectation (the PHP replay before this change with the pinned form applied, or composed for an in_run row), not yet recorded from a PHP build that has the change; ts is recorded from prism-harness-ts (fix/request-wire-ids, src at 9516305); py is not yet recorded (null). agrees is false until every language records it."
+      "notes": "G-540. The rows thr-0079 stores (its generated approval id written as apr_1). In the view the second w1 is sent as w1_1 and the approval request names w1_1 with it, so the view is self-consistent with the calls it sends; the stored rows (thr-0079) keep w1. Provenance (suites/harness-thread-rows/provenance.json): php is recorded from prism-harness 0341eff, which has the change; ts from prism-harness-ts 431db2b; py is not yet recorded (null). agrees is false until every language records it."
     }
   ],
   "divergence_note": "thr-0001..thr-0013 agree across PHP, TypeScript and Python. thr-0016 and thr-0017 (0.5.0) pin the replay fold for same-id calls and for a step whose result rows are not consecutive; the ports agree once they fold by id, tool name and arguments, once per segment. thr-0015 (0.4.0) pins how the ended mark is READ on a step whose call ids repeat; it agrees once each port reads every result row of the step, not only the first that carries the call id. thr-0014 (0.3.0) pins the ended mark, which the three languages wrote in three different shapes before it; it agrees once each port records the PHP reference's row. Seven did not on the first run: the reference stored an empty provider state as an empty list, [], where the ports store an empty map, {}, and the reference moved. Agreement here means a run stored by one language has the same rows, and replays as the same messages, in the others. It does not mean the decisions in those rows were authorised. User rows are out of scope here by decision; a draft of thr-0013 that carried them found PHP writing additional_content and additional_attributes as empty LISTS where both ports write neither key, recorded under G-58 rather than pinned in a suite that says it does not cover them."
