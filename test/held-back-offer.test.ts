@@ -144,3 +144,63 @@ describe('a release counts only through a skill the executing runtime holds the 
     expect(w.ran.booking).toBe(1);
   });
 });
+
+describe('a resumed run releases only what the parking run read', () => {
+  it('a host step on a held-back tool, approved and resumed: the resumed run does not offer the tool, and a new call of it never runs', async () => {
+    const w = world({ r1Skills: ['travel'], register: true });
+    await w.session().thread().record([{ type: 'user', content: 'q' }, { type: 'assistant', content: '', tool_calls: [{ id: 'hb', name: 'booking', arguments: { q: 1 } }], tool_approval_requests: [{ approval_id: 'apr_hb', tool_call_id: 'hb' }] }] as JsonObject[]);
+    await w.approveAll();
+    w.calls(['booking', { q: 'again' }]);
+    await send(w.R1, w.session(), '');
+    await w.approveAll();
+    await send(w.R1, w.session(), '');
+
+    expect(w.offers.every((offer) => !offer.includes('booking'))).toBe(true);
+    expect(w.ran.booking).toBe(0);
+  });
+
+  it('a step parked by a runtime with no skills, its stored offer holding the tool, resumed by the runtime that holds it: a new call of it never runs', async () => {
+    const w = world({ r1Skills: ['travel'], r2Skills: [], register: true });
+    w.calls(['weather', { q: 'x' }]);
+    await send(w.R2, w.session(), 'go');
+    await w.approveAll();
+    w.calls(['booking', { q: 'again' }]);
+    await send(w.R1, w.session(), '');
+    await w.approveAll();
+    await send(w.R1, w.session(), '');
+
+    expect(w.ran.weather).toBe(1);
+    expect(w.ran.booking).toBe(0);
+  });
+
+  it('control: travel read in the parking run releases booking for the resumed run, and the park row records the skill read', async () => {
+    const w = world({ r1Skills: ['travel'], register: true });
+    w.calls(['skill_read', { skill: 'travel', path: 'NOTES.md' }]); w.calls(['weather', { q: 'x' }]);
+    await send(w.R1, w.session(), 'go');
+    const parked = await w.park();
+    expect(parked?.harness_skills_read).toEqual(['travel']);
+    await w.approveAll();
+    w.calls(['booking', { q: 'resumed' }]);
+    await send(w.R1, w.session(), '');
+    const again = await w.park();
+    // The resumed run carries the parking run's reads onto its own park.
+    expect(again?.harness_skills_read).toEqual(['travel']);
+    await w.approveAll();
+    await send(w.R1, w.session(), '');
+
+    expect(w.ran.weather).toBe(1);
+    expect(w.ran.booking).toBe(1);
+  });
+
+  it('a skills-read record on a row the runtime did not write releases nothing', async () => {
+    const w = world({ r1Skills: ['travel'], register: true });
+    await w.session().thread().record([{ type: 'user', content: 'q' }, { type: 'assistant', content: '', harness_skills_read: ['travel'], tool_calls: [{ id: 'hb', name: 'booking', arguments: {} }], tool_approval_requests: [{ approval_id: 'apr_hb', tool_call_id: 'hb' }] }] as JsonObject[]);
+    await w.approveAll();
+    w.calls(['booking', { q: 'again' }]);
+    await send(w.R1, w.session(), '').catch(() => undefined);
+    await w.approveAll();
+    await send(w.R1, w.session(), '').catch(() => undefined);
+
+    expect(w.ran.booking).toBe(0);
+  });
+});

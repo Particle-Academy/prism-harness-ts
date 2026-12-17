@@ -33,6 +33,8 @@ export class ToolOffer {
   readonly #releasedBy = new Map<string, Set<string>>();
   /** Skills read since the last boundary, in read order. */
   readonly #read = new Set<string>();
+  /** Every skill read in this run, the parking run's reads a resume carries included. */
+  readonly #readInRun = new Set<string>();
 
   /**
    * Settle the offer once the pipeline has resolved it. Returns what the
@@ -40,10 +42,15 @@ export class ToolOffer {
    *
    * @param declared by mode skill: the names it declares
    * @param resumed the offer was scoped to a parked step's stored offer
+   * @param readAtPark the skills the parking run read, as the runtime
+   *   recorded them on the row it parked on: on a resume, only a skill this
+   *   runtime declares among them releases what it holds back
    */
-  settle(resolved: readonly HarnessTool[], declared: ReadonlyMap<string, readonly string[]>, resumed: boolean): HarnessTool[] {
+  settle(resolved: readonly HarnessTool[], declared: ReadonlyMap<string, readonly string[]>, resumed: boolean, readAtPark: readonly string[] = []): HarnessTool[] {
     this.#all = [...resolved];
     const names = resolved.map((tool) => tool.name);
+    const read = resumed ? new Set(readAtPark) : new Set<string>();
+    for (const skill of read) this.#readInRun.add(skill);
     for (const [skill, tools] of declared) {
       // skill_read itself is never held back: it is how a skill is read.
       const kept = tools.filter((name) => name !== 'skill_read' && names.includes(name));
@@ -51,7 +58,7 @@ export class ToolOffer {
       this.#bySkill.set(skill, kept);
       for (const name of kept) {
         this.#held.add(name);
-        if (resumed) this.#release(name, skill);
+        if (read.has(skill)) this.#release(name, skill);
       }
     }
 
@@ -68,7 +75,13 @@ export class ToolOffer {
 
   /** A `skill_read` of `skill` succeeded in this run. */
   read(skill: string): void {
+    this.#readInRun.add(skill);
     if (this.#bySkill.has(skill)) this.#read.add(skill);
+  }
+
+  /** The skills read in this run (the parking run's reads a resume carries included), sorted. */
+  skillsRead(): string[] {
+    return [...this.#readInRun].filter((skill) => skill !== '').sort();
   }
 
   /**

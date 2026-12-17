@@ -111,6 +111,12 @@
   only when a `skill_read` in the parking run released it, through a skill
   the runtime that runs it holds that tool behind. A host's park releases
   nothing.
+- The row a run parks on records the skills that run read
+  (`harness_skills_read`: sorted, unique, written only when it read any),
+  and a resume carries them onto the next row it parks on. A resumed run
+  releases a held-back tool only through a skill it declares for that tool
+  among them; a step the runtime did not write, or one with no record,
+  releases nothing, whatever the step's stored offer holds.
 
 ### Added: durable cross-process cancel (G-285)
 
