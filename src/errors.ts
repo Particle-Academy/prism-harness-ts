@@ -256,9 +256,12 @@ export class HarnessError extends Error {
       'offer_probe_required: a step that asks for approval needs the runtime to record which of its tools are offered. Register it: new PrismHarness({ ..., runtime }). Nothing was written.');
   }
 
-  /** The reference's text, exactly. */
-  static sessionLockLost(): HarnessError {
-    const error = new HarnessError('session_lock_lost', 'session_lock_lost: the harness run no longer owns the session lock.');
+  /**
+   * The reference's text, exactly. `cause` is the failure the run was
+   * handling when its write was refused, kept so it is never lost.
+   */
+  static sessionLockLost(cause?: unknown): HarnessError {
+    const error = new HarnessError('session_lock_lost', 'session_lock_lost: the harness run no longer owns the session lock.', cause === undefined ? {} : { cause });
     LEASE_LOST.add(error);
     return error;
   }

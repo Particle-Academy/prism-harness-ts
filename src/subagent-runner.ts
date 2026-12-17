@@ -1,6 +1,6 @@
 import type { JsonObject } from './json.js';
 import type { PrismHarness } from './harness.js';
-import { activeTurn, stopCodeOf, type AgentRuntime } from './runtime.js';
+import { activeTurn, stopCodeOf, turnLostItsLease, type AgentRuntime } from './runtime.js';
 import type { Session } from './session.js';
 import { MAX_DEPTH, RunBudget, RunContext, runStopText, type ModelBinding, type Subagent } from './subagents.js';
 import type { HarnessTool } from './tools.js';
@@ -80,6 +80,8 @@ export class SubagentRunner {
           // start's one gate, never a separate refusal here.
           result = await this.#run(subagent, parent, turn === null ? context : narrowedTo(turn.run, context), turn?.runId ?? parentRunId, task, turn === null ? null : context);
         } catch (error) {
+          // The calling run's own lease loss is not the child's failure.
+          if (HarnessError.isLeaseLost(error)) throw error;
           result = refused(subagent.name, `run_${Math.random().toString(16).slice(2, 14)}`, turn?.runId ?? parentRunId, 'failed', `it failed (${failureName(error)})`);
         }
 
@@ -122,6 +124,10 @@ export class SubagentRunner {
     try {
       return await this.#delegate(subagent, parent, context, parentRunId, task, host);
     } catch (error) {
+      // The calling run lost its lease (a write the start made as that run
+      // was refused): that is the caller's failure, not the child's, and it
+      // reaches the caller with the child's own failure as its cause.
+      if (await turnLostItsLease(error)) throw error;
       // Only harness-written words, chosen by code (G-387 round 8): the
       // gate's reasons, the fixed stops below, and for anything else the
       // class name and harness code. Never an error's message, and never an

@@ -1259,7 +1259,14 @@ export class AgentRuntime {
       unwatchPlan();
       await endLease();
       session.endChildStartView(runId);
-      await started?.undo();
+      // An undo the parent's lease refuses reports the lease loss, which
+      // matters most to the caller, with the start's own failure as its cause.
+      try {
+        await started?.undo();
+      } catch (undoFailure) {
+        if (HarnessError.isLeaseLost(undoFailure)) throw HarnessError.sessionLockLost(error);
+        throw undoFailure;
+      }
       throw error;
     }
     // A turn that holds part of its delegation's step budget (G-387): the
@@ -2523,6 +2530,9 @@ export class AgentRuntime {
     // recover, and losing the whole turn to one bad call is worse. A refused
     // call is different and is left to propagate — see `authorizedTool`.
     if (error instanceof HarnessError && error.code === 'call_not_authorized') throw error;
+    // A call during which this run lost its lease ends the run with that
+    // error (and its cause): the result could never be recorded anyway.
+    if (await turnLostItsLease(error)) throw error;
 
     return {
       entry: toolResultEntry(call, `The tool failed: ${toolFailureText(error)}`),
@@ -2931,6 +2941,23 @@ export function activeTurn(sessionKey: string): { runId: string; run: RunContext
   const turn = activeTurns.getStore();
 
   return turn === undefined || turn.sessionKey !== sessionKey ? null : { runId: turn.runId, run: turn.run, fence: turn.fence, renew: turn.renew };
+}
+
+/**
+ * Whether `error` is the harness's own lease loss AND the turn whose tool is
+ * executing now no longer holds its lease: the run itself lost its session,
+ * so the call ends the run with that error rather than becoming a tool
+ * result. A lease loss of some other run (a child's own) is not. @internal
+ */
+export async function turnLostItsLease(error: unknown): Promise<boolean> {
+  if (!HarnessError.isLeaseLost(error)) return false;
+  const fence = activeTurns.getStore()?.fence ?? null;
+  if (fence === null) return false;
+  try {
+    return !(await fence.session.holdsRunLease(fence.token, fence.runId, fence.clock()));
+  } catch {
+    return false;
+  }
 }
 
 /**
