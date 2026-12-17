@@ -27,12 +27,6 @@ export interface SubagentResult {
   runId: string;
   parentRunId: string;
   outcome: SubagentOutcome;
-  /**
-   * Whether running it again could end differently: a failure, unless it is a
-   * policy refusal (call_not_authorized, G-479), which a retry cannot change.
-   * The reference's `retryable`.
-   */
-  retryable: boolean;
   text: string;
   /** What to hand back to the model as the tool's result. */
   toToolResult(): string;
@@ -145,8 +139,7 @@ export class SubagentRunner {
       if (code === 'agent_spend_ceiling_exceeded') return refused(subagent.name, runId, parentRunId, 'exhausted', "its agent's spend ceiling is reached");
       if (code === 'budget_unpriced') return refused(subagent.name, runId, parentRunId, 'exhausted', "its agent's spend cannot be metered (a cost was not reported)");
 
-      // A policy refusal is the same on a retry (G-479).
-      return refused(subagent.name, runId, parentRunId, 'failed', `it failed (${failureName(error, code)})`, code !== 'call_not_authorized');
+      return refused(subagent.name, runId, parentRunId, 'failed', `it failed (${failureName(error, code)})`);
     }
   }
 
@@ -182,7 +175,6 @@ export class SubagentRunner {
       runId: response.runId,
       parentRunId,
       outcome: response.stoppedBecause === null ? 'completed' : 'exhausted',
-      retryable: false,
       text: response.text,
       toToolResult(): string {
         return response.stoppedBecause === null
@@ -225,7 +217,6 @@ function refused(
   parentRunId: string,
   outcome: SubagentOutcome,
   reason: string,
-  retryable: boolean = outcome === 'failed',
 ): SubagentResult {
   const text = `The [${subagent}] subagent did not run: ${reason}.`;
 
@@ -234,7 +225,6 @@ function refused(
     runId,
     parentRunId,
     outcome,
-    retryable,
     text,
     toToolResult: () => text,
   };
