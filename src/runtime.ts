@@ -316,6 +316,8 @@ const CHILD_RUN_REVOKED_RESULT = 'Not run: an earlier call in this step was refu
 const FAILED_RUN_APPROVAL_RESULT = 'Not run: the run this call was approved in ended failed.';
 /** What an approved call reads when the run it was approved in cannot be accounted for (G-500). */
 const UNACCOUNTED_APPROVAL_RESULT = 'Not run: the run this call was approved in cannot be accounted for.';
+/** What an approved call reads when an earlier version parked its step, with no offer record the harness can verify. */
+const UNVERIFIED_PARK_RESULT = 'Tool call was not run because its step has no offer record the harness can verify';
 
 const REFUSED_CALL: ToolCallOutcome = { ok: false, code: 'tool_call_refused', refused: true };
 
@@ -2195,6 +2197,19 @@ export class AgentRuntime {
         const parked = await live.parkRecord(asked);
         if (parked !== null && parked.mark === stepMark.mark && parked.offer !== offerDigest(stored)) throw HarnessError.offerUnverifiable();
       }
+      // A step an earlier version parked carries no offer record the harness
+      // can verify (no UNSUPPLIED_AT_PARK_KEY, whoever wrote the row): none
+      // of its calls runs, and it can only be denied. With a denial, each
+      // open call is answered once below, not run, in the one write, which
+      // checks the denial again under the thread lock. With none (approvals
+      // alone, or nothing decided), the resume is refused, nothing written.
+      // (A step with no approval request of its own has nothing to approve:
+      // its calls are answered as before.)
+      const stepApprovals = work.approvalIds.filter((approvalId): approvalId is string => approvalId !== undefined);
+      const unverified = stepRow !== undefined && !Object.hasOwn(stepRow, UNSUPPLIED_AT_PARK_KEY) && stepApprovals.length > 0;
+      if (unverified && !stepApprovals.some((approvalId) => work.decisions.get(approvalId)?.approved === false)) {
+        throw HarnessError.unverifiedParkNotDenied();
+      }
       let resolving = false;
 
       for (const [index, call] of work.calls.entries()) {
@@ -2205,7 +2220,15 @@ export class AgentRuntime {
         const at = work.indices[index]!;
 
         const declared = bounded.find((tool) => tool.name === call.name);
-        if (work.repeated) {
+        if (unverified) {
+          // Not run, whatever was decided: a denial keeps its own reason, an
+          // undecided call reads as one, and an approval is refused.
+          this.#toolDecision('tool_denied', live, runId, input, declared, decision?.approved === true ? 'policy' : 'person');
+          const entry = toolResultEntry(input, decision === undefined ? 'No approval response provided'
+            : decision.approved ? UNVERIFIED_PARK_RESULT : (decision.reason ?? 'User denied tool execution'));
+          steps?.toolResult(call.id, entry.result, { ok: false, code: 'approval_denied', refused: true });
+          resolved.push({ entry, at, started: false });
+        } else if (work.repeated) {
           // The step repeats a call id, so no decision can be told apart from
           // another (G-392): none of its gated calls runs, whatever was
           // decided. Marked, so the step reads settled and no later decision
@@ -2342,6 +2365,10 @@ export class AgentRuntime {
           // The decisions as they STAND now (round 16), never a copy read
           // before a revocation landed.
           const decisions = turnDecisions(rows);
+          // An unverified park is answered only on a denial that still stands.
+          if (unverified && !stepApprovals.some((approvalId) => decisions.get(approvalId)?.approved === false)) {
+            throw HarnessError.unverifiedParkNotDenied();
+          }
           // A row left with no results and no decisions is not written.
           if (own.length === 0 && decisions.size === 0) return [];
 

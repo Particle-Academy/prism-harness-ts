@@ -513,24 +513,29 @@ describe('approvals', () => {
     expect(JSON.stringify(results)).toContain('Not run: echo is not available to this run.');
   });
 
-  it('resumes an approval recorded by 0.3.0, in the rows it wrote', async () => {
-    // 0.3.0 kept the request in its own row, keyed by the CALL id, and answered
-    // it in a tool_approval_response row.
-    const session = await aSession('guarded');
-    const counts: Record<string, number> = {};
+  for (const approved of [true, false]) {
+    it(`reads a decision recorded by 0.3.0, in the rows it wrote: its step can only be denied (${approved ? 'approved' : 'denied'})`, async () => {
+      // 0.3.0 kept the request in its own row, keyed by the CALL id, and
+      // answered it in a tool_approval_response row. Its step has no offer
+      // record the harness can verify: an approval is refused, a denial
+      // answers the call and the run moves on.
+      const session = await aSession('guarded');
+      const counts: Record<string, number> = {};
 
-    await session.thread().record([
-      { type: 'user', content: 'go' },
-      { type: 'assistant', content: '', tool_calls: [{ id: 'c1', name: 'echo', arguments: { value: 'x' } }], additional_content: {} },
-      { type: 'tool_approval_request', approvals: [{ id: 'c1', tool: 'echo', arguments: { value: 'x' } }] },
-      { type: 'tool_approval_response', approval_id: 'c1', approved: true, reason: null },
-    ]);
+      await session.thread().record([
+        { type: 'user', content: 'go' },
+        { type: 'assistant', content: '', tool_calls: [{ id: 'c1', name: 'echo', arguments: { value: 'x' } }], additional_content: {} },
+        { type: 'tool_approval_request', approvals: [{ id: 'c1', tool: 'echo', arguments: { value: 'x' } }] },
+        { type: 'tool_approval_response', approval_id: 'c1', approved, reason: null },
+      ]);
 
-    const resumed = await guardedRuntime(async () => ({ text: 'Finished.', finishReason: 'stop' }), counts).send(session, '');
+      const resuming = guardedRuntime(async () => ({ text: 'Finished.', finishReason: 'stop' }), counts).send(session, '');
 
-    expect(counts).toEqual({ echo: 1 });
-    expect(resumed.text).toBe('Finished.');
-  });
+      if (approved) await expect(resuming).rejects.toMatchObject({ code: 'offer_probe_required' });
+      else expect((await resuming).text).toBe('Finished.');
+      expect(counts).toEqual({});
+    });
+  }
 });
 
 describe('tools', () => {

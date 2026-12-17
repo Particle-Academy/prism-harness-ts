@@ -93,22 +93,16 @@ describe('upgrade from 0.11.3: a call that started and then crashed never runs a
     expect(requestView(await session.thread().readerRows()).filter((row) => row.type === 'tool_result').flatMap((row) => (row.tool_results as JsonObject[]).map((entry) => entry.result))).toEqual([INTERRUPTED]);
   });
 
-  it('control: the same 0.11.3 thread WITHOUT the started row (approved, never started) runs the call once on resume', async () => {
-    const { session, ran, agent } = await upgraded(false);
-    await agent.send(session, '');
-    await agent.send(session, '');
+  for (const slot of [true, false]) {
+    it(`control: the same 0.11.3 thread WITHOUT the started row (approved, never started${slot ? '' : ', its run slot gone too'}) never runs the call: its step can only be denied`, async () => {
+      const { session, ran, agent } = await upgraded(false, slot);
+      await expect(agent.send(session, '')).rejects.toMatchObject({ code: 'offer_probe_required' });
 
-    expect(ran).toEqual([1]);
-  });
-
-  it('the same thread with its run slot gone too: the approval cannot be accounted for, and the call never runs', async () => {
-    const { session, ran, agent } = await upgraded(false, false);
-    await agent.send(session, '');
-
-    expect(ran).toEqual([]);
-    const results = (await session.thread().messages()).flatMap((entry) => (entry.message.type === 'tool_result' ? entry.message.tool_results as JsonObject[] : []));
-    expect(results.map((entry) => entry.result)).toEqual(['Not run: the run this call was approved in cannot be accounted for.']);
-  });
+      expect(ran).toEqual([]);
+      const results = (await session.thread().messages()).flatMap((entry) => (entry.message.type === 'tool_result' ? entry.message.tool_results as JsonObject[] : []));
+      expect(results).toEqual([]);
+    });
+  }
 });
 
 // A21 (Lane C): a line BEFORE 0.11.3 wrote no started row at all and no entry
@@ -134,7 +128,9 @@ describe('A21: an ungated call with no started row and no result, from a line be
         additional_content: {},
         tool_approval_requests: [{ approval_id: 'apr_1', tool_call_id: 'c1', arguments_format: 1 }],
       }, 'run_1'],
-      [{ type: 'tool_result', tool_results: [], tool_approval_responses: [{ approval_id: 'apr_1', approved: true, reason: null }] }, null],
+      // Denied: a step that line parked can only be denied, and the denial
+      // answers its ungated call in the same write.
+      [{ type: 'tool_result', tool_results: [], tool_approval_responses: [{ approval_id: 'apr_1', approved: false, reason: null }] }, null],
     ];
     const payload = ((await thread.store.get(thread.key)) ?? {}) as JsonObject;
     await thread.store.put(thread.key, { ...payload, messages: rows.map(([message, runId], index) => ({ position: index + 1, message, run_id: runId, recorded_at: at })) } as never);

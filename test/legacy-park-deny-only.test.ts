@@ -8,15 +8,16 @@ import {AgentRuntime, FileSessionStore, HarnessEvents, MemorySessionStore, ModeR
 /*
  * A step parked by an earlier version, with no offer record the harness can
  * verify (no harness_unsupplied), never runs an approved call. It can only be
- * denied: a resume with every call decided and at least one denial answers
- * every open call with one outcome that is not a run, in one write, and the
- * run moves on. An approval alone, or a call left undecided, refuses the
- * resume and writes nothing.
+ * denied: a resume with at least one denial answers every open call with one
+ * outcome that is not a run, in one write, and the run moves on; the step is
+ * then closed. Approvals alone, or no decision at all, refuse the resume and
+ * write nothing.
  */
 
 // Placeholders until the reference's own code and text are settled.
 const REFUSED_CODE = 'offer_probe_required';
-const NOT_VERIFIED = 'Not run: this call\'s step was parked by an earlier version, so its approval cannot be verified.';
+const NOT_VERIFIED = 'Tool call was not run because its step has no offer record the harness can verify';
+const UNDECIDED = 'No approval response provided';
 
 const names = ['alpha', 'bravo', 'charlie'] as const;
 type Name = typeof names[number];
@@ -48,7 +49,8 @@ async function rig(shape: Shape, maxSteps = 10) {
   // park mark, and (0.11.x) no harness flag on the entry either.
   const key = (session().thread() as unknown as {key: string}).key;
   const log = (await store.readLog(key)) ?? [];
-  const at = log.findLastIndex(entry => Array.isArray((entry.message as JsonObject).tool_approval_requests));
+  let at = log.length - 1;
+  while (at >= 0 && !Array.isArray((log[at]!.message as JsonObject).tool_approval_requests)) at -= 1;
   expect(at).toBeGreaterThanOrEqual(0);
   const message = structuredClone(log[at]!.message as JsonObject);
   delete message.harness_unsupplied;
@@ -101,7 +103,7 @@ describe('a step parked by an earlier version can only be denied', () => {
       for (const [label, decisions] of [
         ['approved only', {alpha: true, bravo: true, charlie: true}],
         ['undecided', {}],
-        ['partly decided', {alpha: false, bravo: true}],
+        ['partly approved, the rest undecided', {bravo: true}],
       ] as [string, Partial<Record<Name, boolean>>][]) {
         it(`refuses the resume and writes nothing (${label})`, async () => {
           const r = await rig(shape);
@@ -120,7 +122,8 @@ describe('a step parked by an earlier version can only be denied', () => {
       for (const [label, decisions] of [
         ['all denied', {alpha: false, bravo: false, charlie: false}],
         ['approvals beside a denial', {alpha: true, bravo: false, charlie: true}],
-      ] as [string, Record<Name, boolean>][]) {
+        ['a denial beside an undecided call', {alpha: false, bravo: true}],
+      ] as [string, Partial<Record<Name, boolean>>][]) {
         it(`answers every call once, runs none, and moves on (${label})`, async () => {
           const r = await rig(shape);
           await r.decide(decisions);
@@ -134,13 +137,19 @@ describe('a step parked by an earlier version can only be denied', () => {
           expect((await r.resultRows()).length).toBe(rowsBefore + 1);
           const results = await r.results();
           for (const name of names) {
-            expect(results[name]).toEqual([decisions[name] ? NOT_VERIFIED : 'User denied tool execution']);
+            const decision = decisions[name];
+            expect(results[name]).toEqual([decision === undefined ? UNDECIDED : decision ? NOT_VERIFIED : 'User denied tool execution']);
           }
           // Its only outcome is a denial.
           const toolEvents = r.seen.slice(seen).filter(event => event.type.startsWith('tool_'));
           expect(toolEvents.map(event => event.type)).toEqual(['tool_denied', 'tool_denied', 'tool_denied']);
           // The run moves on: the model is asked again.
           expect(r.state.requests).toBe(2);
+
+          // The step is closed: a later approval and resume run nothing.
+          await r.decide({alpha: true, bravo: true, charlie: true}).catch(() => undefined);
+          await r.resume();
+          expect(r.handlers).toEqual({alpha: 0, bravo: 0, charlie: 0});
         });
       }
 

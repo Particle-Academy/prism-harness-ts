@@ -366,7 +366,10 @@ async function rawRecord(r: Rig, message: JsonObject): Promise<void> {
   const thread = r.session.thread() as unknown as { store: MemorySessionStore; key: string };
   const stored = (await thread.store.get(thread.key)) ?? {};
   const existing = Array.isArray(stored.messages) ? stored.messages as JsonObject[] : [];
-  await thread.store.put(thread.key, { ...stored, messages: [...existing, { position: existing.length + 1, message, run_id: null, recorded_at: '' }] });
+  // As this build stores a parking step: with its offer record.
+  const parks = message.type === 'assistant' && Array.isArray(message.tool_approval_requests) && message.tool_approval_requests.length > 0;
+  const kept = parks && !Object.hasOwn(message, 'harness_unsupplied') ? { ...message, harness_unsupplied: [] } : message;
+  await thread.store.put(thread.key, { ...stored, messages: [...existing, { position: existing.length + 1, message: kept, run_id: null, recorded_at: '' }] });
 }
 
 /** The step whose calls an inserted row names: the later step's, for one recorded after it. */

@@ -1067,20 +1067,22 @@ describe('upgrade: a thread the 0.11.x line wrote', () => {
   }
 
   for (const answered of [true, false]) {
-    it(`${answered ? 'S1 already answered by 0.11.x' : 'S1 superseded but not yet answered'}: main resumes S2; every call ends with exactly one outcome, S2's own approval runs its call once`, async () => {
+    it(`${answered ? 'S1 already answered by 0.11.x' : 'S1 superseded but not yet answered'}: main resumes S2; every call ends with exactly one outcome, S2 decided by its own denial`, async () => {
       const r = new Rig();
       const root = await legacyThread(r, `upgrade-${String(answered)}`, answered);
       // S1's approval is not pending (S2 is the paused step); S2 is decided by its own.
       await expect(recordApproval(root, 'apr_s1b', true)).rejects.toMatchObject({ code: 'approval_not_pending' });
-      await recordApproval(root, 'apr_s2a', true);
+      // A step 0.11.x parked has no offer record the harness can verify: it
+      // can only be denied.
+      await recordApproval(root, 'apr_s2a', false);
       for (let resume = 0; resume < 3; resume += 1) {
         r.text('Resumed.');
         await r.runtime.send(root, '');
       }
-      expect(r.echoed).toEqual([3]);
+      expect(r.echoed).toEqual([]);
       const outcomes = await outcomesOf(root);
       const by = (n: number): string[] => outcomes.filter(([token]) => token === n).map(([, result]) => result);
-      expect([by(1), by(2), by(3)]).toEqual([[REPLACED], [REPLACED], ['ok']]);
+      expect([by(1), by(2), by(3)]).toEqual([[REPLACED], [REPLACED], ['User denied tool execution']]);
       // No main denial was added for S1 on top of the 0.11.x answer.
       const rows = (await root.thread().messages()).map((row) => row.message);
       expect(rows.filter((row) => Object.hasOwn(row, 'harness_replaced_step'))).toHaveLength(1);

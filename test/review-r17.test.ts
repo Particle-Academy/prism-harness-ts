@@ -57,7 +57,8 @@ class Store extends MemorySessionStore {
     const existing = Array.isArray(stored.messages) ? stored.messages as JsonObject[] : [];
     await super.put(key, {
       ...stored,
-      messages: [...existing, ...messages.map((message, index) => ({ position: existing.length + index + 1, message, run_id: runId, recorded_at: '' }))],
+      // As this build stores a parking step: with its offer record.
+      messages: [...existing, ...messages.map((message, index) => ({ position: existing.length + index + 1, message: stamped(message), run_id: runId, recorded_at: '' }))],
     });
   }
 }
@@ -581,3 +582,9 @@ describe('decision 8 as amended: approvals decided while the turn stops', () => 
     }
   }
 });
+
+/** A parking step as this build stores it: with its offer record (none unsupplied). */
+function stamped(message: JsonObject): JsonObject {
+  const parks = message.type === 'assistant' && Array.isArray(message.tool_approval_requests) && message.tool_approval_requests.length > 0;
+  return parks && !Object.hasOwn(message, 'harness_unsupplied') ? { ...message, harness_unsupplied: [] } : message;
+}

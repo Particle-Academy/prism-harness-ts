@@ -247,18 +247,18 @@ describe('G-500: approvals decided into a failed run (PHP #181 ChildCallRevocati
     });
   }
 
-  it('refuses a parked run that never had a run record once the run resuming it does not continue it', async () => {
+  it('never runs an approval of a parked run an earlier version wrote, whichever run resumes it', async () => {
     const r = await rig();
     const ids = await failed(r, 0, async asked => {
-      // A legacy step: written before the park mark existed.
+      // A legacy step: written before the park mark existed. It can only be
+      // denied, so no approval of it runs, in this resume or a later one.
       await editStep(r, legacy);
       await editRecord(r, s => { delete runsOf(s)[asked]; return s; });
     });
     await editRecord(r, s => { delete runsOf(s)[ids.asked]; delete runsOf(s)[ids.failed]; return s; });
     await continued(r);
 
-    expect(r.handlers).toEqual({alpha: 1, bravo: 0, charlie: 0});
-    expect((await lastResults(r)).charlie).toBe(UNACCOUNTED);
+    expect(r.handlers).toEqual({alpha: 0, bravo: 0, charlie: 0});
   });
 
   it('emits no tool_denied for a call it ends as approved into a failed run', async () => {

@@ -768,9 +768,11 @@ describe('added: an approval binds to the exact call the person was shown', () =
   // Stored as the RUNTIME writes its own step (round 16: `harness: true` on
   // the entry, the one trust signal); a binding on any other row is read as
   // absent (review-r16).
-  async function stored(r: Rig, request: JsonObject): Promise<void> {
+  async function stored(r: Rig, request: JsonObject, offerRecord = true): Promise<void> {
     const thread = r.session().thread() as unknown as { store: MemorySessionStore; key: string };
-    const rows: [JsonObject, string | null][] = [[{ type: 'user', content: 'Go' }, null], [{ ...copy([call('c1', 1)], 'apr_s'), tool_approval_requests: [request] }, 'run-x']];
+    // With the offer record this build stores on a parking step, unless it
+    // stands for a step an earlier version wrote.
+    const rows: [JsonObject, string | null][] = [[{ type: 'user', content: 'Go' }, null], [{ ...copy([call('c1', 1)], 'apr_s'), tool_approval_requests: [request], ...(offerRecord ? { harness_unsupplied: [] } : {}) }, 'run-x']];
     // A run the run record holds, begun before any row names it, as any run
     // of a release that keeps the record.
     await r.session().beginRun('run-x', 'chat', 'synthetic', 'offline', 'none', 0);
@@ -793,13 +795,16 @@ describe('added: an approval binds to the exact call the person was shown', () =
     });
   }
 
-  it('the upgrade rule: a stored request with NO binding (written before it) binds to its own step\'s call by position, and runs once when approved', async () => {
+  it('the upgrade rule: a stored request with NO binding (written before it) binds to its own step\'s call by position; its step can only be denied', async () => {
     const r = new Rig();
-    await stored(r, { approval_id: 'apr_s', tool_call_id: 'c1', arguments_format: ARGUMENTS_AS_SENT });
+    await stored(r, { approval_id: 'apr_s', tool_call_id: 'c1', arguments_format: ARGUMENTS_AS_SENT }, false);
     await recordApproval(r.session(), 'apr_s', true);
-    for (let i = 0; i < 3; i += 1) await r.runtime.send(r.session(), '');
-    expect(r.echoed).toEqual([1]);
-    expect(echoOutcomes(await r.rows(), 1)).toEqual(['ran:1']);
+    await expect(r.runtime.send(r.session(), '')).rejects.toMatchObject({ code: 'offer_probe_required' });
+    expect(r.echoed).toEqual([]);
+    await recordApproval(r.session(), 'apr_s', false);
+    await r.runtime.send(r.session(), '');
+    expect(r.echoed).toEqual([]);
+    expect(echoOutcomes(await r.rows(), 1)).toEqual(['User denied tool execution']);
   });
 
   it('the binding is never sent to a provider', async () => {

@@ -267,6 +267,17 @@ export class HarnessError extends Error {
    * but whose offer record is not the one that park stored (or a mark with no
    * offer record at all): none of its calls may run. The reference's text.
    */
+  /**
+   * A resume of a step an earlier version parked, with no offer record the
+   * harness can verify, that has no denial to act on (an approval alone, or
+   * a call left undecided): such a step can only be denied. Nothing was
+   * written.
+   */
+  static unverifiedParkNotDenied(): HarnessError {
+    return new HarnessError('offer_probe_required',
+      'This run may not resume (offer_probe_required): the step it resumes was parked by an earlier version with no offer record the harness can verify, so it can only be denied.');
+  }
+
   static offerUnverifiable(): HarnessError {
     return new HarnessError('offer_probe_required',
       'This run may not resume (offer_probe_required): the step it resumes has no offer record the harness can verify, so none of its calls may run.');
