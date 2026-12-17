@@ -4,7 +4,7 @@
 
 ### Changed: a subagent child fails when a granted call is revoked (G-479)
 
-- A linked subagent child whose approved call the tool authorization policy now refuses (the grant was revoked while it waited) fails with `call_not_authorized` instead of continuing: no further provider request, no other tool runs, and its result reports `retryable: false`. Top-level sessions are unchanged.
+- A linked subagent child whose approved call the tool authorization policy now refuses (the grant was revoked while it waited) fails with `call_not_authorized` instead of continuing: no further provider request, and no other tool runs. Top-level sessions are unchanged.
 
 ### Fixed: every request a provider is sent answers every call, in its own step (G-387 round 17)
 

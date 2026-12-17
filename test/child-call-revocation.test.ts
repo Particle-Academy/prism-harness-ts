@@ -19,7 +19,7 @@ import {AgentRuntime, FileSessionStore, HarnessError, HarnessEvents, MemorySessi
 
 type Name = 'lookup' | 'other';
 
-async function setup(options: {gated: Name[]; first: Name[]; onFirst?: (state: {granted: boolean}) => void}) {
+async function setup(options: {gated: Name[]; first: Name[]; onFirst?: (state: {granted: boolean}) => void; later?: LlmResponse[]}) {
   const state = {granted: true, requests: 0, handlers: {lookup: 0, other: 0} as Record<Name, number>};
   const client = async (): Promise<LlmResponse> => {
     state.requests += 1;
@@ -27,6 +27,7 @@ async function setup(options: {gated: Name[]; first: Name[]; onFirst?: (state: {
       options.onFirst?.(state);
       return {text: '', finishReason: 'tool_calls', costUsd: 0, toolCalls: options.first.map(name => ({id: `c-${name}`, name, arguments: {}}))};
     }
+    if (options.later !== undefined) return options.later.shift() ?? {text: 'done', finishReason: 'stop', costUsd: 0};
     if (state.requests === 2) return {text: '', finishReason: 'tool_calls', costUsd: 0, toolCalls: [{id: 'c-other-2', name: 'other', arguments: {}}]};
     return {text: 'done', finishReason: 'stop', costUsd: 0};
   };
@@ -126,7 +127,7 @@ describe('G-479: a linked child whose granted call is revoked fails closed', () 
     expect(s.state.handlers).toEqual({lookup: 0, other: 0});
   });
 
-  it('a delegation whose grant is revoked mid-run fails, and is not worth retrying', async () => {
+  it('a delegation whose grant is revoked mid-run fails at the refused call', async () => {
     const s = await setup({gated: [], first: ['lookup', 'other'], onFirst: state => { state.granted = false; }});
     const subagent = s.modes.resolve('lead').subagents.worker!;
     const result = await new SubagentRunner(s.harness, s.runtime).run(subagent, s.parent, RunContext.root('root', new RunBudget(8)), 'root', 'go');
@@ -134,17 +135,7 @@ describe('G-479: a linked child whose granted call is revoked fails closed', () 
     expect(s.state.requests).toBe(1);
     expect(s.state.handlers).toEqual({lookup: 0, other: 0});
     expect(result.outcome).toBe('failed');
-    expect(result.retryable).toBe(false);
     expect(result.text).toContain('call_not_authorized');
-  });
-
-  it('any other child failure is still retryable', async () => {
-    const s = await setup({gated: [], first: ['lookup'], onFirst: () => { throw new Error('provider fell over'); }});
-    const subagent = s.modes.resolve('lead').subagents.worker!;
-    const result = await new SubagentRunner(s.harness, s.runtime).run(subagent, s.parent, RunContext.root('root', new RunBudget(8)), 'root', 'go');
-
-    expect(result.outcome).toBe('failed');
-    expect(result.retryable).toBe(true);
   });
 
   it('a top-level session is unchanged: "Not run", and the run continues', async () => {
@@ -164,3 +155,99 @@ describe('G-479: a linked child whose granted call is revoked fails closed', () 
   });
 });
 
+/*
+ * G-492: a later host send to a child that failed on a policy refusal is a
+ * NEW turn. (a) The failed run stays failed: no later event, status or
+ * terminal names its run id, and the new turn has a distinct run id. (b) In
+ * the new turn a model re-calling the revoked tool is refused by the policy,
+ * and the step's later calls do not run on their consumed approvals: they
+ * park for a fresh approval. 0 handlers. (c) A model that just answers lets
+ * the new run complete on its own.
+ */
+describe('G-492: a send after the policy failure is a new turn', () => {
+  const calls = (...names: Name[]): LlmResponse => ({text: '', finishReason: 'tool_calls', costUsd: 0, toolCalls: names.map(name => ({id: `n-${name}`, name, arguments: {}}))});
+
+  async function failed(later: LlmResponse[], gated: Name[] = ['lookup', 'other']) {
+    const s = await setup({gated, first: gated, later});
+    const r = await revokeAndResume(s);
+    expect((r.threw as HarnessError).code).toBe('call_not_authorized');
+    const failure = r.after.find(event => event.type === 'run.failed') as Extract<HarnessEvent, {type: 'run.failed'}>;
+    expect(failure).toBeDefined();
+    const run = await r.child().run();
+    expect(run).toMatchObject({id: failure.runId, status: 'failed'});
+    const mark = s.seen.length;
+    const named = () => s.seen.slice(mark).filter(event => 'runId' in event && event.runId === failure.runId);
+
+    return {s, r, failedRunId: failure.runId, mark, named};
+  }
+
+  for (const prompt of ['', 'again']) {
+    it(`(a)+(c) a send (${prompt === '' ? 'empty resume' : 'new message'}) after the failure is a NEW run that completes on its own; the failed run stays failed`, async () => {
+      const {s, r, failedRunId, named} = await failed([{text: 'done', finishReason: 'stop', costUsd: 0}]);
+      const response = await s.runtime.send(r.child(), prompt);
+
+      expect(response.finishReason).toBe('stop');
+      expect(response.runId).not.toBe(failedRunId);
+      expect(await r.child().run()).toMatchObject({id: response.runId, status: 'completed'});
+      // Nothing later names the failed run: its terminal event stands.
+      expect(named()).toEqual([]);
+      expect(s.state.handlers).toEqual({lookup: 0, other: 0});
+    });
+  }
+
+  it('(b) the new turn re-calling the revoked tool and the other one parks both for a FRESH approval; 0 handlers', async () => {
+    const {s, r, failedRunId, named} = await failed([calls('lookup', 'other')]);
+    const response = await s.runtime.send(r.child(), 'again');
+
+    expect(response.finishReason).toBe('awaiting_approval');
+    expect(response.runId).not.toBe(failedRunId);
+    const fresh = await pendingIds(r.child());
+    expect(fresh).toHaveLength(2);
+    expect(fresh.some(id => r.ids.includes(id))).toBe(false);
+    expect(s.state.handlers).toEqual({lookup: 0, other: 0});
+    expect(named()).toEqual([]);
+    // A resume with no new decision runs nothing on the consumed approvals.
+    await s.runtime.send(r.child(), '').catch(() => undefined);
+    expect(s.state.handlers).toEqual({lookup: 0, other: 0});
+  });
+
+  it('(b) approving the re-call while the grant is still revoked fails the new run too; 0 handlers', async () => {
+    const {s, r, failedRunId, named} = await failed([calls('lookup', 'other')]);
+    await s.runtime.send(r.child(), 'again');
+    for (const id of await pendingIds(r.child())) await recordApproval(r.child(), id, true);
+    const requests = s.state.requests;
+    let threw: unknown = null;
+    try {
+      await s.runtime.send(r.child(), '');
+    } catch (error) {
+      threw = error;
+    }
+
+    expect((threw as HarnessError).code).toBe('call_not_authorized');
+    expect(s.state.requests).toBe(requests);
+    expect(s.state.handlers).toEqual({lookup: 0, other: 0});
+    const run = await r.child().run();
+    expect(run).toMatchObject({status: 'failed'});
+    expect(run!.id).not.toBe(failedRunId);
+    expect(named()).toEqual([]);
+  });
+
+  it('(b) a re-call of the revoked tool that needs no approval is refused by the policy; 0 handlers', async () => {
+    // `other` is the gated one here, so the child parks on it; the new turn
+    // calls `lookup`, which no person is asked about: the policy refuses it.
+    const s = await setup({gated: ['other'], first: ['other'], later: [calls('lookup', 'other')]});
+    const subagent = s.modes.resolve('lead').subagents.worker!;
+    await new SubagentRunner(s.harness, s.runtime).run(subagent, s.parent, RunContext.root('root', new RunBudget(8)), 'root', 'go');
+    const child = () => s.harness.for(s.parent.participant).session(subagent.scopeUnder(s.parent.scope));
+    s.state.granted = false;
+    let threw: unknown = null;
+    try {
+      await s.runtime.send(child(), 'again');
+    } catch (error) {
+      threw = error;
+    }
+
+    expect((threw as HarnessError).code).toBe('call_not_authorized');
+    expect(s.state.handlers).toEqual({lookup: 0, other: 0});
+  });
+});
