@@ -1527,6 +1527,19 @@ export class AgentRuntime {
           planContext === '' ? [] : [{ text: planContext, stable: false }],
           cachePolicy, offered.map((tool) => tool.name),
           hostMarks, mode.contextPosition, prompt !== '', mode.sensitive);
+        // Once per run, as the reference: the layout is laid out once per run
+        // and each request gets a copy. Codes only, never prompt text.
+        if (layout.dropped.length > 0) {
+          this.#events?.emit({
+            type: 'cache.marks_dropped',
+            sessionKey: session.key(),
+            runId,
+            provider,
+            model,
+            dropped: layout.dropped.map((drop) => ({ mark: drop.mark, reason: drop.reason })),
+            ...tag,
+          });
+        }
 
         return this.#loop(session, mode, turn, runId, provider, model, offered, called, systemPrompt, layout, providerTools, schema, steps, stored.length);
       });

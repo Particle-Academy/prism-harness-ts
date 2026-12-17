@@ -4,7 +4,7 @@
 
 ### Added: provider tools per mode
 
-- Provider tools per mode (`provider_tools`, such as Anthropic's `web_fetch`): off unless a mode declares them, carried on every model request of the run as `request.providerTools`; a session may narrow them by name (`usingProviderTools()`) and never add one, an undeclared name is refused with `provider_tool_undeclared`; a `cache_control` in their options counts against the four cache marks, and stored `provider_tool_calls` and every `*_tool_result`'s content keep no cache mark.
+- Provider tools per mode (`provider_tools`, such as Anthropic's `web_fetch`): off unless a mode declares them, carried on every model request of the run as `request.providerTools`; a session may narrow them by name (`usingProviderTools()`) and never add one, an undeclared name is refused with `provider_tool_undeclared`; a `cache_control` in their options counts against the four cache marks.
 
 ### Added: prompt caching as intent (G-391.2)
 
@@ -28,13 +28,19 @@
 - `systemPrompt` is unchanged, so a client that does not read the layout behaves as
   before.
 - Stored provider content (`content_blocks`, `thinking_blocks`,
-  `provider_tool_results`) keeps no cache mark of its own: a block's
-  `cache_control`, and that of each block in a result's `content` (whatever
-  the result's type is called), is removed when the row is written and whenever a row is read, so a replayed
-  step never carries a mark nobody placed. A tool call's `input` and a
-  thinking `signature` are kept byte for byte.
+  `provider_tool_results`) keeps no cache mark: each block's own
+  `cache_control`, every one at any depth in a block's `content` (a list or an
+  object), every one anywhere in a tool result and in every
+  `provider_tool_results` entry, and the same in a nested list of blocks, is
+  removed when the row is written and whenever a row is read. The key in any
+  ASCII letter case (`Cache_Control`) is a mark too; lookalikes are data and
+  are kept. A tool call's `input`, a thinking `signature` and a citation are
+  kept byte for byte.
 - The layout is built once per run and each model call gets one copy; a
   layout that cannot be built sends nothing and records nothing.
+- A `cache.marks_dropped` event, once per run that drops any of the
+  harness's own cache marks, with the same `{ mark, reason }` codes as
+  `layout.dropped` and no prompt text. A run that drops none emits nothing.
 
 ### Added: durable cross-process cancel (G-285)
 

@@ -87,7 +87,7 @@ export class CachePolicy {
 }
 
 export interface HostMark { at: 'tools' | 'messages' | 'last' | 'auto'; ttl: CacheTtl }
-export interface DroppedMark { mark: 'system' | 'conversation'; reason: string }
+export interface DroppedMark { mark: 'system' | 'conversation'; reason: 'budget' | 'ttl_order' | 'host_automatic' | 'verified_budget' }
 export interface SystemBlock { text: string; stable: boolean; cacheTtl: CacheTtl | null }
 export interface ContextEntry { text: string; stable: boolean }
 
@@ -326,92 +326,159 @@ export function contextIndex(layout: PromptLayoutShape, messages: readonly JsonO
 /**
  * The stored provider lists a row replays to the provider: Anthropic's
  * content and thinking blocks, provider-tool results, and provider-tool calls
- * (a server tool's use AND its result block, each kept as an entry whose
- * `data` is the raw block).
+ * (a server tool's use and its result, each an entry whose `data` is the raw
+ * block).
  */
 const REPLAYED_PROVIDER_LISTS = ['content_blocks', 'thinking_blocks', 'provider_tool_results', 'provider_tool_calls'] as const;
 
 /**
- * A stored row without the STRUCTURAL cache marks of the provider content it
- * replays. A provider's own answer never needs a mark, and one kept there is
- * sent back on every later request: a mark nobody placed, counted by no
- * reader, that can take a request past the provider's limit or put a
- * sensitive mode's conversation before a cache mark. Applied when a row is
- * written and whenever one is read, so rows stored earlier are cleaned too.
+ * A stored row without the cache marks of the provider content it replays. A
+ * provider's own answer never needs a mark, and one kept there is sent back
+ * on every later request: a mark nobody placed, counted by no reader, that
+ * can take a request past the provider's limit or put a sensitive mode's
+ * conversation before a cache mark. Applied when a row is written and
+ * whenever one is read, so rows stored earlier are cleaned too.
  *
- * Removed: a block's own `cache_control`, and every one inside a result's
- * `content` at any depth (a provider-tool result, a `tool_result`, any entry
- * of `provider_tool_results`, whatever its type is called; a block whose
- * `content` is a list, or whose type ends in `_tool_result`, is a result).
- * A provider-tool call entry's `data` block is read the same way. Tool
- * output is the provider's data, never the caller's mark. Nothing else is
- * touched: a tool call's `input` is what the model sent and what ran, and an
- * argument named `cache_control` there is kept byte for byte, as is every
- * other field (a thinking `signature` included). The row is returned as it
- * is when there is nothing to remove.
+ * Removed: each block's own `cache_control`; every one at any depth in a
+ * block's `content` (a list or an object); every one anywhere in a tool
+ * result (a block carrying `tool_use_id`, or whose type is `tool_result` or
+ * ends in `_tool_result`) and in every `provider_tool_results` entry,
+ * whatever it is called; and the same in a list of blocks nested in either
+ * list. Every `provider_tool_calls` entry is cleaned the same way as a
+ * `provider_tool_results` entry: every mark at any depth, its `data` and
+ * every other field alike. The key in any ASCII case is a mark (a decoder that ignores case
+ * reads `Cache_Control` as one). Nothing else changes, byte for byte: a tool
+ * call's `input` (a `*_use` block's) is replayed exactly as the call ran
+ * wherever it sits, a thinking block keeps the signature its provider made
+ * over it, data outside a block's content (a citation) is kept, and an
+ * object left with no keys is still an object. The row is returned as it is
+ * when there is nothing to remove.
+ *
+ * Walked with a stack of its own, never by recursion: a stored row nested
+ * deeper than the call stack is read like any other.
+ *
+ * @throws TypeError when the content refers to itself (it could not be stored).
  */
 export function withoutReplayedCacheMarks(message: JsonObject): JsonObject {
   const content = message.additional_content;
-  if (typeof content !== 'object' || content === null || Array.isArray(content)) return message;
+  if (!isBlock(content)) return message;
   let changed: JsonObject | null = null;
   for (const list of REPLAYED_PROVIDER_LISTS) {
-    const value = (content as JsonObject)[list];
+    const value = content[list];
     if (!Array.isArray(value)) continue;
-    const unmarked = value.map(list === 'provider_tool_calls' ? unmarkedCall : unmarkedBlock);
-    if (unmarked.every((entry, at) => entry === value[at])) continue;
-    changed ??= { ...(content as JsonObject) };
-    changed[list] = unmarked;
+    // Every provider_tool_results entry is a provider's tool result, whatever it is called,
+    // and every provider_tool_calls entry is the provider's own, its data and every other field.
+    const cleaned = unmarked(value, list === 'content_blocks' || list === 'thinking_blocks' ? 'block' : 'deep');
+    if (cleaned === value) continue;
+    changed ??= { ...content };
+    changed[list] = cleaned;
   }
   return changed === null ? message : { ...message, additional_content: changed };
 }
 
 const isBlock = (value: unknown): value is JsonObject => typeof value === 'object' && value !== null && !Array.isArray(value);
-const hasOwnMark = (block: JsonObject): boolean => Object.prototype.hasOwnProperty.call(block, 'cache_control');
+const isContainer = (value: unknown): value is JsonObject | JsonValue[] => typeof value === 'object' && value !== null;
+
 /**
- * A result: a block whose `content` is a list of blocks, or whose type ends
- * in `_tool_result` (a `web_fetch_tool_result` holds one object). A tool call
- * keeps its arguments in `input`, which is never read here.
+ * Whether `key` is the mark key in any ASCII case (`Cache_Control` too): a
+ * decoder that matches keys without regard to case reads any of them as the
+ * mark, so each is removed where the mark is, as the core removes it. A-Z
+ * alone is lowered; a key holding anything else is data.
  */
-const isToolResultBlock = (block: JsonObject): boolean =>
-  Array.isArray(block.content) || (typeof block.type === 'string' && block.type.endsWith('_tool_result'));
-
-function withoutOwnMark(block: JsonObject): JsonObject {
-  if (!hasOwnMark(block)) return block;
-  const { cache_control: _mark, ...rest } = block;
-  return rest;
-}
-
-/** Every mark inside tool output, at any depth. The same value back when there is none. */
-function withoutMarksDeep(value: JsonValue): JsonValue {
-  if (Array.isArray(value)) {
-    const mapped = value.map(withoutMarksDeep);
-    return mapped.every((entry, at) => entry === value[at]) ? value : mapped;
+function isMarkKey(key: string): boolean {
+  if (key.length !== 13) return false;
+  let lowered = '';
+  for (let at = 0; at < key.length; at += 1) {
+    const code = key.charCodeAt(at);
+    lowered += String.fromCharCode(code >= 0x41 && code <= 0x5a ? code + 0x20 : code);
   }
-  if (!isBlock(value)) return value;
-  let changed = hasOwnMark(value);
-  const copy: JsonObject = {};
-  for (const [key, child] of Object.entries(value)) {
-    if (key === 'cache_control' || child === undefined) continue;
-    const mapped = withoutMarksDeep(child);
-    if (mapped !== child) changed = true;
-    copy[key] = mapped;
+  return lowered === 'cache_control';
+}
+
+/** A tool call (a `*_use` block): its `input` is kept as the call ran. */
+const isToolCall = (block: JsonObject): boolean => typeof block.type === 'string' && block.type.endsWith('_use');
+
+/** A tool result, whatever its type is called: it answers a call, or is typed as a result. */
+const isToolResult = (block: JsonObject): boolean => Object.hasOwn(block, 'tool_use_id')
+  || (typeof block.type === 'string' && (block.type === 'tool_result' || block.type.endsWith('_tool_result')));
+
+/**
+ * How a value is cleaned: `deep` removes every mark at any depth (a tool
+ * call's `input` kept); `block` is a replayed block, which loses its own mark
+ * and every one in its `content`, and is cleaned `deep` when it is a tool
+ * result; a list in either way has each entry cleaned the same way.
+ */
+type Way = 'deep' | 'block';
+
+interface Frame {
+  readonly source: JsonObject | JsonValue[];
+  readonly entries: ReadonlyArray<readonly [string, JsonValue]>;
+  readonly way: Way;
+  /** Where this value sits in its parent. */
+  readonly key: string;
+  /** A `block`-way object that is not a tool result: only its own mark and its `content` are cleaned. */
+  readonly onlyContent: boolean;
+  readonly keepInput: boolean;
+  readonly kept: Array<readonly [string, JsonValue]>;
+  at: number;
+  changed: boolean;
+}
+
+function frameOf(source: JsonObject | JsonValue[], way: Way, key: string): Frame {
+  const entries: Array<readonly [string, JsonValue]> = Array.isArray(source)
+    ? source.map((value, index) => [String(index), value] as const)
+    : Object.entries(source) as Array<readonly [string, JsonValue]>;
+  const object = !Array.isArray(source);
+  const resolved: Way = object && way === 'block' && isToolResult(source) ? 'deep' : way;
+  return {
+    source, entries, way: resolved, key,
+    onlyContent: object && resolved === 'block',
+    keepInput: object && isToolCall(source),
+    kept: [], at: 0, changed: false,
+  };
+}
+
+function rebuilt(frame: Frame): JsonValue {
+  if (Array.isArray(frame.source)) return frame.kept.map(([, value]) => value);
+  const out: JsonObject = {};
+  // Defined, not assigned: a key named `__proto__` stays a key.
+  for (const [key, value] of frame.kept) Object.defineProperty(out, key, { value, enumerable: true, writable: true, configurable: true });
+  return out;
+}
+
+/** `value` cleaned the `way` given; the same value when nothing is removed. */
+function unmarked(value: JsonValue, way: Way): JsonValue {
+  if (!isContainer(value)) return value;
+  const onPath = new Set<object>([value]);
+  const stack: Frame[] = [frameOf(value, way, '')];
+  for (;;) {
+    const frame = stack[stack.length - 1]!;
+    if (frame.at < frame.entries.length) {
+      const [key, child] = frame.entries[frame.at]!;
+      frame.at += 1;
+      const object = !Array.isArray(frame.source);
+      if (object && isMarkKey(key)) {
+        frame.changed = true;
+        continue;
+      }
+      // Kept as it is: a tool call's input, and what a plain block holds outside its content.
+      const descend = isContainer(child) && !(frame.keepInput && key === 'input') && !(frame.onlyContent && key !== 'content');
+      if (!descend) {
+        frame.kept.push([key, child]);
+        continue;
+      }
+      if (onPath.has(child)) throw new TypeError('Replayed provider content refers to itself.');
+      onPath.add(child);
+      // A plain block's content is cleaned deep; a list keeps its way, as does a deep value.
+      stack.push(frameOf(child, frame.onlyContent ? 'deep' : frame.way, key));
+      continue;
+    }
+    stack.pop();
+    onPath.delete(frame.source);
+    const result = frame.changed ? rebuilt(frame) : frame.source;
+    const parent = stack[stack.length - 1];
+    if (parent === undefined) return result;
+    if (result !== frame.source) parent.changed = true;
+    parent.kept.push([frame.key, result]);
   }
-  return changed ? copy : value;
-}
-
-function unmarkedBlock(value: JsonValue): JsonValue {
-  if (!isBlock(value)) return value;
-  const block = withoutOwnMark(value);
-  if (!isToolResultBlock(block) || block.content === undefined) return block;
-  const content = withoutMarksDeep(block.content);
-  return content === block.content ? block : { ...block, content };
-}
-
-/** A provider-tool call entry: its own mark, and its `data` block read as any other. */
-function unmarkedCall(value: JsonValue): JsonValue {
-  if (!isBlock(value)) return value;
-  const entry = withoutOwnMark(value);
-  if (!isBlock(entry.data)) return entry;
-  const data = unmarkedBlock(entry.data);
-  return data === entry.data ? entry : { ...entry, data };
 }
