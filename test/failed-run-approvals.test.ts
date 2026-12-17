@@ -233,16 +233,17 @@ describe('G-500: approvals decided into a failed run (PHP #181 ChildCallRevocati
   });
 
   for (const dropAll of [false, true]) {
-    it(`still resumes a legacy parked run that never had a run record (${dropAll ? 'no record at all' : 'its own entry missing'})`, async () => {
+    it(`never runs an approval of a parked run an earlier version wrote, which never had a run record (${dropAll ? 'no record at all' : 'its own entry missing'})`, async () => {
       const r = await rig({revoked: null});
       const asked = (await r.session().run())!.id;
-      // Written before the run record and the park mark existed.
+      // Written before the run record and the park mark existed: it has no
+      // offer record the harness can verify, so it can only be denied.
       await editStep(r, legacy);
       await editRecord(r, s => { if (dropAll) return null; delete runsOf(s)[asked]; return s; });
       await r.approveAll();
 
-      expect(await r.resume()).toBeNull();
-      expect(r.handlers).toEqual({alpha: 1, bravo: 1, charlie: 1});
+      expect(await r.resume()).toMatchObject({code: 'offer_probe_required'});
+      expect(r.handlers).toEqual({alpha: 0, bravo: 0, charlie: 0});
     });
   }
 
