@@ -433,7 +433,7 @@ describe('G-500: approvals decided into a failed run (PHP #181 ChildCallRevocati
 
     expect(await r.resume()).toMatchObject({code: 'offer_probe_required', message: OFFER_UNVERIFIABLE});
     expect(r.handlers).toEqual({alpha: 0, bravo: 0, charlie: 0});
-    expect((await r.records())[asked]?.park_offer).not.toBe(offerDigest(edited));
+    expect(((await r.records()) as Record<string, JsonObject>)[asked]?.park_offer).not.toBe(offerDigest(edited));
   });
 
   it("S7: never lets a caller restore a lost park record with the row's own mark and digest", async () => {
@@ -451,20 +451,20 @@ describe('G-500: approvals decided into a failed run (PHP #181 ChildCallRevocati
     await r.resume();
 
     expect(r.handlers).toEqual({alpha: 0, bravo: 0, charlie: 0});
-    expect((await r.records())[asked]?.park_mark).toBeUndefined();
+    expect(((await r.records()) as Record<string, JsonObject>)[asked]?.park_mark).toBeUndefined();
   });
 
   it('never lets a host-driven begin of a parked run change its park record, so an edited offer still refuses', async () => {
     const r = await rig({revoked: null});
     const asked = (await stepRow(r.session())).runId!;
-    const before = (await r.records())[asked]!;
+    const before = ((await r.records()) as Record<string, JsonObject>)[asked]!;
     await editStep(r, (message) => ({...message, harness_tool_names: ['alpha']}));
 
     // A host begins the parking run again under its own id and ends it.
     const session = r.session();
     await session.beginRun(asked, 'work', 'anthropic', 'm', 'none', 0);
     await session.completeRun(asked, 'tool_calls');
-    const after = (await r.records())[asked]!;
+    const after = ((await r.records()) as Record<string, JsonObject>)[asked]!;
     await r.approveAll();
 
     expect([after.park_mark, after.park_offer]).toEqual([before.park_mark, before.park_offer]);

@@ -1827,11 +1827,8 @@ export class AgentRuntime {
       // carries the same one, and the digest of the offer it stored, so a
       // record recreated or rewritten without them never resumes that step's
       // approvals. Taken from the write itself, never read back from the
-      // thread.
-      const parkMark = recordedStep?.message[PARK_MARK_KEY];
-      if (recordedStep !== undefined && typeof parkMark === 'string' && parkMark !== '') {
-        await session.rememberParkMark(runId, parkMark, offerDigest(recordedStep.message));
-      }
+      // thread, and never from a caller.
+      await session.rememberParkMark(runId);
       // Every result row the harness writes for this step names it (round
       // 15): a tool-call step another writer records while a call runs never
       // takes the call's result.

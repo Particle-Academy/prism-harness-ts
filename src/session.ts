@@ -8,7 +8,7 @@ import type { AppendLogStore, SessionStore } from './stores/session-store.js';
 import { StoreTaskSource } from './store-task-source.js';
 import type { StoreTaskSourceOptions } from './store-task-source.js';
 import { HarnessError } from './errors.js';
-import { Thread, forgetThreadSnapshot, warnUnconditioned } from './thread.js';
+import { Thread, forgetThreadSnapshot, takeParkedIn, warnUnconditioned } from './thread.js';
 import { endedByStart, pausedApprovalIds, pendingApprovalIds, revocableApprovalIds, standingDecisions, stepRequests, storedBinding, supersededApprovals, unresolvedApprovalIds } from './thread-rows.js';
 import type { ThreadMessage } from './thread.js';
 import type { HarnessEvent } from './events.js';
@@ -1507,12 +1507,16 @@ export class Session {
    *
    * @internal Written by the runtime when its own write parks.
    */
-  async rememberParkMark(runId: string, mark: string, offer: string | null = null): Promise<void> {
+  async rememberParkMark(runId: string): Promise<void> {
+    // Taken from the write that parked, never from a caller: no public call
+    // sets or replaces either value.
+    const parked = takeParkedIn(runId);
+    if (parked === null) return;
     const slot = (await this.state()).run;
     if (!isJsonObject(slot) || slot.id !== runId || slot.status !== 'running') return;
     const entry = (await this.#runRecords())[runId];
-    if (!isJsonObject(entry) || (entry.park_mark === mark && entry.park_offer === offer)) return;
-    await this.#updateRunRecord(runId, offer === null ? { park_mark: mark } : { park_mark: mark, park_offer: offer });
+    if (!isJsonObject(entry) || (entry.park_mark === parked.mark && entry.park_offer === parked.offer)) return;
+    await this.#updateRunRecord(runId, { park_mark: parked.mark, park_offer: parked.offer });
   }
 
   /**
