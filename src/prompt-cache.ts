@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { HarnessError } from './errors.js';
 import type { JsonObject, JsonValue } from './json.js';
+import type { ProviderDroppedMark } from './events.js';
 
 /**
  * Prompt caching through the harness (G-391.2), as INTENT.
@@ -405,4 +406,44 @@ function unmarkedBlock(value: JsonValue): JsonValue {
   const block = withoutOwnMark(value);
   if (!isToolResultBlock(block) || !Array.isArray(block.content)) return block;
   return { ...block, content: block.content.map((inner) => (isBlock(inner) ? withoutOwnMark(inner) : inner)) };
+}
+
+/**
+ * What core reports it dropped from a request (prism-ts's `CacheMarkReport`
+ * list), as the event carries it: each mark with core's keys only, in core's
+ * order for its kind (`{origin, reason, type, id, step}` for a mark from tool
+ * output, `{origin, location, reason, step}` for a breakpoint), so nothing
+ * else a client passes on, tool output included, reaches a listener. A mark
+ * that is not core's shape is left out; a missing `step` is 0, as core
+ * delivers it. Never throws: it runs inside core's send, where a throw would
+ * stop the request.
+ */
+export function providerDroppedMarks(dropped: unknown): ProviderDroppedMark[] {
+  const marks: ProviderDroppedMark[] = [];
+  if (!Array.isArray(dropped)) return marks;
+  for (const entry of dropped as unknown[]) {
+    try {
+      const mark = providerDroppedMark(entry);
+      if (mark !== null) marks.push(mark);
+    } catch {
+      // A value whose reads throw is not core's mark.
+    }
+  }
+  return marks;
+}
+
+function providerDroppedMark(entry: unknown): ProviderDroppedMark | null {
+  if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) return null;
+  const read = (key: string): unknown => (Object.hasOwn(entry, key) ? (entry as Record<string, unknown>)[key] : undefined);
+  const text = (key: string): string | null => { const value = read(key); return typeof value === 'string' ? value : null; };
+  const given = read('step');
+  const step = given === undefined ? 0 : (Number.isSafeInteger(given) && (given as number) >= 0 ? given as number : null);
+  const origin = text('origin'), reason = text('reason');
+  if (origin === null || reason === null || step === null) return null;
+  if (origin === 'tool_output') {
+    const type = text('type'), id = text('id');
+    return type === null || id === null ? null : { origin, reason, type, id, step };
+  }
+  const location = text('location');
+  return location === null ? null : { origin, location, reason, step };
 }

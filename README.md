@@ -553,6 +553,21 @@ thinking `signature` are kept byte for byte.
 Each request carries its own copy of the layout, so a client may change it
 freely. A client that predates the layout reads `systemPrompt` and is unchanged.
 
+Anything Prism core drops while it builds a request is reported in a
+`provider.cache_marks_dropped` event, once for each request that dropped
+something, just before it is sent. This covers marks in tool output, which are
+data and never a breakpoint, and breakpoints Anthropic's budget gave up. The
+report reaches the harness through your client: hand
+`request.onCacheMarksDropped` to prism-ts
+(`.withOnCacheMarksDropped(request.onCacheMarksDropped)`). The event carries
+`sessionKey`, `runId`, `provider`, `model`, `step` (the request within the
+call: 0 for the first), `marks` and, for a named agent, `harnessAgent`. `marks`
+are core's marks as core reports them: `{origin, reason, type, id, step}` for a
+mark in tool output, or `{origin, location, reason, step}` for a breakpoint. It
+holds codes only, never the tool output itself: any other key a client passes
+on is left out. A report with no marks is no event. A listener that throws is
+reported, and the request is still sent.
+
 **Stable context and sensitive modes.** Context is Volatile unless its source
 explicitly declares it Stable; nothing is Stable by default. Stable text
 joins the cached system block, so it is shared with every later request that

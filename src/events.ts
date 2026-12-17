@@ -35,7 +35,8 @@ export type HarnessEvent =
   | ToolDenied
   | ToolApprovalExpired
   | PlanUpdated
-  | PlanBudgetExhausted;
+  | PlanBudgetExhausted
+  | ProviderCacheMarksDropped;
 
 /**
  * One decision about a call to a tool that needs approval (G-326).
@@ -251,6 +252,55 @@ export interface PlanBudgetExhausted extends HarnessAgentTag {
   steps: number;
   costUsd: number;
   at: string;
+}
+
+/**
+ * A mark from a tool's output, which is data and never a breakpoint: core
+ * removed it before the request was sent. `type` is the result block's type
+ * (`tool_result`, or a replayed block's type), `id` its tool call id.
+ */
+export interface ProviderToolOutputMark {
+  origin: 'tool_output';
+  reason: string;
+  type: string;
+  id: string;
+  step: number;
+}
+
+/** A breakpoint core gave up to fit the provider's rules (`location` is where the request held it). */
+export interface ProviderBreakpointMark {
+  origin: string;
+  location: string;
+  reason: string;
+  step: number;
+}
+
+/** One mark core dropped, with the keys core gives it, in core's order. */
+export type ProviderDroppedMark = ProviderToolOutputMark | ProviderBreakpointMark;
+
+/**
+ * Prism core left cache marks out of a request it was about to send for a
+ * run: marks in tool output, and breakpoints a provider's budget gave up.
+ * Core's report, passed on as core gives it, once per report: once per
+ * request that dropped anything, and never with an empty list.
+ *
+ * The harness has no provider dependency, so the report reaches it through
+ * the model client: `LlmRequest.onCacheMarksDropped`, which a client built on
+ * prism-ts hands to `withOnCacheMarksDropped()`. Each mark carries only
+ * core's keys, so it never holds tool output, whatever a client passes.
+ * `step` is the request within the provider call (0 for its first).
+ *
+ * Observation only: a listener that throws is reported, as for every event,
+ * and the request is still sent.
+ */
+export interface ProviderCacheMarksDropped extends HarnessAgentTag {
+  type: 'provider.cache_marks_dropped';
+  sessionKey: string;
+  runId: string;
+  provider: string;
+  model: string;
+  step: number;
+  marks: readonly ProviderDroppedMark[];
 }
 
 export type HarnessListener = (event: HarnessEvent) => void;
