@@ -45,19 +45,45 @@ type Node =
   | { k: 'lit'; v: 'true' | 'false' | 'null' };
 
 const NUMBER = /-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?/y;
-const STRING = /"(?:[^"\\\u0000-\u001f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"/y;
 const SPACE = /[ \t\n\r]*/y;
+const SIMPLE_ESCAPES = '"\\/bfnrt';
+const HEX4 = /^[0-9a-fA-F]{4}$/;
+
+/**
+ * Where the JSON string starting at `start` ends (the index past its closing
+ * quote), or -1 when there is none there. One pass, one code unit at a time:
+ * any code unit but `"`, `\` and U+0000..U+001F stands for itself (a lone
+ * surrogate included), and `\` takes one of `"\/bfnrt` or `u` and four hex
+ * digits. @internal
+ */
+export function jsonStringEnd(text: string, start: number): number {
+  if (text.charCodeAt(start) !== 0x22) return -1;
+  let at = start + 1;
+  while (at < text.length) {
+    const code = text.charCodeAt(at);
+    if (code === 0x22) return at + 1;
+    if (code < 0x20) return -1;
+    if (code === 0x5c) {
+      const escape = text.charAt(at + 1);
+      if (escape !== '' && SIMPLE_ESCAPES.includes(escape)) { at += 2; continue; }
+      if (escape === 'u' && HEX4.test(text.slice(at + 2, at + 6))) { at += 6; continue; }
+      return -1;
+    }
+    at += 1;
+  }
+  return -1;
+}
 
 function parse(text: string): Node {
   let at = 0;
   const space = (): void => { SPACE.lastIndex = at; SPACE.exec(text); at = SPACE.lastIndex; };
   const fail = (): never => { throw new SyntaxError(`Unreadable JSON at ${at}.`); };
   const string = (): string => {
-    STRING.lastIndex = at;
-    const match = STRING.exec(text);
-    if (match === null) return fail();
-    at = STRING.lastIndex;
-    return JSON.parse(match[0]) as string;
+    const end = jsonStringEnd(text, at);
+    if (end === -1) return fail();
+    const literal = text.slice(at, end);
+    at = end;
+    return JSON.parse(literal) as string;
   };
   const value = (): Node => {
     space();
