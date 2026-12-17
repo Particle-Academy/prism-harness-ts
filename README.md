@@ -632,7 +632,9 @@ flagged `sensitive` goes further, whatever its sources declare:
 - a host cache mark after the system prompt (`provider_options.cache_control`,
   `tool_result_cache_type`, or a marked message) is refused with
   `cache_policy_widened` before anything is sent, because it would cache the
-  context and the conversation;
+  context and the conversation. It is read from the request's shape, for
+  every provider whatever it is registered as, and the option counts whatever
+  value holds it (a plain object, a Map, a class instance);
 - context never feeds the prompt-cache key, sensitive or not.
 
 ## Structured turns
