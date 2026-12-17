@@ -30,20 +30,21 @@ class DurableMemory extends MemorySessionStore {
   }
 }
 
-function rig(): { session: Session; agent: AgentRuntime; ran: number[]; sent: LlmRequest[] } {
+function rig(): { session: Session; agent: AgentRuntime; ran: number[]; sent: LlmRequest[]; queue: LlmResponse[] } {
   const ran: number[] = [];
   const sent: LlmRequest[] = [];
+  const queue: LlmResponse[] = [];
   const agent = new AgentRuntime({
     modes: new ModeRegistry({ default: 'guarded', modes: { guarded: { system_prompt: 'Careful.', tools: ['echo'], max_steps: 2, requires_approval: ['echo'] } } }),
     tools: new ToolRegistry().register({ name: 'echo', handle: (args: JsonObject) => { ran.push(Number(args.n)); return `ran:${String(args.n)}`; } }),
-    client: async (request: LlmRequest): Promise<LlmResponse> => { sent.push(request); return { text: 'done', finishReason: 'stop' }; },
+    client: async (request: LlmRequest): Promise<LlmResponse> => { sent.push(request); return queue.shift() ?? { text: 'done', finishReason: 'stop' }; },
   });
   const harness = new PrismHarness({
     drivers: { memory: () => new MemorySessionStore(), durable: () => new DurableMemory() },
     stores: { ephemeral: 'memory', durable: 'durable' },
     runtime: agent,
   });
-  return { session: harness.for({ type: 'User', id: 1 }).session('whole-copy'), agent, ran, sent };
+  return { session: harness.for({ type: 'User', id: 1 }).session('whole-copy'), agent, ran, sent, queue };
 }
 
 const call: JsonObject = { id: 'c1', name: 'echo', arguments: { n: 1 }, result_id: null, reasoning_id: null, reasoning_summary: null };
@@ -89,4 +90,56 @@ describe('a host copy of a whole parked row', () => {
 
     expect(r.ran).toEqual([]);
   });
+});
+
+describe('a host row with text that copies a call but asks its OWN new approval', () => {
+  it('is a text row: the parked step reads replaced, nothing runs, and its text is sent', async () => {
+    const r = rig();
+    await r.session.thread().record([{ type: 'user', content: 'go' }, parked], 'run_x');
+    await r.session.thread().record([{ type: 'assistant', content: 'Mine.', tool_calls: [{ ...call }], tool_approval_requests: [{ ...request, approval_id: 'apr_new' }], additional_content: {}, harness_tool_names: ['echo'] }]);
+    await expect(recordApproval(r.session, 'apr_s', true)).rejects.toMatchObject({ code: 'approval_not_pending' });
+    await r.agent.send(r.session, '').catch(() => undefined);
+    await r.agent.send(r.session, 'next');
+
+    expect(r.ran).toEqual([]);
+    expect(r.sent.flatMap((sent) => sent.messages).some((message) => message.type === 'assistant' && message.content === 'Mine.')).toBe(true);
+  });
+});
+
+/** The runtime's own step for a model tool call, answered: its call and request. */
+async function answeredStep(r: ReturnType<typeof rig>, n: number, prompt: string): Promise<{ step: JsonObject; request: JsonObject }> {
+  r.queue.push({ text: '', finishReason: 'tool_calls', toolCalls: [{ id: `c${n}`, name: 'echo', arguments: { n } }] });
+  await r.agent.send(r.session, prompt);
+  const step = (await r.session.thread().messages()).map((entry) => entry.message)
+    .filter((row) => row.type === 'assistant' && Array.isArray(row.tool_approval_requests) && row.tool_approval_requests.length > 0).at(-1)!;
+  return { step, request: (step.tool_approval_requests as JsonObject[])[0]! };
+}
+
+describe('a no-row host copy earlier in the session', () => {
+  const COPIES: [string, string, boolean][] = [
+    ['a whole copy with text that re-carries the approval', 'Hidden.', true],
+    ['a copy with whitespace text', ' ', false],
+    ['a copy with no text', '', false],
+    ['control: no copy row', '', false],
+  ];
+  for (const [label, text, keepRequest] of COPIES) {
+    it(`${label}: a later step's approval still runs its call`, async () => {
+      const r = rig();
+      const first = await answeredStep(r, 1, 'go');
+      await recordApproval(r.session, String(first.request.approval_id), true);
+      await r.agent.send(r.session, '');
+      expect(r.ran).toEqual([1]);
+      if (!label.startsWith('control')) {
+        await r.session.thread().record([{
+          type: 'assistant', content: text, tool_calls: [{ ...(first.step.tool_calls as JsonObject[])[0]! }], additional_content: {},
+          tool_approval_requests: keepRequest ? [{ ...first.request }] : [],
+        }]);
+      }
+      const second = await answeredStep(r, 2, 'again');
+      await recordApproval(r.session, String(second.request.approval_id), true);
+      await r.agent.send(r.session, '');
+
+      expect(r.ran).toEqual([1, 2]);
+    });
+  }
 });
