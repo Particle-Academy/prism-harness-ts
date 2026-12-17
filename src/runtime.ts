@@ -1682,7 +1682,11 @@ export class AgentRuntime {
       // G-391.4: the tools the mode's skills declare are held back from the
       // resolved offer until a skill_read of the skill succeeds in this run.
       const toolOffer = new ToolOffer();
-      offered = toolOffer.settle(offered, this.#declared(mode), scoped, scoped ? pausedSkillsRead(stored) : []);
+      // A RESUME is judged here, without the lock, and acts under it: what
+      // its parking run read is taken from the step the locked read holds,
+      // and that must be the step judged here (#resolveApprovals).
+      const judged = started === null && prompt === '' ? judgedStep(stored) : null;
+      offered = toolOffer.settle(offered, this.#declared(mode), scoped, scoped && judged === null ? pausedSkillsRead(stored) : []);
       const called: string[] = [];
 
       // The tools this turn calls run inside it: a subagent tool reads the
@@ -1718,7 +1722,7 @@ export class AgentRuntime {
         // superseded and unanswered: answered once, first (0.11.x shape).
         if (started === null) await this.#answerReplacedSteps(session, mode, runId, stepping?.locked === true);
         const cancelRequested = (): Promise<boolean> => turn.ledger.cancelRequested();
-        if (started === null && prompt === '' && !(await cancelRequested()) && !turn.ledger.cancelled && !outOfTime) offered = await this.#resolveApprovals(session, mode, offered, runId, called, scope?.legacy === true, cancelRequested, steps, stepping?.locked === true, toolNames, toolOffer);
+        if (started === null && prompt === '' && !(await cancelRequested()) && !turn.ledger.cancelled && !outOfTime) offered = await this.#resolveApprovals(session, mode, offered, runId, called, scope?.legacy === true, cancelRequested, steps, stepping?.locked === true, toolNames, toolOffer, judged ?? undefined);
 
         if (prompt !== '') {
           // With attachments, the shape prism-ts's UserMessage.toObject() writes:
@@ -2418,6 +2422,7 @@ export class AgentRuntime {
     alreadyLocked = false,
     requested?: readonly string[],
     toolOffer?: ToolOffer,
+    judged?: JudgedStep,
   ): Promise<HarnessTool[]> {
     // A read without the lock first: nearly every send() has nothing to resolve
     // and should not wait on the session lock to find that out.
@@ -2431,6 +2436,19 @@ export class AgentRuntime {
     // SessionLocked, and nothing runs. A streamed turn already holds that lock
     // for the whole turn, and the lock is not reentrant, so it resolves in place.
     const resolve = async (live: Session): Promise<HarnessTool[]> => {
+      // The step the resume judged without the lock must be the one held
+      // now (the same place, the same row): a step any writer recorded since
+      // is never acted on by a judgement made about other rows. Refused
+      // before anything is written. What the parking run read releases its
+      // held-back tools only from this locked read.
+      if (judged !== undefined) {
+        const locked = await live.thread().readerRows();
+        if (!sameStep(judgedStep(locked), judged)) throw HarnessError.offerRecordMissing();
+        if (toolOffer !== undefined) {
+          toolOffer.releaseRead(pausedSkillsRead(locked));
+          offered = toolOffer.current();
+        }
+      }
       const work = await this.#unresolved(live, mode);
 
       if (work === null) {
@@ -3351,4 +3369,16 @@ async function cancelReallyRequested(session: Session, runId: string, run: RunCo
   } catch {
     return false;
   }
+}
+
+/** The paused step a resume judges: its place and its row, as stored. */
+type JudgedStep = { at: number | null; row: string | null };
+
+function judgedStep(rows: readonly JsonObject[]): JudgedStep {
+  const at = pausedStepIndex(rows);
+  return { at, row: at === null ? null : JSON.stringify(rows[at]) };
+}
+
+function sameStep(a: JudgedStep, b: JudgedStep): boolean {
+  return a.at === b.at && a.row === b.row;
 }
