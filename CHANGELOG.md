@@ -12,14 +12,19 @@
   lists that nothing supplies is not offered, and a name the caller adds
   that the mode does not list is still refused with `tool_not_available`.
 
-### Fixed: a host row that keeps non-object entries beside a copied call
+### Fixed: host rows that copy calls read as the PHP reference reads them
 
 - A host assistant row whose `tool_calls` hold an exact copy of an earlier
   call beside non-object entries (`['x', copy, null, 1]`) keeps those
   entries when the copy is removed, as the PHP and Python harnesses do: it
   reads as an assistant row without calls, so the step before it reads
-  replaced and its call is never run. Only a row left with no entry at all
-  and no text is read as no row.
+  replaced and its call is never run.
+- A host row left with no `tool_calls` entry at all once its copies are
+  removed is read as no row (it neither replaces the step before it nor is
+  sent) when its text is empty as PHP's `trim()` reads it, or when it
+  re-carries an approval id or provider item id an earlier row carries; it
+  is then a copy of that whole row. With text and no re-carried id, it is a
+  text row.
 
 ### Added: a person's message at the next step (G-391.4)
 

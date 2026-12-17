@@ -496,10 +496,14 @@ export function threadView(rows: readonly JsonObject[]): JsonObject[] {
  * @internal
  */
 function replayView$(rows: readonly JsonObject[], synthesise = true): JsonObject[] {
-  return threadView(placedRows(rows, synthesise).filter((row) => !isNoRow(row)));
+  return threadView(placedRows(rows, synthesise));
 }
 
-/** A host row withoutCopiedCalls() reads as no row (onlyACopy): never sent. */
+/**
+ * A host row withoutCopiedCalls() reads as no row (onlyACopy): never sent.
+ * Applied to what is sent only (requestView), never to replayView, whose
+ * rows the resolution maps back to the stored rows by assistant ordinal.
+ */
 function isNoRow(row: JsonObject): boolean {
   return row.type === 'assistant' && row.harness !== true && onlyACopy(row);
 }
