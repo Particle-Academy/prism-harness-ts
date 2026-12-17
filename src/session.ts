@@ -287,8 +287,8 @@ export class Session {
   async forget(): Promise<this> {
     this.#assertWritable();
     // Under the state key's lock, the lock every state write holds between
-    // its read and its write: a forget landing in that window would be put
-    // back by the write, from the state it read before the forget.
+    // its read and its write, so a forget and a state write apply one after
+    // the other and a forget is never followed by a write of what it removed.
     const name = this.#ephemeralKey();
     await this.#ephemeral.withLock(name, async () => { await this.#ephemeral.forget(name); }, 10, 5);
     this.#cachedState = null;
