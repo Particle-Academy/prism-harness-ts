@@ -545,15 +545,22 @@ the same JSON the PHP reference's `PromptLayout::toArray()` returns:
   never prompt text. A run that drops none emits nothing.
 
 Provider content the harness stores and replays (`content_blocks`,
-`thinking_blocks`, `provider_tool_results`) never keeps a cache mark of its
-own: a block's `cache_control`, and that of each block in a result's
-`content` (whatever the result's type is called), is removed when the row is written and whenever it is read, so a
-replayed step never carries a mark nobody placed. A `cache_control` key in
-any ASCII letter case (`Cache_Control`, `CACHE_CONTROL`) on replayed content
-is stripped the same way and never sent, because a decoder that ignores case
-reads it as the mark. A tool call's `input` is never touched: an argument
-named `cache_control`, in any case, is kept byte for byte, as is a thinking
-`signature`.
+`thinking_blocks`, `provider_tool_results`) keeps no cache mark. When a row is
+written, and whenever one is read, the harness removes: each block's own
+`cache_control`; every one at any depth in a block's `content` (a list or an
+object); every one anywhere in a tool result (a block carrying `tool_use_id`,
+or whose type is `tool_result` or ends in `_tool_result`) and in every
+`provider_tool_results` entry, whatever it is called; and the same in a list
+of blocks nested in either list. A `cache_control` key in any ASCII letter
+case (`Cache_Control`, `CACHE_CONTROL`) is stripped the same way and never
+sent, because a decoder that ignores case reads it as the mark. Lookalikes are
+data and are kept: a key spelled with a Greek omicron or a fullwidth letter,
+with a zero-width space or a trailing space, or `cache_controls`. A tool
+call's `input` (a `*_use` block's) is never touched: an argument named
+`cache_control`, in any case, is kept byte for byte, wherever the call sits.
+So are a thinking `signature` and data outside a block's content (a
+citation). No mark from a provider's own answer reaches the request the
+harness hands your client.
 
 Each request carries its own copy of the layout, so a client may change it
 freely. A client that predates the layout reads `systemPrompt` and is unchanged.

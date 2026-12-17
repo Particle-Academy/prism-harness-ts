@@ -24,12 +24,14 @@
 - `systemPrompt` is unchanged, so a client that does not read the layout behaves as
   before.
 - Stored provider content (`content_blocks`, `thinking_blocks`,
-  `provider_tool_results`) keeps no cache mark of its own: a block's
-  `cache_control`, and that of each block in a result's `content` (whatever
-  the result's type is called), is removed when the row is written and whenever a row is read, so a replayed
-  step never carries a mark nobody placed. The key in any ASCII case
-  (`Cache_Control`) is a mark too. A tool call's `input` and a
-  thinking `signature` are kept byte for byte.
+  `provider_tool_results`) keeps no cache mark: each block's own
+  `cache_control`, every one at any depth in a block's `content` (a list or an
+  object), every one anywhere in a tool result and in every
+  `provider_tool_results` entry, and the same in a nested list of blocks, is
+  removed when the row is written and whenever a row is read. The key in any
+  ASCII letter case (`Cache_Control`) is a mark too; lookalikes are data and
+  are kept. A tool call's `input`, a thinking `signature` and a citation are
+  kept byte for byte.
 - The layout is built once per run and each model call gets one copy; a
   layout that cannot be built sends nothing and records nothing.
 - A `cache.marks_dropped` event, once per run that drops any of the
