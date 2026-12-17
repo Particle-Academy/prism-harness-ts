@@ -165,17 +165,23 @@ describe('G-418: an exact host copy of a step never sends a provider item id twi
       expect(last.filter((row) => row.type === 'assistant' && Array.isArray(row.tool_calls) && (row.tool_calls as JsonObject[]).some((call) => call.id === 'fc_p'))).toHaveLength(1);
     });
 
-    it(`${provider}: the host records the exact copy BEFORE the decision, then the person decides and the run resumes`, async () => {
+    // G-472 F3: the copy supersedes nothing (the reference's isOnlyACopy), so
+    // the step stays parked, the person's approval resolves (never swallowed
+    // here), and the call runs exactly once.
+    it(`${provider}: the host records the exact copy BEFORE the decision: the step stays parked, the approval resolves, and the call runs once`, async () => {
       const r = rig();
       r.queue.push(parkedStep(provider));
       const parked = await r.agent.send(r.session, 'go');
+      const approvalId = parked.pendingApprovals[0]!.id;
       const step = (await r.session.thread().messages()).find((entry) => entry.message.type === 'assistant')!.message;
       await r.session.thread().record([JSON.parse(JSON.stringify(step)) as JsonObject]);
-      await recordApproval(r.session, parked.pendingApprovals[0]!.id, true).catch(() => undefined);
+
+      expect(pendingApprovalIds(await r.session.thread().readerRows())).toEqual([approvalId]);
+      await recordApproval(r.session, approvalId, true);
       await r.agent.send(r.session, '');
       await r.agent.send(r.session, 'next');
 
-      expect(r.ran.length).toBeLessThanOrEqual(1);
+      expect(r.ran).toEqual([{ tool: 'echo', n: 1 }]);
       checkSent(provider, r.requests);
     });
 
