@@ -49,8 +49,11 @@ describe('a tool call whose arguments are not an object', () => {
     expect(requests).toHaveLength(2);
     expect(JSON.stringify(requests[1]!.messages)).toContain('Not run: the arguments for lookup are not a JSON object.');
 
-    const assistant = rows.find(row => row.type === 'assistant') as {tool_calls: {arguments: unknown}[]};
-    expect(assistant.tool_calls[0]!.arguments).toEqual({});
+    // Round 18 (thr-0055): recorded as the reference's core records it, the
+    // marker "]" flagged arguments_malformed; never the raw text, never {}.
+    const assistant = rows.find(row => row.type === 'assistant') as {tool_calls: {arguments: unknown; arguments_malformed?: unknown}[]};
+    expect(assistant.tool_calls[0]!.arguments).toBe(']');
+    expect(assistant.tool_calls[0]!.arguments_malformed).toBe(true);
   });
 
   it('does not ask a person to approve it', async () => {
@@ -126,8 +129,11 @@ describe('arguments as the loop reads them', () => {
     expect(requests).toHaveLength(2);
     expect(JSON.stringify(requests[1]!.messages)).toContain('Not run: the arguments for lookup are not a JSON object.');
 
-    const assistant = rows.find(row => row.type === 'assistant') as {tool_calls: {arguments: unknown}[]};
-    expect(assistant.tool_calls[0]!.arguments).toEqual({});
+    // Round 18 (thr-0055): recorded as the reference's core records it, the
+    // marker "]" flagged arguments_malformed; never the raw text, never {}.
+    const assistant = rows.find(row => row.type === 'assistant') as {tool_calls: {arguments: unknown; arguments_malformed?: unknown}[]};
+    expect(assistant.tool_calls[0]!.arguments).toBe(']');
+    expect(assistant.tool_calls[0]!.arguments_malformed).toBe(true);
   });
 
   it('keeps a control character inside a string and accepts a long digit key', async () => {
@@ -139,20 +145,6 @@ describe('arguments as the loop reads them', () => {
 
   async function resumeStored(stored: unknown, approved = true) {
     const directory = await mkdtemp(join(tmpdir(), 'prism-stored-'));
-    const harness = new PrismHarness({drivers: {memory: () => new MemorySessionStore(), files: () => new FileSessionStore(directory)}, stores: {ephemeral: 'memory', durable: 'files'}});
-    const session = harness.for({type: 'User', id: 1}).session('stored');
-    await session.usingMode('chat'); await session.usingProvider('synthetic'); await session.usingModel('offline');
-    await session.thread().record([
-      {type: 'user', content: 'Look it up.', additional_content: [], additional_attributes: {}},
-      {
-        type: 'assistant',
-        content: '',
-        tool_calls: [{id: 'call-1', name: 'lookup', arguments: stored as JsonObject, result_id: null, reasoning_id: null, reasoning_summary: null}],
-        additional_content: {},
-        tool_approval_requests: [{approval_id: 'apr-1', tool_call_id: 'call-1', arguments_format: 1}],
-      },
-    ]);
-
     const received: unknown[] = [];
     const requests: LlmRequest[] = [];
     const tools = new ToolRegistry();
@@ -165,6 +157,20 @@ describe('arguments as the loop reads them', () => {
       tools,
       modes: new ModeRegistry({default: 'chat', modes: {chat: {tools: ['lookup'], max_steps: 4, requires_approval: ['lookup']}}}),
     });
+
+    const harness = new PrismHarness({drivers: {memory: () => new MemorySessionStore(), files: () => new FileSessionStore(directory)}, stores: {ephemeral: 'memory', durable: 'files'}, runtime});
+    const session = harness.for({type: 'User', id: 1}).session('stored');
+    await session.usingMode('chat'); await session.usingProvider('synthetic'); await session.usingModel('offline');
+    await session.thread().record([
+      {type: 'user', content: 'Look it up.', additional_content: [], additional_attributes: {}},
+      {
+        type: 'assistant',
+        content: '',
+        tool_calls: [{id: 'call-1', name: 'lookup', arguments: stored as JsonObject, result_id: null, reasoning_id: null, reasoning_summary: null}],
+        additional_content: {},
+        tool_approval_requests: [{approval_id: 'apr-1', tool_call_id: 'call-1', arguments_format: 1}],
+      },
+    ]);
 
     await recordApproval(session, 'apr-1', approved);
     await runtime.send(session, '');
