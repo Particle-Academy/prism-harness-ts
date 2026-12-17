@@ -171,3 +171,30 @@ describe('a hostile tool schema is refused, not copied', () => {
     await expect(callable.result).rejects.toMatchObject({ code: 'json_value_refused' });
   });
 });
+
+describe('every refusal of a copied value is json_value_refused', () => {
+  async function outcome(parameters: unknown): Promise<unknown> {
+    const agent = new AgentRuntime({
+      client: async () => ({ text: 'done', finishReason: 'stop' }),
+      modes: new ModeRegistry({ default: 'chat', modes: { chat: { tools: ['hostile'] } } }),
+      tools: new ToolRegistry().register(Object.assign({ name: 'hostile', handle: () => 'ran' }, { parameters }) as HarnessTool),
+    });
+
+    return agent.send(await aSession(), 'go').then(() => 'accepted', (error: unknown) => error);
+  }
+
+  it('refuses a lone surrogate in a value and in a key, as the Python port does', async () => {
+    const lone = String.fromCharCode(0xd800);
+    expect(await outcome({ k: lone })).toMatchObject({ code: 'json_value_refused' });
+    expect(await outcome({ [String.fromCharCode(0xdfff)]: 1 })).toMatchObject({ code: 'json_value_refused' });
+    expect(await outcome({ k: `${String.fromCharCode(0xd83d)}${String.fromCharCode(0xde00)}` })).toBe('accepted');
+  });
+
+  it('maps a value that throws while it is read', async () => {
+    const parameters = { type: 'object', get properties(): never { throw new RangeError('no'); } };
+    expect(await outcome(parameters)).toMatchObject({ code: 'json_value_refused' });
+
+    const trap = new Proxy({}, { ownKeys: () => { throw new TypeError('no keys'); } });
+    expect(await outcome({ type: 'object', properties: trap })).toMatchObject({ code: 'json_value_refused' });
+  });
+});

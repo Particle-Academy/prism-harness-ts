@@ -1,0 +1,131 @@
+{
+  "about": "Boundary cases the TypeScript and Python plain JSON copies agree on. Byte-identical in prism-harness-ts (test/fixtures) and prism-harness-py (tests/fixtures). Each case is built from `build`, copied, and either refused with json_value_refused or accepted, with the compact UTF-8 JSON of the copy equal to `expect` (or to the input's, when absent) and `bytes` long. Float formatting differs per language, so no float case is pinned.",
+  "limits": {
+    "max_depth": 64,
+    "max_bytes": 1048576
+  },
+  "cases": [
+    {
+      "name": "depth_object_64",
+      "build": {
+        "kind": "nest_object",
+        "levels": 64
+      },
+      "outcome": "accepted",
+      "bytes": 380
+    },
+    {
+      "name": "depth_object_65",
+      "build": {
+        "kind": "nest_object",
+        "levels": 65
+      },
+      "outcome": "refused"
+    },
+    {
+      "name": "depth_array_64",
+      "build": {
+        "kind": "nest_array",
+        "levels": 64
+      },
+      "outcome": "accepted",
+      "bytes": 132
+    },
+    {
+      "name": "depth_array_65",
+      "build": {
+        "kind": "nest_array",
+        "levels": 65
+      },
+      "outcome": "refused"
+    },
+    {
+      "name": "size_1mib_minus_1",
+      "build": {
+        "kind": "sized_string",
+        "bytes": 1048575
+      },
+      "outcome": "accepted",
+      "bytes": 1048575
+    },
+    {
+      "name": "size_1mib_exact",
+      "build": {
+        "kind": "sized_string",
+        "bytes": 1048576
+      },
+      "outcome": "accepted",
+      "bytes": 1048576
+    },
+    {
+      "name": "size_1mib_plus_1",
+      "build": {
+        "kind": "sized_string",
+        "bytes": 1048577
+      },
+      "outcome": "refused"
+    },
+    {
+      "name": "size_list_1mib_minus_1",
+      "build": {
+        "kind": "sized_list",
+        "bytes": 1048575
+      },
+      "outcome": "accepted",
+      "bytes": 1048575
+    },
+    {
+      "name": "size_list_1mib_plus_1",
+      "build": {
+        "kind": "sized_list",
+        "bytes": 1048577
+      },
+      "outcome": "refused"
+    },
+    {
+      "name": "proto_key_dropped",
+      "build": {
+        "kind": "json",
+        "text": "{\"__proto__\":{\"polluted\":true},\"constructor\":{\"prototype\":{\"x\":1}},\"prototype\":1}"
+      },
+      "outcome": "accepted",
+      "expect": "{\"constructor\":{\"prototype\":{\"x\":1}},\"prototype\":1}",
+      "bytes": 51
+    },
+    {
+      "name": "proto_key_nested_dropped",
+      "build": {
+        "kind": "json",
+        "text": "{\"a\":{\"__proto__\":[1]}}"
+      },
+      "outcome": "accepted",
+      "expect": "{\"a\":{}}",
+      "bytes": 8
+    },
+    {
+      "name": "lone_surrogate_value",
+      "build": {
+        "kind": "json",
+        "text": "{\"k\":\"\\ud800\"}"
+      },
+      "outcome": "refused"
+    },
+    {
+      "name": "lone_surrogate_key",
+      "build": {
+        "kind": "json",
+        "text": "{\"\\udfff\":1}"
+      },
+      "outcome": "refused"
+    },
+    {
+      "name": "surrogate_pair_kept",
+      "build": {
+        "kind": "json",
+        "text": "{\"k\":\"\\ud83d\\ude00\"}"
+      },
+      "outcome": "accepted",
+      "bytes": 12
+    }
+  ]
+}
