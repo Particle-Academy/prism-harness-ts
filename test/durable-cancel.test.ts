@@ -1156,3 +1156,78 @@ describe('durable cross-process cancel (G-285)', () => {
     expect(await cancelRequestedFor(r.web(), real)).toBe(false);
   });
 });
+
+// G-285 on R18 (G-414, G-472 W2b F2): every cancel write on a run row goes
+// through the run's fenced state write. A holder whose session lease another
+// worker took lands nothing, a cancelled end included, and a field another
+// worker changed meanwhile is never put back.
+describe('durable cancel under the run lease (G-285 with G-414)', () => {
+  it('refuses the cancelled end of a run whose session another worker took, writing nothing', async () => {
+    const r = await Rig.make();
+    r.text('Done.');
+    expect(await r.turn('send')).toBeNull();
+    const id = await r.runId();
+    const holder = r.worker();
+    const now = Math.floor(Date.now() / 1000);
+    await holder.takeRunLease(id, 5, now, false);
+    // The holder's entry lapsed; another worker takes the lease (a new token)
+    // and has written nothing yet.
+    await r.web().takeRunLease('run_other_worker', 5, now + 3600, false);
+    const before = await r.snapshot();
+
+    let failure: unknown = null;
+    try {
+      await holder.cancelRun(id);
+    } catch (error) {
+      failure = error;
+    }
+
+    expect(code(failure)).toBe('session_lock_lost');
+    expect(await r.snapshot()).toEqual(before);
+    expect((await r.web().run())?.status).toBe('completed');
+  });
+
+  it('lands no cancel write from a run whose session lease another worker took during its tool', async () => {
+    const r = await Rig.make();
+    r.during.search = async () => {
+      expect(await cancel(r.web(), await r.runId())).toBe('ok');
+      await r.web().takeRunLease('run_other_worker', 5, Math.floor(Date.now() / 1000) + 3600, false);
+    };
+    r.calls([['search', { query: 'tigers' }], ['weather', { city: 'Detroit' }]]);
+    r.text('This step must never be asked for.');
+
+    const failure = await r.turn('send');
+
+    expect(code(failure)).toBe('session_lock_lost');
+    expect(r.ran).toEqual({ search: 1, weather: 0 });
+    // Not ended by a worker that no longer holds the session, and not announced.
+    expect((await r.web().run())?.status).toBe('running');
+    expect(r.names()).toEqual(['run.cancel_requested']);
+  });
+
+  it('keeps a field another worker changed while the run was cancelled', async () => {
+    const r = await Rig.make();
+    r.during.search = async () => {
+      const web = r.web();
+      expect(await cancel(web, await r.runId())).toBe('ok');
+      await web.usingModel('model-another-worker-chose');
+    };
+    r.calls([['search', { query: 'tigers' }], ['weather', { city: 'Detroit' }]]);
+
+    expect(code(await r.turn('send'))).toBe('run_cancelled');
+    const state = await r.web().state();
+    expect((state.run as JsonObject).status).toBe('cancelled');
+    expect(state.model).toBe('model-another-worker-chose');
+  });
+
+  it('keeps a field another worker changed while a run parked', async () => {
+    const r = await Rig.make({ requiresApproval: ['weather'] });
+    r.during.search = async () => { await r.web().usingModel('model-another-worker-chose'); };
+    r.calls([['search', { query: 'tigers' }], ['weather', { city: 'Detroit' }]]);
+
+    expect(await r.turn('send')).toBeNull();
+    const state = await r.web().state();
+    expect(typeof (state.run as JsonObject).parked_at).toBe('string');
+    expect(state.model).toBe('model-another-worker-chose');
+  });
+});
