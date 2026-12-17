@@ -124,6 +124,11 @@ export class RunOwners {
 
   installationId(): string | null { return this.#installationId; }
 
+  /** When an owner's lease taken or renewed for `leaseSeconds` now ends, on this clock. */
+  leaseUntil(leaseSeconds: number): number {
+    return this.#now() + Math.max(1, leaseSeconds);
+  }
+
   owner(leaseSeconds: number): RunOwner {
     const process = this.#process ?? currentProcess();
     return {
@@ -133,7 +138,7 @@ export class RunOwners {
       process_started_at: process.processStartedAt,
       worker_id: this.#workerId,
       lease_id: randomBytes(16).toString('hex'),
-      lease_until: this.#now() + Math.max(1, leaseSeconds),
+      lease_until: this.leaseUntil(leaseSeconds),
     };
   }
 }

@@ -30,8 +30,13 @@ afterEach(() => { expect(network).not.toHaveBeenCalled(); vi.unstubAllGlobals();
 const TTL = 60;
 
 class Store extends MemorySessionStore {
+  beforePut: ((key: string) => Promise<void>) | null = null;
   constructor(private readonly kind: Durability) { super(); }
   override durability(): Durability { return this.kind; }
+  override async put(key: string, payload: JsonObject, ttlSeconds: number | null = null): Promise<void> {
+    if (this.beforePut !== null) await this.beforePut(key);
+    return super.put(key, payload, ttlSeconds);
+  }
 }
 
 function rig() {
@@ -191,6 +196,30 @@ describe('the run reaper judges liveness from the renewed run lease', () => {
     // A shorter renewal leaves the later expiry in place.
     await session.renewRunLease('run_a', token, 1, w.clock.now);
     expect((((await w.ephemeral.get(w.stateKey))!.run as JsonObject).owner as JsonObject).lease_until).toBe(w.clock.now + TTL);
+  });
+
+  it('a renewal during another write of the run state waits for it: both land', async () => {
+    const w = reaping();
+    const session = w.session();
+    const token = await session.takeRunLease('run_a', TTL, w.clock.now, false, () => w.clock.now);
+    await session.beginRun('run_a', 'm', 'openai', 'gpt-5', undefined, undefined, false, {}, TTL);
+    w.clock.now += 50;
+    // A host's write of the run state has read it and is about to write it
+    // when the run renews.
+    let renewing: Promise<void> | null = null;
+    w.ephemeral.beforePut = async (key) => {
+      if (key !== w.stateKey || renewing !== null) return;
+      renewing = session.renewRunLease('run_a', token, TTL, w.clock.now);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    };
+
+    await w.session().usingMode('other');
+    await renewing;
+    w.ephemeral.beforePut = null;
+
+    const state = (await w.ephemeral.get(w.stateKey))!;
+    expect(state.mode).toBe('other');
+    expect(((state.run as JsonObject).owner as JsonObject).lease_until).toBe(w.clock.now + TTL);
   });
 
   for (const ending of ['released', 'reaped (the lease bumped to a new token)'] as const) {
