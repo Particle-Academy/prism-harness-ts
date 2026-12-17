@@ -12,7 +12,7 @@ import {
   type LlmResponse,
   type Session,
 } from '../src/index.js';
-import { ARGUMENTS_AS_SENT, stepAnswers } from '../src/thread-rows.js';
+import { ARGUMENTS_AS_SENT, pendingApprovalIds, stepAnswers } from '../src/thread-rows.js';
 import { PROVIDERS, body, duplicateIds, unanswered, type Provider } from './support/sent-requests.js';
 
 // G-387 round 18 (BRIEF-R18, r18-READY.txt), at the public seams: send,
@@ -236,26 +236,38 @@ describe('G-418: an exact host copy of a step never sends a provider item id twi
 });
 
 describe('G-418 fourth edition: a host repeat is a copy only when its row shows it', () => {
-  it('keeps a host step that asks the same call again after its answer (a Gemini-style id), and runs it only with a person (G-418)', async () => {
+  it('never sends again a call a host step re-asks under its id after its answer, and the session keeps working (G-472, F2)', async () => {
+    // G-472 F2 (the reference's red test of the same name; replaces the
+    // round-18 "Gemini-style id" pin): a host call with an EARLIER row's id,
+    // tool and arguments is a copy even after that call was answered. It is
+    // no step: nothing is pending, a decision on its request is refused, it
+    // never runs, and its id goes out once in every request a provider gets.
     const r = rig({ tools: ['echo'], gated: ['echo'] });
-    await r.session.thread().record([
-      { type: 'user', content: 'go' },
-      hostStep([['echo', 'echo', { n: 1 }, 'apr_1']]),
-      { ...result('echo', 'echo', { n: 1 }, 'first answer'), tool_approval_responses: [{ approval_id: 'apr_1', approved: true, reason: null }] },
-      { type: 'assistant', content: 'Done once.', tool_calls: [], tool_approval_requests: [] },
-      { type: 'user', content: 'again' },
-      hostStep([['echo', 'echo', { n: 1 }, 'apr_2']]),
-    ]);
-    // A step of its own, with its own request: nothing runs before a person decides.
-    const step = (await r.session.thread().readerRows()).at(-1)!;
-    expect((step.tool_calls as JsonObject[]).map((call) => call.id)).toEqual(['echo']);
-    await recordApproval(r.session, 'apr_2', true);
-    r.queue.push({ text: 'Done twice.', finishReason: 'stop' });
+    await r.session.thread().record([{ type: 'user', content: 'go' }, hostStep([['echo', 'echo', { n: 1 }, 'apr_1']])]);
+    await recordApproval(r.session, 'apr_1', true);
+    r.queue.push({ text: 'Done once.', finishReason: 'stop' });
     await r.agent.send(r.session, '');
     expect(r.ran).toEqual([{ tool: 'echo', n: 1 }]);
-    r.queue.push({ text: 'Again.', finishReason: 'stop' });
-    await r.agent.send(r.session, '');
+
+    await r.session.thread().record([{ type: 'user', content: 'again' }, hostStep([['echo', 'echo', { n: 1 }, 'apr_2']])]);
+    expect(pendingApprovalIds(await r.session.thread().readerRows())).toEqual([]);
+    expect(await recordApproval(r.session, 'apr_2', true).then(() => 'recorded', (error: unknown) => String((error as { code?: string }).code))).toBe('approval_not_pending');
+
+    const sent = r.requests.length;
+    r.queue.push({ text: 'Still once.', finishReason: 'stop' });
+    await r.agent.send(r.session, 'Next?');
+    r.queue.push({ text: 'Fine.', finishReason: 'stop' });
+    await r.agent.send(r.session, 'And after?');
     expect(r.ran).toEqual([{ tool: 'echo', n: 1 }]);
+    const later = r.requests.slice(sent);
+    expect(later).toHaveLength(2);
+    for (const request of later) {
+      for (const provider of PROVIDERS) {
+        const wire = body(provider, request.messages as JsonObject[]);
+        expect(duplicateIds(provider, wire), provider).toEqual([]);
+        expect(unanswered(provider, wire), provider).toEqual([]);
+      }
+    }
   });
 
   it('a host row re-carrying an earlier approval id is a copy even after the answer (READY 1(a)(ii)): its call is no call, nothing runs', async () => {
