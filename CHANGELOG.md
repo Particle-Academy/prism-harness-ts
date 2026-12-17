@@ -16,11 +16,13 @@
   (`tool_use` blocks, `function_call` items) and the step's approval
   requests name the same wire ids.
 - When a step's call ids repeat, its results are sent in the order of its
-  calls if each result has exactly one place: the only call with its id,
-  or, where the id repeats, the only call with that id and the tool name the
-  result was stored with. Otherwise the stored order stands. Arguments never
-  decide the order. A step whose call ids are all distinct keeps its stored
-  order.
+  calls if each result has a place: the only call with its id, or, where
+  the id repeats, the next of the calls with that id and the tool name the
+  result was stored with, taken in stored order. A result with no tool
+  name under a repeated id, one whose id no call of the step has, or one
+  more than its calls with that id and name leaves the whole step in its
+  stored order. Arguments never decide the order. A step whose call ids
+  are all distinct keeps its stored order.
 - A request whose results cannot be paired with exactly one call each is
   refused with the new code `duplicate_tool_call_id`, before anything is
   sent: fewer or more results than calls with an id, a result for an
