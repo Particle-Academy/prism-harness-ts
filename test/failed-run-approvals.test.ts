@@ -5,7 +5,7 @@ import {describe, expect, it} from 'vitest';
 import {AgentRuntime, FileSessionStore, HarnessEvents, MemorySessionStore, ModeRegistry, PrismHarness, RunBudget, RunContext,
   SubagentRunner, ToolAuthorizer, ToolRegistry, recordApproval, type HarnessEvent, type JsonObject, type LlmResponse, type Session} from '../src/index.js';
 import {assistantRow} from '../src/thread-rows.js';
-import {recordingInRun} from '../src/thread.js';
+import {recordingInRunLeased} from './support/run-own-rows.js';
 
 /*
  * G-500, the widened design (PHP #181): an approval decided into a run that
@@ -61,11 +61,11 @@ async function rig(options: {child?: boolean; revoked?: Name | null} = {}) {
   for (const name of names) tools.register({name, handle: () => { handlers[name] += 1; return `ran:${name}`; }});
   const authorizer = new ToolAuthorizer({enabled: true, offer: () => true, call: (_s, tool) => tool.name !== revoked || state.granted});
   const store = new FaultyStore(await mkdtemp(join(tmpdir(), 'g500w-')));
-  const harness = new PrismHarness({drivers: {memory: () => new MemorySessionStore(), files: () => store}, stores: {ephemeral: 'files', durable: 'files'}});
   const events = new HarnessEvents();
   const seen: HarnessEvent[] = [];
   events.listen(event => { seen.push(event); });
   const runtime = new AgentRuntime({client, modes, authorizer, tools, events});
+  const harness = new PrismHarness({drivers: {memory: () => new MemorySessionStore(), files: () => store}, stores: {ephemeral: 'files', durable: 'files'}, runtime});
   const parent = harness.for({type: 'User', id: 1}).session('support');
   await parent.usingMode('lead'); await parent.usingProvider('anthropic'); await parent.usingModel('m');
   const subagent = modes.resolve('lead').subagents.worker!;
@@ -141,7 +141,8 @@ describe('G-500: approvals decided into a failed run', () => {
     // A later step, written in a run no record holds (an earlier release's).
     const row = assistantRow('', [{id: 'u-alpha', name: 'alpha', arguments: {}}], {}, [{approval_id: 'apr_old', tool_call_id: 'u-alpha', arguments_format: 1}]);
     await r.resume('next');
-    await recordingInRun('run-before-the-record', () => r.session().thread().record([row], 'run-before-the-record'));
+    const owner = r.session();
+    await recordingInRunLeased(owner, 'run-before-the-record', () => owner.thread().record([row], 'run-before-the-record'));
     await recordApproval(r.session(), 'apr_old', true);
     const before = r.handlers.alpha;
     await r.resume();

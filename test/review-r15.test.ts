@@ -292,7 +292,10 @@ describe('item 1: a tool that writes to its OWN session while it runs', () => {
       const [id] = await r.parked();
       await recordApproval(r.session(), id!, true);
       r.duringEcho = async () => { r.during.push(await r.session().thread().record([row]).then(() => 'recorded', code)); };
-      await r.runtime.send(r.session(), '');
+      // Round 18 (Lane C A16): a step with an open call waits: the run takes
+      // no further model step (parked_elsewhere).
+      const resumed = await r.runtime.send(r.session(), '').then(() => 'ok', code);
+      expect(resumed).toBe(label === 'step' ? 'parked_elsewhere' : 'ok');
       expect(r.during).toEqual(['recorded']);
       expect(echoOutcomes(await r.rows(), 1)).toEqual(['ran:1']);
     });
@@ -425,7 +428,8 @@ describe('item 3: the ended-by-start channel is the runtime\'s only', () => {
   });
 
   it('Z3: a thread with no session (a bare Thread on a store) takes a superseding row, with its replaced denial', async () => {
-    const thread = new Thread(new MemorySessionStore(), 'shared:admin-review');
+    // G-493: a parking step needs an offer to ask; this bare thread is given one that serves every tool.
+    const thread = new Thread(new MemorySessionStore(), 'shared:admin-review', undefined, async (names) => new Set(names));
     await thread.record([{ type: 'user', content: 'Go' }, hostStep('c1', 1, 'a1')]);
     await thread.record([{ type: 'user', content: 'Next.' }]);
     const rows = await thread.readerRows();
@@ -729,7 +733,14 @@ describe('added: an approval binds to the exact call the person was shown', () =
     });
   }
 
-  it('a copy holding BOTH the old call and the altered one, under the kept request: neither runs, one outcome each', async () => {
+  // Round 18 (G-418, r18-READY section 1 (a)): the old call in the copy is an
+  // EXACT copy of the parked step's call (same id, tool and arguments), and a
+  // host's exact copy is no call. The copy then holds only the altered call,
+  // so this is the ALTERED case above: the parked call keeps its one
+  // replaced outcome (before round 18 it gained a second, the repeated-id
+  // denial for its copy), and the altered call is refused for want of an
+  // approval of its own.
+  it('a copy holding BOTH the old call and the altered one, under the kept request: neither runs, one outcome each (the old call\'s exact copy is no call)', async () => {
     const r = new Rig();
     const [id] = await r.parked();
     await recordApproval(r.session(), id!, true);
@@ -737,9 +748,8 @@ describe('added: an approval binds to the exact call the person was shown', () =
     for (let i = 0; i < 3; i += 1) await r.runtime.send(r.session(), '');
     const rows = await r.rows();
     expect(r.echoed).toEqual([]);
-    expect(echoOutcomes(rows, 5)).toHaveLength(1);
-    expect(echoOutcomes(rows, 1)).toHaveLength(2);
-    expect(echoOutcomes(rows, 1)).toContain(REPLACED);
+    expect(echoOutcomes(rows, 1)).toEqual([REPLACED]);
+    expect(echoOutcomes(rows, 5)).toEqual(['No approval response provided']);
   });
 
   it('a host cannot choose a binding: record() binds each request to its own call, whatever binding the row carried', async () => {
