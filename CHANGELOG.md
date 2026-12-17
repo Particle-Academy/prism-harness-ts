@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+### Changed: a run's own durable writes are fenced by its lease
+
+- Every durable write a run makes for itself lands only while it still holds
+  its session lease: its entry in the session's run history, the records of a
+  subagent it starts with their confirmation and undo, the model's
+  `complete_task` tool, and the budget it gives back (run tree, delegation
+  and plan step settles, the release of a start's holds). A run that lost its
+  lease writes nothing and is refused `session_lock_lost`. Holds a run takes
+  are not fenced. A host's own writes are not fenced.
+- A run's lease is held only while it has not expired, even when no other
+  worker took the session. A single model or tool call longer than `lock_ttl`
+  is now refused. Set `lock_ttl` above your longest single call.
+- A renewal extends a lease only while it is still the run's own and
+  unexpired; a lapsed lease is never brought back. Runs now also renew before
+  an approved call starts.
+- A subagent's renewals renew the runs above it first, so a parent waiting on
+  a child keeps its session.
+- `Session.forget()` now takes the state's lock, so a run writing its state at
+  the same moment can no longer put the forgotten state back.
+- A run settles its budget holds before it releases its lease.
+
 ### Added: durable cross-process cancel (G-285)
 
 - `session.cancel(runId)` stops a run from any process: a durable flag the run

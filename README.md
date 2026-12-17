@@ -695,13 +695,29 @@ thread key or participant.
 ### The run lease
 
 Every turn holds a run lease on its session for the agent's `lock_ttl`
-(seconds), renewed before each model step and each tool call. A tool call that
-outlasts `lock_ttl` lets the lease lapse, and another worker may then take the
-session. The run that lost its lease stores nothing more: its next write fails
-with a `HarnessError` coded `session_lock_lost` ("session_lock_lost: the
+(seconds). The run that lost its lease stores nothing more: its next write
+fails with a `HarnessError` coded `session_lock_lost` ("session_lock_lost: the
 harness run no longer owns the session lock."), and it records no failure of
-its own. A call it had started reads "Tool call was interrupted, it may have
-run". Set `lock_ttl` above your longest tool call.
+its own and announces no end. A call it had started reads "Tool call was
+interrupted, it may have run".
+
+#### How long a run holds its session
+
+- The lease lasts `lock_ttl` seconds from its last renewal, on the runtime's
+  `clock`.
+- It is renewed before every model step, before every tool call, and before
+  an approved call starts. A renewal extends the run's lease only while that
+  lease is still the run's own and has not expired. A lease that lapsed is
+  never brought back, whether or not another worker took the session since.
+- A subagent's run renews the runs above it first: the run that started it,
+  then that run's parent, up to the root, then its own. A parent waiting on a
+  child of many short steps therefore keeps its session. If any of those
+  leases has lapsed or been taken, the child stops before its next step with
+  `session_lock_lost`, and nothing above that point is renewed.
+- A single model call or tool call longer than `lock_ttl` is refused: the run
+  writes nothing after it, even when no other worker took the session. Set
+  `lock_ttl` above your longest single call, and use held or long tools for
+  work that takes longer.
 
 A resume (an empty prompt, or `streamDecision()`) while another run on the
 session still holds its lease, the same parked run resumed by another worker
@@ -717,9 +733,21 @@ state writes start from what is stored at that moment, so a model, mode or
 capability another worker sets during a run is kept, and a run that no longer
 holds its lease does not end the run another worker began.
 
-Each of the run's own writes (its thread rows and its run state) is made only
-while the lease is still the one it took. The built-in stores check that and
-write in ONE step: `SessionStore` has two optional methods,
+Every durable write a run makes on its own behalf is made only while it still
+holds its lease: its thread rows, its run state, its entry in the session's
+run history, the records of a subagent it starts (and their confirmation or
+undo), the model's `complete_task` tool, and the budget it gives back when it
+ends (a run tree's or a delegation's settle, a plan step's settle, the release
+of a start's holds). A subagent's records are written by the run that started
+it, so they are fenced by that run's lease. A write of budget a run takes
+(a hold) is not fenced, so a stale run can over-charge a budget until its hold
+expires, never under-charge it. A refused write writes nothing; a refused
+budget release is not reported as a failure. Writes you make yourself (your own
+`thread().record()`, `tasks().release()`, `usingModel()`) are never fenced.
+
+Each of these writes first checks that the run's lease has not expired, then
+writes in ONE step with the lease's token. The built-in stores do the second
+part atomically: `SessionStore` has two optional methods,
 
 ```ts
 putIfLease?(key: string, payload: JsonObject, leaseKey: string, token: string, ttlSeconds?: number | null): Promise<boolean>;
@@ -734,6 +762,9 @@ must not be separable: hold `<leaseKey>-lock` (your `withLock`) across both, as
 harness keeps the lease token where each store can read it: the lease record
 in the store it locks in, and a copy at `<sessionKey>:lease-mirror` in any
 other store.
+
+A delete a run makes as its own (a start it undoes) needs no new method: the
+harness takes `<leaseKey>-lock`, checks the token and deletes under it.
 
 A store of your own without these methods still works. The harness then checks
 the lease just before an ordinary `put` or `appendLog`, which leaves a window:
