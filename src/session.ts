@@ -1289,7 +1289,7 @@ export class Session {
       return { ...state, run: { ...(current ?? { id }), id, status, finished_at: new Date().toISOString(), ...extra } };
     }, id);
 
-    return true;
+    return written;
   }
 
   async #afterRunEnded(id: string): Promise<void> {
