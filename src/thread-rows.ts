@@ -231,11 +231,11 @@ type SealCall = { id: string; result_id: string | null; arguments: unknown; argu
  * object where it is an object, UNUSABLE_ARGUMENTS_RECORD when the call is
  * refused. An item no call claims is sealed field by field on its own value.
  *
- * IDENTITY BEATS THE LABEL for a refused call (G-503): an item of any other
- * type (a case-varied or unknown label, a custom tool's item, a label that is
- * not text) whose `call_id` names a refused call's result id, or whose `id`
- * names its id (never crossed), has every argument field sealed with the
- * marker. Any other item (a custom tool's free-text `input` naming no refused
+ * IDENTITY BEATS THE LABEL for a refused call (G-503): ANY item (a call
+ * item, or one with a case-varied or unknown label, a custom tool's item, a
+ * label that is not text) whose `call_id` or `id` equals a refused call's id
+ * or result id (crossed too) has every argument field sealed with the
+ * marker. A usable call is owned only uncrossed. Any other item (a custom tool's free-text `input` naming no refused
  * call, any unrelated `{}`) is kept exactly as written.
  *
  * A call is refused when its own arguments are unusable, when it is already
@@ -248,11 +248,15 @@ export function sealedCalls<T extends SealCall>(calls: readonly T[], content: Js
   const refused = new Set<number>();
   calls.forEach((call, k) => { if (call.arguments_malformed === true || usableArguments(call.arguments) === null) refused.add(k); });
   if (content === null) return { refused, content };
-  // The calls an item names, by its own identity: call_id to a result id, id to an id.
-  const named = (item: JsonObject): number[] => calls.flatMap((call, k) => ((typeof item.call_id === 'string' && item.call_id !== '' && call.result_id === item.call_id)
-    || (typeof item.id === 'string' && item.id !== '' && call.id === item.id) ? [k] : []));
+  // The calls an item names under EITHER identity (G-503, crossed too: its
+  // call_id or id equal to a call's id or result id). Only refusal reads it;
+  // a usable call is owned only uncrossed (itemOwner).
+  const named = (item: JsonObject): number[] => {
+    const names = [item.call_id, item.id].filter((name): name is string => typeof name === 'string' && name !== '');
+    return calls.flatMap((call, k) => (names.some((name) => name === call.id || name === call.result_id) ? [k] : []));
+  };
   const claimed = new Set<number>();
-  const slots: { list: string; at: number; path: string[]; owner: number | null; value: JsonValue; usable: JsonObject | null }[] = [];
+  const slots: { list: string; at: number; path: string[]; owner: number | null; value: JsonValue; usable: JsonObject | null; names: number[] }[] = [];
   const others: { list: string; at: number; item: JsonObject }[] = [];
   for (const list of ITEM_LISTS) {
     const items = content[list];
@@ -262,6 +266,7 @@ export function sealedCalls<T extends SealCall>(calls: readonly T[], content: Js
       if (typeof item.type !== 'string' || !Object.hasOwn(CALL_ITEMS, item.type)) { others.push({ list, at, item }); return; }
       const type = item.type;
       const owner = itemOwner(item, type, calls, claimed);
+      const names = named(item);
       const fields: [string[], JsonValue, boolean][] = [];
       for (const field of ARGUMENT_FIELDS) {
         if (Object.hasOwn(item, field) && item[field] !== null) fields.push([[field], item[field]!, CALL_ITEMS[type]!.includes(field)]);
@@ -275,30 +280,32 @@ export function sealedCalls<T extends SealCall>(calls: readonly T[], content: Js
         const usable = usableArguments(value);
         if (decides && usable === null) {
           if (owner !== null) refused.add(owner);
-          for (const k of named(item)) refused.add(k);
+          for (const k of names) refused.add(k);
         }
-        slots.push({ list, at, path, owner, value, usable });
+        slots.push({ list, at, path, owner, value, usable, names });
       }
     });
   }
   // Identity beats the label for a refused call (G-503).
   for (const { list, at, item } of others) {
-    if (!named(item).some((k) => refused.has(k))) continue;
+    const names = named(item);
+    if (!names.some((k) => refused.has(k))) continue;
     for (const field of ARGUMENT_FIELDS) {
-      if (Object.hasOwn(item, field) && item[field] !== null) slots.push({ list, at, path: [field], owner: null, value: item[field]!, usable: null });
+      if (Object.hasOwn(item, field) && item[field] !== null) slots.push({ list, at, path: [field], owner: null, value: item[field]!, usable: null, names });
     }
     if (isObject(item.function) && Object.hasOwn(item.function, 'arguments') && item.function.arguments !== null) {
-      slots.push({ list, at, path: ['function', 'arguments'], owner: null, value: item.function.arguments!, usable: null });
+      slots.push({ list, at, path: ['function', 'arguments'], owner: null, value: item.function.arguments!, usable: null, names });
     }
   }
   if (slots.length === 0) return { refused, content };
 
   const out: JsonObject = { ...content };
   for (const list of ITEM_LISTS) if (Array.isArray(content[list])) out[list] = [...(content[list] as JsonValue[])];
-  for (const { list, at, path, owner, value, usable } of slots) {
+  for (const { list, at, path, owner, value, usable, names } of slots) {
     const given: unknown = owner !== null ? calls[owner]!.arguments : value;
     const source = owner !== null ? usableArguments(given) : usable;
-    const form: JsonValue = (owner !== null && refused.has(owner)) || source === null
+    // An item naming a refused call under either identity is sealed (G-503).
+    const form: JsonValue = (owner !== null && refused.has(owner)) || names.some((k) => refused.has(k)) || source === null
       ? UNUSABLE_ARGUMENTS_RECORD
       // What ran, in the form the provider carries it.
       : typeof value === 'string' ? phpArgumentsJson(given) ?? UNUSABLE_ARGUMENTS_RECORD : source;
