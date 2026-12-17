@@ -344,8 +344,9 @@ const REPLAYED_PROVIDER_LISTS = ['content_blocks', 'thinking_blocks', 'provider_
  * result (a block carrying `tool_use_id`, or whose type is `tool_result` or
  * ends in `_tool_result`) and in every `provider_tool_results` entry,
  * whatever it is called; and the same in a list of blocks nested in either
- * list. A `provider_tool_calls` entry loses its own mark, and its `data`
- * block is read as a replayed block. The key in any ASCII case is a mark (a decoder that ignores case
+ * list. Every `provider_tool_calls` entry is cleaned the same way as a
+ * `provider_tool_results` entry: every mark at any depth, its `data` and
+ * every other field alike. The key in any ASCII case is a mark (a decoder that ignores case
  * reads `Cache_Control` as one). Nothing else changes, byte for byte: a tool
  * call's `input` (a `*_use` block's) is replayed exactly as the call ran
  * wherever it sits, a thinking block keeps the signature its provider made
@@ -365,10 +366,9 @@ export function withoutReplayedCacheMarks(message: JsonObject): JsonObject {
   for (const list of REPLAYED_PROVIDER_LISTS) {
     const value = content[list];
     if (!Array.isArray(value)) continue;
-    // Every provider_tool_results entry is a provider's tool result, whatever it is called.
-    const cleaned = list === 'provider_tool_calls'
-      ? unmarkedCalls(value)
-      : unmarked(value, list === 'provider_tool_results' ? 'deep' : 'block');
+    // Every provider_tool_results entry is a provider's tool result, whatever it is called,
+    // and every provider_tool_calls entry is the provider's own, its data and every other field.
+    const cleaned = unmarked(value, list === 'content_blocks' || list === 'thinking_blocks' ? 'block' : 'deep');
     if (cleaned === value) continue;
     changed ??= { ...content };
     changed[list] = cleaned;
@@ -443,32 +443,6 @@ function rebuilt(frame: Frame): JsonValue {
   const out: JsonObject = {};
   // Defined, not assigned: a key named `__proto__` stays a key.
   for (const [key, value] of frame.kept) Object.defineProperty(out, key, { value, enumerable: true, writable: true, configurable: true });
-  return out;
-}
-
-/** Each provider-tool call entry without its own mark, its `data` block cleaned as a replayed block. */
-function unmarkedCalls(entries: JsonValue[]): JsonValue[] {
-  const cleaned = entries.map(unmarkedCall);
-  return cleaned.every((entry, at) => entry === entries[at]) ? entries : cleaned;
-}
-
-function unmarkedCall(entry: JsonValue): JsonValue {
-  if (!isBlock(entry)) return entry;
-  const kept: Array<readonly [string, JsonValue]> = [];
-  let changed = false;
-  for (const [key, value] of Object.entries(entry) as Array<[string, JsonValue]>) {
-    if (isMarkKey(key)) {
-      changed = true;
-      continue;
-    }
-    const cleaned = key === 'data' ? unmarked(value, 'block') : value;
-    if (cleaned !== value) changed = true;
-    kept.push([key, cleaned]);
-  }
-  if (!changed) return entry;
-  const out: JsonObject = {};
-  // Defined, not assigned: a key named `__proto__` stays a key.
-  for (const [key, value] of kept) Object.defineProperty(out, key, { value, enumerable: true, writable: true, configurable: true });
   return out;
 }
 
