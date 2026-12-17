@@ -485,7 +485,7 @@ export class AgentRuntime {
         runId,
         provider,
         model,
-        step: marks[0]!.step,
+        step: marks.reduce((lowest, mark) => Math.min(lowest, mark.step), marks[0]!.step),
         marks,
         ...(session.agent === null ? {} : { harnessAgent: session.agent }),
       });

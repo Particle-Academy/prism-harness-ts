@@ -484,10 +484,14 @@ function unmarked(value: JsonValue, way: Way): JsonValue {
  * list), as the event carries it: each mark with core's keys only, in core's
  * order for its kind (`{origin, reason, type, id, step}` for a mark from tool
  * output, `{origin, location, reason, step}` for a breakpoint), so nothing
- * else a client passes on, tool output included, reaches a listener. A mark
- * that is not core's shape is left out; a missing `step` is 0, as core
- * delivers it. Never throws: it runs inside core's send, where a throw would
- * stop the request.
+ * else a client passes on, tool output included, reaches a listener.
+ *
+ * Codes only, as the reference does: `type`, `id` and `location` come from a
+ * replayed row, so each is kept only when it is a code (letters, digits,
+ * `_ . : -`, 1 to 128 of them) and is null otherwise; a mark whose `origin`
+ * or `reason` is not a code, or whose `step` is not a whole number of at
+ * least 0, is left out. A missing `step` is 0, as core delivers it. Never
+ * throws: it runs inside core's send, where a throw would stop the request.
  */
 export function providerDroppedMarks(dropped: unknown): ProviderDroppedMark[] {
   const marks: ProviderDroppedMark[] = [];
@@ -506,15 +510,18 @@ export function providerDroppedMarks(dropped: unknown): ProviderDroppedMark[] {
 function providerDroppedMark(entry: unknown): ProviderDroppedMark | null {
   if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) return null;
   const read = (key: string): unknown => (Object.hasOwn(entry, key) ? (entry as Record<string, unknown>)[key] : undefined);
-  const text = (key: string): string | null => { const value = read(key); return typeof value === 'string' ? value : null; };
+  const code = (key: string): string | null => dropCode(read(key));
   const given = read('step');
   const step = given === undefined ? 0 : (Number.isSafeInteger(given) && (given as number) >= 0 ? given as number : null);
-  const origin = text('origin'), reason = text('reason');
+  const origin = code('origin'), reason = code('reason');
   if (origin === null || reason === null || step === null) return null;
-  if (origin === 'tool_output') {
-    const type = text('type'), id = text('id');
-    return type === null || id === null ? null : { origin, reason, type, id, step };
-  }
-  const location = text('location');
-  return location === null ? null : { origin, location, reason, step };
+  if (origin === 'tool_output') return { origin, reason, type: code('type'), id: code('id'), step };
+  return { origin, location: code('location'), reason, step };
+}
+
+const DROP_CODE = /^[A-Za-z0-9_.:-]{1,128}$/;
+
+/** `value` when it is a code (as a block type or a tool call id is), otherwise null. */
+function dropCode(value: unknown): string | null {
+  return typeof value === 'string' && DROP_CODE.test(value) ? value : null;
 }

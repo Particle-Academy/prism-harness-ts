@@ -14,7 +14,9 @@
   prism-ts hands it to `withOnCacheMarksDropped()`, and must decode
   JSON-string tool output before core can see, and report, its marks. Each
   mark keeps core's keys only, so no tool output reaches a listener whatever a
-  client passes on.
+  client passes on. Codes only: a `type`, `id` or `location` that is not a
+  code is null, and a mark whose `origin` or `reason` is not one is left out.
+  The event's `step` is the lowest step among its marks.
 - A listener that throws is reported like any other, and the request is still
   sent.
 
