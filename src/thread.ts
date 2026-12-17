@@ -206,10 +206,8 @@ export class Thread {
     try {
       // THE BOUNDARY (json.ts, jsonForm): each row is taken ONCE, as the
       // store will hold it, and only that copy is classified (a parking
-      // step), recorded against (its unsupplied calls), bound and stored. A
-      // value that reads one way in memory and serialises another (a
-      // toJSON(), a getter, a Proxy) can no longer park a step the writer
-      // never saw park.
+      // step), recorded against (its unsupplied calls), bound and stored: the
+      // writer and every reader read one form.
       const build = options.build;
       return await this.#record(storedRows(messages), runId, build === undefined ? options : { ...options, build: (rows) => storedRows(build(rows)) });
     } finally {
@@ -460,9 +458,7 @@ export class Thread {
     // Each row as the readers will read it, after every stored row (`stored`,
     // the reader view): a host's exact copy of an earlier call is dropped
     // there (withoutCopiedCalls), so the record names only the calls the
-    // step will hold. Recorded against the raw row, an entry for a copy
-    // could name, by its id and approval, a NEW call the reader pairs that
-    // approval with, and refuse a call that was supplied.
+    // step will hold, by the id and approval the reader pairs.
     const parking = messages.some(parksStep);
     const read = parking ? withoutCopiedCalls([...stored, ...messages.map((message) => readerRow(message, harness))]).slice(stored.length) : [];
     const flagged = (served: ReadonlySet<string>): JsonObject[] => messages.map((message, index) => {

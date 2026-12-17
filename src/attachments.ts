@@ -82,9 +82,8 @@ export function admitAttachments(prompt: string, attachments: readonly unknown[]
 
       serialized = asStored(attachment.toObject(), index);
     } else if (isJsonObject(attachment)) {
-      // THE BOUNDARY (json.ts, jsonForm): checked as it will be stored and
-      // sent, never as it reads in memory (a toJSON() or a getter could hide
-      // a URL from the check and hand it to the store).
+      // THE BOUNDARY (json.ts, jsonForm): checked in the form it will be
+      // stored and sent in.
       serialized = asStored(attachment, index);
     } else {
       throw HarnessError.attachmentNotMedia(index, attachment === null ? 'null' : `a ${typeof attachment}`);

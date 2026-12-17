@@ -14,14 +14,12 @@ import {
 import { pendingApprovalIds } from '../src/thread-rows.js';
 
 // The record of which calls' tools were not offered when a step parked: a
-// call it names NEVER runs, whatever is decided or registered later. Three
-// shapes that let such a call run:
-//   1. the writer classified the IN-MEMORY row, the reader the stored (JSON)
-//      form: a value whose toJSON() differs skipped the record;
-//   2. a runtime that merely SENT (not the one registered with the harness,
-//      nor the one bound to the session) answered what was offered;
-//   3. a host step carrying an exact copy of an earlier unsupplied call next
-//      to a new supplied call refused the supplied call too.
+// call it names NEVER runs, whatever is decided or registered later.
+//   1. the writer classifies and records each row in its stored (JSON) form;
+//   2. what was offered is answered by the runtime registered with the
+//      harness (or bound to the session), at the park and at the resume;
+//   3. a host step's record is made against the step as it is read, without
+//      its copies of earlier calls.
 // Oracle: handler invocations only. Offline; every store is in memory.
 
 const network = vi.fn(() => { throw new Error('A test tried to use the network.'); });

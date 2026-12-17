@@ -32,8 +32,7 @@ export function clone<T extends JsonValue | JsonObject>(value: T): T {
  * (thread rows, a model client's response, attachments) copies them with
  * this once, at entry, and every check, event and write after it reads only
  * the copy. The same form every store holds (clone() above), so what a write
- * is checked as is what a reader later reads; an in-memory value that reads
- * one way and serialises another cannot reach a check. Decisions take only
+ * is checked as is what a reader later reads. Decisions take only
  * their own data properties instead (runtime.ts, assertDecisions).
  */
 export function jsonForm(value: unknown): JsonValue | undefined {

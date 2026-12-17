@@ -2,22 +2,18 @@
 
 ## Unreleased
 
-### Fixed: an approved call whose tool was not offered when its step parked could still run in some shapes
+### Changed: stored row forms and the registered runtime are checked when parking approvals
 
-- `thread().record()` now classifies, records and stores each row in its
-  JSON form, taken once: a row (or its `tool_calls` / `tool_approval_requests`)
-  whose in-memory value differs from what it serialises to, such as a value
-  with `toJSON()`, is read the way every reader reads it. A row with no JSON
-  object form is refused with a `TypeError`, and nothing is written.
+- `thread().record()` classifies, records and stores each row in its JSON
+  form, taken once, the form every reader reads. A row with no JSON object
+  form is refused with a `TypeError`, and nothing is written.
 - Which tools were offered when a step parked is answered only by the runtime
   registered with the harness (or the one the session was bound to by the
   runtime that first served it), at the park and again at the resume. A
   runtime that only sends on the session can narrow that answer, never widen
-  it, so a tool only it offers is recorded as not offered and never runs,
-  whichever runtime resumes.
+  it.
 - The record of a host step is made against the step as it is read, without
-  the copies of earlier calls it carries, so a new call beside a copy is no
-  longer refused because of the copy.
+  the copies of earlier calls it carries.
 - Host-supplied values are copied once, as plain data, where they enter: a
   model client's response (each tool call's fields, its arguments, its
   provider content), a turn's attachments (checked as they will be stored),

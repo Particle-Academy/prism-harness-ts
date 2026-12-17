@@ -1660,9 +1660,7 @@ export class AgentRuntime {
       });
 
       // THE BOUNDARY (json.ts, jsonForm): the client's response is read ONCE,
-      // as plain data, and only the copy is gated, stored, sent and run. A
-      // call whose fields read one way to the gate and another to the run
-      // (a getter, a toJSON(), a Proxy) can no longer run a gated tool.
+      // as plain data, and only the copy is gated, stored, sent and run.
       // The cost is recorded first: the step was paid for whatever it holds.
       const response = plainResponse(answered);
       run.ledger.recordSteps(1);
@@ -2821,9 +2819,9 @@ function assertDecisions(decisions: unknown): ApprovalDecision[] {
 
   // THE BOUNDARY (json.ts, jsonForm): each decision is copied ONCE, from its
   // own DATA properties, and only the copy is checked, pending-checked,
-  // evented and written. An accessor is refused (it could answer the check
-  // one way and the write another); a toJSON() is never asked (the copy is
-  // what is stored, so the stored form is the checked form).
+  // evented and written. A field must be a data property (an accessor is
+  // refused); a toJSON() is never asked (the copy is what is stored, so the
+  // stored form is the checked form).
   const shape = 'A decision is { approvalId: nonempty string, approved: boolean, reason?: string | null }, as plain data.';
   return Array.from(decisions as readonly unknown[], (decision: unknown) => {
     if (decision === null || typeof decision !== 'object') throw new TypeError(shape);
