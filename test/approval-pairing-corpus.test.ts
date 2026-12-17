@@ -35,7 +35,7 @@ interface PairingCase {
   rounds: [number, boolean][][];
   /** DECISION B (0.2.0): what supersedes the parked step, after the park and before the rounds. */
   supersede?: 'assistant_tool_step' | 'assistant_text' | 'user' | 'user_owning_run_id' | 'new_message' | 'new_message_failed' | 'altered_copy' | 'altered_copy_after_approval' | 'host_result' | 'denial_after_run' | 'concurrent_user' | 'concurrent_text'
-    | 'approved_in_window' | 'denied_in_window';
+    | 'approved_in_window' | 'denied_in_window' | 'denied_before_run';
   /**
    * SEGMENT OWNERSHIP (0.2.0, round 13b): a later step a host records after
    * the park, each echo call asking its own approval (`apr_later_<k>`, k
@@ -201,6 +201,14 @@ async function record(row: PairingCase): Promise<unknown> {
     await runtime.send(session, '');
     await runtime.send(session, 'later');
   }
+  // 0.8.0 (G-472, DENIAL WINS): every pending approval recorded approved
+  // through the decision path, then denied through it, with no resume
+  // between; then one resume.
+  if (row.supersede === 'denied_before_run') {
+    await recordDecisions(session, pending.map((approval) => ({ approvalId: approval.id, approved: true })));
+    await recordDecisions(session, pending.map((approval) => ({ approvalId: approval.id, approved: false })));
+    await runtime.send(session, '');
+  }
   const later = row.later;
   const laterIds: string[] = [];
   if (later !== undefined) {
@@ -238,13 +246,24 @@ async function record(row: PairingCase): Promise<unknown> {
   for (let resume = 0; resume < (later?.resumes ?? 0); resume += 1) await runtime.send(session, '');
 
   // The decision the thread RECORDED for each approval the first step issued,
-  // in issue order (0.2.0): the first answer, or null when none was recorded.
+  // in issue order (0.2.0): the first answer, or null when none was recorded;
+  // from 0.8.0, a later denial recorded before the call ran or started
+  // revokes an approval (DENIAL WINS), so the denial is the decision.
   const recorded = new Map<string, boolean>();
+  const outcomeSeen = new Set<string>();
+  const callOf = new Map(pending.map((approval) => [approval.id, approval.toolCallId]));
   for (const { message } of await session.thread().messages()) {
     if (message.type !== 'tool_result') continue;
     for (const answer of (message.tool_approval_responses ?? []) as JsonObject[]) {
-      if (typeof answer.approval_id === 'string' && !recorded.has(answer.approval_id)) recorded.set(answer.approval_id, answer.approved === true);
+      if (typeof answer.approval_id !== 'string') continue;
+      const id = answer.approval_id;
+      const call = callOf.get(id);
+      if (!recorded.has(id)) recorded.set(id, answer.approved === true);
+      else if (recorded.get(id) === true && answer.approved !== true && (call === undefined || !outcomeSeen.has(call))) recorded.set(id, false);
     }
+    for (const entry of (message.tool_results ?? []) as JsonObject[]) if (typeof entry.tool_call_id === 'string') outcomeSeen.add(entry.tool_call_id);
+    const started = message.harness_started as JsonObject | undefined;
+    if (started !== undefined && started !== null && typeof started.tool_call_id === 'string') outcomeSeen.add(started.tool_call_id);
   }
 
   const outcome: Record<string, unknown> = { approvals: pending.length, free, ran: [...ran].sort((a, b) => a - b), decided: pending.map((approval) => recorded.get(approval.id) ?? null) };
