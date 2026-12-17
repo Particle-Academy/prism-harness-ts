@@ -12,6 +12,7 @@ import {
   type JsonValue,
   type LlmRequest,
   type LlmResponse,
+  type ProviderDroppedMark,
   type Session,
 } from '../src/index.js';
 
@@ -89,7 +90,7 @@ async function rig(scope: string, options: { capped?: boolean; agent?: string; d
     events,
     client: async (request): Promise<LlmResponse> => {
       const dropped = drops(request);
-      if (dropped.length > 0) request.onCacheMarksDropped(dropped as never);
+      if (dropped.length > 0) request.onCacheMarksDropped?.(dropped as never);
       sent.push(request);
       return request.schema === undefined ? { text: 'Done.', finishReason: 'stop' } : { text: '{"ok":true}', structured: { ok: true }, finishReason: 'stop' };
     },
@@ -132,6 +133,8 @@ describe('what core drops from a request reaches the host', () => {
     const runId = await run(shape, r.runtime, r.session);
 
     expect(r.sent).toHaveLength(1);
+    // Optional on the type, always set by the harness.
+    expect(typeof r.sent[0]!.onCacheMarksDropped).toBe('function');
     if (capped) expect(r.sent[0]!.maxOutputTokens).toBe(64);
     else expect(Object.hasOwn(r.sent[0]!, 'maxOutputTokens')).toBe(false);
     expect(runId).not.toBe('');
@@ -165,7 +168,7 @@ describe('what core drops from a request reaches the host', () => {
     // Core never reports an empty list; a client that calls the hook with one
     // anyway still produces no event, and its request is sent.
     let reported = 0;
-    const r = await rig(`dropped-empty-${shape}`, { drops: (request) => { request.onCacheMarksDropped([]); reported += 1; return []; } });
+    const r = await rig(`dropped-empty-${shape}`, { drops: (request) => { request.onCacheMarksDropped?.([]); reported += 1; return []; } });
 
     await run(shape, r.runtime, r.session);
 
@@ -225,5 +228,32 @@ describe('what core drops from a request reaches the host', () => {
     expect((named.heard[0] as unknown as { harnessAgent?: string }).harnessAgent).toBe('planner');
     expect(legacy.heard).toHaveLength(1);
     expect(Object.hasOwn(legacy.heard[0]!, 'harnessAgent')).toBe(false);
+  });
+});
+
+// Checked by `npm run typecheck`, which covers test/: a request a client
+// builds by hand (its own tests) compiles without the hook, so adding it is
+// not a breaking change; and the hook, when given, must be a mark report.
+const LAYOUT: LlmRequest['layout'] = {
+  cache: { system: 'off', conversation: 'off', key: 'off' },
+  contextPosition: 'conversation',
+  systemBlocks: [],
+  contextMessages: [],
+  conversationMark: false,
+  promptCacheKey: null,
+  prefixDigest: '',
+  dropped: [],
+};
+const handBuilt: LlmRequest = { systemPrompt: 'S.', messages: [], tools: [], provider: 'anthropic', model: 'm', providerOptions: {}, layout: LAYOUT, contextIndex: null };
+const withHook: LlmRequest = { ...handBuilt, onCacheMarksDropped: (dropped: readonly ProviderDroppedMark[]) => { void dropped; } };
+// @ts-expect-error The hook is a function taking core's marks, never another value.
+const wrongHook: LlmRequest = { ...handBuilt, onCacheMarksDropped: 'report' };
+
+describe('the hook is optional on the request type', () => {
+  it('a hand-built request without it is a request, and a client calls it as optional', () => {
+    expect(Object.hasOwn(handBuilt, 'onCacheMarksDropped')).toBe(false);
+    expect(() => handBuilt.onCacheMarksDropped?.([])).not.toThrow();
+    expect(typeof withHook.onCacheMarksDropped).toBe('function');
+    expect(typeof wrongHook.onCacheMarksDropped).toBe('string');
   });
 });

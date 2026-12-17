@@ -9,9 +9,12 @@
   breakpoints a provider's budget gave up), once per request that dropped
   anything and never for an empty report. It carries `sessionKey`, `runId`,
   `provider`, `model`, `step`, `marks` and, for a named agent, `harnessAgent`.
-- Every request carries `onCacheMarksDropped`; a client built on prism-ts hands
-  it to `withOnCacheMarksDropped()`. Each mark keeps core's keys only, so no
-  tool output reaches a listener whatever a client passes on.
+- Every request the harness sends carries `onCacheMarksDropped` (optional on
+  the type, so a hand-built request still compiles); a client built on
+  prism-ts hands it to `withOnCacheMarksDropped()`, and must decode
+  JSON-string tool output before core can see, and report, its marks. Each
+  mark keeps core's keys only, so no tool output reaches a listener whatever a
+  client passes on.
 - A listener that throws is reported like any other, and the request is still
   sent.
 

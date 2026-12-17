@@ -557,9 +557,22 @@ Anything Prism core drops while it builds a request is reported in a
 `provider.cache_marks_dropped` event, once for each request that dropped
 something, just before it is sent. This covers marks in tool output, which are
 data and never a breakpoint, and breakpoints Anthropic's budget gave up. The
-report reaches the harness through your client: hand
-`request.onCacheMarksDropped` to prism-ts
-(`.withOnCacheMarksDropped(request.onCacheMarksDropped)`). The event carries
+report reaches the harness through your client. The harness always sets
+`request.onCacheMarksDropped`; it is optional on the type, so a request you
+build by hand still compiles. Hand it to prism-ts, or call it yourself as
+`request.onCacheMarksDropped?.(dropped)`:
+
+```ts
+const pending = Prism.text().using(request.provider, request.model);
+if (request.onCacheMarksDropped) pending.withOnCacheMarksDropped(request.onCacheMarksDropped);
+```
+
+The harness stores a tool result's output as JSON text, and core looks for
+marks only in structured values, not inside a string. So your client must
+decode JSON-string tool output (`JSON.parse`) before handing it to core:
+core can only see, and therefore report, a mark in tool output it was given
+as a value. A client that passes the string through sends the mark as
+plain text, and core reports nothing for it. The event carries
 `sessionKey`, `runId`, `provider`, `model`, `step` (the request within the
 call: 0 for the first), `marks` and, for a named agent, `harnessAgent`. `marks`
 are core's marks as core reports them: `{origin, reason, type, id, step}` for a

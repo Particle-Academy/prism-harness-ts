@@ -138,8 +138,12 @@ export interface LlmRequest {
    * `provider.cache_marks_dropped` event, once per call with marks and never
    * for an empty list, with each mark's codes only. It never throws, so it
    * never stops the request; a client that does not call it is unchanged.
+   *
+   * Optional on the type so a request built by hand (a client's own test)
+   * still compiles; the harness always sets it. Call it as
+   * `request.onCacheMarksDropped?.(dropped)`.
    */
-  onCacheMarksDropped: (dropped: readonly ProviderDroppedMark[]) => void;
+  onCacheMarksDropped?: (dropped: readonly ProviderDroppedMark[]) => void;
 }
 
 export interface LlmToolCall {
