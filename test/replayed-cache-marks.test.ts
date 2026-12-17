@@ -192,6 +192,48 @@ describe('a mark inside any replayed result is removed, whatever the result type
   });
 });
 
+describe('the mark key in any ASCII case is a mark where marks are removed', () => {
+  // A decoder that matches keys without regard to case reads Cache_Control
+  // as the mark, so the harness removes it wherever it removes the mark, as
+  // the core does. A-Z alone is lowered: a key holding anything else is data,
+  // and a tool call's input is never touched.
+  const step = (): JsonObject => ({ type: 'assistant', content: 'Noted.', tool_calls: [], tool_approval_requests: [], additional_content: {
+    content_blocks: [
+      { type: 'text', text: 'a', Cache_Control: MARK },
+      { type: 'text', text: 'b', cache_control: MARK, CACHE_CONTROL: MARK },
+      { type: 'tool_result', tool_use_id: 'r', content: [{ type: 'text', text: 'c', cAcHe_CoNtRoL: MARK }] },
+      { type: 'tool_use', id: 'tu', name: 'remember', input: { Cache_Control: 'kept' } },
+      { type: 'text', text: 'd', 'cache_controK': 'data', 'cache_control​': 'data', cache_controls: 'data' },
+    ],
+    thinking_blocks: [{ type: 'thinking', thinking: 't', signature: 'sig', Cache_control: MARK }],
+    provider_tool_results: [{ type: 'odd', content: [{ type: 'document', CACHE_control: MARK }] }],
+  } });
+  const expected: JsonObject = {
+    content_blocks: [
+      { type: 'text', text: 'a' },
+      { type: 'text', text: 'b' },
+      { type: 'tool_result', tool_use_id: 'r', content: [{ type: 'text', text: 'c' }] },
+      { type: 'tool_use', id: 'tu', name: 'remember', input: { Cache_Control: 'kept' } },
+      { type: 'text', text: 'd', 'cache_controK': 'data', 'cache_control​': 'data', cache_controls: 'data' },
+    ],
+    thinking_blocks: [{ type: 'thinking', thinking: 't', signature: 'sig' }],
+    provider_tool_results: [{ type: 'odd', content: [{ type: 'document' }] }],
+  };
+
+  it('case variants: stripped on write and on read; lookalikes and the input kept', async () => {
+    const { session, durable } = rig(() => ({ text: 'Done.', finishReason: 'stop' }));
+    await session.thread().record([{ type: 'user', content: 'Hi' }, step()]);
+    const raw = (await durable.get(`${session.key()}:thread`)) as { messages: Array<{ message: JsonObject }> };
+    expect(JSON.stringify(raw.messages[1]!.message.additional_content)).toBe(JSON.stringify(expected));
+
+    await durable.put(`${session.key()}:thread`, { messages: [
+      { position: 1, message: { type: 'user', content: 'Hi' }, run_id: null, recorded_at: '2026-01-01T00:00:00.000Z' },
+      { position: 2, message: step(), run_id: 'run-old', recorded_at: '2026-01-01T00:00:00.000Z', harness: true },
+    ] });
+    expect(JSON.stringify((await session.thread().messages())[1]!.message.additional_content)).toBe(JSON.stringify(expected));
+  });
+});
+
 function isObject(value: unknown): value is JsonObject {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
