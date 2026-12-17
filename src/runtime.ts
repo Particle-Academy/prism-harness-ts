@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { validateAgent } from './address.js';
 import type { JsonObject, JsonValue } from './json.js';
+import { isJsonObject } from './json.js';
 import { recordingInRun, withThreadSnapshots } from './thread.js';
 import type { Thread, ThreadMessage } from './thread.js';
 import {
@@ -43,6 +44,8 @@ import {
   revocableApprovalIds,
   stepResultsByPosition as answeredCalls,
   startedRow,
+  isStartedRow,
+  ANSWERS_STEP_KEY,
   UNSTARTED_RESULT,
   START_DENIED_RESULT,
   unansweredUngatedCalls,
@@ -251,6 +254,13 @@ interface Invoked {
  * fixed text in every language.
  */
 const CHILD_RUN_REVOKED_RESULT = 'Not run: an earlier call in this step was refused by the tool authorization policy, and the subagent run ended.';
+
+/**
+ * The result of an approved call whose approval was decided into a run that
+ * has since ended failed (G-500): never run on it. One fixed text in every
+ * language.
+ */
+const FAILED_RUN_APPROVAL_RESULT = 'Not run: the run this approval was decided into ended failed.';
 
 const REFUSED_CALL: ToolCallOutcome = { ok: false, code: 'tool_call_refused', refused: true };
 
@@ -1801,6 +1811,13 @@ export class AgentRuntime {
       // from the parent, and a refusal withdraws it (G-479).
       const child = await live.isLinkedChild();
       let revoked: HarnessError | null = null;
+      // The runs this step's approvals were already decided into (G-500): a
+      // run that began resolving the step writes a started row, under its own
+      // run id, before any call of it runs. If one of them has since ended
+      // FAILED, the approvals it consumed never run in a later run, whether
+      // or not that run managed to write the step's answers: approval, then
+      // its run, then that run's status, read from the durable record.
+      const consumedByFailedRun = await this.#consumedByFailedRun(live, thread, work.position, runId);
 
       for (const [index, call] of work.calls.entries()) {
         const input = { id: call.id, name: call.name, arguments: call.arguments, resultId: call.result_id };
@@ -1810,15 +1827,7 @@ export class AgentRuntime {
         const at = work.indices[index]!;
 
         const declared = bounded.find((tool) => tool.name === call.name);
-        if (revoked !== null) {
-          // The child's run ends at the refused call (G-479): no later call
-          // of the step runs, now or on a later resume, and each is answered
-          // so none stays open to be resumed.
-          this.#toolDecision('tool_denied', live, runId, input, declared, 'policy');
-          const entry = toolResultEntry(input, CHILD_RUN_REVOKED_RESULT);
-          steps?.toolResult(call.id, entry.result, { ok: false, code: 'tool_call_refused', refused: true });
-          resolved.push({ entry, at, started: false });
-        } else if (work.repeated) {
+        if (work.repeated) {
           // The step repeats a call id, so no decision can be told apart from
           // another (G-392): none of its gated calls runs, whatever was
           // decided. Marked, so the step reads settled and no later decision
@@ -1845,6 +1854,21 @@ export class AgentRuntime {
           // call is a new approval for the person.
           const entry = toolResultEntry({ ...input, arguments: {} }, approvalExpired(call.name));
           this.#toolDecision('tool_approval_expired', live, runId, { ...input, arguments: {} }, declared, 'policy');
+          steps?.toolResult(call.id, entry.result, { ok: false, code: 'approval_denied', refused: true });
+          resolved.push({ entry, at, started: false });
+        } else if (decision?.approved === true && approvalId !== undefined && revoked !== null) {
+          // The child's run ends at the refused call (G-479): no later
+          // approved call of the step runs, now or on a later resume, and each
+          // is answered so none stays open to be resumed. A call the person
+          // denied keeps that denial, and its one event, as the person's
+          // (G-500): only a call that would otherwise run is answered here.
+          this.#toolDecision('tool_denied', live, runId, input, declared, 'policy');
+          const entry = toolResultEntry(input, CHILD_RUN_REVOKED_RESULT);
+          steps?.toolResult(call.id, entry.result, { ok: false, code: 'tool_call_refused', refused: true });
+          resolved.push({ entry, at, started: false });
+        } else if (decision?.approved === true && approvalId !== undefined && consumedByFailedRun) {
+          this.#toolDecision('tool_denied', live, runId, input, declared, 'policy');
+          const entry = toolResultEntry(input, FAILED_RUN_APPROVAL_RESULT);
           steps?.toolResult(call.id, entry.result, { ok: false, code: 'approval_denied', refused: true });
           resolved.push({ entry, at, started: false });
         } else if (decision?.approved === true && approvalId !== undefined) {
@@ -1920,6 +1944,25 @@ export class AgentRuntime {
     if (alreadyLocked) return await resolve(session);
 
     return await this.#holding(session, resolve);
+  }
+
+  /**
+   * Whether an earlier run that began resolving the step at `position` (it
+   * wrote a started row for one of its calls) has since ended failed, by the
+   * durable record (G-500). The current run's own rows never count.
+   */
+  async #consumedByFailedRun(session: Session, thread: Thread, position: number, runId: string): Promise<boolean> {
+    const runs = new Set<string>();
+    for (const entry of await thread.messages()) {
+      const answers = entry.message[ANSWERS_STEP_KEY];
+      if (entry.runId === null || entry.runId === runId || !isStartedRow(entry.message)) continue;
+      if (isJsonObject(answers) && answers.position === position) runs.add(entry.runId);
+    }
+    for (const run of runs) {
+      if (await session.runEndedFailed(run)) return true;
+    }
+
+    return false;
   }
 
   /**

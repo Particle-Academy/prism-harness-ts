@@ -927,7 +927,53 @@ export class Session {
   }
 
   async failRun(id: string, failure: string): Promise<this> {
-    return this.#finishRun(id, 'failed', { failure });
+    // Kept DURABLY too, and first (G-500): whether an approval this run
+    // consumed may still run is read from it (runEndedFailed), never from
+    // the run slot a later run replaces, nor from answers the run may have
+    // failed to write.
+    try {
+      await this.#rememberFailedRun(id);
+    } finally {
+      await this.#finishRun(id, 'failed', { failure });
+    }
+
+    return this;
+  }
+
+  /**
+   * Whether the run `id` ended failed, by the durable record failRun keeps
+   * (G-500). The newest RUN_HISTORY failed runs are kept.
+   *
+   * @internal Read by the runtime.
+   */
+  async runEndedFailed(id: string): Promise<boolean> {
+    const stored = await this.#durable.get(this.#failedRunsKey());
+    const runs = stored?.runs;
+
+    return isJsonObject(runs) && Object.hasOwn(runs, id);
+  }
+
+  async #rememberFailedRun(id: string): Promise<void> {
+    this.#assertWritable();
+    const name = this.#failedRunsKey();
+    await this.#durable.withLock(name, async () => {
+      const stored = (await this.#durable.get(name)) ?? {};
+      const runs: JsonObject = isJsonObject(stored.runs) ? { ...stored.runs } : {};
+      const seq = typeof stored.seq === 'number' && Number.isSafeInteger(stored.seq) ? stored.seq + 1 : 1;
+      runs[id] = seq;
+      const kept: JsonObject = {};
+      for (const [runId, at] of Object.entries(runs)
+        .map(([runId, at]): [string, number] => [runId, typeof at === 'number' ? at : 0])
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, RUN_HISTORY)) {
+        kept[runId] = at;
+      }
+      await this.#durable.put(name, { seq, runs: kept });
+    }, 10, 5);
+  }
+
+  #failedRunsKey(): string {
+    return `${this.key()}:failed-runs`;
   }
 
   /**
