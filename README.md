@@ -503,8 +503,17 @@ the same JSON the PHP reference's `PromptLayout::toArray()` returns:
 - `dropped`: harness marks given up to stay within Anthropic's four
   breakpoints, or because a host mark's TTL order forbids them. A host's own
   marks (`provider_options.cache_control`, `tool_result_cache_type`) count
-  first; the harness drops its own, never yours. Count any mark your client
+  first; the harness drops its own, never yours. `tool_result_cache_type`
+  counts whether or not the request holds a tool result. These two options
+  are all the harness can see: a mark your client or a custom provider adds
+  only inside its own mapping is not counted, so count any mark your client
   adds against the same four.
+
+Provider content the harness stores and replays (`content_blocks`,
+`thinking_blocks`, and provider-tool results inside them) never keeps a
+`cache_control` of its own: any an upstream returned is removed when the row
+is written and whenever it is read, so a replayed step never carries a mark
+nobody placed.
 
 Each request carries its own copy of the layout, so a client may change it
 freely. A client that predates the layout reads `systemPrompt` and is unchanged.

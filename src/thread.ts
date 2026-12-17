@@ -3,6 +3,7 @@ import type { JsonObject, JsonValue } from './json.js';
 import { isJsonObject } from './json.js';
 import { ANSWERS_STEP_KEY, CALL_BINDING_KEY, ENDED_BY_START_KEY, NOT_RUN_KEY, REPLACED_STEP_KEY, STARTED_KEY, SUPERSEDED_KEY, markedOwners, pausedStepIndex, supersededRow, supersedes, withBoundRequests } from './thread-rows.js';
 import { HarnessError } from './errors.js';
+import { withoutReplayedCacheMarks } from './prompt-cache.js';
 
 /**
  * How the RUNTIME records a row (G-404, BRIEF-R14). @internal Never a host's:
@@ -351,7 +352,7 @@ export class Thread {
     // (round 15): a host's as well as the runtime's.
     return messages.map(({ message, own }, index) => ({
       position: length + index + 1,
-      message: withBoundRequests(message),
+      message: withoutReplayedCacheMarks(withBoundRequests(message)),
       run_id: runId,
       recorded_at: recordedAt,
       ...(harness || own ? { harness: true } : {}),
@@ -369,7 +370,7 @@ export class Thread {
 
     return {
       position: typeof entry.position === 'number' ? entry.position : 0,
-      message,
+      message: withoutReplayedCacheMarks(message),
       runId: typeof entry.run_id === 'string' ? entry.run_id : null,
       recordedAt: typeof entry.recorded_at === 'string' ? entry.recorded_at : '',
     };
