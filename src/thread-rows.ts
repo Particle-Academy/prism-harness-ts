@@ -1180,10 +1180,12 @@ export function unsuppliedNames(message: JsonObject, served: ReadonlySet<string>
   const taken = new Set<number>();
   const out: JsonObject[] = [];
   for (const call of calls) {
-    const id = isObject(call) ? text(call.id) : '';
+    // An entry that is not an object is no call: nothing runs for it, so it is never named.
+    if (!isObject(call)) continue;
+    const id = text(call.id);
     const at = requests.findIndex((request, index) => !taken.has(index) && text(request.tool_call_id) === id);
     if (at !== -1) taken.add(at);
-    if (isObject(call) && typeof call.name === 'string' && call.name !== '' && served.has(call.name)) continue;
+    if (typeof call.name === 'string' && call.name !== '' && served.has(call.name)) continue;
     const approval = at === -1 ? undefined : requests[at]!.approval_id;
     out.push(typeof approval === 'string' ? { tool_call_id: id, approval_id: approval } : { tool_call_id: id });
   }

@@ -222,14 +222,19 @@ describe('G-493: a call whose tool no source supplied when its step parked never
     const r = rig();
     await r.session().thread().record([{ type: 'user', content: 'Weather?' }, hostStep({
       tool_calls: ['x', { id: '', name: 'echo', arguments: { n: 1 } }, null, 3, { id: 'h1', name: 'phantom', arguments: { city: 'Rome' } }],
+      tool_approval_requests: [{ approval_id: 'apr_e', tool_call_id: '', arguments_format: 1 }, { approval_id: 'apr_h', tool_call_id: 'h1', arguments_format: 1 }],
     })]);
     const step = (await r.session().thread().messages()).map(({ message }) => message).find((message) => message.type === 'assistant')!;
     expect(step[FLAG]).toEqual([{ tool_call_id: 'h1', approval_id: 'apr_h' }]);
 
+    // The served call keeps its own decision (here a denial), not "not offered".
+    await recordApproval(r.session(), 'apr_e', false, 'not today');
     await recordApproval(r.session(), 'apr_h', true);
     await r.runtime.send(r.session(), '');
     expect(r.ran).toEqual([]);
-    expect(await outcomes(r.session(), '')).toEqual(['No approval response provided']);
+    const served = await outcomes(r.session(), '');
+    expect(served).toHaveLength(1);
+    expect(served[0]).toContain('not today');
     expect(await outcomes(r.session(), 'h1')).toEqual([NOT_OFFERED]);
   });
 
