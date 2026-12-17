@@ -591,8 +591,10 @@ export class AgentRuntime {
    * and nothing emitted. Otherwise the calls are settled in the same lock;
    * once the step is written, `run.cancel_requested` (`ended_holding`) is
    * emitted, the mark is written and `run.held_tools_cancelled` closes the
-   * pair. A settle that fails writes and emits nothing. A busy session
-   * throws `session_locked` with nothing written: cancel again.
+   * pair. A settle that fails emits nothing and leaves no mark and no
+   * cancel flag; thread rows it wrote before failing may stay, and a retry
+   * is safe (a call already answered in the step is not answered again). A
+   * busy session throws `session_locked` with nothing written: cancel again.
    */
   async #cancelHeldTools(session: Session, runId: string): Promise<boolean> {
     return await this.#pendingLocked(session, async (live) => {

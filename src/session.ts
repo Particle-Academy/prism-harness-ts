@@ -415,6 +415,8 @@ export class Session {
    */
   async confirmChildStart(runId: string): Promise<void> {
     this.#assertWritable();
+    // The confirmed run never inherits an earlier run's held-cancel mark.
+    await this.#forgetHeldCancel(runId);
     const name = this.#durableKey();
     await this.#durable.withLock(name, async () => {
       const stored = await this.#durable.get(name);
@@ -907,10 +909,15 @@ export class Session {
    * @param depth the depth it runs at, from the same decision
    */
   async beginRun(id: string, mode: string, provider: string, model: string, tree?: { session: string; run: string } | 'host' | 'none', depth?: number, provisional = false): Promise<this> {
+    // Refused before ANY write, the held-cancel key included: a read-only
+    // resolution view never deletes a mark.
+    this.#assertWritable();
     // A runner start's run (G-387 round 9) is provisional until its task
     // row: it keeps the run the session had, which run() reads until then.
     const prior = provisional ? await this.run() : null;
-    // A reused run id never inherits an earlier run's held-cancel mark.
+    // A reused run id never inherits an earlier run's held-cancel mark. A
+    // provisional start's mark is cleared only once the start is confirmed
+    // (confirmChildStart): a start that never commits leaves it standing.
     if (!provisional) await this.#forgetHeldCancel(id);
     if (tree !== undefined) await this.#rememberRunTree(id, typeof tree === 'object' ? { session: tree.session, run: tree.run } : tree, depth ?? 0, provisional);
 
@@ -992,6 +999,7 @@ export class Session {
   }
 
   async #forgetHeldCancel(id: string): Promise<void> {
+    this.#assertWritable();
     const name = this.#heldCancelKey();
     const peek = await this.#durable.get(name);
     if (!isJsonObject(peek?.runs) || !Object.hasOwn(peek.runs, id)) return;

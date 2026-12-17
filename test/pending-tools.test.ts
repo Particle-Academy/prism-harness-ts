@@ -984,6 +984,41 @@ describe('G-391.6 A: tools that outlast their turn', () => {
       expect(Object.hasOwn((await r.session().run())!, 'held_cancelled')).toBe(false);
     });
 
+    it('a read-only resolution view never deletes a held-cancel mark: beginRun throws and the mark stands', async () => {
+      const r = new Rig();
+      r.queue.push(r.calls(['write_doc', 'call_a']));
+      const x = await r.runtime.send(r.session(), 'go');
+      await r.session().failRun(x.runId, 'listener');
+      expect(await r.session().cancelPendingTools()).toBe(true);
+      const before = await r.durable.get(`${r.session().key()}:held-cancel`);
+
+      await r.session().resolveReadOnly('chat', async (view) => {
+        await expect(view.beginRun(x.runId, 'chat', 'anthropic', 'claude-a')).rejects.toThrow('read-only');
+      });
+
+      expect((await r.session().run())!.held_cancelled).toBe(true);
+      expect(await r.durable.get(`${r.session().key()}:held-cancel`)).toEqual(before);
+    });
+
+    it('a provisional start of a marked run id keeps the mark until its start is confirmed, then clears it', async () => {
+      const r = new Rig();
+      r.queue.push(r.calls(['write_doc', 'call_a']));
+      const x = await r.runtime.send(r.session(), 'go');
+      await r.session().failRun(x.runId, 'listener');
+      expect(await r.session().cancelPendingTools()).toBe(true);
+      const key = `${r.session().key()}:held-cancel`;
+
+      await r.session().beginRun(x.runId, 'chat', 'anthropic', 'claude-a', undefined, undefined, true);
+      // A start writes nothing to the mark: it is cleared only on confirmation.
+      expect(Object.hasOwn((await r.durable.get(key))!.runs as JsonObject, x.runId)).toBe(true);
+
+      await r.session().thread().record([{ type: 'user', content: 'go again' }], x.runId);
+      await r.session().confirmChildStart(x.runId);
+      expect(Object.hasOwn((await r.durable.get(key))!.runs as JsonObject, x.runId)).toBe(false);
+      await r.session().failRun(x.runId, 'again');
+      expect(Object.hasOwn((await r.session().run())!, 'held_cancelled')).toBe(false);
+    });
+
     it('a busy session lock refuses the cancel with session_locked, and nothing is written', async () => {
       const r = new Rig();
       r.queue.push(r.calls(['write_doc', 'call_a']));
