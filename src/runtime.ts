@@ -1404,7 +1404,8 @@ export class AgentRuntime {
       // A runner start wrote the child's mode with its records (b).
       // A runner start's run is provisional until its task row (round 9).
       await session.beginRun(runId, mode.name, provider, model, membership.tree, membership.depth, started !== null,
-        { parentRunId: run.parentRunId, rootRunId: run.rootRunId, turnId: context?.turnId ?? null });
+        { parentRunId: run.parentRunId, rootRunId: run.rootRunId, turnId: context?.turnId ?? null },
+        this.#setting(session, 'lock_ttl') ?? RESOLUTION_LOCK_SECONDS);
     } catch (error) {
       // The run never began: a runner start is undone (its child records,
       // mode and holds), and it fails as before.
