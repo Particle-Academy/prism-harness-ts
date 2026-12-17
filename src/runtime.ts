@@ -64,7 +64,7 @@ import { usableArguments } from './tool-arguments.js';
 import { admitAttachments } from './attachments.js';
 import { HarnessError } from './errors.js';
 import { errorCode, failureName, runFailure } from './failures.js';
-import type { HarnessEvents, ToolDecisionEvent } from './events.js';
+import type { HarnessEvent, HarnessEvents, ToolDecisionEvent } from './events.js';
 import { ToolPolicy, argsDigest } from './tool-policy.js';
 import type { AgentMode, ModeRegistry } from './modes.js';
 import { inOwnTurnScope, type ChildRefs, type Session } from './session.js';
@@ -312,6 +312,14 @@ interface Invoked {
 
 const REFUSED_CALL: ToolCallOutcome = { ok: false, code: 'tool_call_refused', refused: true };
 
+/**
+ * What a tool call a person's cancel stopped records instead of running
+ * (G-285). The same words in every port (the reference's
+ * CancelGuardedTool::REFUSAL). The harness never reads a result back to
+ * decide a cancel: a tool returning these words is just a tool's text.
+ */
+export const CANCELLED_TOOL_RESULT = 'Not run: the run was cancelled.';
+
 /** A started row's check refused: the call is no longer open on its step. */
 const NOT_OPEN = Symbol('not open');
 
@@ -419,6 +427,30 @@ export class AgentRuntime {
     }));
     validateRuntimeConfig(this.#config);
     this.#toolPolicy = this.#admitPolicy(options.toolPolicy ?? ToolPolicy.none());
+  }
+
+  /**
+   * Deliver an event on this runtime's listeners.
+   *
+   * @internal Used by `Session.cancel()`, which announces a cancel in the
+   * process that wrote it (G-285).
+   */
+  announce(event: HarnessEvent): void {
+    this.#events?.emit(event);
+  }
+
+  /** `run.cancelled`, with the run's tags, INSTEAD of `run.finished` or `run.failed` (G-285). */
+  #announceCancelled(session: Session, runId: string, run: RunContext, turnId: string | null): void {
+    this.#events?.emit({
+      type: 'run.cancelled',
+      runId,
+      sessionKey: session.key(),
+      parentRunId: run.parentRunId,
+      rootRunId: run.rootRunId,
+      turnId,
+      at: new Date().toISOString(),
+      ...(session.agent === null ? {} : { harnessAgent: session.agent }),
+    });
   }
 
   /** The host tool policy in force. */
@@ -592,6 +624,9 @@ export class AgentRuntime {
     const agentUnmetered = session.agent !== null && ceiling !== null && run.ledger.agentUnmeteredRuns(session.agent) > 0;
     const costSpent = agentSpent || contexts.some((c) => c.budget.maxCostUsd !== null && !(Number.isFinite(c.budget.maxCostUsd) && c.ledger.costUsd < c.budget.maxCostUsd));
     const unenforceable = agentUnmetered || contexts.some((c) => c.budget.maxCostUsd !== null && c.ledger.unmeteredRuns > 0);
+    // A person's cancel of any run the contexts watch (G-285), read now:
+    // the gate's `cancelled` fact below then sees it.
+    for (const c of contexts) await c.ledger.cancelRequested();
     const busy = await session.childTurnLive(now, holdTtl);
     const rows = (await session.thread().readerRows());
     const pending = await pendingState(session, rows);
@@ -636,7 +671,7 @@ export class AgentRuntime {
       // It re-checks, under the child's lock, a turn holding its count and an
       // approval a person could answer that parked since the read (round 8).
       const refs = RunTrees.keptRefs(membership, membership.spends === null ? null : plans?.ledgerOf(membership.spends) ?? null,
-        savedRefs.tree, savedRefs.planLedger, false);
+        savedRefs.tree, savedRefs.planLedger, await RunTrees.treeCancelled(session, savedRefs.tree));
       const committed = await session.rememberChildStart(runnerBinding, membership.depth, own.ceiling,
         { runId, steps: own.own_left, at: now }, holdTtl, refs, start.mode,
         async () => (await pendingState(session, (await session.thread().readerRows()))) === 'answerable');
@@ -978,7 +1013,7 @@ export class AgentRuntime {
   async #parkedRun(session: Session): Promise<{ id: string; lastSeq: number } | null> {
     const run = await session.run();
 
-    if (run === null || run.status === 'failed') return null;
+    if (run === null || run.status === 'failed' || run.status === 'cancelled') return null;
 
     const entries = await session.thread().messages();
     // The paused step (G-397), by the one selector.
@@ -1081,6 +1116,13 @@ export class AgentRuntime {
     // Refused before a run exists: a bad attachment is a mistake in the call,
     // and it should not cost a run, events or budget.
     const attachments = admitAttachments(prompt, additionalContent);
+    // A cancelled run never resumes (G-285): refused before it begins, with
+    // nothing written and no provider called.
+    if (await session.resumesCancelledRun(prompt)) throw HarnessError.runCancelled();
+    // The run an empty-prompt turn continues, read before this run begins
+    // (G-285): a cancel written for it while this turn waited on the session
+    // lock must stop this turn too. Null for a new prompt.
+    const resumedFrom = prompt === '' ? (await session.run())?.id ?? null : null;
     // A runner start runs in the mode the runner names; it is written on the
     // child only once the start has committed (G-387 round 7).
     const start = context != null && RunTrees.contextKind(context) === 'runner' ? RunStarts.startOf(context) : null;
@@ -1196,7 +1238,8 @@ export class AgentRuntime {
       if (steps !== undefined && stepping?.watchPlan === true) unwatchPlan = await this.#watchPlan(session, steps);
       // A runner start wrote the child's mode with its records (b).
       // A runner start's run is provisional until its task row (round 9).
-      await session.beginRun(runId, mode.name, provider, model, membership.tree, membership.depth, started !== null);
+      await session.beginRun(runId, mode.name, provider, model, membership.tree, membership.depth, started !== null,
+        { parentRunId: run.parentRunId, rootRunId: run.rootRunId, turnId: context?.turnId ?? null });
     } catch (error) {
       // The run never began: a runner start is undone (its child records,
       // mode and holds), and it fails as before.
@@ -1225,7 +1268,22 @@ export class AgentRuntime {
     // On success too (round 13): #finish releases before run.finished, so
     // no listener observes a hold of a run that has already ended.
     this.#releases.set(runId, releaseHolds);
+    // G-285: this run watches its durable cancel flag on its tree's ledger,
+    // and the flag of the run it continues, for as long as it runs here.
+    const unwatchCancel = run.ledger.watchCancel(async () => await session.cancelRequestedFor(runId)
+      || (resumedFrom !== null && resumedFrom !== runId && await session.cancelRequestedFor(resumedFrom)));
     try {
+      // A turn continuing a run tree a person cancelled never runs (G-285):
+      // the person stopped the whole tree, this run included. A root
+      // resuming its parked run is in that run's tree too. Settled on the
+      // reference's behaviour (ruling 2026-12-16): the run BEGINS, so the
+      // attempt is on record, makes no provider call and records nothing in
+      // the thread, and the catch below closes it `cancelled` with its own
+      // run.cancelled (the request was announced by the cancelling process).
+      if (typeof membership.tree === 'object' && (membership.route === 'continue' || (membership.route === 'open' && resumedTree !== null))
+        && await RunTrees.treeCancelled(session, membership.tree)) {
+        throw HarnessError.runCancelled();
+      }
       // Inside the run's try (G-387 round 12): whatever this emit throws (a
       // host's own HarnessEvents may throw anything) fails the run, releases
       // its holds and emits the terminal event, like any other failure.
@@ -1408,7 +1466,8 @@ export class AgentRuntime {
         // A thread an older harness wrote may hold an earlier step it left
         // superseded and unanswered: answered once, first (0.11.x shape).
         if (started === null) await this.#answerReplacedSteps(session, mode, runId, stepping?.locked === true);
-        if (started === null && prompt === '' && !turn.ledger.cancelled && !outOfTime) offered = await this.#resolveApprovals(session, mode, offered, runId, called, scope?.legacy === true, steps, stepping?.locked === true, toolNames);
+        const cancelRequested = (): Promise<boolean> => turn.ledger.cancelRequested();
+        if (started === null && prompt === '' && !(await cancelRequested()) && !turn.ledger.cancelled && !outOfTime) offered = await this.#resolveApprovals(session, mode, offered, runId, called, scope?.legacy === true, cancelRequested, steps, stepping?.locked === true, toolNames);
 
         if (prompt !== '') {
           // With attachments, the shape prism-ts's UserMessage.toObject() writes:
@@ -1484,6 +1543,33 @@ export class AgentRuntime {
           // Housekeeping only; the failure below is the run's.
         }
       }
+      // G-285: a person's cancel ends the run `cancelled`, with run.cancelled
+      // INSTEAD of run.failed, never beside it.
+      // The code read guarded (round 9): a getter that throws is no cancel.
+      // And the code alone is no cancel: host code (a tool, a provider client)
+      // can throw the same refusal. Only a cancel this run really reads, its
+      // durable flag (or its tree's) or its own ledger, ends it cancelled.
+      if (cancelCodeOf(error) && await cancelReallyRequested(session, runId, run)) {
+        // A run whose session lease another worker took (G-414) lands no
+        // cancelled end (the fenced write refuses it) and announces none.
+        // The caller gets the lease loss, as the reference's failRunOn.
+        let leaseLost: unknown = null;
+        try {
+          if (!(await session.runWasCancelled(runId))) await session.cancelRun(runId);
+        } catch (failure) {
+          if (HarnessError.isLeaseLost(failure)) leaseLost = failure;
+          // Otherwise the event is still emitted and the error still reaches the caller.
+        }
+        try {
+          await releaseHolds();
+        } catch {
+          // Each settle reports its own failure; the event is still emitted.
+        }
+        if (leaseLost !== null) throw leaseLost;
+        this.#announceCancelled(session, runId, run, context?.turnId ?? null);
+
+        throw error;
+      }
       const failure = documentCode(error) ?? runFailure(error);
       // A run that lost its session lease (G-414; or the run reaper ended it,
       // G-391.5) writes no end and announces none: no ordinary failure
@@ -1497,12 +1583,26 @@ export class AgentRuntime {
       } catch {
         // The event is still emitted and the error still reaches the caller.
       }
+      // A cancel set before the run's end turned it cancelled (G-285): its
+      // end is announced as one, never as run.failed.
+      // Not for a run that lost its lease: it announces nothing at all.
+      let cancelled = false;
+      try {
+        cancelled = !lost && await session.runWasCancelled(runId);
+      } catch {
+        // Unknown: announced as the failure it was.
+      }
       // Released BEFORE the event (round 12): settling never throws (it
       // reports by class name), and the finally does not settle again.
       try {
         await releaseHolds();
       } catch {
         // Each settle reports its own failure; the event is still emitted.
+      }
+      if (cancelled) {
+        this.#announceCancelled(session, runId, run, context?.turnId ?? null);
+
+        throw error;
       }
       if (!lost) {
         this.#events?.emit({
@@ -1518,6 +1618,7 @@ export class AgentRuntime {
 
       throw error;
     } finally {
+      unwatchCancel();
       this.#resumeGates.delete(runId);
       // While the lease is still held (G-472 W2b F2): the sequence is the
       // run's own state, written only while the run still holds its lease.
@@ -1551,6 +1652,11 @@ export class AgentRuntime {
     let finishReason = 'stop';
 
     for (;;) {
+      // G-285: a person's cancel, from this process or another, is read
+      // before every model step (one step per provider request), and wins
+      // over any budget stop.
+      if (await run.ledger.cancelRequested()) throw HarnessError.runCancelled();
+
       // BEFORE the step, never after. Checking afterwards means the step that
       // broke the limit has already been paid for.
       const exhausted = run.ledger.exhaustion(run.budget);
@@ -1832,6 +1938,16 @@ export class AgentRuntime {
         // ran may have answered this one, and the first outcome stands. Its
         // started row is then answered by that row: the call never runs.
         if (stepIndex !== -1 && stepAnswers(await thread.settledReaderRows(), stepIndex)[at] === 'result') continue;
+        // G-285: read immediately before each call, so a cancel during one
+        // call refuses the next one in the same step. A call already running
+        // is never interrupted. Its started row is written, so its outcome
+        // is this refusal, recorded with the step's results.
+        if (await run.ledger.cancelRequested()) {
+          const entry = toolResultEntry(call, CANCELLED_TOOL_RESULT);
+          steps?.toolResult(call.id, entry.result, REFUSED_CALL);
+          results.push({ entry, at, started: true });
+          continue;
+        }
         if (autoAllowed.has(call)) {
           // Checked again at the moment it would run: a revoke since the step
           // began refuses it rather than letting the old answer stand.
@@ -1896,6 +2012,11 @@ export class AgentRuntime {
       }
 
       if (requests.length > 0) {
+        // G-285: a run a person cancelled does not park; it ends cancelled.
+        // Parking is noted under the cancel lock, so a cancel racing it
+        // either sees a parked run (and settles it) or is seen here.
+        if (await run.ledger.cancelRequested() || !(await session.parkRun(runId))) throw HarnessError.runCancelled();
+
         // G-360: the run stops here for a person; a plan binds the approvals
         // this turn staged, as it does when a run finishes.
         await session.planService()?.afterTurn(session);
@@ -2003,6 +2124,7 @@ export class AgentRuntime {
     runId: string,
     called: string[],
     legacyDiagnosticEmitted: boolean,
+    cancelRequested: () => Promise<boolean>,
     steps?: RunStepTagger,
     alreadyLocked = false,
     requested?: readonly string[],
@@ -2094,6 +2216,12 @@ export class AgentRuntime {
           const entry = toolResultEntry({ ...input, arguments: {} }, approvalExpired(call.name));
           this.#toolDecision('tool_approval_expired', live, runId, { ...input, arguments: {} }, declared, 'policy');
           steps?.toolResult(call.id, entry.result, { ok: false, code: 'approval_denied', refused: true });
+          resolved.push({ entry, at, started: false });
+        } else if (decision?.approved === true && approvalId !== undefined && await cancelRequested()) {
+          // G-285: an approved call is still a call, and a cancel that landed
+          // since the turn began refuses it before it starts. Not run.
+          const entry = toolResultEntry(input, CANCELLED_TOOL_RESULT);
+          steps?.toolResult(call.id, entry.result, REFUSED_CALL);
           resolved.push({ entry, at, started: false });
         } else if (decision?.approved === true && approvalId !== undefined) {
           // The started row, written only while the call is still open on its
@@ -2415,6 +2543,10 @@ export class AgentRuntime {
     budgetStop = true,
   ): Promise<AgentResponse> {
     await session.completeRun(runId, finishReason, called);
+    // G-285: a cancel set before the run's end (its last step included)
+    // turned it cancelled, under the cancel lock: the caller's catch
+    // announces run.cancelled instead of run.finished. Its answer is kept.
+    if (await session.runWasCancelled(runId)) throw HarnessError.runCancelled();
     // Released BEFORE the event, as on the failure path (round 13): settling
     // never throws (each settle reports its own failure by class name).
     try {
@@ -2591,6 +2723,11 @@ async function writeDecisionsIn(session: Session, given: readonly ApprovalDecisi
   const fence = await session.takeWriteFence();
   const rows = (await session.thread().readerRows());
   assertPending(rows, given);
+  // Settled-cancelled, never pending: a cancelled run never resumes (G-285).
+  // Every decision on it, a denial included, is refused with nothing written.
+  for (const decision of given) {
+    if (await session.approvalCancelled(decision.approvalId)) throw HarnessError.approvalCancelled(decision.approvalId);
+  }
   // A step whose call ids repeat runs none of its gated calls (G-392), so
   // every decision on it is RECORDED as a denial with that reason (round
   // 13, as the PHP reference records it): what the thread says was decided
@@ -2689,6 +2826,8 @@ async function actionability(session: Session, rows: readonly JsonObject[], cont
   const membership = RunTrees.membershipOf(session, 'decision', context, saved ?? { tree: tail?.tree ?? null, planLedger: null }, await session.childDepth());
   if (membership.depth >= MAX_DEPTH) return { reason: 'depth', depth: membership.depth };
   if (execution === undefined) return null;
+  // A person's cancel of a run the context watches is read first (G-285).
+  await execution.ledger.cancelRequested();
   if (execution.ledger.cancelled) return { reason: 'cancelled', depth: membership.depth };
   // Acting on a denial runs nothing, so a batch of denials only is not
   // refused for a spent time limit; a cancelled context still refuses it,
@@ -2840,4 +2979,22 @@ function ungatedAnswers(rows: readonly JsonObject[], mode: AgentMode): JsonObjec
   // A call whose tool no source supplied when its step parked (G-493) is not offered.
   const unsupplied = unsuppliedAtPark(rows[step]);
   return [answeringStep(toolResultRow(open.map((at) => (unsupplied(typeof calls[at]!.id === 'string' ? calls[at]!.id as string : '') ? notOfferedEntry(calls[at]!) : interruptedEntry(calls[at]!)))) as unknown as JsonObject, step + 1)];
+}
+
+/** Whether an error is the harness's own run_cancelled, read guarded: a code getter that throws, or an object whose prototype read throws, is not a cancel. */
+function cancelCodeOf(error: unknown): boolean {
+  try {
+    return error instanceof HarnessError && error.code === 'run_cancelled';
+  } catch {
+    return false;
+  }
+}
+
+/** Whether this run reads a real cancel: its durable flag or its tree's, or its own ledger. A failed read is no cancel. */
+async function cancelReallyRequested(session: Session, runId: string, run: RunContext): Promise<boolean> {
+  try {
+    return await session.cancelRequestedFor(runId) || await run.ledger.cancelRequested();
+  } catch {
+    return false;
+  }
 }
