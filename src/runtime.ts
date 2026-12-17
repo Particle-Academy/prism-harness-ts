@@ -850,6 +850,9 @@ export class AgentRuntime {
       let decidedPlan = false;
       const capture = live.planService()?.watch(live.key(), () => { decidedPlan = true; }) ?? (() => {});
       try {
+        // A resume another run on the session is still live for is refused
+        // (run_live) BEFORE its decisions are recorded (G-472 F1).
+        await live.refuseWhileRunLive(this.#clock());
         await writeDecisions(live, decisions, context);
       } finally {
         capture();
@@ -1461,13 +1464,15 @@ export class AgentRuntime {
       throw error;
     } finally {
       this.#resumeGates.delete(runId);
+      // While the lease is still held (G-472 W2b F2): the sequence is the
+      // run's own state, written only while the run still holds its lease.
+      if (steps !== undefined) await rememberSeq(session, runId, steps);
       await endLease();
       session.endChildStartView(runId);
       unwatchPlan();
       this.#childRefs.delete(runId);
       this.#releases.delete(runId);
       await releaseHolds();
-      if (steps !== undefined) await rememberSeq(session, runId, steps);
     }
   }
 

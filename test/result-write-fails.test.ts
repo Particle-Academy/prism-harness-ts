@@ -14,7 +14,7 @@ import {
   type RunStep,
   type Session,
 } from '../src/index.js';
-import { recordingInRun } from '../src/thread.js';
+import { recordingInRunLeased } from './support/run-own-rows.js';
 import { threadView } from '../src/thread-rows.js';
 
 // G-410: a call whose tool ran but whose result could not be written is never
@@ -196,7 +196,7 @@ describe('G-410: the started row', () => {
     const r = weatherRig();
     await r.session.thread().record(parked([['call_paris', 'Paris', 'apr_1']]));
     await recordApproval(r.session, 'apr_1', true);
-    await recordingInRun('run_x', () => r.session.thread().record([{ type: 'tool_result', tool_results: [], tool_approval_responses: [], harness_started: { tool_call_id: 'call_paris', tool_name: 'weather', approval_id: 'apr_1' }, harness_answers_step: { position: 2 } }], 'run_x'));
+    await recordingInRunLeased(r.session, 'run_x', () => r.session.thread().record([{ type: 'tool_result', tool_results: [], tool_approval_responses: [], harness_started: { tool_call_id: 'call_paris', tool_name: 'weather', approval_id: 'apr_1' }, harness_answers_step: { position: 2 } }], 'run_x'));
     for (let i = 0; i < 3; i += 1) await r.agent.send(r.session, '');
 
     expect(r.ran).toEqual([]);
@@ -220,7 +220,7 @@ describe('G-410: the started row', () => {
     const r = weatherRig();
     await r.session.thread().record(parked([['call_paris', 'Paris', 'apr_1']]));
     await recordApproval(r.session, 'apr_1', true);
-    await recordingInRun('run_x', () => r.session.thread().record([{ type: 'tool_result', tool_results: [], tool_approval_responses: [], harness_started: { tool_call_id: 'call_rome', tool_name: 'weather', approval_id: 'apr_9' }, harness_answers_step: { position: 2 } }], 'run_x'));
+    await recordingInRunLeased(r.session, 'run_x', () => r.session.thread().record([{ type: 'tool_result', tool_results: [], tool_approval_responses: [], harness_started: { tool_call_id: 'call_rome', tool_name: 'weather', approval_id: 'apr_9' }, harness_answers_step: { position: 2 } }], 'run_x'));
     for (let i = 0; i < 2; i += 1) await r.agent.send(r.session, '');
 
     expect(r.ran).toEqual(['Paris']);

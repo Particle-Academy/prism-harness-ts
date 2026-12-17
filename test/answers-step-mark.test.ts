@@ -10,7 +10,7 @@ import {
   type LlmResponse,
   type Session,
 } from '../src/index.js';
-import { recordingInRun } from '../src/thread.js';
+import { recordingInRunLeased } from './support/run-own-rows.js';
 import { ARGUMENTS_AS_SENT, toolResultEntry, toolResultRow } from '../src/thread-rows.js';
 
 // G-407, the shared `harness_answers_step: {position}` mark:
@@ -101,8 +101,8 @@ describe('G-407: a mark a host writes changes nothing', () => {
 describe('G-407: a harness mark that does not name an earlier step with a matching call falls back to its segment', () => {
   it('a position no row has: the result answers its segment\'s call, which never runs', async () => {
     const r = rig();
-    await recordingInRun('run_x', () => r.session.thread().record([{ type: 'user', content: 'go' }, step([['c1', 1, 'apr_1']])], 'run_x'));
-    await recordingInRun('run_x', () => r.session.thread().record([{ ...toolResultRow([toolResultEntry({ id: 'c1', name: 'echo', arguments: { n: 1 } }, 'ran:1')]), harness_answers_step: { position: 9999 } }], 'run_x'));
+    await recordingInRunLeased(r.session, 'run_x', () => r.session.thread().record([{ type: 'user', content: 'go' }, step([['c1', 1, 'apr_1']])], 'run_x'));
+    await recordingInRunLeased(r.session, 'run_x', () => r.session.thread().record([{ ...toolResultRow([toolResultEntry({ id: 'c1', name: 'echo', arguments: { n: 1 } }, 'ran:1')]), harness_answers_step: { position: 9999 } }], 'run_x'));
     // main (0.12): the result answers the call, so its decision is refused.
     await expect(recordApproval(r.session, 'apr_1', true)).rejects.toMatchObject({ code: 'approval_not_pending' });
     for (let i = 0; i < 2; i += 1) await r.agent.send(r.session, '');
@@ -112,8 +112,8 @@ describe('G-407: a harness mark that does not name an earlier step with a matchi
 
   it('a position that is not a tool-call step: the result answers its segment\'s call, which never runs', async () => {
     const r = rig();
-    await recordingInRun('run_x', () => r.session.thread().record([{ type: 'user', content: 'go' }, step([['c1', 1, 'apr_1']])], 'run_x'));
-    await recordingInRun('run_x', () => r.session.thread().record([{ ...toolResultRow([toolResultEntry({ id: 'c1', name: 'echo', arguments: { n: 1 } }, 'ran:1')]), harness_answers_step: { position: 1 } }], 'run_x'));
+    await recordingInRunLeased(r.session, 'run_x', () => r.session.thread().record([{ type: 'user', content: 'go' }, step([['c1', 1, 'apr_1']])], 'run_x'));
+    await recordingInRunLeased(r.session, 'run_x', () => r.session.thread().record([{ ...toolResultRow([toolResultEntry({ id: 'c1', name: 'echo', arguments: { n: 1 } }, 'ran:1')]), harness_answers_step: { position: 1 } }], 'run_x'));
     // main (0.12): the result answers the call, so its decision is refused.
     await expect(recordApproval(r.session, 'apr_1', true)).rejects.toMatchObject({ code: 'approval_not_pending' });
     for (let i = 0; i < 2; i += 1) await r.agent.send(r.session, '');
@@ -123,9 +123,9 @@ describe('G-407: a harness mark that does not name an earlier step with a matchi
 
   it('a position whose step has no call with the result\'s id and tool name: the result answers its segment\'s call, which never runs', async () => {
     const r = rig();
-    await recordingInRun('run_x', () => r.session.thread().record([{ type: 'user', content: 'go' }, step([['c9', 9, 'apr_9']]), step([['c1', 1, 'apr_1']])], 'run_x'));
+    await recordingInRunLeased(r.session, 'run_x', () => r.session.thread().record([{ type: 'user', content: 'go' }, step([['c9', 9, 'apr_9']]), step([['c1', 1, 'apr_1']])], 'run_x'));
     const earlier = await positionOf(r.session, 'apr_9');
-    await recordingInRun('run_x', () => r.session.thread().record([{ ...toolResultRow([toolResultEntry({ id: 'c1', name: 'echo', arguments: { n: 1 } }, 'ran:1')]), harness_answers_step: { position: earlier } }], 'run_x'));
+    await recordingInRunLeased(r.session, 'run_x', () => r.session.thread().record([{ ...toolResultRow([toolResultEntry({ id: 'c1', name: 'echo', arguments: { n: 1 } }, 'ran:1')]), harness_answers_step: { position: earlier } }], 'run_x'));
     // main (0.12): the result answers the call, so its decision is refused.
     await expect(recordApproval(r.session, 'apr_1', true)).rejects.toMatchObject({ code: 'approval_not_pending' });
     for (let i = 0; i < 2; i += 1) await r.agent.send(r.session, '');
@@ -135,9 +135,9 @@ describe('G-407: a harness mark that does not name an earlier step with a matchi
 
   it('a position of a LATER step: the result answers its segment\'s call, which never runs', async () => {
     const r = rig();
-    await recordingInRun('run_x', () => r.session.thread().record([{ type: 'user', content: 'go' }, step([['c1', 1, 'apr_1']])], 'run_x'));
+    await recordingInRunLeased(r.session, 'run_x', () => r.session.thread().record([{ type: 'user', content: 'go' }, step([['c1', 1, 'apr_1']])], 'run_x'));
     const next = (await r.session.thread().messages()).length + 2;
-    await recordingInRun('run_x', () => r.session.thread().record([{ ...toolResultRow([toolResultEntry({ id: 'c1', name: 'echo', arguments: { n: 1 } }, 'ran:1')]), harness_answers_step: { position: next } }], 'run_x'));
+    await recordingInRunLeased(r.session, 'run_x', () => r.session.thread().record([{ ...toolResultRow([toolResultEntry({ id: 'c1', name: 'echo', arguments: { n: 1 } }, 'ran:1')]), harness_answers_step: { position: next } }], 'run_x'));
     // main (0.12): the result answers the call, so its decision is refused.
     await expect(recordApproval(r.session, 'apr_1', true)).rejects.toMatchObject({ code: 'approval_not_pending' });
     for (let i = 0; i < 2; i += 1) await r.agent.send(r.session, '');

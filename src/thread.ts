@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { JsonObject, JsonValue } from './json.js';
 import { isJsonObject } from './json.js';
-import { ANSWERS_STEP_KEY, CALL_BINDING_KEY, ENDED_BY_START_KEY, NOT_RUN_KEY, REPLACED_STEP_KEY, STARTED_KEY, SUPERSEDED_KEY, markedOwners, pausedStepIndex, supersededRow, supersedes, withBoundRequests, withoutCopiedCalls } from './thread-rows.js';
+import { ANSWERS_STEP_KEY, CALL_BINDING_KEY, ENDED_BY_START_KEY, NOT_RUN_KEY, REPLACED_STEP_KEY, STARTED_KEY, SUPERSEDED_KEY, markedOwners, onlyACopy, pausedStepIndex, supersededRow, supersedes, withBoundRequests, withoutCopiedCalls } from './thread-rows.js';
 import { HarnessError } from './errors.js';
 
 /**
@@ -118,9 +118,15 @@ function readerRow(message: JsonObject, harness: boolean): JsonObject {
  * inside one lock is the fix, not a retry afterwards.
  */
 export class Thread {
+  /**
+   * @param leaseOf the lease token the Session that made this Thread took for
+   *   a run (G-472 F1): a run's own row is fenced by the fence registered for
+   *   that run AND that token, never by another worker's. @internal
+   */
   constructor(
     private readonly store: SessionStore,
     private readonly key: string,
+    private readonly leaseOf: (runId: string) => string | null = () => null,
   ) {}
 
   /** Existence probe only: never starts a log, migrates data or acquires a lock. */
@@ -205,7 +211,12 @@ export class Thread {
     // (a call outlived lock_ttl and another worker took the session, or the
     // run reaper ended the run), nothing of the write is stored: the fence
     // throws session_lock_lost. A host's write is never fenced.
-    const fence = inRun !== null ? runFences.get(inRun) : undefined;
+    // Keyed by the run AND the lease token this worker took for it (G-472
+    // F1): one worker's fence never stands in for another's, and a run's own
+    // write with no fence for its own token is refused.
+    const leased = inRun !== null ? this.leaseOf(inRun) : null;
+    const fence = inRun !== null && leased !== null ? runFences.get(fenceKey(inRun, leased)) : undefined;
+    if (inRun !== null && fence === undefined) throw HarnessError.sessionLockLost();
     // Each write of the run's own rows is CONDITIONED on the lease (G-472
     // W2b): a store with putIfLease / appendLogIfLease checks the token and
     // writes in one atomic step, so a takeover between the fence above and
@@ -477,14 +488,20 @@ const runFences = new Map<string, RunFence>();
  */
 export function fenceRun(runId: string, check: () => Promise<void>, lease: { key: string; token: string }): () => void {
   const fence: RunFence = { check, lease };
-  runFences.set(runId, fence);
-  return () => { if (runFences.get(runId) === fence) runFences.delete(runId); };
+  const key = fenceKey(runId, lease.token);
+  runFences.set(key, fence);
+  return () => { if (runFences.get(key) === fence) runFences.delete(key); };
+}
+
+function fenceKey(runId: string, token: string): string {
+  return JSON.stringify([runId, token]);
 }
 
 /** The stores already told their run writes are not lease-conditioned (one warning each). */
 const warnedUnconditioned = new WeakSet<SessionStore>();
 
-function warnUnconditioned(store: SessionStore): void {
+/** Warn once per store that a run's own write to it is not lease-conditioned (G-472 W2b). @internal */
+export function warnUnconditioned(store: SessionStore): void {
   const underlying = underlyingStore(store);
   if (warnedUnconditioned.has(underlying)) return;
   warnedUnconditioned.add(underlying);
@@ -554,7 +571,21 @@ function supersedingAt(rows: readonly JsonObject[], runIds: readonly (string | n
   }
   const outside = forced || inRun === null || !owners.has(inRun);
 
-  return messages.findIndex((message) => supersedes(message, outside));
+  // A host's exact copy of a step is no row (G-418, round 18; G-472 F3): it
+  // supersedes nothing, as every reader reads it (the reference's
+  // Thread::isOnlyACopy()).
+  return messages.findIndex((message) => !(inRun === null && isOnlyACopy(rows, message)) && supersedes(message, outside));
+}
+
+/**
+ * Whether `message`, stored now as a host row after `rows`, would be read as
+ * no row at all: every call it holds a copy (withoutCopiedCalls) and no text.
+ */
+function isOnlyACopy(rows: readonly JsonObject[], message: JsonObject): boolean {
+  if (message.type !== 'assistant' || !Array.isArray(message.tool_calls) || message.tool_calls.length === 0) return false;
+  const candidate = readerRow(message, false);
+  const read = withoutCopiedCalls([...rows, candidate]).at(-1);
+  return read !== undefined && onlyACopy(read);
 }
 
 /** Where an append-log thread keeps whether its paused step has an open call (DECISION B): its position, or false. */

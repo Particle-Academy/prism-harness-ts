@@ -16,7 +16,7 @@ import {
   type Session,
 } from '../src/index.js';
 import { ARGUMENTS_AS_SENT, assistantRow, requestView, threadView, toolResultEntry, toolResultRow } from '../src/thread-rows.js';
-import { recordingInRun } from '../src/thread.js';
+import { recordingInRunLeased } from './support/run-own-rows.js';
 
 // G-392 / G-397, two rules for every resolver:
 //  - a parked step followed by a later tool-call step is REPLACED: each of its
@@ -314,7 +314,7 @@ describe("G-397: a step's own results are counted through the end of the thread"
 
   it('main (0.12): the same rows as 0.11.x WROTE them (the harness flag on its own rows, the note a host\'s): the call keeps its one outcome, nothing runs, and the request answers it once', async () => {
     const r = rig([]);
-    const own = (runId: string, rows: JsonObject[]) => recordingInRun(runId, () => r.session.thread().record(rows, runId));
+    const own = (runId: string, rows: JsonObject[]) => recordingInRunLeased(r.session, runId, () => r.session.thread().record(rows, runId));
     await own('run_1', [{ type: 'user', content: 'go' }]);
     await own('run_1', [{ ...assistantRow('', [echo('c1', 1)], {}, [{ approval_id: 'apr_1', tool_call_id: 'c1', arguments_format: ARGUMENTS_AS_SENT }]), harness_tool_names: ['echo', 'free'] }]);
     await own('run_1', [toolResultRow([], [{ approval_id: 'apr_1', approved: true, reason: null }])]);

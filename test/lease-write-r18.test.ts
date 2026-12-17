@@ -99,7 +99,8 @@ async function takeLease(session: Session, lockStore: SessionStore, threadStore:
   const key = `${session.key()}:lease`;
   const current = (await lockStore.get(key)) ?? {};
   await lockStore.put(key, { ...current, token: B });
-  if (threadStore !== lockStore) await threadStore.put(key, { token: B });
+  // The thread store's copy is kept under its own key (`<sessionKey>:lease-mirror`).
+  if (threadStore !== lockStore) await threadStore.put(`${session.key()}:lease-mirror`, { token: B });
 }
 
 async function code(promise: Promise<unknown>): Promise<string> {

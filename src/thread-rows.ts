@@ -195,7 +195,11 @@ export function toolResultEntry(call: ToolCallInput, result: string): ToolResult
   return {
     tool_call_id: call.id,
     tool_name: call.name,
-    args: { ...call.arguments },
+    // The call's arguments as a JSON object, or {} when they are not one (a
+    // malformed call's recorded "]" included; G-472 F4): the representation
+    // every other result path writes, and the reference's and the Python
+    // port's (withoutMalformedArguments / usable_arguments(...) or {}).
+    args: usableArguments(call.arguments) ?? {},
     result,
     tool_call_result_id: call.resultId ?? null,
     artifacts: [],
@@ -374,6 +378,7 @@ function withoutRepeatedItemIds(rows: readonly JsonObject[]): JsonObject[] {
 
 /** Reader rows withoutCopiedCalls() left with no call: no step and no segment boundary. */
 const COPY_EMPTIED = new WeakSet<JsonObject>();
+
 
 /**
  * G-418, reader level (round 18, sixth edition, G-472 F2; the reference's
@@ -1287,12 +1292,19 @@ function buildIndex(rows: readonly JsonObject[]): RowIndex {
  */
 function pausedStepIndex$(rows: readonly JsonObject[]): number | null {
   for (let index = rows.length - 1; index >= 0; index -= 1) {
-    const type = rows[index]!.type;
-    if (type === 'user') return null;
-    if (type === 'assistant') return index;
+    const row = rows[index]!;
+    if (row.type === 'user') return null;
+    // A host row that was only a copy is no row (G-418; G-472 F3): never the
+    // paused step, so the step it copied stays the one being decided.
+    if (row.type === 'assistant' && !onlyACopy(row)) return index;
   }
 
   return null;
+}
+
+/** A reader row withoutCopiedCalls() left with no call and no text: read as no row. @internal */
+export function onlyACopy(row: JsonObject): boolean {
+  return COPY_EMPTIED.has(row) && (typeof row.content !== 'string' || row.content === '');
 }
 
 /**

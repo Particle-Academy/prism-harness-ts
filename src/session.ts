@@ -8,7 +8,7 @@ import type { AppendLogStore, SessionStore } from './stores/session-store.js';
 import { StoreTaskSource } from './store-task-source.js';
 import type { StoreTaskSourceOptions } from './store-task-source.js';
 import { HarnessError } from './errors.js';
-import { Thread, forgetThreadSnapshot } from './thread.js';
+import { Thread, forgetThreadSnapshot, warnUnconditioned } from './thread.js';
 import { pausedApprovalIds, stepRequests, storedBinding } from './thread-rows.js';
 import type { ModelBinding } from './subagents.js';
 import type { AgentRuntime } from './runtime.js';
@@ -107,6 +107,12 @@ export class Session {
   #resolutionOnly = false;
   #resolvedMode: string | null = null;
   /**
+   * The lease token each run this Session object is running took (G-472 W2b,
+   * F1/F2): its thread rows and its run state are written only while the
+   * stored lease still holds it.
+   */
+  readonly #runLeases = new Map<string, string>();
+  /**
    * The runner start THIS Session object is running (G-387 round 11), from
    * its commit (b) until its run ends: the start's own reads see what it
    * committed (mode, binding, refs, depth, ceiling, its run), every other
@@ -160,9 +166,13 @@ export class Session {
 
   async mode(): Promise<string | null> {
     if (this.#resolvedMode !== null) return this.#resolvedMode;
+    return this.#modeIn(await this.state());
+  }
+
+  /** The mode `state` holds, read as mode() reads it. */
+  async #modeIn(state: JsonObject): Promise<string | null> {
     // A mode a runner start wrote is provisional until its task row (G-387
     // round 9): until then the mode is the one the session had before it.
-    const state = await this.state();
     if (Object.hasOwn(state, 'mode_provisional')) {
       const mark = state.mode_provisional;
       const confirmed = isJsonObject(mark) && await this.#taskRecorded(mark.run);
@@ -171,7 +181,7 @@ export class Session {
         return typeof prior === 'string' ? prior : null;
       }
     }
-    return this.#readString('mode');
+    return typeof state.mode === 'string' ? state.mode : null;
   }
 
   async usingMode(mode: string): Promise<this> {
@@ -232,7 +242,7 @@ export class Session {
    */
   #threadOf(): Thread {
     const store = this.#addressIndex ? indexedStore(this.#rawDurable, this.#addressIndex, this.address, 'durable', 'thread') : this.#durable;
-    return new Thread(store, `${this.key()}:thread`);
+    return new Thread(store, `${this.key()}:thread`, (runId) => this.#runLeases.get(runId) ?? null);
   }
 
   async findThread(): Promise<Thread | null> {
@@ -411,13 +421,14 @@ export class Session {
       const { child_provisional: _confirmed, child_confirmed_refs: _kept, ...rest } = stored;
       await this.#durable.put(name, rest);
     }, 10, 5);
-    this.#cachedState = null;
-    const state = await this.state();
-    const run = state.run;
-    const mark = state.mode_provisional;
-    const runMarked = isJsonObject(run) && run.id === runId && Object.hasOwn(run, 'provisional');
-    const modeMarked = isJsonObject(mark) && mark.run === runId;
-    if (runMarked || modeMarked) {
+    // Decided from the state the write applies to, under its lock (G-472 W2a
+    // F5): a mode or run another worker wrote meanwhile is kept.
+    await this.#changeState((state) => {
+      const run = state.run;
+      const mark = state.mode_provisional;
+      const runMarked = isJsonObject(run) && run.id === runId && Object.hasOwn(run, 'provisional');
+      const modeMarked = isJsonObject(mark) && mark.run === runId;
+      if (!runMarked && !modeMarked) return null;
       const { mode_provisional: _m, run: _r, ...rest } = state;
       const next: JsonObject = { ...rest, ...(modeMarked ? {} : Object.hasOwn(state, 'mode_provisional') ? { mode_provisional: mark! } : {}) };
       if (run !== undefined) {
@@ -426,9 +437,8 @@ export class Session {
           next.run = kept;
         } else next.run = run;
       }
-      await this.#ephemeral.put(this.#ephemeralKey(), next, this.#ttlSeconds);
-      this.#cachedState = next;
-    }
+      return next;
+    });
   }
 
   /**
@@ -582,15 +592,15 @@ export class Session {
       let priorMode: string | null | undefined;
       if (mode !== null) {
         try {
-          this.#cachedState = null;
-          const state = await this.state();
-          priorMode = await this.mode();
           // Provisional with the rest (round 9): the mode before it is kept
-          // beside it, and read until this run's task row is recorded.
-          const { mode_provisional: _old, ...kept } = state;
-          const next: JsonObject = { ...kept, mode, mode_provisional: { run: hold.runId, prior: priorMode } };
-          await this.#ephemeral.put(this.#ephemeralKey(), next, this.#ttlSeconds);
-          this.#cachedState = next;
+          // beside it, and read until this run's task row is recorded. That
+          // prior is read from the state the write applies to, under its lock
+          // (G-472 W2a F5): a mode another worker set before it is the one kept.
+          await this.#changeState(async (state) => {
+            priorMode = this.#resolvedMode ?? await this.#modeIn(state);
+            const { mode_provisional: _old, ...kept } = state;
+            return { ...kept, mode, mode_provisional: { run: hold.runId, prior: priorMode } };
+          });
         } catch (error) {
           if (binding !== null) {
             if (existing == null) await this.#durable.forget(name);
@@ -641,15 +651,14 @@ export class Session {
     }
     if (!restored) await this.settleChildSteps(start.holdRunId, 0, now, ttlSeconds);
     if (start.mode !== null && restored) {
-      this.#cachedState = null;
-      const state = await this.state();
-      const mark = state.mode_provisional;
-      if (state.mode === start.mode && isJsonObject(mark) && mark.run === start.holdRunId) {
+      // Only while the slot is still this start's, checked against the state
+      // the write applies to, under its lock (G-472 W2a F5).
+      await this.#changeState((state) => {
+        const mark = state.mode_provisional;
+        if (state.mode !== start.mode || !isJsonObject(mark) || mark.run !== start.holdRunId) return null;
         const { mode: _written, mode_provisional: _mark, ...rest } = state;
-        const next: JsonObject = start.priorMode === null ? rest : { ...rest, mode: start.priorMode };
-        await this.#ephemeral.put(this.#ephemeralKey(), next, this.#ttlSeconds);
-        this.#cachedState = next;
-      }
+        return start.priorMode === null ? rest : { ...rest, mode: start.priorMode };
+      });
     }
   }
 
@@ -859,7 +868,12 @@ export class Session {
    * task row leaves the parked or finished run current, with no second write.
    */
   async run(): Promise<RunState | null> {
-    const run = (await this.state()).run;
+    return this.#runIn(await this.state());
+  }
+
+  /** The run `state` holds, read as run() reads it. */
+  async #runIn(state: JsonObject): Promise<RunState | null> {
+    const run = state.run;
     if (!isJsonObject(run) || typeof run.id !== 'string') return null;
     if (!Object.hasOwn(run, 'provisional')) return run as RunState;
     if (run.provisional === run.id && await this.#taskRecorded(run.id)) {
@@ -925,11 +939,16 @@ export class Session {
    */
   async rememberStepSeq(id: string, seq: number): Promise<this> {
     if (!Number.isSafeInteger(seq) || seq < 0) throw new TypeError('A step sequence must be a nonnegative integer.');
-    const current = await this.run();
+    this.#assertWritable();
+    // Decided from the stored state under its lock, and written only while
+    // the run still holds its lease (G-472 W2b F2).
+    await this.#changeState(async (state) => {
+      const current = await this.#runIn(state);
+      if (current === null || current.id !== id) return null;
+      return { ...state, run: { ...current, last_seq: seq } };
+    }, id);
 
-    if (current === null || current.id !== id) return this;
-
-    return this.#write('run', { ...current, last_seq: seq });
+    return this;
   }
 
   /**
@@ -980,45 +999,68 @@ export class Session {
     // Under the THREAD lock too: a run's own write checks its fence inside
     // that lock, so a takeover (a new token) waits for a write already past
     // its fence, and the lease never changes hands in the middle of one.
-    return this.thread().withWriteLock(() => this.#withLease(async (record) => {
-      const live = record === null ? {} : liveRuns(record.runs, now, runId);
+    const token = await this.thread().withWriteLock(() => this.#withLease(async (record) => {
+      // A resume counts its OWN run id too (G-472 F1): an unexpired entry for
+      // it is another worker resuming the same parked run right now.
+      const live = record === null ? {} : liveRuns(record.runs, now, resume ? null : runId);
       if (resume && Object.keys(live).length > 0) throw HarnessError.runLive();
       const token = record !== null && Object.keys(live).length > 0 ? record.token : randomBytes(16).toString('hex');
       await this.#mirrorLease(token);
       return { record: leaseRecord(token, { ...live, [runId]: now + seconds }), value: token };
     }));
+    this.#runLeases.set(runId, token);
+    return token;
   }
 
   /**
-   * The lease a run's own writes are conditioned on (G-472 W2b): the key and
+   * The lease a run's own rows are conditioned on (G-472 W2b): the key and
    * the token putIfLease / appendLogIfLease must find IN THE THREAD'S STORE.
-   * That is the real lease record when the thread and the lease share a
-   * store, and otherwise the `{ token }` mirror takeRunLease keeps there.
    * @internal
    */
   runLeaseCondition(token: string): { key: string; token: string } {
-    return { key: this.#leaseKey(), token };
+    return { key: this.#leaseKeyIn(this.#rawDurable), token };
+  }
+
+  /** The store the run lease record itself is kept in, unwrapped. */
+  #lockRaw(): SessionStore {
+    return this.#lockStore === this.#durable ? this.#rawDurable : this.#rawEphemeral;
   }
 
   /**
-   * G-472 W2b: copy the run lease's token into the thread's store, so that
-   * store's putIfLease / appendLogIfLease can check it in the same atomic step as the write.
-   * Written before the lease record itself, under both the lease's lock (held
-   * by the caller) and the thread store's lock on the same key, the one
-   * built-in stores check under, so a run's write in progress
-   * finishes before the token changes. Skipped when the thread store already
-   * holds the real record, or has neither method to read it.
+   * Where a conditioned write to `raw` finds the lease: the lease record
+   * itself when `raw` is the store it is kept in, otherwise the `{ token }`
+   * mirror takeRunLease keeps in `raw` (`<sessionKey>:lease-mirror`). The
+   * mirror has a key and a lock of its own, so writing it never waits on the
+   * lease's own lock, nor overwrites the record, even when two store
+   * objects share one backing.
+   */
+  #leaseKeyIn(raw: SessionStore): string {
+    return raw === this.#lockRaw() ? this.#leaseKey() : `${this.key()}:lease-mirror`;
+  }
+
+  /**
+   * G-472 W2b: copy the run lease's token into each other store a run's own
+   * write is conditioned in (the thread's, for its rows; the ephemeral one,
+   * for its run state), so that store's putIfLease / appendLogIfLease checks
+   * it in the same atomic step as the write. Written before the lease record
+   * itself, with the lease's lock held by the caller, under the mirror's own
+   * lock in that store, the lock the built-in stores check it under: a run's
+   * write in progress finishes before the token changes. Skipped for a store
+   * that holds the real record, or has neither method to read it.
    *
-   * Anything else that changes the token must change this copy too: the run
-   * reaper (G-391.5) bumps both, or a reaped run's conditioned write still
-   * lands.
+   * Anything else that changes the token must change these copies too: the
+   * run reaper (G-391.5) bumps them with the record, or a reaped run's
+   * conditioned write still lands.
    */
   async #mirrorLease(token: string): Promise<void> {
-    const lockRaw = this.#lockStore === this.#durable ? this.#rawDurable : this.#rawEphemeral;
-    const raw = this.#rawDurable as SessionStore & Partial<AppendLogStore>;
-    if (lockRaw === raw || (raw.putIfLease === undefined && raw.appendLogIfLease === undefined)) return;
-    const key = this.#leaseKey();
-    await this.#durable.withLock(`${key}-lock`, async () => { await this.#durable.put(key, { token }); }, 10, 5);
+    const targets: [SessionStore & Partial<AppendLogStore>, SessionStore][] = [[this.#rawDurable, this.#durable], [this.#rawEphemeral, this.#ephemeral]];
+    const done = new Set<SessionStore>([this.#lockRaw()]);
+    for (const [raw, store] of targets) {
+      if (done.has(raw) || (raw.putIfLease === undefined && raw.appendLogIfLease === undefined)) continue;
+      done.add(raw);
+      const key = this.#leaseKeyIn(raw);
+      await store.withLock(`${key}-lock`, async () => { await store.put(key, { token }); }, 10, 5);
+    }
   }
 
   /**
@@ -1033,6 +1075,16 @@ export class Session {
   }
 
   /**
+   * Refuse with run_live, having written nothing, while any run on this
+   * session still holds an unexpired entry in its lease (G-472 F1): a resume
+   * that would be refused must not first record its decisions. @internal
+   */
+  async refuseWhileRunLive(now: number): Promise<void> {
+    const record = parseLease(await this.#lockStore.get(this.#leaseKey()));
+    if (record !== null && Object.keys(liveRuns(record.runs, now, null)).length > 0) throw HarnessError.runLive();
+  }
+
+  /**
    * Whether the lease is still the one `token` names: the fence every row the
    * runtime writes as a run's own passes, inside the thread write. A lapsed
    * lease nobody has taken since is still held. @internal
@@ -1043,6 +1095,7 @@ export class Session {
 
   /** End `runId`'s entry when the turn ends, if the lease is still the one it took. @internal */
   async releaseRunLease(runId: string, token: string): Promise<void> {
+    if (this.#runLeases.get(runId) === token) this.#runLeases.delete(runId);
     await this.#withLease(async (record) => {
       if (record === null || record.token !== token || !Object.hasOwn(record.runs, runId)) return { record: null, value: undefined };
       const { [runId]: _ended, ...rest } = record.runs;
@@ -1111,11 +1164,24 @@ export class Session {
    * own write (its run state, from beginRun to completeRun) never puts back a
    * model, provider, mode or capability another worker changed meanwhile.
    */
-  async #changeState(change: (state: JsonObject) => JsonObject): Promise<void> {
+  async #changeState(change: (state: JsonObject) => JsonObject | null | Promise<JsonObject | null>, runId?: string): Promise<void> {
     const name = this.#ephemeralKey();
+    // `runId`: a write of that run's own state (G-472 W2b F2), made only
+    // while the lease this Session object took for it still holds; null from
+    // `change` writes nothing.
+    const token = runId === undefined ? undefined : this.#runLeases.get(runId);
     await this.#ephemeral.withLock(name, async () => {
-      const next = change((await this.#ephemeral.get(name)) ?? {});
-      await this.#ephemeral.put(name, next, this.#ttlSeconds);
+      const next = await change((await this.#ephemeral.get(name)) ?? {});
+      if (next === null) return;
+      if (token === undefined) {
+        await this.#ephemeral.put(name, next, this.#ttlSeconds);
+      } else if (this.#ephemeral.putIfLease !== undefined) {
+        if (!(await this.#ephemeral.putIfLease(name, next, this.#leaseKeyIn(this.#rawEphemeral), token, this.#ttlSeconds))) throw HarnessError.sessionLockLost();
+      } else {
+        warnUnconditioned(this.#ephemeral);
+        if (!(await this.holdsRunLease(token))) throw HarnessError.sessionLockLost();
+        await this.#ephemeral.put(name, next, this.#ttlSeconds);
+      }
       this.#cachedState = next;
     }, 10, 5);
   }
@@ -1147,27 +1213,23 @@ export class Session {
   }
 
   async #finishRun(id: string, status: 'completed' | 'failed', extra: JsonObject): Promise<this> {
-    const current = await this.run();
-
-    // A run that is not the one in flight does not overwrite it. A late worker
-    // reporting on a superseded run would otherwise mark the live one finished.
-    if (current !== null && current.id !== id) {
-      return this;
-    }
-    // Nor does a runner start that never recorded its task row (G-387
-    // round 9): it stays absent, and the run before it stays current.
-    if (current === null) {
-      const raw = (await this.state()).run;
-      if (isJsonObject(raw) && raw.id === id && Object.hasOwn(raw, 'provisional')) return this;
-    }
-
-    await this.#write('run', {
-      ...(current ?? { id }),
-      id,
-      status,
-      finished_at: new Date().toISOString(),
-      ...extra,
-    });
+    this.#assertWritable();
+    // Decided from the STORED state, under its lock, and written only while
+    // the run still holds its lease (G-472 W2b F2): a run that lost its lease
+    // writes nothing, so it never ends the run another worker began.
+    let written = false;
+    await this.#changeState(async (state) => {
+      const current = await this.#runIn(state);
+      // A run that is not the one in flight does not overwrite it. A late worker
+      // reporting on a superseded run would otherwise mark the live one finished.
+      if (current !== null && current.id !== id) return null;
+      // Nor does a runner start that never recorded its task row (G-387
+      // round 9): it stays absent, and the run before it stays current.
+      if (current === null && isJsonObject(state.run) && state.run.id === id && Object.hasOwn(state.run, 'provisional')) return null;
+      written = true;
+      return { ...state, run: { ...(current ?? { id }), id, status, finished_at: new Date().toISOString(), ...extra } };
+    }, id);
+    if (!written) return this;
 
     // G-360: when the run is over, the plan reads the thread it left: the
     // approvals the run staged, and the ones a new message ended.
@@ -1322,7 +1384,7 @@ function parseLease(value: JsonObject | null): Lease | null {
 }
 
 /** Every entry but `except`'s that is still unexpired at `now`. */
-function liveRuns(runs: Record<string, number>, now: number, except: string): Record<string, number> {
+function liveRuns(runs: Record<string, number>, now: number, except: string | null): Record<string, number> {
   return Object.fromEntries(Object.entries(runs).filter(([id, until]) => id !== except && until > now));
 }
 

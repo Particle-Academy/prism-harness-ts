@@ -12,7 +12,7 @@ import {
   type Session,
 } from '../src/index.js';
 import { ARGUMENTS_AS_SENT, toolResultEntry, toolResultRow } from '../src/thread-rows.js';
-import { recordingInRun } from '../src/thread.js';
+import { recordingInRunLeased } from './support/run-own-rows.js';
 
 // G-397: a result is matched to its call by id and by the call's arguments in
 // the form the harness uses them (parsed), whatever form they are stored in:
@@ -74,7 +74,7 @@ async function thread(s: Session, earlier: JsonValue | null, parked: JsonValue, 
   }
   rows.push({ type: 'user', content: 'two' }, step('c1', parked, 'apr_s'));
   if (host) await s.thread().record(rows, 'run_x');
-  else await recordingInRun('run_x', () => s.thread().record(rows, 'run_x'));
+  else await recordingInRunLeased(s, 'run_x', () => s.thread().record(rows, 'run_x'));
 }
 
 async function outcomesAfterPark(s: Session): Promise<string[]> {
