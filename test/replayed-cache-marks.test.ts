@@ -102,6 +102,61 @@ describe('provider content is stored and replayed without cache marks', () => {
   });
 });
 
+describe('only structural marks are removed: tool arguments and every other field stay as sent', () => {
+  // A tool argument may itself be named cache_control: it is what the model
+  // sent and what ran, so it is stored and replayed byte for byte. Only a
+  // block's own mark, and the mark of a block inside a provider-tool result,
+  // are removed. A thinking signature is never touched.
+  const SIGNATURE = 'EqQBCkYIBxgCKkB/+=sig\u00e9';
+  const stored = (): JsonObject => ({
+    content_blocks: [
+      { type: 'thinking', thinking: 'plan', signature: SIGNATURE, cache_control: MARK },
+      { type: 'tool_use', id: 'tu_1', name: 'remember', input: { cache_control: { type: 'ephemeral', ttl: '1h' }, note: 'keep' }, cache_control: MARK },
+      { type: 'server_tool_use', id: 'srv_1', name: 'web_search', input: { query: 'q', cache_control: 'literal' } },
+      { type: 'web_search_tool_result', tool_use_id: 'srv_1', cache_control: MARK,
+        content: [{ type: 'web_search_result', url: 'https://example.invalid', encrypted_content: 'abc', cache_control: MARK }] },
+    ],
+    thinking_blocks: [{ type: 'thinking', thinking: 'plan', signature: SIGNATURE, cache_control: MARK }],
+    provider_tool_results: [{ type: 'web_fetch_tool_result', tool_use_id: 'srv_2', cache_control: MARK,
+      content: [{ type: 'document', source: { type: 'text', data: 'd' }, cache_control: MARK }] }],
+  });
+  const expected: JsonObject = {
+    content_blocks: [
+      { type: 'thinking', thinking: 'plan', signature: SIGNATURE },
+      { type: 'tool_use', id: 'tu_1', name: 'remember', input: { cache_control: { type: 'ephemeral', ttl: '1h' }, note: 'keep' } },
+      { type: 'server_tool_use', id: 'srv_1', name: 'web_search', input: { query: 'q', cache_control: 'literal' } },
+      { type: 'web_search_tool_result', tool_use_id: 'srv_1',
+        content: [{ type: 'web_search_result', url: 'https://example.invalid', encrypted_content: 'abc' }] },
+    ],
+    thinking_blocks: [{ type: 'thinking', thinking: 'plan', signature: SIGNATURE }],
+    provider_tool_results: [{ type: 'web_fetch_tool_result', tool_use_id: 'srv_2',
+      content: [{ type: 'document', source: { type: 'text', data: 'd' } }] }],
+  };
+  const step = (): JsonObject => ({ type: 'assistant', content: 'Noted.', tool_calls: [], additional_content: stored(), tool_approval_requests: [] });
+
+  it('on write: a tool input named cache_control is kept, block and nested result marks go, the signature is unchanged', async () => {
+    const { session, durable } = rig(() => ({ text: 'Done.', finishReason: 'stop' }));
+    await session.thread().record([{ type: 'user', content: 'Hi' }, step()]);
+
+    const raw = (await durable.get(`${session.key()}:thread`)) as { messages: Array<{ message: JsonObject }> };
+    expect(raw.messages[1]!.message.additional_content).toEqual(expected);
+    expect(JSON.stringify(raw.messages[1]!.message.additional_content)).toBe(JSON.stringify(expected));
+  });
+
+  it('on read: a row stored earlier reads the same way, through every reader', async () => {
+    const { session, durable } = rig(() => ({ text: 'Done.', finishReason: 'stop' }));
+    await durable.put(`${session.key()}:thread`, { messages: [
+      { position: 1, message: { type: 'user', content: 'Hi' }, run_id: null, recorded_at: '2026-01-01T00:00:00.000Z' },
+      { position: 2, message: step(), run_id: 'run-old', recorded_at: '2026-01-01T00:00:00.000Z', harness: true },
+    ] });
+
+    const read = (await session.thread().messages())[1]!.message.additional_content;
+    expect(JSON.stringify(read)).toBe(JSON.stringify(expected));
+    const row = (await session.thread().readerRows()).find((candidate) => candidate.type === 'assistant')!;
+    expect(JSON.stringify(row.additional_content)).toBe(JSON.stringify(expected));
+  });
+});
+
 function isObject(value: unknown): value is JsonObject {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
