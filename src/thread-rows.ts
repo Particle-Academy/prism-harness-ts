@@ -1151,6 +1151,28 @@ function unansweredUngatedCalls$(rows: readonly JsonObject[], needsApproval: (na
 export const UNSUPPLIED_AT_PARK_KEY = 'harness_unsupplied';
 
 /**
+ * A park the runtime wrote carries a fresh random mark under this key, and
+ * the parking run's durable record carries the same one (the reference's
+ * Thread::PARK_MARK). A step stored with UNSUPPLIED_AT_PARK_KEY but no mark
+ * was written by this build or later and lost it: it is never read as
+ * legacy. Written only by Thread.record(), into the runtime's own park row;
+ * a host's row never carries it. @internal
+ */
+export const PARK_MARK_KEY = 'harness_park_mark';
+
+/**
+ * The digest of what a parking write decided about its step's offer: its
+ * UNSUPPLIED_AT_PARK_KEY and harness_tool_names, as stored. Kept in the
+ * parking run's record beside the mark, so a stored step whose offer was
+ * edited after it parked is refused. @internal
+ */
+export function parkStamp(message: JsonObject): string {
+  const unsupplied = Object.hasOwn(message, UNSUPPLIED_AT_PARK_KEY) ? message[UNSUPPLIED_AT_PARK_KEY]! : null;
+  const names = Object.hasOwn(message, 'harness_tool_names') ? message.harness_tool_names! : null;
+  return createHash('sha256').update(JSON.stringify([unsupplied, names])).digest('hex');
+}
+
+/**
  * Whether a call of `row` (its id, and the approval it is paired with when it
  * has one) had no tool supplied when the step parked (G-493): never for a
  * row stored without the flag; named by the flag (by call id, and by approval

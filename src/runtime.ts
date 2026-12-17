@@ -62,6 +62,9 @@ import {
   START_DENIED_RESULT,
   unansweredUngatedCalls,
   interruptedEntry,
+  PARK_MARK_KEY,
+  UNSUPPLIED_AT_PARK_KEY,
+  parkStamp,
 } from './thread-rows.js';
 import { usableArguments } from './tool-arguments.js';
 import { admitAttachments } from './attachments.js';
@@ -1714,6 +1717,15 @@ export class AgentRuntime {
       // recorded during the model request is superseded by this one), so the
       // step is the last row appended, the one assistant row of the write.
       const recordedStep = (await recordingInRun(runId, () => thread.record([row], runId, { offered: offered.map((tool) => tool.name) }))).filter((entry) => entry.message.type === 'assistant').at(-1);
+      // A park this write made carries a fresh mark: the run's durable record
+      // carries the same one, and the digest of the offer it stored, so a
+      // record recreated or rewritten without them never resumes that step's
+      // approvals. Taken from the write itself, never read back from the
+      // thread.
+      const parkMark = recordedStep?.message[PARK_MARK_KEY];
+      if (recordedStep !== undefined && typeof parkMark === 'string' && parkMark !== '') {
+        await session.rememberParkMark(runId, parkMark, parkStamp(recordedStep.message));
+      }
       // Every result row the harness writes for this step names it (round
       // 15): a tool-call step another writer records while a call runs never
       // takes the call's result.
@@ -2045,8 +2057,25 @@ export class AgentRuntime {
       // host wrote is never a trust signal (G-387 round 16), so a host's step
       // or a legacy child's resumes as before.
       const stepRow = (await thread.readerRows())[work.position - 1];
-      const asked = stepRow?.harness === true
-        ? (await thread.messages()).find((entry) => entry.position === work.position)?.runId ?? null : null;
+      const stepEntry = stepRow?.harness === true ? (await thread.messages()).find((entry) => entry.position === work.position) : undefined;
+      const asked = stepEntry?.runId ?? null;
+      // The step's park mark, read only from a row the runtime wrote. A step
+      // stamped by this build (UNSUPPLIED_AT_PARK_KEY or a mark) is never
+      // legacy: its mark must match the asking run's record. A mark with no
+      // stamp, or a stamp that is not the one the parking write stored, is a
+      // tampered step: refused (offer_probe_required), never read as legacy.
+      const stored = stepEntry?.message;
+      const stepMark = stored === undefined ? null : {
+        mark: typeof stored[PARK_MARK_KEY] === 'string' && stored[PARK_MARK_KEY] !== '' ? stored[PARK_MARK_KEY] as string : null,
+        stamped: Object.hasOwn(stored, UNSUPPLIED_AT_PARK_KEY) || Object.hasOwn(stored, PARK_MARK_KEY),
+      };
+      if (stored !== undefined && Object.hasOwn(stored, PARK_MARK_KEY) && !Object.hasOwn(stored, UNSUPPLIED_AT_PARK_KEY)) {
+        throw HarnessError.offerProbeRequired();
+      }
+      if (stored !== undefined && asked !== null && stepMark?.mark != null) {
+        const parked = await live.parkRecord(asked);
+        if (parked !== null && parked.mark === stepMark.mark && parked.stamp !== parkStamp(stored)) throw HarnessError.offerProbeRequired();
+      }
       let resolving = false;
 
       for (const [index, call] of work.calls.entries()) {
@@ -2121,7 +2150,7 @@ export class AgentRuntime {
           } else if (asked !== null && asked !== runId && !resolving) {
             // This run takes the step's approvals up, durably, before it
             // runs one of them: if it then ends failed, they end with it.
-            if (await live.approvalsUnaccounted(asked, runId)) {
+            if (await live.approvalsUnaccounted(asked, runId, stepMark)) {
               unusable = UNACCOUNTED_APPROVAL_RESULT;
             } else {
               await live.rememberResolving(runId, asked);

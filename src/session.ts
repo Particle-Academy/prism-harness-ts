@@ -848,14 +848,15 @@ export class Session {
       const stored = (await this.#durable.get(name)) ?? {};
       const runs: JsonObject = isJsonObject(stored.runs) ? { ...stored.runs } : {};
       const seq = typeof stored.seq === 'number' && Number.isSafeInteger(stored.seq) ? stored.seq + 1 : 1;
-      // MERGED into a record the run id already has (G-500): a run that
-      // reuses a known id never drops its `ended`, `resolves`,
-      // `resolved_by` or `continues` marks (a new `continues` replaces one).
+      // MERGED into a record the run id already has: a run continued under
+      // its own id never drops its marks (`ended`, `resolves`,
+      // `resolved_by`, `continues`, `park_mark`, `park_stamp`); a new
+      // `continues` replaces one, and only a provisional begin is provisional.
       const known = runs[id];
       const marks: JsonObject = {};
       if (isJsonObject(known)) {
-        for (const mark of ['ended', 'resolves', 'resolved_by', 'continues']) {
-          if (known[mark] !== undefined) marks[mark] = known[mark]!;
+        for (const [mark, value] of Object.entries(known)) {
+          if (!['tree', 'depth', 'seq', 'provisional'].includes(mark)) marks[mark] = value;
         }
       }
       runs[id] = {
@@ -948,6 +949,12 @@ export class Session {
    * @param depth the depth it runs at, from the same decision
    */
   async beginRun(id: string, mode: string, provider: string, model: string, tree?: { session: string; run: string } | 'host' | 'none', depth?: number, provisional = false): Promise<this> {
+    // A run id a step the runtime wrote already names is never begun again,
+    // so its record never comes back without the marks that keep that
+    // step's approvals from running twice. The one exception is the parked
+    // run continued under its own id: the run the slot holds, stopped, and
+    // not failed.
+    if (await this.#namesRun(id) && !(await this.#continuesOwnParkedRun(id))) throw HarnessError.runIdTaken();
     // A runner start's run (G-387 round 9) is provisional until its task
     // row: it keeps the run the session had, which run() reads until then.
     const prior = provisional ? await this.run() : null;
@@ -1033,9 +1040,14 @@ export class Session {
    *
    * @internal Read by the runtime before an approved call runs.
    */
-  async approvalsUnaccounted(askedRunId: string, runId: string): Promise<boolean> {
+  async approvalsUnaccounted(askedRunId: string, runId: string, step: { mark: string | null; stamped: boolean } | null = null): Promise<boolean> {
     const runs = await this.#runRecords();
     const asked = Object.hasOwn(runs, askedRunId) ? runs[askedRunId] : undefined;
+    // A step this build parked carries a mark the asking run's record must
+    // carry too; one it stamped but left unmarked is never legacy.
+    if (step !== null && step.stamped) {
+      if (step.mark === null || !isJsonObject(asked) || asked.park_mark !== step.mark) return true;
+    }
     if (!isJsonObject(asked)) {
       const current = Object.hasOwn(runs, runId) ? runs[runId] : undefined;
 
@@ -1057,6 +1069,68 @@ export class Session {
   async rememberResolving(runId: string, askedRunId: string): Promise<void> {
     await this.#updateRunRecord(runId, { resolves: askedRunId });
     await this.#updateRunRecord(askedRunId, { resolved_by: runId });
+  }
+
+  /** Whether a row the runtime wrote names run `id`: a run of this thread that has been. */
+  async #namesRun(id: string): Promise<boolean> {
+    // Read as part of a begin, a write: through the write-guarded accessor.
+    const thread = this.thread();
+    const entries = await thread.messages();
+    if (!entries.some((entry) => entry.runId === id)) return false;
+    const rows = await thread.readerRows();
+
+    return entries.some((entry, at) => entry.runId === id && rows[at]?.harness === true);
+  }
+
+  /**
+   * Whether beginning run `id` continues the parked run under its own id:
+   * the run the slot holds, stopped without failing (a run parked on
+   * approvals stays `running` in this port, so the thread's parked run counts
+   * as stopped), and not marked failed in its durable record.
+   */
+  async #continuesOwnParkedRun(id: string): Promise<boolean> {
+    const slot = (await this.state()).run;
+    if (!isJsonObject(slot) || slot.id !== id || slot.status === 'failed') return false;
+    if (slot.status === 'running' && !(await this.#parkedRunIds()).includes(id)) return false;
+    const entry = (await this.#runRecords())[id];
+
+    return !(isJsonObject(entry) && entry.ended === 'failed');
+  }
+
+  /**
+   * Record DURABLY the mark of the step run `runId` parked on, the same mark
+   * the step row carries, and the digest of the offer the parking write
+   * stored (parkStamp).
+   *
+   * Written only while `runId` is the run in the slot, still running, into
+   * the record its begin wrote: never a record that is gone, so a lost
+   * record is never recreated with a step's mark.
+   *
+   * @internal Written by the runtime when its own write parks.
+   */
+  async rememberParkMark(runId: string, mark: string, stamp: string | null = null): Promise<void> {
+    const slot = (await this.state()).run;
+    if (!isJsonObject(slot) || slot.id !== runId || slot.status !== 'running') return;
+    const entry = (await this.#runRecords())[runId];
+    if (!isJsonObject(entry) || (entry.park_mark === mark && entry.park_stamp === stamp)) return;
+    await this.#updateRunRecord(runId, stamp === null ? { park_mark: mark } : { park_mark: mark, park_stamp: stamp });
+  }
+
+  /**
+   * The park mark and offer digest run `askedRunId`'s durable record keeps,
+   * or null when the record does not hold that run.
+   *
+   * @internal Read by the runtime before an approved call runs.
+   */
+  async parkRecord(askedRunId: string): Promise<{ mark: string | null; stamp: string | null } | null> {
+    const runs = await this.#runRecords();
+    const entry = Object.hasOwn(runs, askedRunId) ? runs[askedRunId] : undefined;
+    if (!isJsonObject(entry)) return null;
+
+    return {
+      mark: typeof entry.park_mark === 'string' ? entry.park_mark : null,
+      stamp: typeof entry.park_stamp === 'string' ? entry.park_stamp : null,
+    };
   }
 
   async #runRecords(): Promise<JsonObject> {

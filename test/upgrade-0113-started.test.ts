@@ -60,13 +60,13 @@ async function upgraded(started: boolean, slot = true): Promise<{ session: Sessi
   const harness = new PrismHarness({ drivers: { m: () => new MemorySessionStore(), d: () => new Durable() }, stores: { ephemeral: 'm', durable: 'd' } });
   const session = harness.for({ type: 'User', id: 1 }).session('upgrade');
   await session.thread().messages();
-  const thread = session.thread() as unknown as { store: MemorySessionStore; key: string };
-  const payload = ((await thread.store.get(thread.key)) ?? {}) as JsonObject;
-  await thread.store.put(thread.key, { ...payload, messages: entries0113(started) } as never);
   // 0.11.3 kept no run record; its run slot still holds the run that parked
   // (a resume continues it). With neither, the parked approval cannot be
   // accounted for and is refused.
   if (slot) await session.beginRun(started ? 'run_2' : 'run_1', 'guarded', 'synthetic', 'offline');
+  const thread = session.thread() as unknown as { store: MemorySessionStore; key: string };
+  const payload = ((await thread.store.get(thread.key)) ?? {}) as JsonObject;
+  await thread.store.put(thread.key, { ...payload, messages: entries0113(started) } as never);
   const ran: number[] = [];
   const requests: LlmRequest[] = [];
   const agent = new AgentRuntime({
