@@ -53,12 +53,17 @@
   result could not be serialised, so it was not recorded.", and the run
   continues. Nothing of the value is stored.
 - A tool result whose JSON form would differ from the value is recorded the
-  same way, as the tool failing with that fixed text: a function, Symbol or
-  `undefined` anywhere in it (at the top level, nested in an object or array
-  at any depth, as an array hole, or as what a `toJSON()` returns), a number
-  with no JSON form (`NaN`, `Infinity`), or a `Map` or `Set`. A tool that
-  returns `undefined` itself is still recorded as `null`. Other calls in the
-  same step keep their own results, and no call runs again.
+  same way, as the tool failing with that fixed text: a function or Symbol
+  anywhere in it (at the top level, or nested in an object or array at any
+  depth), `undefined` in an array slot or as an array hole, a number with no
+  JSON form (`NaN`, `Infinity`), or a `Map`, `Set`, `WeakMap` or `WeakSet`.
+  Other calls in the same step keep their own results, and no call runs
+  again.
+- An object property whose value is `undefined` is left out of the recorded
+  result, as `JSON.stringify` writes it. A tool that returns `undefined`
+  itself is recorded as `null`; the PHP reference reports a tool returning
+  anything but a string or a ToolOutput as the tool failing, a constraint of
+  its tools' return type.
 - When a provider response item's identifiers name both a usable and a
   refused call, both calls are refused. A step is sealed once, as it is
   written, and sealing its own output again changes nothing.
