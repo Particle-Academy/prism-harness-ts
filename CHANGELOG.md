@@ -39,7 +39,10 @@
   a decision, an approval response in a row included) whose fields disagree
   with its own JSON form, on the fields the harness reads, is refused with
   the new code `inconsistent_host_value` before anything is recorded, run or
-  evented. Fields the harness does not read are not compared. A model
+  evented. Fields the harness does not read are not compared. An
+  identifier (a tool call's id, name or result id; an approval id; a tool
+  call id) must be a primitive string: an object standing in for one, a
+  `String` object included, is refused the same way. A model
   client's tool call with no JSON form is refused the same way, unless only
   its arguments have none (those are recorded as unusable and never run).
 - A tool result with no JSON form (a BigInt, a cycle, a `toJSON()` that
