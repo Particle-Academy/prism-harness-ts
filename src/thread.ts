@@ -236,7 +236,11 @@ export class Thread {
     // A write its caller fenced (a decision, under the session lock): the
     // same conditioned write, against the fence the caller took.
     const given = options.fence;
-    const fence: RunFence | undefined = runFence ?? (given === undefined ? undefined : {
+    // A fence given for a run this worker fences (a person's message the
+    // runtime delivers at a step boundary) gets that run's own checks: its
+    // entry unexpired, and every lease above it held.
+    const registered = given !== undefined && runId !== null ? runFences.get(fenceKey(runId, given.token)) : undefined;
+    const fence: RunFence | undefined = runFence ?? registered ?? (given === undefined ? undefined : {
       lease: given,
       check: async () => { if ((await store.get(given.key))?.token !== given.token) throw HarnessError.sessionLockLost(); },
     });

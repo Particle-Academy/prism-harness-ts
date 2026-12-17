@@ -79,6 +79,9 @@ import type { HarnessTool, ResolvedTool, ToolAuthorizer, ToolRegistry } from './
 import { settleWithRefusalScope } from './refusals.js';
 import { RunStepTagger, StepChannel, type RunStep, type ToolCallOutcome } from './steps.js';
 import { planApprovalGate } from './plans/tools.js';
+import { inRunTool, type SkillRegistry } from './skills.js';
+import { ToolOffer } from './tool-offer.js';
+import { InjectedInput, type InjectionConfig } from './injected-input.js';
 
 /**
  * What the runtime needs from a model, and NOTHING MORE.
@@ -171,6 +174,12 @@ export interface AgentResponse {
   /** Set when the run stopped because the tree ran out of budget, or was cancelled. */
   stoppedBecause: string | null;
   /**
+   * How many injected messages (G-391.4) were still undelivered when the run
+   * ended: the turn finished before a step boundary took them. They are not
+   * lost: the session's next turn opens with them.
+   */
+  injectionsCarried: number;
+  /**
    * True when the step this turn parked on is still the paused step but
    * every approval it asked for was decided before the turn returned
    * (decision 8 as amended; round 18, A20; the reference's
@@ -237,6 +246,23 @@ export interface AgentRuntimeOptions {
    * `ToolPolicy.none()`: everything that needs approval asks.
    */
   toolPolicy?: ToolPolicy;
+  /**
+   * Where the modes' skills are read from (G-391.4). With it, a mode that
+   * names skills gets each skill's SKILL.md in its system prompt and a
+   * `skill_read` tool for the files they reference, offered through the same
+   * pipeline as every other tool; the tools a skill declares are held back
+   * until the run reads it. Without it, skills are not wired (as before).
+   */
+  skills?: SkillRegistry;
+  /**
+   * A person's message injected into a running run with `Session.inject()`
+   * (G-391.4). `max_pending` (default 5, hard maximum 20), `max_bytes`
+   * (default 16384, hard maximum 65536) and `on_turn_end`: `next_turn` (the
+   * default: the next turn opens with what the turn did not deliver) or
+   * `continue` (the run takes one more step for it, through every gate, once
+   * per run).
+   */
+  injection?: InjectionConfig;
   /**
    * Whole Unix seconds, for the run lease (G-387 round 18): a turn's lease
    * lasts `lock_ttl` seconds from when it was taken or last renewed (before
@@ -378,10 +404,14 @@ export class AgentRuntime {
   readonly #agents: Record<string, RuntimeConfig>;
   readonly #narrowRequestedTools: boolean;
   readonly #stepEvents: boolean;
+  readonly #skills?: SkillRegistry;
+  readonly #injection: InjectionConfig;
   #toolPolicy: ToolPolicy;
   readonly #clock: Clock;
   /** Each live turn's lease renewal, by run id (G-387 round 18). */
   readonly #leases = new Map<string, () => Promise<void>>();
+  /** Each live turn's lease condition, by run id: what a person's delivered row is written under. */
+  readonly #leaseConditions = new Map<string, { key: string; token: string }>();
   /**
    * The tools a resumed run must gate whatever its mode says (round 18, A2),
    * by run id: `person` (the resumed step had no trusted offer) need a
@@ -405,6 +435,8 @@ export class AgentRuntime {
     this.#tools = options.tools;
     this.#authorizer = options.authorizer;
     this.#events = options.events;
+    this.#skills = options.skills;
+    this.#injection = { ...options.injection };
     this.#config = { ...options.config };
     this.#agents = Object.fromEntries(Object.entries(options.agents ?? {}).map(([agent, config]) => {
       validateAgent(agent); validateRuntimeConfig(config); return [agent, { ...config }];
@@ -435,6 +467,11 @@ export class AgentRuntime {
       at: new Date().toISOString(),
       ...(session.agent === null ? {} : { harnessAgent: session.agent }),
     });
+  }
+
+  /** @internal The injection settings (G-391.4), read by `Session.inject()`. */
+  injectionConfig(): InjectionConfig {
+    return this.#injection;
   }
 
   /** The host tool policy in force. */
@@ -750,9 +787,15 @@ export class AgentRuntime {
   async #offer(session: Session, mode: AgentMode, requested?: readonly string[], planTools: readonly HarnessTool[] = [], resume = false): Promise<{ tools: HarnessTool[]; descriptors: EffectiveTool[] }> {
     return session.resolveReadOnly(mode.name, async view => {
       const names = session.agent !== null || this.#narrowRequestedTools ? narrowedTools(mode.tools, requested) : (requested ?? mode.tools);
-      const detailed = await this.#resolveForTurn(names, view, resume, mode.tools);
+      // G-391.4: the mode's skill reader, offered like any other tool.
+      const reader = this.#reader(view.agent, mode, names);
+      const detailed = await this.#resolveForTurn(reader === null ? names : names.filter((name) => name !== 'skill_read'), view, resume, mode.tools);
       const tools = new Map([...detailed].map(([name, entry]) => [name, entry.tool]));
       const owners = new Map<string, { owner: string; source: string }>([...detailed.values()].map(entry => [entry.tool.name, { owner: entry.owner, source: entry.source }]));
+      if (reader !== null) {
+        tools.set(reader.name, reader);
+        owners.set(reader.name, { owner: 'harness', source: 'builtin' });
+      }
       // G-360: the plan tools, built for the live session; never during inspection.
       for (const tool of planTools) {
         tools.set(tool.name, tool);
@@ -766,6 +809,111 @@ export class AgentRuntime {
       const descriptors = offered.map(tool => ({ name: tool.name, owner: owners.get(tool.name)!.owner, source: owners.get(tool.name)!.source }));
       return { tools: offered, descriptors };
     });
+  }
+
+  /**
+   * Deliver the session's injected messages (G-391.4): recorded in the thread
+   * as the PERSON'S rows first (never harness-written, so no trust the harness
+   * gives its own rows reaches them), then removed from the inbox, then
+   * announced. The request is built from the thread, so it carries them after
+   * the step's tool results. A crash before the record leaves them in the
+   * inbox; nothing is lost. EFFECTIVELY ONCE: each row carries its inbox
+   * entry's random id, and a delivery skips (and clears) an entry the thread
+   * already holds, so a crash between the record and the inbox write never
+   * delivers twice.
+   *
+   * Never while a step on the session waits on a person: a user row would
+   * replace that step, and chat must never stand in for a decision. True when
+   * anything was recorded.
+   */
+  async #deliver(session: Session, runId: string, run: RunContext): Promise<boolean> {
+    // A cheap read first: no lock at a boundary with nothing queued.
+    if ((await session.pendingInjections()).length === 0) return false;
+    const step = run.ledger.steps;
+    const lease = this.#leaseConditions.get(runId);
+    if (lease === undefined) throw HarnessError.sessionLockLost();
+    const delivered = await session.deliverInjections(async (fresh) => {
+      if (pendingApprovalIds(await session.thread().readerRows()).length > 0) return false;
+      // Outside recordingInRun: the row carries this run's id, never the
+      // harness's trust flag. Conditioned on the run's lease all the same: a
+      // run that lost it writes nothing (session_lock_lost), and the inbox
+      // keeps the message, since it is cleared only after this returns true.
+      await session.thread().record(fresh.map((entry): JsonObject => ({
+        type: 'user',
+        content: entry.text,
+        [InjectedInput.ROW_KEY]: { id: entry.id, origin: 'person', injected_at: entry.injected_at, after_step: step },
+      })), runId, { fence: lease });
+
+      return true;
+    });
+    for (const _entry of delivered) {
+      this.#events?.emit({
+        type: 'run.input_injected',
+        sessionKey: session.key(),
+        runId,
+        step,
+        parentRunId: run.parentRunId,
+        rootRunId: run.rootRunId,
+        ...(session.agent === null ? {} : { harnessAgent: session.agent }),
+      });
+    }
+
+    return delivered.length > 0;
+  }
+
+  /** Whether a finished turn takes one more step for injected input (G-391.4): only under `continue`, with input waiting and nothing waiting on a person. */
+  async #moreInput(session: Session): Promise<boolean> {
+    if (!InjectedInput.continuesOnTurnEnd(this.#injection)) return false;
+    if ((await session.pendingInjections()).length === 0) return false;
+
+    return pendingApprovalIds(await session.thread().readerRows()).length === 0;
+  }
+
+  /** By mode skill, the tools its SKILL.md declares (G-391.4); none without a skill registry. */
+  #declared(mode: AgentMode): Map<string, string[]> {
+    const declared = new Map<string, string[]>();
+    if (this.#skills === undefined) return declared;
+    for (const skill of mode.skills) declared.set(skill, this.#skills.declaredTools(skill));
+
+    return declared;
+  }
+
+  /**
+   * Bring the tools of the skills this run read since the last boundary into
+   * its offer (G-391.4), one `tools.activated` per skill. Returns what the
+   * next request offers.
+   */
+  #activate(session: Session, runId: string, run: RunContext, toolOffer: ToolOffer, offered: readonly HarnessTool[]): readonly HarnessTool[] {
+    const activated = toolOffer.apply();
+    if (activated.size === 0) return offered;
+    for (const [skill, names] of activated) {
+      this.#events?.emit({
+        type: 'tools.activated',
+        sessionKey: session.key(),
+        runId,
+        skill,
+        names,
+        parentRunId: run.parentRunId,
+        rootRunId: run.rootRunId,
+        ...(session.agent === null ? {} : { harnessAgent: session.agent }),
+      });
+    }
+
+    return toolOffer.current();
+  }
+
+  /**
+   * The `skill_read` tool this offer carries, or null (G-391.4), as the
+   * reference wires it: a session with no agent gets it whenever its mode
+   * names skills; a named agent's mode must list `skill_read` among its tools,
+   * and the caller's narrowing applies. Either way it reads only the mode's
+   * own skills.
+   */
+  #reader(agent: string | null, mode: AgentMode, names: readonly string[]): HarnessTool | null {
+    if (this.#skills === undefined) return null;
+    if (agent === null ? mode.skills.length === 0 : !(mode.tools.includes('skill_read') && names.includes('skill_read'))) return null;
+
+    return this.#skills.readerTool(mode.skills);
   }
 
   /**
@@ -1210,6 +1358,7 @@ export class AgentRuntime {
     const endLease = async (): Promise<void> => {
       unfence();
       this.#leases.delete(runId);
+      this.#leaseConditions.delete(runId);
       const held = lease;
       lease = null;
       if (held !== null) {
@@ -1250,6 +1399,7 @@ export class AgentRuntime {
       };
       renewLease = renew;
       this.#leases.set(runId, renew);
+      this.#leaseConditions.set(runId, session.runLeaseCondition(taken));
       if (steps !== undefined && stepping?.watchPlan === true) unwatchPlan = await this.#watchPlan(session, steps);
       // A runner start wrote the child's mode with its records (b).
       // A runner start's run is provisional until its task row (round 9).
@@ -1332,8 +1482,10 @@ export class AgentRuntime {
       // reconciled as if nothing were pending before it is rendered.
       const plans = session.planService();
       const planContext = plans === null ? '' : await plans.context(session, prompt);
-      const systemPrompt = planContext.trim() === '' ? mode.systemPrompt
-        : (mode.systemPrompt === '' ? planContext : `${mode.systemPrompt}\n\n${planContext}`);
+      // G-391.4: each of the mode's skills, as the reference loads them.
+      const modePrompt = this.#skills === undefined ? mode.systemPrompt : this.#skills.augmentPrompt(mode.systemPrompt, mode.skills);
+      const systemPrompt = planContext.trim() === '' ? modePrompt
+        : (modePrompt === '' ? planContext : `${modePrompt}\n\n${planContext}`);
       // The plan tools, when the host and this mode turned plans on. They gate
       // themselves, so the mode's approval list and the host policy never
       // wrap them; the authorizer still filters them like any other tool.
@@ -1343,7 +1495,10 @@ export class AgentRuntime {
       // supplies counts as not supplied (G-472 E2, #resolveForTurn).
       const resuming = prompt === '' && started === null;
       if (session.agent === null && !this.#narrowRequestedTools) {
-        const resolved = new Map([...(await this.#resolveForTurn(toolNames ?? mode.tools, session, resuming, mode.tools))].map(([name, entry]) => [name, entry.tool]));
+        const names = toolNames ?? mode.tools;
+        const reader = this.#reader(session.agent, mode, names);
+        const resolved = new Map([...(await this.#resolveForTurn(reader === null ? names : names.filter((name) => name !== 'skill_read'), session, resuming, mode.tools))].map(([name, entry]) => [name, entry.tool]));
+        if (reader !== null) resolved.set(reader.name, reader);
         for (const tool of planTools) resolved.set(tool.name, tool);
         offered = this.#authorizer ? await this.#authorizer.allowed(session, resolved) : [...resolved.values()];
       } else offered = (await this.#offer(session, mode, toolNames, planTools, resuming)).tools;
@@ -1432,7 +1587,11 @@ export class AgentRuntime {
       }
       // A new message supersedes the paused step (below): its approved scope
       // does not narrow the new turn's tools.
-      if (scope !== null && !(started === null && prompt !== '')) {
+      const scoped = scope !== null && !(started === null && prompt !== '');
+      // The reader this run's own pipeline put in the offer (G-391.4): a
+      // session with no agent gets it from its mode's skills, not its tools.
+      const ownReader = session.agent === null && this.#reader(null, mode, []) !== null;
+      if (scoped) {
         // A2 (round 18): every tool the resumed step's requests name (approved,
         // denied or unanswered) is gated for this whole run, the resolution
         // and the continuation alike: PERSON-gated when the step had no
@@ -1448,8 +1607,13 @@ export class AgentRuntime {
         }
         if (scope.legacy) console.warn('Pending approval has no valid stored tool scope; offering the requested tools only.');
         offered = offered.filter(tool => scope.names.includes(tool.name)
-          && (mode.tools.includes('*') || mode.tools.includes(tool.name) || planApprovalGate(tool) !== null));
+          && (mode.tools.includes('*') || mode.tools.includes(tool.name) || planApprovalGate(tool) !== null
+            || (ownReader && tool.name === 'skill_read')));
       }
+      // G-391.4: the tools the mode's skills declare are held back from the
+      // resolved offer until a skill_read of the skill succeeds in this run.
+      const toolOffer = new ToolOffer();
+      offered = toolOffer.settle(offered, this.#declared(mode), scoped);
       const called: string[] = [];
 
       // The tools this turn calls run inside it: a subagent tool reads the
@@ -1485,7 +1649,7 @@ export class AgentRuntime {
         // superseded and unanswered: answered once, first (0.11.x shape).
         if (started === null) await this.#answerReplacedSteps(session, mode, runId, stepping?.locked === true);
         const cancelRequested = (): Promise<boolean> => turn.ledger.cancelRequested();
-        if (started === null && prompt === '' && !(await cancelRequested()) && !turn.ledger.cancelled && !outOfTime) offered = await this.#resolveApprovals(session, mode, offered, runId, called, scope?.legacy === true, cancelRequested, steps, stepping?.locked === true, toolNames);
+        if (started === null && prompt === '' && !(await cancelRequested()) && !turn.ledger.cancelled && !outOfTime) offered = await this.#resolveApprovals(session, mode, offered, runId, called, scope?.legacy === true, cancelRequested, steps, stepping?.locked === true, toolNames, toolOffer);
 
         if (prompt !== '') {
           // With attachments, the shape prism-ts's UserMessage.toObject() writes:
@@ -1524,7 +1688,7 @@ export class AgentRuntime {
           }
         }
 
-        return this.#loop(session, mode, turn, runId, provider, model, offered, called, systemPrompt, schema, steps, stored.length);
+        return this.#loop(session, mode, turn, runId, provider, model, offered, called, systemPrompt, schema, steps, stored.length, toolOffer);
       });
     } catch (error) {
       // THE MODEL'S OWN WORDS DO NOT BELONG IN A RUN ROW OR AN EVENT. A schema
@@ -1670,14 +1834,20 @@ export class AgentRuntime {
     runId: string,
     provider: string,
     model: string,
-    offered: readonly HarnessTool[],
+    initialOffer: readonly HarnessTool[],
     called: string[],
     systemPrompt: string,
     schema?: Readonly<JsonObject>,
     steps?: RunStepTagger,
     history = Number.POSITIVE_INFINITY,
+    toolOffer?: ToolOffer,
   ): Promise<AgentResponse> {
     const thread = session.thread();
+    // What the next request offers: the run's resolved offer, less the tools
+    // its mode's skills hold back until read (G-391.4).
+    let offered: readonly HarnessTool[] = initialOffer;
+    // Whether this run took its one extra step for late input (G-391.4).
+    let continued = false;
     let text = '';
     let finishReason = 'stop';
 
@@ -1720,13 +1890,26 @@ export class AgentRuntime {
       if (newest !== -1 && answeredCalls(sent, newest).some((answered) => answered === false)) throw HarnessError.parkedElsewhere();
 
       // Renewed before every model step (round 18): a run that lost its
-      // lease takes no further step.
+      // lease takes no further step, and delivers nothing.
       await this.#leases.get(runId)?.();
+      // THE STEP BOUNDARY (G-391.4): after the step's tool results, right
+      // before the request. A skill this run read brings its held-back tools
+      // in; nothing outside the run's resolved offer can.
+      if (toolOffer !== undefined) offered = this.#activate(session, runId, run, toolOffer, offered);
+      // Then a person's injected messages, recorded as theirs before the
+      // request that carries them. Not on a structured turn: its entries
+      // wait for the next text turn.
+      const delivered = schema === undefined && await this.#deliver(session, runId, run);
+      // Proved again after a delivery and before the request: a run that
+      // lost its lease meanwhile sends nothing.
+      if (delivered) await this.#leases.get(runId)?.();
+      const request = delivered ? await thread.readerRows() : sent;
+
       steps?.stepStart();
       const response = await this.#client({
         systemPrompt,
         // G-415: a host row is sent without provider content not its own.
-        messages: requestView(sent),
+        messages: requestView(request),
         tools: offered,
         provider,
         model,
@@ -1876,6 +2059,16 @@ export class AgentRuntime {
         throw HarnessError.modelStepFailed(failedFinish);
       }
 
+      // G-391.4 `continue`: a finished turn takes ONE more step for input
+      // that arrived after its last boundary, through every gate.
+      // The cancel is read FIRST (G-285): a cancelled run never takes the continue step.
+      if (toolCalls.length === 0 && schema === undefined && !continued && finishReason === 'stop'
+        && !(await run.ledger.cancelRequested()) && run.ledger.exhaustion(run.budget) === null && await this.#moreInput(session)) {
+        continued = true;
+        steps?.stepFinish(response.text);
+        continue;
+      }
+
       if (toolCalls.length === 0) {
         steps?.stepFinish(response.text);
         if (schema !== undefined) {
@@ -1987,7 +2180,7 @@ export class AgentRuntime {
           this.#toolDecision('tool_auto_allowed', session, runId, call, tool, 'policy');
         }
         called.push(call.name);
-        const invoked = await this.#invoke(offered, call);
+        const invoked = await this.#invoke(offered, call, toolOffer);
         steps?.toolResult(call.id, invoked.entry.result, invoked.outcome);
         results.push({ entry: invoked.entry, at, started: true });
       }
@@ -2061,6 +2254,7 @@ export class AgentRuntime {
             arguments: call.arguments,
           }] : [])),
           stoppedBecause: null,
+          injectionsCarried: (await session.pendingInjections()).length,
           // Still paused (checked above), nothing undecided: decided, waiting for a resume.
           decidedAwaitingResume: waiting.length === 0,
         };
@@ -2153,6 +2347,7 @@ export class AgentRuntime {
     steps?: RunStepTagger,
     alreadyLocked = false,
     requested?: readonly string[],
+    toolOffer?: ToolOffer,
   ): Promise<HarnessTool[]> {
     // A read without the lock first: nearly every send() has nothing to resolve
     // and should not wait on the session lock to find that out.
@@ -2179,6 +2374,9 @@ export class AgentRuntime {
       // come from the same locked snapshot, and bound the continuation too.
       if (work.scope?.legacy && !legacyDiagnosticEmitted) console.warn('Pending approval has no valid stored tool scope; offering the requested tools only.');
       const bounded = offered.filter(tool => work.scope?.names.includes(tool.name) === true);
+      // The run's offer is bounded the same way (G-391.4): no tool a skill
+      // activates later can be one this scope left out.
+      toolOffer?.restrict((name) => work.scope?.names.includes(name) === true);
 
       // WRITE-AHEAD (G-387 round 15, option (i)): each approved call gets its
       // STARTED row, under the private in-run token, before it runs, and
@@ -2269,7 +2467,7 @@ export class AgentRuntime {
           }
           this.#toolDecision('tool_approved', live, runId, input, declared, 'person');
           called.push(call.name);
-          const invoked = await this.#runApproved(bounded, input);
+          const invoked = await this.#runApproved(bounded, input, toolOffer);
           steps?.toolResult(call.id, invoked.entry.result, invoked.outcome);
           resolved.push({ entry: invoked.entry, at, started: true });
         } else {
@@ -2478,7 +2676,7 @@ export class AgentRuntime {
    * send(), and the session could never move on. The approval stands, but the
    * call does not run.
    */
-  async #runApproved(offered: readonly HarnessTool[], call: LlmToolCall): Promise<Invoked> {
+  async #runApproved(offered: readonly HarnessTool[], call: LlmToolCall, toolOffer?: ToolOffer): Promise<Invoked> {
     if (!offered.some((tool) => tool.name === call.name)) {
       return {
         entry: toolResultEntry(call, `Not run: ${call.name} is not available to this run.`),
@@ -2487,7 +2685,7 @@ export class AgentRuntime {
     }
 
     try {
-      return await this.#invoke(offered, call);
+      return await this.#invoke(offered, call, toolOffer);
     } catch (error) {
       if (error instanceof HarnessError && error.code === 'call_not_authorized') {
         return { entry: toolResultEntry(call, `Not run: this call to ${call.name} is not authorized.`), outcome: REFUSED_CALL };
@@ -2497,7 +2695,7 @@ export class AgentRuntime {
     }
   }
 
-  async #invoke(offered: readonly HarnessTool[], call: LlmToolCall): Promise<Invoked> {
+  async #invoke(offered: readonly HarnessTool[], call: LlmToolCall, toolOffer?: ToolOffer): Promise<Invoked> {
     const tool = offered.find((candidate) => candidate.name === call.name);
 
     if (tool === undefined) {
@@ -2515,7 +2713,9 @@ export class AgentRuntime {
     // Each call gets its own refusal cell: a gate inside the tool (a subagent
     // the tree would not run, a refused task completion) says so there, and
     // nothing another call, run or session does can reach it.
-    const settled = await settleWithRefusalScope(async () => await tool.handle(call.arguments));
+    // While it runs, a successful skill_read inside it is this run's (G-391.4).
+    const skillRead = toolOffer === undefined ? null : (skill: string): void => { toolOffer.read(skill); };
+    const settled = await settleWithRefusalScope(async () => await inRunTool(skillRead, async () => await tool.handle(call.arguments)));
 
     if (settled.ok) {
       const result = settled.value;
@@ -2586,6 +2786,9 @@ export class AgentRuntime {
       // The hold stays and only over-charges until it expires.
     }
     const stop = stoppedBecause === null || !budgetStop ? null : run.ledger.stopCode(run.budget);
+    // Injected messages the turn ended before delivering (G-391.4): still in
+    // the inbox, and the next turn opens with them.
+    const carried = (await session.pendingInjections()).length;
     this.#events?.emit({
       type: 'run.finished',
       runId,
@@ -2595,6 +2798,7 @@ export class AgentRuntime {
       steps: run.ledger.steps,
       costUsd: run.ledger.unmeteredRuns > 0 ? null : run.ledger.costUsd,
       at: new Date().toISOString(),
+      injectionsCarried: carried,
       ...(session.agent === null ? {} : { harnessAgent: session.agent }),
     });
 
@@ -2606,6 +2810,7 @@ export class AgentRuntime {
       finishReason,
       pendingApprovals: [],
       stoppedBecause,
+      injectionsCarried: carried,
       decidedAwaitingResume: false,
     };
     if (stop !== null) STOPS.set(response, stop);
