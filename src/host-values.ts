@@ -58,21 +58,26 @@ export function readFields(value: object, fields: readonly string[]): Record<str
 }
 
 /**
- * The identifier fields of every kind, in either spelling: an object standing
- * in for one (a String object, or a value whose toJSON() and toString() say
- * different things) is refused even when its JSON form is a string, so one
- * value never has two spellings.
+ * The identifier fields of every kind, in either spelling. One that is
+ * present (neither null nor undefined) must be a primitive string: an object
+ * standing in for one (a String object, or a value whose toJSON() and
+ * toString() say different things) is refused even when its JSON form is a
+ * string, so one value never has two spellings; a Symbol (which has no JSON
+ * form, so it would read as absent), a number and a boolean are refused too.
  */
-const IDENTIFIERS: ReadonlySet<string> = new Set(['id', 'name', 'resultId', 'result_id', 'approval_id', 'approvalId', 'tool_call_id']);
+const IDENTIFIERS: ReadonlySet<string> = new Set([
+  'id', 'name', 'resultId', 'result_id', 'reasoningId', 'reasoning_id',
+  'approval_id', 'approvalId', 'tool_call_id', 'tool_call_result_id',
+]);
 
 /**
  * Refuse `read` (fields read once) when it disagrees with `form` on any of
- * them, or when an identifier field holds an object or a function.
+ * them, or when an identifier field that is present is not a primitive string.
  */
 export function assertAgrees(kind: string, read: Record<string, unknown>, form: JsonValue | undefined): void {
   if (!isJsonObject(form)) throw HarnessError.inconsistentHostValue(kind);
   for (const [field, value] of Object.entries(read)) {
-    if (IDENTIFIERS.has(field) && (typeof value === 'function' || (typeof value === 'object' && value !== null))) {
+    if (IDENTIFIERS.has(field) && value !== null && value !== undefined && typeof value !== 'string') {
       throw HarnessError.inconsistentHostValue(kind);
     }
     if (!agrees(value, form[field])) throw HarnessError.inconsistentHostValue(kind);
