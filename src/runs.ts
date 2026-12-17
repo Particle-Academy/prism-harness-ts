@@ -314,6 +314,21 @@ export const RunIndex = {
   },
 };
 
+/**
+ * Change a lease token `from` to `to` at `key`, only while it still reads
+ * `from`: through the store's putIfLease when it has one (conditioned on the
+ * key itself), else under `<key>-lock`, the lock the harness changes it under.
+ */
+async function swapToken(store: SessionStore, key: string, from: string, to: string): Promise<boolean> {
+  if (store.putIfLease !== undefined) return await store.putIfLease(key, { token: to }, key, from);
+  return await store.withLock(`${key}-lock`, async () => {
+    const current = await store.get(key);
+    if (current === null || current.token !== from) return false;
+    await store.put(key, { token: to });
+    return true;
+  }, 10, 5);
+}
+
 async function changeIndex(store: SessionStore, change: (index: JsonObject) => JsonObject | Promise<JsonObject>, failed?: (error: unknown) => void): Promise<void> {
   try {
     await store.withLock(RUN_INDEX_KEY, async () => {
@@ -457,6 +472,7 @@ export class RunReaper {
     const { ephemeral, durable } = this.#o;
     let ended: 'failed' | 'cancelled' | 'gone' = 'gone';
     let finished: JsonObject | null = null;
+    let stale = false;
     const underLocks = async (): Promise<void> => {
       await ephemeral.withLock(`${sessionKey}:cancel-lock`, async () => {
         const state = (await ephemeral.get(`${sessionKey}:ephemeral`)) ?? {};
@@ -465,7 +481,7 @@ export class RunReaper {
         if (run === null || run.id !== runId || run.status !== 'running' || current === null || current.lease_id !== owner.lease_id) return;
         const cancelled = await this.#cancelRequested(sessionKey, runId);
         const at = new Date(this.#o.now() * 1000).toISOString().replace('.000Z', '+00:00');
-        finished = {
+        const ending: JsonObject = {
           ...run,
           status: cancelled ? 'cancelled' : 'failed',
           failure: cancelled ? 'cancelled' : 'reaped',
@@ -473,11 +489,21 @@ export class RunReaper {
           reaped: { reason, at },
           finished_at: at,
         };
-        await ephemeral.put(`${sessionKey}:ephemeral`, { ...state, run: finished }, this.#o.ttlSeconds);
-        // Bump the fence (the round-18 lease key) in every store the session may lock in.
-        const token = randomBytes(16).toString('hex');
-        await ephemeral.put(`${sessionKey}:lease`, { token });
-        if (durable !== ephemeral) await durable.put(`${sessionKey}:lease`, { token });
+        // The fence first: the lease's token, and every copy of it a
+        // conditioned write checks, change only while the token read here
+        // still holds. Taken over meanwhile: nothing is written.
+        const fence = await this.#bumpLease(sessionKey);
+        if (fence === null) { stale = true; return; }
+        // The end, conditioned on the new token: a holder that took the lease
+        // since keeps its run.
+        const payload = { ...state, run: ending };
+        const condition = fence.get(ephemeral);
+        if (condition !== undefined && ephemeral.putIfLease !== undefined) {
+          if (!(await ephemeral.putIfLease(`${sessionKey}:ephemeral`, payload, condition.key, condition.token, this.#o.ttlSeconds))) { stale = true; return; }
+        } else {
+          await ephemeral.put(`${sessionKey}:ephemeral`, payload, this.#o.ttlSeconds);
+        }
+        finished = ending;
         ended = cancelled ? 'cancelled' : 'failed';
       }, 10, 10);
     };
@@ -491,10 +517,53 @@ export class RunReaper {
       if (error instanceof HarnessError && error.code === 'session_locked') return { sessionKey, runId, verdict: 'held', reason };
       throw error;
     }
+    // Another holder took the lease while this reap ran: it is that holder's run.
+    if (stale) return { sessionKey, runId, verdict: 'held', reason };
     await RunIndex.remove(durable, sessionKey, runId);
     if (ended === 'gone' || finished === null) return { sessionKey, runId, verdict: 'gone', reason: null };
     this.#emit(ended === 'cancelled' ? 'run.cancelled' : 'run.reaped', sessionKey, runId, finished, agent, reason);
     return { sessionKey, runId, verdict: 'reaped', reason };
+  }
+
+  /**
+   * Bump the run lease (R18) to a new token through the fence: each copy a
+   * conditioned write checks (the `<sessionKey>:lease-mirror` in a store the
+   * session does not lock in), then the record itself, each changed only
+   * while it still holds the token read here. Returns where each store's
+   * conditioned writes now find the new token, or null when another holder
+   * took the lease meanwhile (or its record is not one this can read). A
+   * session with no lease record gets one with the new token, written only
+   * while there is still none, so a holder that takes it after is not ended.
+   */
+  async #bumpLease(sessionKey: string): Promise<Map<SessionStore, { key: string; token: string }> | null> {
+    const { ephemeral, durable } = this.#o;
+    const leaseKey = `${sessionKey}:lease`;
+    const mirrorKey = `${sessionKey}:lease-mirror`;
+    const fenced = new Map<SessionStore, { key: string; token: string }>();
+    const lock = (await ephemeral.get(leaseKey)) !== null || durable === ephemeral ? ephemeral
+      : (await durable.get(leaseKey)) !== null ? durable : ephemeral;
+    const record = await lock.get(leaseKey);
+    const token = randomBytes(16).toString('hex');
+    if (record === null) {
+      const created = await lock.withLock(`${leaseKey}-lock`, async () => {
+        if ((await lock.get(leaseKey)) !== null) return false;
+        await lock.put(leaseKey, { token });
+        return true;
+      }, 10, 5);
+      if (!created) return null;
+      fenced.set(lock, { key: leaseKey, token });
+      return fenced;
+    }
+    if (typeof record.token !== 'string') return null;
+    const from = record.token;
+    for (const store of new Set([durable, ephemeral])) {
+      if (store === lock || (await store.get(mirrorKey)) === null) continue;
+      if (!(await swapToken(store, mirrorKey, from, token))) return null;
+      fenced.set(store, { key: mirrorKey, token });
+    }
+    if (!(await swapToken(lock, leaseKey, from, token))) return null;
+    fenced.set(lock, { key: leaseKey, token });
+    return fenced;
   }
 
   #emit(type: 'run.reaped' | 'run.suspect' | 'run.cancelled', sessionKey: string, runId: string, run: JsonObject | null, agent: string | null, reason: string): void {
