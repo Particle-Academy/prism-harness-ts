@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { AgentRuntime, MemorySessionStore, ModeRegistry, PrismHarness, ToolRegistry, assistantRow, threadView, toolResultRow, type JsonObject, type LlmResponse } from '../src/index.js';
+import { AgentRuntime, HarnessError, MemorySessionStore, ModeRegistry, PrismHarness, ToolRegistry, assistantRow, threadView, toolResultRow, type JsonObject, type LlmResponse } from '../src/index.js';
 import { answeringStep, endedByStart, endedByStartRow, newResults, pairStepApprovals, pendingApprovalIds, requestView, standingDecisions, startedRow, stepAnswers, storedAsRun, unusableCallRecord, withBoundRequests } from '../src/thread-rows.js';
 import { usableArguments } from '../src/tool-arguments.js';
 import { readerRows } from '../src/thread.js';
@@ -216,7 +216,14 @@ async function inRun(spec: NonNullable<RowsCase['in_run']>): Promise<unknown> {
 
 /** What this port produces for a case: an in-run case runs; every other case is read from rows. */
 async function outputFor(testCase: RowsCase): Promise<unknown> {
-  return testCase.in_run !== undefined ? inRun(testCase.in_run) : rowsFor(testCase);
+  // A refused value is recorded as {"refused":"<code>"} (the harness's own
+  // refusal code, never its message): no row value is ever a JSON object.
+  try {
+    return await (testCase.in_run !== undefined ? inRun(testCase.in_run) : rowsFor(testCase));
+  } catch (error) {
+    if (error instanceof HarnessError) return { refused: error.code };
+    throw error;
+  }
 }
 
 /** Set to an absolute path to write what this port produces for every row (for the parity recorder). */

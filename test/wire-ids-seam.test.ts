@@ -243,6 +243,22 @@ describe('one turn per run of call rows', () => {
       expect((threadView([withSolo(), taken])[1]!.tool_results as JsonObject[]).map((entry) => entry.result)).toEqual(['solo', 'free-2', 'free-1']);
     });
 
+    it('same-id calls that share a tool name are filled in row order by that name\u2019s results; the other names are placed beside them (G-392 shrunk case)', () => {
+      // b/free, b/echo, b/free: the frees ran at step time, echo was answered later.
+      const rows = [mixed([['free', '1'], ['echo', '2'], ['free', '3']]), answers([['free', '1'], ['free', '3'], ['echo', '2']])];
+      expect((threadView(rows)[1]!.tool_results as JsonObject[]).map((entry) => [entry.tool_name, (entry.args as JsonObject).n])).toEqual([['free', '1'], ['echo', '2'], ['free', '3']]);
+      const sent = requestView(rows);
+      expect((sent[0]!.tool_calls as JsonObject[]).map((call) => [call.id, call.name, (call.arguments as JsonObject).n])).toEqual([['dup', 'free', '1'], ['dup_1', 'echo', '2'], ['dup_2', 'free', '3']]);
+      expect((sent[1]!.tool_results as JsonObject[]).map((entry) => [entry.tool_call_id, entry.result])).toEqual([['dup', 'free-1'], ['dup_1', 'echo-2'], ['dup_2', 'free-3']]);
+    });
+
+    it('a result with no name whose id repeats is unplaceable: the whole step keeps row order', () => {
+      const row = answers([['free', '1'], ['free', '3'], ['echo', '2']]);
+      delete (row.tool_results as JsonObject[])[2]!.tool_name;
+      const rows = [mixed([['free', '1'], ['echo', '2'], ['free', '3']]), row];
+      expect((threadView(rows)[1]!.tool_results as JsonObject[]).map((entry) => (entry.args as JsonObject).n)).toEqual(['1', '3', '2']);
+    });
+
     it('a step whose call ids are all distinct is never reordered', () => {
       const step = { type: 'assistant', content: '', tool_calls: [['a', 'echo'], ['b', 'free']].map(([id, name]) => ({ id, name, arguments: {}, result_id: null, reasoning_id: null, reasoning_summary: null })), additional_content: {}, tool_approval_requests: [] };
       const row = { type: 'tool_result', tool_results: [['b', 'free'], ['a', 'echo']].map(([id, name]) => ({ tool_call_id: id, tool_name: name, args: {}, result: id, tool_call_result_id: null, artifacts: [] })), tool_approval_responses: [] };
