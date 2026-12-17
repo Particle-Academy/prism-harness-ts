@@ -15,9 +15,18 @@
   answer that id's calls in order. Provider content replayed with a step
   (`tool_use` blocks, `function_call` items) and the step's approval
   requests name the same wire ids.
+- When a step's call ids repeat, its results are sent in the order of its
+  calls if each result has exactly one place: the only call with its id,
+  or, where the id repeats, the only call with that id and the tool name the
+  result was stored with. Otherwise the stored order stands. Arguments never
+  decide the order. A step whose call ids are all distinct keeps its stored
+  order.
 - A request whose results cannot be paired with exactly one call each is
   refused with the new code `duplicate_tool_call_id`, before anything is
-  sent.
+  sent: fewer or more results than calls with an id, a result for an
+  earlier step's call, or a result whose tool name or arguments are not
+  those of the call it answers in order. A result stored without arguments,
+  or with empty ones, is not compared by them.
 - Only the request changes: the rows as stored keep the original ids, and an
   approval stays bound to the stored call. A wire id depends only on earlier
   rows, so each request is sent again unchanged at the start of the next.
@@ -28,6 +37,30 @@
   row. The stored row is unchanged.
 - Shared corpus: harness-thread-rows 0.10.0 and the harness wire-id vectors
   (prism-parity).
+
+### Changed: the public tool registry drops a name nothing supplies
+
+- `ToolRegistry.resolve()` and `resolveDetailed()` leave a name nothing
+  supplies out of the result, never granting anything for it, as the PHP
+  reference does; they no longer throw `tool_not_available` for it. An agent
+  namespace's registry (`forAgent(name)`) still refuses a name it does not
+  register, as the reference's does. A turn is unchanged: a tool the mode
+  lists that nothing supplies is not offered, and a name the caller adds
+  that the mode does not list is still refused with `tool_not_available`.
+
+### Fixed: host rows that copy calls read as the PHP reference reads them
+
+- A host assistant row whose `tool_calls` hold an exact copy of an earlier
+  call beside non-object entries (`['x', copy, null, 1]`) keeps those
+  entries when the copy is removed, as the PHP and Python harnesses do: it
+  reads as an assistant row without calls, so the step before it reads
+  replaced and its call is never run.
+- A host row left with no `tool_calls` entry at all once its copies are
+  removed is read as no row (it neither replaces the step before it nor is
+  sent) when its text is empty as PHP's `trim()` reads it, or when it
+  re-carries an approval id or provider item id an earlier row carries; it
+  is then a copy of that whole row. With text and no re-carried id, it is a
+  text row.
 
 ### Added: a person's message at the next step (G-391.4)
 
@@ -196,6 +229,31 @@
   run and sent as a list; any other shape that is not a list is refused
   before anything is stored.
 - An unlocked resume reads the stored thread once fewer.
+### Added: a reaper for runs whose worker died (G-391.5)
+
+- Every run records its owner when it begins (`run.owner`: installation id,
+  host, pid, process start identity, lease id, lease end).
+- `PrismHarness({ runs: { installationId } })`, `harness.runReaper().sweep()`
+  and `harness.beatWorkers()`. A `running` run is ended only when it is this
+  installation's, not parked, past its lease by more than the skew margin, has
+  a positive death signal, and its session lock is free; it then reads
+  `failed` / `reaped` with `run.reaped` (or `cancelled` with `run.cancelled`
+  when a cancel was requested). Otherwise it is `suspect` (`run.suspect`) and
+  never ended. Off until an installation id is set.
+- A run the reaper ended is never overwritten: a worker that wakes after it
+  throws `session_lock_lost`, and writes no failure and emits no `run.failed`.
+- A pid the reaper cannot see because `/proc` is mounted with `hidepid` is
+  never read as a dead worker (`unknown`, so the run stays `suspect`).
+- The run index never overflows silently: entries past the 5000 cap are
+  counted, and the next sweep emits `run.index_overflowed` once
+  (`{ sessionKey, dropped, max }`). Runs that ended on their own leave the
+  index in one write per sweep.
+- A run that could not be indexed is logged at warning under the stable key
+  `prism-harness.run_index_write_failed` (`{ session_key, run_id, error }`,
+  the error's name only). Such a run is never reaped: alert on the key.
+- On an installation that reaps, a run's end is read and written under the
+  session's cancel lock, the lock the reaper ends a run under, so a worker
+  finishing while the reaper sweeps ends the run exactly once.
 
 ### Fixed: every request a provider is sent answers every call, in its own step (G-387 round 17)
 
