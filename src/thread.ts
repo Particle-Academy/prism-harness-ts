@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { JsonObject, JsonValue } from './json.js';
 import { isJsonObject } from './json.js';
-import { ANSWERS_STEP_KEY, CALL_BINDING_KEY, ENDED_BY_START_KEY, NOT_RUN_KEY, REPLACED_STEP_KEY, STARTED_KEY, SUPERSEDED_KEY, markedOwners, onlyACopy, pausedStepIndex, supersededRow, supersedes, withBoundRequests, withoutCopiedCalls } from './thread-rows.js';
+import { ANSWERS_STEP_KEY, CALL_BINDING_KEY, ENDED_BY_START_KEY, NOT_RUN_KEY, REPLACED_STEP_KEY, STARTED_KEY, SUPERSEDED_KEY, markedOwners, onlyACopy, storedAsRun, pausedStepIndex, supersededRow, supersedes, withBoundRequests, withoutCopiedCalls } from './thread-rows.js';
 import { HarnessError } from './errors.js';
 
 /**
@@ -420,7 +420,8 @@ export class Thread {
     // (round 15): a host's as well as the runtime's.
     return messages.map(({ message, own }, index) => ({
       position: length + index + 1,
-      message: withBoundRequests(message),
+      // Stored as what ran (G-472, thr-0056), whoever wrote it.
+      message: withBoundRequests(storedAsRun(message)),
       run_id: runId,
       recorded_at: recordedAt,
       ...(harness || own ? { harness: true } : {}),

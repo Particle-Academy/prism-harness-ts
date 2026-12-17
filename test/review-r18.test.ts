@@ -294,12 +294,16 @@ describe('G-418 fourth edition: a host repeat is a copy only when its row shows 
 describe('ruling 6 exact pass: ONE canonicaliser for arguments, readers and replay alike (coordinator ruling)', () => {
   const call = (args: JsonValue, resultId: string): JsonObject => ({ id: 'w', name: 'weather', arguments: args, result_id: resultId, reasoning_id: null, reasoning_summary: null });
   const entry = (args: JsonValue, text: string): JsonObject => ({ tool_call_id: 'w', tool_name: 'weather', args, result: text, tool_call_result_id: null, artifacts: [] });
-  const cases: [string, JsonObject[], JsonObject[]][] = [
-    ['A unreadable string, B {}; the row answers B ({}) first, then A (its string)', [call('city=Paris', 'res_a'), call({}, 'res_b')], [entry({}, 'rB'), entry('city=Paris', 'rA')]],
-    ['two raw-string calls (Rome, Paris); the row answers Paris first, then Rome', [call('city=Rome', 'res_a'), call('city=Paris', 'res_b')], [entry('city=Paris', 'rB'), entry('city=Rome', 'rA')]],
+  // G-472 / thr-0056 (store what ran): a refused call is stored as "]" and its
+  // raw text nowhere, so two refused calls under one id are one stored form,
+  // and the results answer them in row order. Before, the raw strings told
+  // them apart; no raw text is kept to do that now. Nothing runs either way.
+  const cases: [string, JsonObject[], JsonObject[], [string, string][]][] = [
+    ['A unreadable string, B {}; the row answers B ({}) first, then A (its string)', [call('city=Paris', 'res_a'), call({}, 'res_b')], [entry({}, 'rB'), entry('city=Paris', 'rA')], [['rB', 'res_b'], ['rA', 'res_a']]],
+    ['two raw-string calls (Rome, Paris), both refused and stored as "]"; the row answers Paris first, then Rome: answered in row order', [call('city=Rome', 'res_a'), call('city=Paris', 'res_b')], [entry('city=Paris', 'rB'), entry('city=Rome', 'rA')], [['rB', 'res_a'], ['rA', 'res_b']]],
   ];
-  for (const [label, calls, results] of cases) {
-    it(`${label}: each result answers the call with ITS arguments, never the other (unreadable arguments are never {})`, async () => {
+  for (const [label, calls, results, answered] of cases) {
+    it(`${label}: each result answers a call by what is stored, and nothing runs (unreadable arguments are never {})`, async () => {
       const r = rig({ tools: ['weather'], gated: [] });
       await r.session.thread().record([
         { type: 'user', content: 'go' },
@@ -311,7 +315,7 @@ describe('ruling 6 exact pass: ONE canonicaliser for arguments, readers and repl
 
       expect(r.ran).toEqual([]);
       const sent = (r.requests.at(-1)!.messages as JsonObject[]).find((row) => row.type === 'tool_result')!;
-      expect((sent.tool_results as JsonObject[]).map((e) => [e.result, e.tool_call_result_id])).toEqual([['rB', 'res_b'], ['rA', 'res_a']]);
+      expect((sent.tool_results as JsonObject[]).map((e) => [e.result, e.tool_call_result_id])).toEqual(answered);
     });
   }
 });
@@ -330,10 +334,14 @@ describe('G-418 copy key: arguments stored as strings (coordinator ruling on cal
     expect((await callsOf(r)).map((calls) => (calls as JsonObject[]).length)).toEqual([1, 1]);
   });
 
-  it('a Rome call and a Paris call stored as strings that are NOT JSON are two calls (never both keyed as {})', async () => {
+  it('a Rome call and a Paris call stored as strings that are NOT JSON are both stored as "]" (never {}), so the later one under the same id, the earlier still open, is a copy', async () => {
+    // G-472 / thr-0056: both are refused and stored as the marker, their raw
+    // text nowhere, so they are one stored call (was [1, 1] while the raw
+    // strings were kept and told them apart). Neither can run.
     const r = rig({ tools: ['weather'], gated: ['weather'] });
     await r.session.thread().record([{ type: 'user', content: 'go' }, stringStep('city=Rome', 'apr_r'), stringStep('city=Paris', 'apr_p')]);
-    expect((await callsOf(r)).map((calls) => (calls as JsonObject[]).length)).toEqual([1, 1]);
+    expect((await callsOf(r)).map((calls) => (calls as JsonObject[]).length)).toEqual([1, 0]);
+    expect((await callsOf(r))[0]).toMatchObject([{ arguments: ']', arguments_malformed: true }]);
   });
 
   it('the same unreadable string under the same id, the earlier call still open, is a copy', async () => {

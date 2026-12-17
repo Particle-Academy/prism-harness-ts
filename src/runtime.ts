@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { validateAgent } from './address.js';
 import type { JsonObject, JsonValue } from './json.js';
+import { isJsonObject } from './json.js';
 import { fenceRun, recordingInRun, withThreadSnapshots } from './thread.js';
 import type { Clock } from './store-task-source.js';
 import type { Thread, ThreadMessage } from './thread.js';
@@ -42,7 +43,8 @@ import {
   newResults,
   stepCalls,
   unusableCallRecord,
-  withoutRawArguments,
+  sealedCalls,
+  storedAsRun,
   type ToolCallRow,
   UNBOUND_APPROVAL_RESULT,
   NOT_OFFERED_RESULT,
@@ -1552,8 +1554,15 @@ export class AgentRuntime {
       // A client can hand back arguments it could not parse. Such a call is
       // recorded with none, asks nobody and runs nothing: the model is told.
       const unusable = new Set<LlmToolCall>();
-      const toolCalls = responseToolCalls(response.toolCalls).map((call) => {
-        const usable = usableArguments(call.arguments);
+      // A call is refused, too, when the provider item it is read from carries
+      // arguments core refuses (G-494): the stored row says so, so it never runs.
+      const received = responseToolCalls(response.toolCalls);
+      const refusedByItems = sealedCalls(
+        received.map((call) => ({ id: call.id, result_id: call.resultId ?? null, arguments: call.arguments as unknown })),
+        isJsonObject(response.additionalContent) ? response.additionalContent as JsonObject : null,
+      ).refused;
+      const toolCalls = received.map((call, at) => {
+        const usable = refusedByItems.has(at) ? null : usableArguments(call.arguments);
         if (usable !== null) return usable === call.arguments ? call : { ...call, arguments: usable };
         const recorded: LlmToolCall = { ...call, arguments: {} };
         unusable.add(recorded);
@@ -1616,11 +1625,10 @@ export class AgentRuntime {
       // text the model sent is never stored, and the record never runs.
       if (unusable.size > 0) {
         row.tool_calls = (row.tool_calls as ToolCallRow[]).map((call, at) => (unusable.has(toolCalls[at]!) ? unusableCallRecord(call) : call));
-        // Nor in the provider-native items kept for the replay (G-472): an
-        // item naming such a call keeps the marker in place of its arguments.
-        const kept = row.additional_content;
-        if (kept !== null && typeof kept === 'object' && !Array.isArray(kept)) row.additional_content = withoutRawArguments(kept, toolCalls.filter((call) => unusable.has(call)));
       }
+      // Nor in the provider-native items kept for the replay (G-472,
+      // thr-0056; G-494): each call item holds what its call runs with.
+      Object.assign(row, storedAsRun(row));
       if (requests.length > 0) {
         row.harness_tool_names = offered.map(tool => tool.name);
         // The steps this run has used, its children's included, which its

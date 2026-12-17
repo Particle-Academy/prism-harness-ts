@@ -192,29 +192,157 @@ export function unusableCallRecord(call: ToolCallRow): ToolCallRow {
 }
 
 /**
- * A runtime row's provider-native content (Responses output_items, Anthropic
- * content_blocks, any other replay metadata) without the raw argument text of
- * the calls whose arguments were unusable (G-472, thr-0055): every argument
- * field (`arguments`, `input`, `args`) of an item naming one of those calls by
- * id, and every value anywhere equal to one of the raw values, becomes the
- * marker. The raw text is never persisted. @internal
+ * The item types that carry a call the harness runs (G-494), and the
+ * top-level fields its arguments are read from. A nested `function.arguments`
+ * is read too, on every one of them.
  */
-export function withoutRawArguments(content: JsonObject, calls: readonly { id: string; arguments: unknown }[]): JsonObject {
-  if (calls.length === 0) return content;
-  const ids = new Set(calls.map((call) => call.id).filter((id) => id !== ''));
-  const raw = new Set(calls.map((call) => JSON.stringify(call.arguments ?? null)));
-  const scrub = (value: JsonValue): JsonValue => {
-    if (raw.has(JSON.stringify(value)) && value !== null && value !== '') return UNUSABLE_ARGUMENTS_RECORD;
-    if (Array.isArray(value)) return value.map(scrub);
-    if (!isObject(value)) return value;
-    const names = [value.id, value.call_id, value.tool_call_id].some((id) => typeof id === 'string' && ids.has(id));
-    const out: JsonObject = {};
-    for (const [key, entry] of Object.entries(value) as [string, JsonValue][]) {
-      out[key] = names && (key === 'arguments' || key === 'input' || key === 'args') ? UNUSABLE_ARGUMENTS_RECORD : scrub(entry);
+const CALL_ITEMS: Readonly<Record<string, readonly string[]>> = {
+  function_call: ['arguments'],
+  tool_use: ['input', 'partial_json'],
+  function: [],
+};
+
+/** The provider-native lists of a row's additional content. */
+const ITEM_LISTS = ['output_items', 'content_blocks', 'tool_calls'] as const;
+
+/** A call as sealing reads it: its ids and the arguments it arrived with. */
+type SealCall = { id: string; result_id: string | null; arguments: unknown; arguments_malformed?: unknown };
+
+/**
+ * An assistant row's calls and provider-native content as STORED (G-472,
+ * thr-0056; G-494), the reference's UnusableArguments::sealed() spelled the
+ * same: what ran, never the model's text, and never decided by matching values.
+ *
+ * Only the items that carry a call the harness runs are read (a Responses
+ * `function_call`, an Anthropic `tool_use`, a Chat Completions `function`
+ * entry), each tied to its call the way its provider ties them: a Responses
+ * item by `call_id` (the call's result id), then `id`; a block or a Chat entry
+ * by `id`; when calls repeat an identity, the first one no earlier item took.
+ * Every arguments field such an item carries, a nested `function.arguments`
+ * included, holds its call's stored form in the form the provider carries it
+ * (JSON text where the field is text, the object where it is an object), or
+ * UNUSABLE_ARGUMENTS_RECORD when the call is refused. An item no call claims
+ * is sealed on its own value. Every other item (a custom tool's free-text
+ * `input`, any unrelated `{}`) is kept exactly as written.
+ *
+ * A call is refused when its own arguments are unusable, when it is already
+ * flagged, or when an item names it and carries refused arguments in the
+ * field its call is read from (a nested `function.arguments` decides only on
+ * a `function` entry). `refused` lists those calls by index.
+ * @internal
+ */
+export function sealedCalls<T extends SealCall>(calls: readonly T[], content: JsonObject | null): { refused: Set<number>; content: JsonObject | null } {
+  const refused = new Set<number>();
+  calls.forEach((call, k) => { if (call.arguments_malformed === true || usableArguments(call.arguments) === null) refused.add(k); });
+  if (content === null) return { refused, content };
+  const claimed = new Set<number>();
+  const slots: { list: string; at: number; path: string[]; owner: number | null; value: JsonValue; usable: JsonObject | null }[] = [];
+  for (const list of ITEM_LISTS) {
+    const items = content[list];
+    if (!Array.isArray(items)) continue;
+    items.forEach((item, at) => {
+      if (!isObject(item) || typeof item.type !== 'string' || !Object.hasOwn(CALL_ITEMS, item.type)) return;
+      const type = item.type;
+      const owner = itemOwner(item, type, calls, claimed);
+      const fields: [string[], JsonValue, boolean][] = [];
+      for (const field of CALL_ITEMS[type]!) {
+        if (Object.hasOwn(item, field) && item[field] !== null) fields.push([[field], item[field]!, true]);
+      }
+      if (isObject(item.function) && Object.hasOwn(item.function, 'arguments') && item.function.arguments !== null) {
+        // A Chat Completions entry's call is read from here; on any other
+        // item it is a copy, never what decides the call.
+        fields.push([['function', 'arguments'], item.function.arguments!, type === 'function']);
+      }
+      for (const [path, value, decides] of fields) {
+        const usable = usableArguments(value);
+        if (decides && usable === null) {
+          if (owner !== null) refused.add(owner);
+          for (const name of [item.id, item.call_id]) {
+            if (typeof name !== 'string' || name === '') continue;
+            calls.forEach((call, k) => { if (call.id === name || call.result_id === name) refused.add(k); });
+          }
+        }
+        slots.push({ list, at, path, owner, value, usable });
+      }
+    });
+  }
+  if (slots.length === 0) return { refused, content };
+
+  const out: JsonObject = { ...content };
+  for (const list of ITEM_LISTS) if (Array.isArray(content[list])) out[list] = [...(content[list] as JsonValue[])];
+  for (const { list, at, path, owner, value, usable } of slots) {
+    const source = owner !== null ? usableArguments(calls[owner]!.arguments) : usable;
+    const form: JsonValue = (owner !== null && refused.has(owner)) || source === null
+      ? UNUSABLE_ARGUMENTS_RECORD
+      // What ran, in the form the provider carries it.
+      : typeof value === 'string' ? JSON.stringify(source) : source;
+    const items = out[list] as JsonValue[];
+    const item = items[at] as JsonObject;
+    items[at] = path.length === 1 ? { ...item, [path[0]!]: form } : { ...item, function: { ...(item.function as JsonObject), arguments: form } };
+  }
+  return { refused, content: out };
+}
+
+/**
+ * The call an item belongs to, tied the way its provider ties them: a
+ * Responses item by `call_id` (the call's result id), then by `id`; an
+ * Anthropic block or a Chat Completions entry by `id`. When calls repeat an
+ * identity, each item takes the first such call no earlier item took.
+ */
+function itemOwner(item: JsonObject, type: string, calls: readonly SealCall[], claimed: Set<number>): number | null {
+  const keys: [string, (call: SealCall) => string | null][] = type === 'function_call'
+    ? [['call_id', (call) => call.result_id], ['id', (call) => call.id]]
+    : [['id', (call) => call.id]];
+  for (const [field, of] of keys) {
+    const name = item[field];
+    if (typeof name !== 'string' || name === '') continue;
+    let first: number | null = null;
+    for (let k = 0; k < calls.length; k++) {
+      if (of(calls[k]!) !== name) continue;
+      first ??= k;
+      if (!claimed.has(k)) { claimed.add(k); return k; }
     }
-    return out;
-  };
-  return scrub(content) as JsonObject;
+    if (first !== null) return first;
+  }
+  return null;
+}
+
+/**
+ * A row as it is STORED (G-472, thr-0056: store what ran), whoever writes it:
+ * each call's arguments as what it runs with, its decoded object ("", null,
+ * [], {} and "0" as {}), or UNUSABLE_ARGUMENTS_RECORD flagged
+ * `arguments_malformed` when it is refused; its provider items sealed by
+ * sealedCalls(); each result entry's `args` as what ran. No raw argument text
+ * is persisted.
+ * @internal
+ */
+export function storedAsRun(message: JsonObject): JsonObject {
+  if (message.type === 'assistant') {
+    const rows = Array.isArray(message.tool_calls) ? message.tool_calls : [];
+    const content = isObject(message.additional_content) ? message.additional_content : null;
+    if (!rows.some(isObject) && content === null) return message;
+    const calls = rows.map((call) => (isObject(call)
+      ? { id: text(call.id), result_id: typeof call.result_id === 'string' ? call.result_id : null, arguments: call.arguments, arguments_malformed: call.arguments_malformed }
+      : { id: '', result_id: null, arguments: {} }));
+    const sealed = sealedCalls(calls, content);
+    const next: JsonObject = { ...message };
+    if (Array.isArray(message.tool_calls)) {
+      next.tool_calls = rows.map((call, k) => {
+        if (!isObject(call)) return call;
+        if (sealed.refused.has(k)) return unusableCallRecord(call as unknown as ToolCallRow) as unknown as JsonObject;
+        return { ...call, arguments: usableArguments(call.arguments)! };
+      });
+    }
+    if (content !== null) next.additional_content = sealed.content;
+    return next;
+  }
+  if (message.type === 'tool_result' && Array.isArray(message.tool_results) && message.tool_results.some((entry) => isObject(entry) && Object.hasOwn(entry, 'args'))) {
+    return {
+      ...message,
+      tool_results: message.tool_results.map((entry) => (isObject(entry) && Object.hasOwn(entry, 'args') ? { ...entry, args: usableArguments(entry.args) ?? {} } : entry)),
+    };
+  }
+  return message;
 }
 
 export function toolResultEntry(call: ToolCallInput, result: string): ToolResultEntry {
