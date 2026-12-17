@@ -96,13 +96,14 @@ describe('A3: ONE assignment of results to calls, for the readers and for what i
     await r.session.thread().record([result('x', 'echo', { d: 1 }, 'second')]);
     // The readers: row 1 answers A; row 2 is A's again (its own arguments); B is open.
     expect(stepAnswers(await r.session.thread().readerRows(), 1)).toEqual(['result', null]);
-    await r.agent.send(r.session, 'next');
+    // G-540 (thr-0049): the readers give A the result computed for {d:9},
+    // which contradicts A's own arguments. Sent in order it would answer A
+    // with another call's result, so the request is refused and nothing is
+    // sent; nothing runs.
+    await expect(r.agent.send(r.session, 'next')).rejects.toMatchObject({ code: 'duplicate_tool_call_id' });
 
     expect(r.ran).toEqual([]);
-    // What is sent: A's first result; 'second' is A's again (its own
-    // arguments), so it is not sent; B has no outcome, so the new message
-    // denies it as replaced.
-    expect(answers(r.requests.at(-1)!)).toEqual([{ calls: ['x', 'x_1'], results: [['x', 'first'], ['x_1', 'Tool call was not run because a later step replaced it']] }]);
+    expect(r.requests).toEqual([]);
   });
 
   it('two identical gated calls, a host result before the decision, a spent run: each call is sent ONE answer (the #108 shape on main)', async () => {

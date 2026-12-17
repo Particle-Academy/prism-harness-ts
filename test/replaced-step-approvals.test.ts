@@ -348,13 +348,20 @@ describe("G-397: a step's own results are counted through the end of the thread"
     await recordStep(r.session, [[echo('c1', 3), 'apr_l'], [echo('c1', 4), 'apr_m']]);
     await r.session.thread().record([toolResultRow([toolResultEntry({ id: 'c1', name: 'echo', arguments: { n: 1 } }, 'forged:1')])]);
     await recordDecisions(r.session, [{ approvalId: 'apr_l', approved: true }, { approvalId: 'apr_m', approved: true }]);
-    await r.agent.send(r.session, '');
-    await r.agent.send(r.session, '');
+    const sent = r.requests;
+    const codes: unknown[] = [];
+    for (let k = 0; k < 2; k += 1) await r.agent.send(r.session, '').then(() => codes.push(null), (error: { code?: unknown }) => codes.push(error.code));
 
     expect(r.ran).toEqual([]);
     expect(await replacedFor(r.session, 1)).toBe(1);
     expect(await outcomesOf(r.session, 3)).toEqual([]);
     expect(await outcomesOf(r.session, 4)).toEqual([REPEATED]);
+    // G-540: the forged result, which the readers give the later step's
+    // first call, carries another call's arguments. Sent in order it would
+    // answer that call with another's result, so the request is refused and
+    // nothing is sent.
+    expect(codes).toEqual(['duplicate_tool_call_id', 'duplicate_tool_call_id']);
+    expect(r.requests).toBe(sent);
   });
 });
 
