@@ -46,6 +46,8 @@ import {
   startedRow,
   isStartedRow,
   ANSWERS_STEP_KEY,
+  STARTED_KEY,
+  standingDecisionAt,
   UNSTARTED_RESULT,
   START_DENIED_RESULT,
   unansweredUngatedCalls,
@@ -1811,13 +1813,22 @@ export class AgentRuntime {
       // from the parent, and a refusal withdraws it (G-479).
       const child = await live.isLinkedChild();
       let revoked: HarnessError | null = null;
-      // The runs this step's approvals were already decided into (G-500): a
-      // run that began resolving the step writes a started row, under its own
-      // run id, before any call of it runs. If one of them has since ended
-      // FAILED, the approvals it consumed never run in a later run, whether
-      // or not that run managed to write the step's answers: approval, then
-      // its run, then that run's status, read from the durable record.
-      const consumedByFailedRun = await this.#consumedByFailedRun(live, thread, work.position, runId);
+      // The run each approval was already decided into (G-500): a run that
+      // resolves the step's decisions writes a started row for an approved
+      // call, under its own run id, before that call runs, so every decision
+      // standing in a row BEFORE that started row was read by that run. If
+      // the run has since ended FAILED, the approvals it consumed never run in
+      // a later run, whether or not it managed to write the step's answers:
+      // approval, then its run, then that run's status, read from the durable
+      // record. A decision recorded after it was never that run's.
+      const failedRunStart = await this.#failedRunStart(live, thread, work.position, runId);
+      const decisionRows = failedRunStart === null ? [] : await thread.readerRows();
+      const consumedByFailedRun = (approvalId: string): boolean => {
+        if (failedRunStart === null) return false;
+        const at = standingDecisionAt(decisionRows, approvalId);
+
+        return at !== null && at < failedRunStart;
+      };
 
       for (const [index, call] of work.calls.entries()) {
         const input = { id: call.id, name: call.name, arguments: call.arguments, resultId: call.result_id };
@@ -1866,7 +1877,7 @@ export class AgentRuntime {
           const entry = toolResultEntry(input, CHILD_RUN_REVOKED_RESULT);
           steps?.toolResult(call.id, entry.result, { ok: false, code: 'tool_call_refused', refused: true });
           resolved.push({ entry, at, started: false });
-        } else if (decision?.approved === true && approvalId !== undefined && consumedByFailedRun) {
+        } else if (decision?.approved === true && approvalId !== undefined && consumedByFailedRun(approvalId)) {
           this.#toolDecision('tool_denied', live, runId, input, declared, 'policy');
           const entry = toolResultEntry(input, FAILED_RUN_APPROVAL_RESULT);
           steps?.toolResult(call.id, entry.result, { ok: false, code: 'approval_denied', refused: true });
@@ -1947,22 +1958,30 @@ export class AgentRuntime {
   }
 
   /**
-   * Whether an earlier run that began resolving the step at `position` (it
-   * wrote a started row for one of its calls) has since ended failed, by the
-   * durable record (G-500). The current run's own rows never count.
+   * The row index of the LAST started row an earlier run wrote for an
+   * APPROVED call of the step at `position` (one it resolved from the step's
+   * decisions), among runs that have since ended failed by the durable
+   * record (G-500); null when there is none. The current run's own rows, and
+   * a started row for a call that needed no approval (written before any
+   * decision), never count.
    */
-  async #consumedByFailedRun(session: Session, thread: Thread, position: number, runId: string): Promise<boolean> {
-    const runs = new Set<string>();
+  async #failedRunStart(session: Session, thread: Thread, position: number, runId: string): Promise<number | null> {
+    const starts = new Map<string, number>();
     for (const entry of await thread.messages()) {
-      const answers = entry.message[ANSWERS_STEP_KEY];
       if (entry.runId === null || entry.runId === runId || !isStartedRow(entry.message)) continue;
-      if (isJsonObject(answers) && answers.position === position) runs.add(entry.runId);
+      const answers = entry.message[ANSWERS_STEP_KEY];
+      const started = entry.message[STARTED_KEY];
+      if (!isJsonObject(answers) || answers.position !== position) continue;
+      if (!isJsonObject(started) || typeof started.approval_id !== 'string') continue;
+      // The row at index i is at thread position i + 1.
+      starts.set(entry.runId, Math.max(starts.get(entry.runId) ?? -1, entry.position - 1));
     }
-    for (const run of runs) {
-      if (await session.runEndedFailed(run)) return true;
+    let latest: number | null = null;
+    for (const [run, at] of starts) {
+      if (await session.runEndedFailed(run)) latest = Math.max(latest ?? -1, at);
     }
 
-    return false;
+    return latest;
   }
 
   /**

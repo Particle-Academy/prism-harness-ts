@@ -1018,6 +1018,17 @@ function standingDecisions$(rows: readonly JsonObject[]): Map<string, ApprovalDe
 }
 
 /**
+ * The index of the row that holds the decision STANDING for `approvalId`
+ * (see turnDecisions()), or null when none stands (G-500: which run an
+ * approval was decided into).
+ *
+ * @internal
+ */
+function standingDecisionAt$(rows: readonly JsonObject[], approvalId: string): number | null {
+  return rowIndex(rows).standing.get(approvalId)?.at ?? null;
+}
+
+/**
  * Whether a decision recorded after `earlier` is the answer (G-401, DECIDED:
  * denial wins): the FIRST answer stands,
  * except that a later DENIAL revokes an earlier approval of a call that has
@@ -1854,6 +1865,7 @@ export const markedOwner = ((...args: Parameters<typeof markedOwner$>) => readin
 export const stepAnswers = ((...args: Parameters<typeof stepAnswers$>) => reading(() => (stepAnswers$ as (...a: unknown[]) => unknown)(...args))) as typeof stepAnswers$;
 export const pausedStepIndex = ((...args: Parameters<typeof pausedStepIndex$>) => reading(() => (pausedStepIndex$ as (...a: unknown[]) => unknown)(...args))) as typeof pausedStepIndex$;
 export const turnDecisions = ((...args: Parameters<typeof turnDecisions$>) => reading(() => (turnDecisions$ as (...a: unknown[]) => unknown)(...args))) as typeof turnDecisions$;
+export const standingDecisionAt = ((...args: Parameters<typeof standingDecisionAt$>) => reading(() => (standingDecisionAt$ as (...a: unknown[]) => unknown)(...args))) as typeof standingDecisionAt$;
 export const standingDecisions = ((...args: Parameters<typeof standingDecisions$>) => reading(() => (standingDecisions$ as (...a: unknown[]) => unknown)(...args))) as typeof standingDecisions$;
 export const revocableApprovalIds = ((...args: Parameters<typeof revocableApprovalIds$>) => reading(() => (revocableApprovalIds$ as (...a: unknown[]) => unknown)(...args))) as typeof revocableApprovalIds$;
 export const approvalToolScope = ((...args: Parameters<typeof approvalToolScope$>) => reading(() => (approvalToolScope$ as (...a: unknown[]) => unknown)(...args))) as typeof approvalToolScope$;
