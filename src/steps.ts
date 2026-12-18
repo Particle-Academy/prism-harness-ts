@@ -264,8 +264,9 @@ export class RunStepTagger {
     this.#emit('error', { error: { code, message: RUN_STEP_ERROR_MESSAGE } });
   }
 
-  stepFinish(text: string): void {
-    this.#emit('step_finish', { text });
+  /** `blank`: the model step was a blank end_turn; carried on run.stepped only. */
+  stepFinish(text: string, blank = false): void {
+    this.#emit('step_finish', { text }, performance.now(), RUN_STEP_CONTRACT_VERSION, blank);
   }
 
   /**
@@ -287,7 +288,7 @@ export class RunStepTagger {
     this.#emit('plan_updated', data as unknown as Record<string, unknown>, performance.now(), PLAN_CONTRACT_VERSION);
   }
 
-  #emit(type: RunStepType, data: Record<string, unknown>, observedAt = performance.now(), contractVersion: string = RUN_STEP_CONTRACT_VERSION): void {
+  #emit(type: RunStepType, data: Record<string, unknown>, observedAt = performance.now(), contractVersion: string = RUN_STEP_CONTRACT_VERSION, blank = false): void {
     const runId = this.#runId;
 
     if (runId === null) throw new Error('A run step was emitted before its run was bound.');
@@ -325,6 +326,7 @@ export class RunStepTagger {
       parentRunId: step.parentRunId,
       rootRunId: step.rootRunId,
       step,
+      blank,
       ...(this.#harnessAgent === null ? {} : { harnessAgent: this.#harnessAgent }),
     });
   }

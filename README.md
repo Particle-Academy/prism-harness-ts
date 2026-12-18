@@ -586,6 +586,100 @@ The step, cost, and assistant response are recorded before the error is raised.
 Tools requested by that response are refused, with no pending approval authority,
 so approving or resuming later cannot execute them. A new turn can still be sent.
 
+## Blank end_turn: an answer with nothing in it
+
+A provider can end a step cleanly with nothing in it, most often straight after tool
+results. That means no text a person can see, no tool call, sometimes only a thinking
+block. The run used to complete as `stop` with an empty answer. Now that step is
+**blank**, and the run handles it in three ways:
+
+- **It asks again, a bounded number of times.** The harness sends a continuation and
+  takes a new step through every normal gate: steps, time, cost and cancel. A cancel
+  is read first and always wins: no continuation is sent, and the run ends as a
+  cancelled run does (`finishReason` `budget_exhausted`, `stoppedBecause`
+  `cancelled`), not as `empty`. A continuation is written only while the run has
+  steps, time and money left; with any of them spent, none is written and the run
+  ends `empty`. The continuation is `continuation_text` (default
+  `Please continue.`), a constant from config, never built from the turn. It is
+  written only while the blank turn is still the thread's last row: when anything
+  else was recorded in between, nothing is written and the model is not asked again.
+  A step parked there stops the run with `parked_elsewhere` (it is never denied); any
+  other row ends the run `empty`. So a blank answer is asked again at most
+  `blank_continuations` times, whatever else writes to the thread.
+- **It ends `empty` when the continuations do not recover it.**
+  - `response.empty` is true, `response.outcome` is `empty`, `response.stopReason` is
+    `end_turn` and `response.isError` is false.
+  - The finish reason never reads as a clean stop: `response.finishReason`,
+    `run.finished`'s `finishReason` and the run row read `empty`.
+  - **Read `empty` or `outcome`.** A host that reads neither shows the person an empty
+    answer.
+- **It keeps the record honest.** The blank turn is kept in the thread, flagged
+  `harness_blank: true`. The continuation is stored as a user row with
+  `harness_origin: 'harness'` and `harness_reason: 'blank_end_turn'`, written by the
+  runtime, so it is never mistaken for the person's words. Only the runtime's own write
+  can set these keys: on a row recorded through `thread().record()` they read as absent.
+- **It sends the blank turn as `(no reply)`.** In what your client receives, a blank
+  turn the runtime recorded is one assistant message with the content `(no reply)`
+  (`BlankTurns.PLACEHOLDER`) and nothing else: no tool calls, no additional content,
+  no thinking. So the continuation never follows tool results directly. The same
+  holds when the conversation is replayed later, including the blank last turn of an
+  empty run, so live and replayed requests carry the same messages. The thread keeps
+  the turn as it was (empty, flagged); the placeholder is never stored. The row marks
+  are never sent to the client, and a row another writer recorded is sent as its own
+  content whatever keys it carries.
+
+```ts
+const modes = new ModeRegistry({
+  modes: {
+    chat: {
+      blank_continuations: 1,               // 0 (off) to 3; default 1
+      continuation_text: 'Please continue.',
+    },
+  },
+});
+
+await session.usingBlankContinuations(0);  // a run may LOWER it; asking for more is refused
+```
+
+A `blank_continuations` that is not a whole number from 0 to 3 (a string, a boolean, a
+fraction) and a `continuation_text` with nothing visible in it are refused with
+`mode_malformed` when the mode resolves, before any request. A session that asks for
+more than its mode allows is refused before its run begins.
+
+A step is blank when all of these hold:
+
+- it ended cleanly (finish reason `stop`, Anthropic `end_turn`);
+- it called no tool, client or provider-side (`provider_tool_calls` /
+  `provider_tool_results` empty);
+- the document, if one was asked for, is absent;
+- its text holds only these codepoints: U+0009 to U+000D, U+0020, U+00A0, U+200B to
+  U+200D, U+2060 and U+FEFF (`BlankTurns.INVISIBLE`).
+
+That set is the same one the PHP and Python harnesses use, never a language's own
+`trim()`. A length stop, a refusal and a pause are never blank, and neither is a string
+holding a lone surrogate.
+
+Every response and `run.finished` also carry the following. `run.continued` (`reason`,
+`attempt`, `max`, and no text) fires before each continuation.
+
+| field | values |
+|---|---|
+| `outcome` | `completed`, `empty`, `awaiting_approval`, `cancelled`, `max_steps`, `max_tokens`, `refusal`, `failed` |
+| `stopReason` | `end_turn`, `max_tokens`, `max_turn_requests`, `refusal`, `cancelled`; null when there is none |
+| `providerStopReason` | the provider's own stop reason; always null here, because `LlmResponse` carries no raw response |
+| `blankContinuations` | continuations the run took |
+
+A cancelled run (`budget_exhausted` with stop code `cancelled`) reads `cancelled` /
+`cancelled`. A run stopped by its step, time or cost budget reads `max_steps` /
+`max_turn_requests`; a run parked on approval reads `awaiting_approval` / `end_turn`.
+
+With `stepEvents` on, the `run.stepped` event for a blank step's `step_finish` has
+`blank: true`. Every other step has `false`. The flag is on the event, not in the
+step, so the step wire contract is unchanged.
+
+A blank **structured** step is continued the same way. One that stays blank ends
+`empty` with `structured: null`; its text is not checked against the schema.
+
 ## Approvals
 
 A mode names the tools a person must approve:

@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomBytes } from 'node:crypto';
+import { BlankTurns } from './blank-turns.js';
 import { ParticipantRef, SessionAddress } from './address.js';
 import { indexedStore, storeLockRank, StoreAddressIndex, underlyingStore } from './address-index.js';
 import { writeAsRun, type RunWriteFence } from './lease-write.js';
@@ -306,6 +307,30 @@ export class Session {
 
   async usingProvider(provider: string): Promise<this> {
     return this.#write('provider', provider);
+  }
+
+  /**
+   * The blank end_turn continuations this session's runs asked for, if they
+   * asked. Null: the mode's own limit. A stored value that is not
+   * a whole number from 0 to 3 reads as not asked.
+   */
+  async blankContinuations(): Promise<number | null> {
+    const limit = (await this.state()).blank_continuations;
+
+    return BlankTurns.isLimit(limit) ? limit : null;
+  }
+
+  /**
+   * Ask for fewer blank end_turn continuations than the mode allows.
+   * A LOWER bound only: a run that asks for more than its mode allows is
+   * refused when it starts, before any request, never given the larger number.
+   *
+   * @throws RangeError outside 0..3, or for anything but a whole number
+   */
+  async usingBlankContinuations(limit: number): Promise<this> {
+    if (!BlankTurns.isLimit(limit)) throw new RangeError(`blank_continuations must be a whole number from 0 to ${BlankTurns.MAX}.`);
+
+    return this.#write('blank_continuations', limit);
   }
 
   async state(): Promise<JsonObject> {
