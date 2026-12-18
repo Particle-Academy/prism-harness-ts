@@ -630,3 +630,121 @@ describe('G-430 an on-time answer\'s cost (parity with Python)', () => {
     expect(run.ledger.costUsd).toBe(0.25);
   });
 });
+
+/*
+ * A run whose session lease another worker took while its step was in flight
+ * writes no end and announces none, whether the step's own deadline or the
+ * run's time stopped it, or the client simply failed. The caller gets the
+ * lease loss. Entered as the real caller enters: the client, mid-step, lets a
+ * second worker on the same session take the lease (a new token).
+ */
+describe('a step stopped after the run lost its session lease', () => {
+  async function twoWorkers(): Promise<{ session: Session; other: Session }> {
+    const directory = await mkdtemp(join(tmpdir(), 'prism-harness-deadline-lease-'));
+    const harness = new PrismHarness({
+      drivers: { memory: () => new MemorySessionStore(), files: () => new FileSessionStore(directory) },
+      stores: { ephemeral: 'memory', durable: 'files' },
+    });
+    const session = harness.for({ type: 'User', id: 1 }).session('deadline');
+    await session.usingMode('chat');
+    await session.usingProvider('anthropic');
+    await session.usingModel('claude-sonnet-5-5');
+
+    return { session, other: harness.for({ type: 'User', id: 1 }).session('deadline') };
+  }
+
+  /** Another worker takes the session's lease (every entry of the run's has lapsed by its clock). */
+  async function takeOver(other: Session): Promise<void> {
+    await other.takeRunLease('run_other_worker', 5, Math.floor(Date.now() / 1000) + 3600, false);
+  }
+
+  function taking(other: Session, then: (request: LlmRequest) => Promise<LlmResponse>) {
+    return async (request: LlmRequest): Promise<LlmResponse> => {
+      await takeOver(other);
+      return await then(request);
+    };
+  }
+
+  function listening(): { bus: HarnessEvents; names: () => string[] } {
+    const events: HarnessEvent[] = [];
+    const bus = new HarnessEvents();
+    bus.listen((event) => events.push(event));
+    return { bus, names: () => events.map((event) => event.type) };
+  }
+
+  async function expectNothingLanded(session: Session, names: string[]): Promise<void> {
+    expect(names).not.toContain('run.failed');
+    expect(names).not.toContain('run.finished');
+    expect(names).not.toContain('run.cancelled');
+    const run = await session.run();
+    expect(run?.status).toBe('running');
+    expect(run !== null && Object.hasOwn(run, 'deadline_failure')).toBe(false);
+    expect(run !== null && Object.hasOwn(run, 'failure')).toBe(false);
+    expect((await session.thread().messages()).some((m) => m.message.type === 'assistant')).toBe(false);
+  }
+
+  it.each([
+    ['a client that hangs', () => hanging()],
+    ['a client that streams, then rejects', streamingUntilAborted('partial text')],
+  ] as const)('reports the lease loss for a step-bound stop of %s, landing nothing', async (_label, client) => {
+    const { session, other } = await twoWorkers();
+    const { bus, names } = listening();
+    const failure = await runtime(taking(other, client as (request: LlmRequest) => Promise<LlmResponse>), {}, undefined, bus)
+      .send(session.withStepDeadline(0.05), 'go', undefined, RunContext.root('lost-step', new RunBudget(10, null, 3600)))
+      .catch((error: unknown) => error);
+
+    expect(HarnessError.isLeaseLost(failure)).toBe(true);
+    expect((failure as HarnessError).code).toBe('session_lock_lost');
+    await expectNothingLanded(session, names());
+  });
+
+  it('reports the lease loss for a run-bound stop, landing nothing', async () => {
+    const { session, other } = await twoWorkers();
+    const { bus, names } = listening();
+    const failure = await runtime(taking(other, streamingUntilAborted('partial text')), {}, undefined, bus)
+      .send(session.withStepDeadline(840), 'go', undefined, RunContext.root('lost-run', new RunBudget(10, null, 1)))
+      .catch((error: unknown) => error);
+
+    expect(HarnessError.isLeaseLost(failure)).toBe(true);
+    expect((failure as HarnessError).code).toBe('session_lock_lost');
+    await expectNothingLanded(session, names());
+  });
+
+  it('reports the lease loss for an ordinary client failure, landing nothing', async () => {
+    const { session, other } = await twoWorkers();
+    const { bus, names } = listening();
+    const failure = await runtime(taking(other, async () => { throw new Error('provider down'); }), {}, undefined, bus)
+      .send(session, 'go')
+      .catch((error: unknown) => error);
+
+    expect(HarnessError.isLeaseLost(failure)).toBe(true);
+    expect((failure as HarnessError).code).toBe('session_lock_lost');
+    await expectNothingLanded(session, names());
+  });
+
+  it('still fails a run that holds its lease: run.failed and step_deadline_exceeded, as before', async () => {
+    const { session } = await twoWorkers();
+    const { bus, names } = listening();
+    const failure = await runtime(hanging, {}, undefined, bus)
+      .send(session.withStepDeadline(0.05), 'go', undefined, RunContext.root('held', new RunBudget(10, null, 3600)))
+      .catch((error: unknown) => error);
+
+    expect((failure as HarnessError).code).toBe('step_deadline_exceeded');
+    expect(names()).toContain('run.failed');
+    const run = await session.run();
+    expect(run?.status).toBe('failed');
+    expect(run?.deadline_failure).toBe('DOMException');
+  });
+
+  it('still fails a run that holds its lease on an ordinary client failure', async () => {
+    const { session } = await twoWorkers();
+    const { bus, names } = listening();
+    const failure = await runtime(async () => { throw new Error('provider down'); }, {}, undefined, bus)
+      .send(session, 'go')
+      .catch((error: unknown) => error);
+
+    expect((failure as Error).message).toBe('provider down');
+    expect(names()).toContain('run.failed');
+    expect((await session.run())?.status).toBe('failed');
+  });
+});
