@@ -783,22 +783,19 @@ export class AgentRuntime {
    * session's run awaiting its tool (as stored), nor when it was cancelled.
    * A failure is reported (class name only) and swallowed: the completion
    * stays recorded and its outcome is returned.
+   *
+   * Under the session lock with this agent's `lock_ttl` / `lock_wait`, as
+   * every other resume: the run's status and cancel flag are read again
+   * inside it, and a turn that takes the lock meanwhile runs after it.
    */
   async #resumeAfterTool(session: Session, target: ResumeTarget, actor: string | null): Promise<void> {
     try {
-      // The STORED status: run() reports a requested cancel as cancelled.
-      if (await session.runStatus(target.runId) !== 'awaiting_tool' || await session.cancelRequestedFor(target.runId)) return;
-      const runId = randomUUID();
-      const stored = target.resume;
-      const ledger = new RunLedger(runId, stored.startedAt);
-      ledger.recordSteps(stored.stepsUsed);
-      ledger.recordCost(stored.costUsd);
-      for (let unmetered = 0; unmetered < stored.unmeteredRuns; unmetered += 1) ledger.recordCost(null);
-      if (session.agent !== null && stored.agentSpend !== null) ledger.carryAgentSpend(session.agent, stored.agentSpend.cost_usd, stored.agentSpend.unmetered_runs);
-      let context = new RunContext(ledger, new RunBudget(stored.maxSteps, stored.maxCostUsd, stored.maxSeconds, stored.maxOutputTokensPerCall),
-        null, 0, { actor, turnId: stored.turnId });
-      if (stored.fallback !== null) context = context.withFallback(stored.fallback);
-      await this.#turn(session, '', stored.tools, context, [], undefined, { ...this.#observerStepping(context), runId });
+      await this.#holding(session, async (live) => {
+        // Decided again under the session lock, as stored: run() reports a
+        // requested cancel as cancelled.
+        if (await live.runStatus(target.runId) !== 'awaiting_tool' || await live.cancelRequestedFor(target.runId)) return;
+        await this.#resumeTurn(live, target, actor);
+      });
     } catch (error) {
       try {
         process.emitWarning(`prism-harness could not resume a turn after its pending tool settled: ${failureName(error)}.`);
@@ -806,6 +803,21 @@ export class AgentRuntime {
         // A host's warning handler that throws is the host's.
       }
     }
+  }
+
+  /** The resumed turn itself, run by #resumeAfterTool under the session lock. */
+  async #resumeTurn(session: Session, target: ResumeTarget, actor: string | null): Promise<void> {
+    const runId = randomUUID();
+    const stored = target.resume;
+    const ledger = new RunLedger(runId, stored.startedAt);
+    ledger.recordSteps(stored.stepsUsed);
+    ledger.recordCost(stored.costUsd);
+    for (let unmetered = 0; unmetered < stored.unmeteredRuns; unmetered += 1) ledger.recordCost(null);
+    if (session.agent !== null && stored.agentSpend !== null) ledger.carryAgentSpend(session.agent, stored.agentSpend.cost_usd, stored.agentSpend.unmetered_runs);
+    let context = new RunContext(ledger, new RunBudget(stored.maxSteps, stored.maxCostUsd, stored.maxSeconds, stored.maxOutputTokensPerCall),
+      null, 0, { actor, turnId: stored.turnId });
+    if (stored.fallback !== null) context = context.withFallback(stored.fallback);
+    await this.#turn(session, '', stored.tools, context, [], undefined, { ...this.#observerStepping(context), runId, locked: true });
   }
 
   /**
@@ -2262,6 +2274,9 @@ export class AgentRuntime {
           const parkedAt = pausedStepIndex(rows);
           if (parkedAt !== null && parkedAt >= history && isToolStep(rows[parkedAt]) && pendingApprovalIds(rows).length > 0) throw HarnessError.parkedElsewhere();
           if (session.agent !== null && ceiling !== null) run.ledger.assertAgentCeiling(session.agent, ceiling);
+          // Renewed before every attempt, as before every model step: a run
+          // that lost its lease makes no further attempt.
+          await this.#leases.get(runId)?.();
           continue;
         }
         if (plan !== null) {
@@ -3296,8 +3311,9 @@ export class AgentRuntime {
       const details = rateLimitDetails(failure);
       this.#limitWindows.observe(failed, details.rateLimits, true, details.retryAfter, this.#baseUrl(failed.provider));
     }
-    // G-285 is not on this base: the in-process cancel is what is read here.
-    if (reason === null || attempted.length > plan.retries || run.ledger.cancelled || run.ledger.exhaustion(run.budget) !== null) return null;
+    // A person's cancel, from this process or another (the durable flag), is
+    // read before every new attempt.
+    if (reason === null || attempted.length > plan.retries || await run.ledger.cancelRequested() || run.ledger.cancelled || run.ledger.exhaustion(run.budget) !== null) return null;
     const tag = { sessionKey: session.key(), runId, parentRunId: run.parentRunId, rootRunId: run.rootRunId, ...(session.agent === null ? {} : { harnessAgent: session.agent }) };
     const files = carriesProviderFiles(rows);
     for (const candidate of [plan.primary, ...plan.chain]) {
@@ -3315,6 +3331,8 @@ export class AgentRuntime {
         primaryMayStillBill: reason === 'stalled', cacheLost: true, at: new Date().toISOString(),
       });
       if (plan.backoffMs > 0) await this.#fallbackTimer.wait(plan.backoffMs);
+      // And again after the wait: a cancel during it makes no further attempt.
+      if (await run.ledger.cancelRequested() || run.ledger.cancelled) return null;
       plan.current = candidate;
 
       return candidate;
