@@ -18,7 +18,7 @@ import {
 
 // A refused call's provider items are sealed IN FULL, through the real store
 // path: an item that names the refused call keeps only its identity keys
-// (type, id, call_id, name, status, toolUseId) and its argument fields
+// (type, id, call_id, name, status, tool_use_id) and its argument fields
 // (`arguments`, `input`, `partial_json`, `args`, `parameters`, and a nested
 // `function`'s `name` and `arguments`), each argument field as the string
 // "]". Every other key of it, at any depth, is dropped. An item that names it

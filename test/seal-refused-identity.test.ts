@@ -16,8 +16,10 @@ import {
 } from '../src/index.js';
 
 // An item that names a refused call is stored with its identity keys and its
-// argument fields only. The identity keys are written out here by hand (an
-// oracle on the stored bytes, not a copy of the rule): every one of them is
+// argument fields only. The identity keys (type, id, call_id, name, status,
+// tool_use_id: the keys core reads to replay or pair a stored entry) are
+// written out here by hand (an oracle on the stored bytes, not a copy of the
+// rule): every one of them is
 // kept as given, each argument field is the STRING "]" (never an object), and
 // every other key is dropped at every depth. A row stored that way is then
 // sent again through the real prism-ts request maps (Anthropic, OpenAI
@@ -32,7 +34,7 @@ const RAW = 'RAWSECRET{"city": "Par';
 const MARK = 'RAWSECRET';
 
 /** The identity keys an item naming a refused call keeps, as given. */
-const IDENTITY_KEYS = ['type', 'id', 'call_id', 'name', 'status', 'toolUseId'] as const;
+const IDENTITY_KEYS = ['type', 'id', 'call_id', 'name', 'status', 'tool_use_id'] as const;
 
 class Recording extends MemorySessionStore {
   readonly kept: string[] = [];
@@ -75,14 +77,14 @@ describe('an item naming a refused call keeps only its identity and its sealed a
     });
   }
 
-  it('every identity key at once, and a Bedrock toolUse block named by its toolUseId alone', async () => {
+  it('every identity key at once is kept; a key off the list (a provider-specific id such as toolUseId) is dropped', async () => {
     const { row, held } = await recorded([call('fc_1', 'call_1', RAW), call('tu_1', null, RAW)], {
-      output_items: [{ type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'echo', status: 'completed', toolUseId: 'fc_1', arguments: RAW, raw_text: RAW }],
+      output_items: [{ type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'echo', status: 'completed', tool_use_id: 'fc_1', toolUseId: 'fc_1', arguments: RAW, raw_text: RAW }],
       content_blocks: [{ toolUse: { toolUseId: 'tu_1', name: 'echo', input: { city: RAW }, raw_text: RAW } }],
     });
     expect(row.additional_content).toEqual({
-      output_items: [{ type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'echo', status: 'completed', toolUseId: 'fc_1', arguments: ']' }],
-      content_blocks: [{ toolUse: { toolUseId: 'tu_1', name: 'echo', input: ']' } }],
+      output_items: [{ type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'echo', status: 'completed', tool_use_id: 'fc_1', arguments: ']' }],
+      content_blocks: [{ toolUse: { name: 'echo', input: ']' } }],
     });
     expect(withMark(held)).toEqual([]);
   });
