@@ -182,8 +182,16 @@ export function assistantRow(
   };
 }
 
-/** The keys a refused call's row keeps besides its id, name, arguments and flag: the row's own shape. */
-const CALL_ROW_KEYS = ['result_id', 'reasoning_id', 'reasoning_summary'] as const;
+/**
+ * Set (true) by the harness on a refused call's row when the call was a
+ * provider's own server or MCP tool use, whose item is not stored: the row
+ * keeps the call refused, and it is never sent back to a provider, as a call
+ * or as an answer (requestView).
+ */
+export const PROVIDER_TOOL_KEY = 'harness_provider_tool';
+
+/** The keys a refused call's row keeps besides its id, name, arguments and flag: the row's own shape, and the harness's own flag. */
+const CALL_ROW_KEYS = ['result_id', 'reasoning_id', 'reasoning_summary', PROVIDER_TOOL_KEY] as const;
 
 /**
  * A call whose arguments are unusable, as it is recorded and viewed (round 18,
@@ -193,7 +201,12 @@ const CALL_ROW_KEYS = ['result_id', 'reasoning_id', 'reasoning_summary'] as cons
  */
 export function unusableCallRecord(call: ToolCallRow): ToolCallRow {
   const out: Record<string, unknown> = { id: call.id, name: call.name, arguments: UNUSABLE_ARGUMENTS_RECORD, arguments_malformed: true };
-  for (const key of Object.keys(call)) if ((CALL_ROW_KEYS as readonly string[]).includes(key)) out[key] = (call as Record<string, unknown>)[key];
+  for (const key of Object.keys(call)) {
+    if (!(CALL_ROW_KEYS as readonly string[]).includes(key)) continue;
+    const value = (call as Record<string, unknown>)[key];
+    // The harness's own flag is kept only as it writes it.
+    if (key !== PROVIDER_TOOL_KEY || value === true) out[key] = value;
+  }
   return out as unknown as ToolCallRow;
 }
 
@@ -252,10 +265,11 @@ type SealCall = { id: string; result_id: string | null; arguments: unknown; argu
  * a `function` entry). `refused` lists those calls by index.
  * @internal
  */
-export function sealedCalls<T extends SealCall>(calls: readonly T[], content: JsonObject | null): { refused: Set<number>; content: JsonObject | null } {
+export function sealedCalls<T extends SealCall>(calls: readonly T[], content: JsonObject | null): { refused: Set<number>; content: JsonObject | null; providerTools: Set<number> } {
+  const providerTools = new Set<number>();
   const refused = new Set<number>();
   calls.forEach((call, k) => { if (call.arguments_malformed === true || usableArguments(call.arguments) === null) refused.add(k); });
-  if (content === null) return { refused, content };
+  if (content === null) return { refused, content, providerTools };
   // The calls an item names under EITHER identity (G-503, crossed too: its
   // call_id or id equal to a call's id or result id). Only refusal reads it;
   // a usable call is owned only uncrossed (itemOwner).
@@ -307,7 +321,7 @@ export function sealedCalls<T extends SealCall>(calls: readonly T[], content: Js
       slots.push({ list, at, path: ['function', 'arguments'], owner: null, value: item.function.arguments!, usable: null, names });
     }
   }
-  if (slots.length === 0) return { refused, content: sealedInFull(content, calls, refused) };
+  if (slots.length === 0) return { refused, content: sealedInFull(content, calls, refused, providerTools), providerTools };
 
   const out: JsonObject = { ...content };
   for (const list of ITEM_LISTS) if (Array.isArray(content[list])) out[list] = [...(content[list] as JsonValue[])];
@@ -323,7 +337,7 @@ export function sealedCalls<T extends SealCall>(calls: readonly T[], content: Js
     const item = items[at] as JsonObject;
     items[at] = path.length === 1 ? { ...item, [path[0]!]: form } : { ...item, function: { ...(item.function as JsonObject), arguments: form } };
   }
-  return { refused, content: sealedInFull(out, calls, refused) };
+  return { refused, content: sealedInFull(out, calls, refused, providerTools), providerTools };
 }
 
 /**
@@ -461,13 +475,13 @@ function sameForm(form: JsonObject, value: JsonObject): boolean {
  * does (a call item inside a wrapper) and otherwise kept. A value past the
  * depth ceiling is sealed whole. Unchanged values keep their identity.
  */
-function sealValue(value: JsonValue, identities: ReadonlySet<string>, depth: number, dropped: Set<string>): JsonValue | typeof DROP {
+function sealValue(value: JsonValue, identities: ReadonlySet<string>, depth: number, dropped: Set<string>, server: Set<string>): JsonValue | typeof DROP {
   if (Array.isArray(value)) {
     if (depth >= SEAL_DEPTH) return UNUSABLE_ARGUMENTS_RECORD;
     let changed = false;
     const out: JsonValue[] = [];
     for (const entry of value) {
-      const next = sealValue(entry, identities, depth + 1, dropped);
+      const next = sealValue(entry, identities, depth + 1, dropped, server);
       if (next !== entry) changed = true;
       if (next !== DROP) out.push(next);
     }
@@ -478,7 +492,10 @@ function sealValue(value: JsonValue, identities: ReadonlySet<string>, depth: num
   const { texts, deep } = linksOf(value, depth);
   if (deep || texts.some((name) => identities.has(name))) {
     if (leftOut(value)) {
-      if (typeof value.id === 'string' && value.id !== '') dropped.add(value.id);
+      if (typeof value.id === 'string' && value.id !== '') {
+        dropped.add(value.id);
+        if (typeof value.type === 'string' && DROPPED_TYPES.has(value.type)) server.add(value.id);
+      }
       return DROP;
     }
     const form = sealedForm(value);
@@ -487,7 +504,7 @@ function sealValue(value: JsonValue, identities: ReadonlySet<string>, depth: num
   let changed = false;
   const out: JsonObject = {};
   for (const [key, inner] of Object.entries(value)) {
-    const next = sealValue(inner!, identities, depth + 1, dropped);
+    const next = sealValue(inner!, identities, depth + 1, dropped, server);
     if (next !== inner) changed = true;
     if (next !== DROP) out[key] = next;
   }
@@ -566,17 +583,20 @@ function closeRefused(calls: readonly SealCall[], content: JsonObject, refused: 
  * or left out together with the results paired with it. A key whose whole
  * value is left out is not stored.
  */
-function sealedInFull(content: JsonObject, calls: readonly SealCall[], refused: ReadonlySet<number>): JsonObject {
+function sealedInFull(content: JsonObject, calls: readonly SealCall[], refused: ReadonlySet<number>, providerTools: Set<number>): JsonObject {
   const identities = refusedIdentities(calls, refused);
   if (identities.size === 0) return content;
   const dropped = new Set<string>();
+  const server = new Set<string>();
   let changed = false;
   let out: JsonObject = {};
   for (const [key, value] of Object.entries(content)) {
-    const next = sealValue(value!, identities, 1, dropped);
+    const next = sealValue(value!, identities, 1, dropped, server);
     if (next !== value) changed = true;
     if (next !== DROP) out[key] = next;
   }
+  // The refused calls whose server or MCP tool use was left out.
+  refused.forEach((k) => { if ([calls[k]?.id, calls[k]?.result_id].some((name) => typeof name === 'string' && server.has(name))) providerTools.add(k); });
   if (dropped.size > 0) {
     const paired: JsonObject = {};
     for (const [key, value] of Object.entries(out)) {
@@ -662,7 +682,10 @@ export function storedAsRun(given: JsonObject): JsonObject {
     if (Array.isArray(message.tool_calls)) {
       next.tool_calls = rows.map((call, k) => {
         if (!isObject(call)) return call;
-        if (sealed.refused.has(k)) return unusableCallRecord(call as unknown as ToolCallRow) as unknown as JsonObject;
+        if (sealed.refused.has(k)) {
+          const record = unusableCallRecord(call as unknown as ToolCallRow) as unknown as JsonObject;
+          return sealed.providerTools.has(k) ? { ...record, [PROVIDER_TOOL_KEY]: true } : record;
+        }
         return { ...call, arguments: usableArguments(call.arguments)! };
       });
     }
@@ -838,7 +861,47 @@ export function turnSteps(rows: readonly JsonObject[]): number {
  * @internal
  */
 function requestView$(rows: readonly JsonObject[]): JsonObject[] {
-  return threadView(withoutRepeatedItemIds(placedRows(rows).filter((row) => !isNoRow(row)).map((row) => (row.harness === true || row.type !== 'assistant' ? row : withoutHostToolItems(row)))));
+  return threadView(withoutRepeatedItemIds(withoutProviderToolCalls(placedRows(rows)).filter((row) => !isNoRow(row)).map((row) => (row.harness === true || row.type !== 'assistant' ? row : withoutHostToolItems(row)))));
+}
+
+/**
+ * The placed rows without any call the harness flagged as a provider's own
+ * server or MCP tool use (PROVIDER_TOOL_KEY), nor any result answering one:
+ * such a call is never sent back as a client call, and no answer is sent for
+ * it. A result row left with no result is not sent, nor an assistant row left
+ * with no call, no text and no provider items.
+ */
+function withoutProviderToolCalls(rows: readonly JsonObject[]): JsonObject[] {
+  const ids = new Set<string>();
+  for (const row of rows) {
+    if (row.type !== 'assistant' || !Array.isArray(row.tool_calls)) continue;
+    for (const call of row.tool_calls) {
+      if (!isObject(call) || call[PROVIDER_TOOL_KEY] !== true) continue;
+      for (const name of [call.id, call.result_id]) if (typeof name === 'string' && name !== '') ids.add(name);
+    }
+  }
+  if (ids.size === 0) return [...rows];
+  const out: JsonObject[] = [];
+  for (const row of rows) {
+    if (row.type === 'assistant' && Array.isArray(row.tool_calls)) {
+      const calls = row.tool_calls.filter((call) => !(isObject(call) && call[PROVIDER_TOOL_KEY] === true));
+      if (calls.length === row.tool_calls.length) { out.push(row); continue; }
+      const additional = isObject(row.additional_content) ? row.additional_content : {};
+      const items = ITEM_LISTS.some((list) => Array.isArray(additional[list]) && (additional[list] as JsonValue[]).length > 0);
+      if (calls.length === 0 && (typeof row.content !== 'string' || row.content === '') && !items) continue;
+      out.push({ ...row, tool_calls: calls });
+      continue;
+    }
+    if (row.type === 'tool_result' && Array.isArray(row.tool_results)) {
+      const results = row.tool_results.filter((entry) => !(isObject(entry) && ((typeof entry.tool_call_id === 'string' && ids.has(entry.tool_call_id)) || (typeof entry.tool_call_result_id === 'string' && ids.has(entry.tool_call_result_id)))));
+      if (results.length === row.tool_results.length) { out.push(row); continue; }
+      if (results.length === 0) continue;
+      out.push({ ...row, tool_results: results });
+      continue;
+    }
+    out.push(row);
+  }
+  return out;
 }
 
 /**
