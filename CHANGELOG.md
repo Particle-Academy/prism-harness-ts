@@ -20,6 +20,12 @@
   offered for one never asked about. Each answer is streamed as a tool
   result, and the continuation is offered only the tools the step asked
   about, each needing a person. A new message still replaces the step.
+- A batch with a denial also denies, with the same text, each approval an
+  earlier version recorded on that step and the batch does not name, so the
+  resume answers the whole step.
+- A step this version parked that has lost its record of unsupplied calls is
+  refused, never answered deny-only: every decision on it, a denial
+  included, is refused `offer_probe_required` with nothing written.
 - `offer_probe_required` now has one meaning: this refusal.
 - A resume answers only the paused step it judged: when the paused step read
   under the session lock is not that step, the resume is refused
