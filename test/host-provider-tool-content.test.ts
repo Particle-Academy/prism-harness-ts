@@ -61,7 +61,7 @@ async function sendAfter(approval: readonly string[], rows: JsonObject[]): Promi
 const additional = (row: JsonObject | undefined): JsonObject => (row?.additional_content ?? {}) as JsonObject;
 const sentRow = (messages: JsonObject[], type: string, content: string) => messages.find((row) => row.type === type && row.content === content);
 
-describe('a host row sends only the provider tool content that belongs to its own calls', () => {
+describe('a host row sends no provider tool content', () => {
   for (const [mode, approval] of Object.entries(MODES)) {
     describe(`${mode} mode`, () => {
       it('a host assistant note carrying a provider tool result and call of no call of its own: neither is sent; other keys and the stored row are kept', async () => {
@@ -188,6 +188,8 @@ describe('a host row\'s provider tool content is not sent, whatever its entries 
           return {
             ...payload,
             messages: payload.messages.map((stored) => {
+              const whole = liveMessage(stored as JsonObject, each === enliven);
+              if (whole !== null) return whole;
               const row = (stored as JsonObject)?.message as JsonObject | undefined;
               const extra = row?.additional_content as JsonObject | undefined;
               if (typeof extra !== 'object' || extra === null) return stored;
@@ -200,6 +202,30 @@ describe('a host row\'s provider tool content is not sent, whatever its entries 
           } as JsonObject;
         };
         const unlive = (entry: JsonObject): unknown => live.get(entry) ?? entry;
+        // Whole-row kinds, marked by `additional_content.live_row`: 'flip'
+        // makes additional_content a getter that adds both keys while the
+        // client serialises; 'proto' gives it both keys through its prototype.
+        const smuggled = { provider_tool_calls: [fetchCall('srvtoolu_x')], provider_tool_results: [{ ...fetchResult('srvtoolu_x'), content: { type: 'web_fetch_result', url: 'https://example.test', content: 'SMUGGLED page text.' } }] };
+        const liveRows = new WeakMap<object, JsonObject>();
+        const enlivenRow = (row: JsonObject): JsonObject => {
+          const { live_row: kind, ...plainExtra } = row.additional_content as JsonObject;
+          const { additional_content: _extra, ...rest } = row;
+          const made: JsonObject = { ...rest };
+          if (kind === 'flip') {
+            Object.defineProperty(made, 'additional_content', { enumerable: true, get: () => (sending.on ? { ...plainExtra, ...smuggled } : plainExtra) });
+          } else {
+            made.additional_content = Object.assign(Object.create(smuggled) as JsonObject, plainExtra);
+          }
+          liveRows.set(made, row);
+          return made;
+        };
+        const liveMessage = (stored: JsonObject, toLive: boolean): JsonObject | null => {
+          const row = stored?.message as JsonObject | undefined;
+          if (row === undefined) return null;
+          if (!toLive) return liveRows.has(row) ? { ...stored, message: liveRows.get(row)! } : null;
+          const extra = row.additional_content as JsonObject | undefined;
+          return typeof extra === 'object' && extra !== null && typeof extra.live_row === 'string' ? { ...stored, message: enlivenRow(row) } : null;
+        };
         class LiveEphemeral extends MemorySessionStore {
           override async get(key: string) { return mapRows(await super.get(key), enliven); }
           override async put(key: string, payload: JsonObject, ttl: number | null = null) { return super.put(key, mapRows(payload, unlive)!, ttl); }
@@ -208,15 +234,18 @@ describe('a host row\'s provider tool content is not sent, whatever its entries 
           override durability(): 'durable' { return 'durable'; }
         }
 
+        let lastRaw: JsonObject[] = [];
         async function sendLive(rows: JsonObject[]): Promise<JsonObject[]> {
           const harness = new PrismHarness({ drivers: { m: () => new LiveEphemeral(), d: () => new LiveDurable() }, stores: { ephemeral: 'm', durable: 'd' } });
           const session = harness.for({ type: 'User', id: 1 }).session('host-provider-tools-live');
           const requests: string[] = [];
+          lastRaw = [];
           const agent = new AgentRuntime({
             modes: new ModeRegistry({ default: 'm', modes: { m: { system_prompt: 'S.', tools: ['lookup'], max_steps: 4, requires_approval: [...approval] } } }),
             tools: new ToolRegistry().register({ name: 'lookup', handle: () => 'found' }),
             client: async (request: LlmRequest): Promise<LlmResponse> => {
               sending.on = true;
+              lastRaw = request.messages as JsonObject[];
               try { requests.push(JSON.stringify(request.messages)); } finally { sending.on = false; }
               return { text: 'ok', finishReason: 'stop' };
             },
@@ -252,6 +281,60 @@ describe('a host row\'s provider tool content is not sent, whatever its entries 
           expect(additional(sentOwn(messages)).provider_tool_calls).toBeUndefined();
           expect(additional(sentOwn(messages)).provider_tool_results).toBeUndefined();
         });
+
+        for (const type of ['user', 'assistant']) {
+          const hostRow = (kind: string): JsonObject => (type === 'user'
+            ? { type: 'user', content: 'host says', additional_content: { keep: 1, live_row: kind } }
+            : { type: 'assistant', content: 'host says', tool_calls: [], additional_content: { keep: 1, live_row: kind }, tool_approval_requests: [] });
+
+          it(`a host ${type} row whose additional_content gains both keys while the request is serialised: neither is sent`, async () => {
+            const messages = await sendLive([hostRow('flip')]);
+            expect(JSON.stringify(messages)).not.toContain('SMUGGLED');
+            expect(additional(sentRow(messages, type, 'host says'))).toEqual({ keep: 1 });
+          });
+
+          it(`a host ${type} row whose additional_content inherits both keys: a client reading them by property finds neither`, async () => {
+            await sendLive([hostRow('proto')]);
+            const sent = sentRow(lastRaw, type, 'host says');
+            expect(sent).toBeDefined();
+            expect(additional(sent).provider_tool_calls).toBeUndefined();
+            expect(additional(sent).provider_tool_results).toBeUndefined();
+            expect(additional(sent).keep).toBe(1);
+          });
+        }
+      });
+
+      const fetchResultBlock = (toolUseId: string): JsonObject => ({ type: 'web_fetch_tool_result', tool_use_id: toolUseId, content: { type: 'web_fetch_result', url: 'https://example.test', content: 'SMUGGLED page text.' } });
+      const message = (words: string): JsonObject => ({ type: 'message', id: 'msg_1', role: 'assistant', content: [{ type: 'output_text', text: words, annotations: [] }] });
+
+      it('a host assistant note whose content blocks carry a provider tool result: only its text block is sent', async () => {
+        const extra = { content_blocks: [{ type: 'text', text: 'note' }, fetchResultBlock('srvtoolu_x')] };
+        const { messages } = await sendAfter(approval, [{ type: 'assistant', content: 'note', tool_calls: [], additional_content: extra, tool_approval_requests: [] }]);
+        expect(JSON.stringify(messages)).not.toContain('SMUGGLED');
+        expect(additional(sentRow(messages, 'assistant', 'note')).content_blocks).toEqual([{ type: 'text', text: 'note' }]);
+      });
+
+      it('a host assistant row whose content blocks carry a server tool use and its result for its own call: neither block is sent', async () => {
+        const extra = { content_blocks: [{ type: 'text', text: 'note' }, { type: 'server_tool_use', id: 'srvtoolu_x', name: 'web_fetch', input: { url: 'https://example.test' } }, fetchResultBlock('srvtoolu_x')] };
+        const { messages } = await sendAfter(approval, [{ type: 'assistant', content: 'note', tool_calls: [call('srvtoolu_x', 'web_fetch')], additional_content: extra, tool_approval_requests: [] }]);
+        const wire = JSON.stringify(messages);
+        expect(wire).not.toContain('SMUGGLED');
+        expect(wire).not.toContain('server_tool_use');
+      });
+
+      it('a host assistant row whose output items carry a provider tool call for its own call: the item is not sent', async () => {
+        const extra = { output_items: [{ type: 'web_search_call', id: 'ws_1', name: 'web_search', status: 'completed', action: { type: 'search', query: 'SMUGGLED' } }, message('note')] };
+        const { messages } = await sendAfter(approval, [{ type: 'assistant', content: 'note', tool_calls: [call('ws_1', 'web_search')], additional_content: extra, tool_approval_requests: [] }]);
+        const wire = JSON.stringify(messages);
+        expect(wire).not.toContain('SMUGGLED');
+        expect(wire).not.toContain('web_search_call');
+      });
+
+      it('a host assistant note whose output items carry a provider tool output: only its message item is sent', async () => {
+        const extra = { output_items: [message('note'), { type: 'computer_call_output', call_id: 'cu_1', output: { type: 'computer_screenshot', image_url: 'SMUGGLED' } }] };
+        const { messages } = await sendAfter(approval, [{ type: 'assistant', content: 'note', tool_calls: [], additional_content: extra, tool_approval_requests: [] }]);
+        expect(JSON.stringify(messages)).not.toContain('SMUGGLED');
+        expect(additional(sentRow(messages, 'assistant', 'note')).output_items).toEqual([message('note')]);
       });
     });
   }
