@@ -467,6 +467,48 @@ describe('G-391.4 A: a person\'s message at the next step', () => {
     expect(await w.web().inject(await w.runId(), 'Too late.')).toBe('not-running');
   });
 
+  it('measures exactly the text it keeps: a message that answers differently on each read is refused', async () => {
+    // A view whose byteLength claims one byte and whose JSON form is far over the cap.
+    class Sized extends Uint8Array {
+      override get byteLength(): number { return 1; }
+      override [Symbol.iterator](): ArrayIterator<number> { return ['a'][Symbol.iterator]() as unknown as ArrayIterator<number>; }
+      toJSON(): string { return 'B'.repeat(100_000); }
+    }
+    const shifting = (): object => {
+      let reads = 0;
+      return { type: 'user', get content() { reads += 1; return reads === 1 ? 'hi' : new Sized(4); } };
+    };
+    const proxied = (): object => {
+      let reads = 0;
+      return new Proxy({ type: 'user', content: 'hi' }, { get(target, key) {
+        if (key !== 'content') return Reflect.get(target, key);
+        reads += 1;
+        return reads === 1 ? 'hi' : new Sized(4);
+      } });
+    };
+    const w = world();
+    const outcomes: Record<string, InjectOutcome> = {};
+    w.during.search = async () => {
+      const id = await w.runId();
+      outcomes.getter = await w.web().inject(id, shifting() as never);
+      outcomes.proxy = await w.web().inject(id, proxied() as never);
+      outcomes.stable_getter = await w.web().inject(id, { type: 'user', get content() { return 'hi'; } } as never);
+      outcomes.string_object = await w.web().inject(id, new String('hi') as never);
+      outcomes.instance = await w.web().inject(id, Object.assign(Object.create({ extra: true }) as object, { type: 'user', content: 'hi' }) as never);
+      outcomes.plain = await w.web().inject(id, { type: 'user', content: 'Plain.' });
+    };
+    w.calls(['search', { query: 'tigers' }]);
+    w.text('Done.');
+
+    await w.turn('send');
+
+    for (const key of ['getter', 'proxy', 'stable_getter', 'string_object', 'instance']) expect(outcomes[key], key).toBe('refused');
+    expect(outcomes.plain).toBe('queued');
+    expect(w.shape(1).slice(3)).toEqual(['user:Plain.']);
+    expect(JSON.stringify(w.requests)).not.toContain('BBBB');
+    expect(JSON.stringify(await w.rows())).not.toContain('BBBB');
+  });
+
   it('bounds the configured limits by their hard maximums', async () => {
     const w = world({ injection: { max_pending: 1000, max_bytes: 10_000_000 } });
     const outcomes: InjectOutcome[] = [];
