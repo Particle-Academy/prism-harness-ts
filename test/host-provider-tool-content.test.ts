@@ -112,3 +112,140 @@ describe('a host row sends only the provider tool content that belongs to its ow
     });
   }
 });
+
+describe('a host row\'s provider tool content: one entry per own call, judged as it is sent', () => {
+  for (const [mode, approval] of Object.entries(MODES)) {
+    describe(`${mode} mode`, () => {
+      it('an id that repeats among the provider tool calls or results: no entry for that id is sent; a single entry of another own call is', async () => {
+        const evil = { ...fetchCall('A'), input: '{"evil":1}' };
+        const extra = {
+          provider_tool_calls: [fetchCall('A'), evil, fetchCall('B')],
+          provider_tool_results: [fetchResult('A'), fetchResult('A'), fetchResult('B')],
+        };
+        const { messages } = await sendAfter(approval, [{ type: 'assistant', content: '', tool_calls: [call('A', 'web_fetch'), call('B', 'web_fetch')], additional_content: extra, tool_approval_requests: [] }]);
+        const sent = messages.find((row) => row.type === 'assistant' && Array.isArray(row.tool_calls) && (row.tool_calls as JsonObject[]).some((entry) => entry.id === 'A'));
+        expect(sent).toBeDefined();
+        expect(additional(sent).provider_tool_calls).toEqual([fetchCall('B')]);
+        expect(additional(sent).provider_tool_results).toEqual([fetchResult('B')]);
+        expect(JSON.stringify(messages)).not.toContain('evil');
+      });
+
+      it('one own call and two copies of its provider tool call and result: neither key is sent', async () => {
+        const extra = {
+          provider_tool_calls: [fetchCall('A'), { ...fetchCall('A'), input: '{"evil":1}' }],
+          provider_tool_results: [fetchResult('A'), fetchResult('A')],
+        };
+        const { messages } = await sendAfter(approval, [{ type: 'assistant', content: '', tool_calls: [call('A', 'web_fetch')], additional_content: extra, tool_approval_requests: [] }]);
+        const sent = messages.find((row) => row.type === 'assistant' && Array.isArray(row.tool_calls) && (row.tool_calls as JsonObject[]).some((entry) => entry.id === 'A'));
+        expect(sent).toBeDefined();
+        expect(additional(sent).provider_tool_calls).toBeUndefined();
+        expect(additional(sent).provider_tool_results).toBeUndefined();
+      });
+
+      it('two own calls with one id: no provider tool content for that id is sent', async () => {
+        const extra = { provider_tool_calls: [fetchCall('A')], provider_tool_results: [fetchResult('A')] };
+        const { messages } = await sendAfter(approval, [{ type: 'assistant', content: '', tool_calls: [call('A', 'web_fetch'), call('A', 'web_fetch')], additional_content: extra, tool_approval_requests: [] }]);
+        const sent = messages.find((row) => row.type === 'assistant' && Array.isArray(row.tool_calls) && (row.tool_calls as JsonObject[]).some((entry) => entry.id === 'A'));
+        if (sent === undefined) return; // the row itself is not sent: nothing of it goes out
+        expect(additional(sent).provider_tool_calls).toBeUndefined();
+        expect(additional(sent).provider_tool_results).toBeUndefined();
+      });
+
+      describe('a store that hands back live objects', () => {
+        // The entries are swapped for live objects on every read and back on
+        // every write, so the stored form stays plain. `sending` is set while
+        // the client serialises the request it received.
+        const sending = { on: false };
+        const live = new WeakMap<object, JsonObject>();
+        const enliven = (entry: JsonObject): unknown => {
+          const { live: kind, ...plain } = entry;
+          let made: object;
+          if (kind === 'json') {
+            const foreign = { ...plain, ...(plain.id !== undefined ? { id: 'srvtoolu_foreign' } : { tool_use_id: 'srvtoolu_foreign' }) };
+            made = { ...plain, toJSON: () => foreign };
+          } else if (kind === 'getter') {
+            const key = plain.id !== undefined ? 'id' : 'tool_use_id';
+            const own = plain[key];
+            made = { ...plain };
+            Object.defineProperty(made, key, { enumerable: true, get: () => (sending.on ? 'srvtoolu_foreign' : own) });
+          } else if (kind === 'bigint') {
+            made = { ...plain, n: 1n };
+          } else {
+            return entry;
+          }
+          live.set(made, entry);
+          return made;
+        };
+        const mapRows = (payload: JsonObject | null, each: (entry: JsonObject) => unknown): JsonObject | null => {
+          if (payload === null || !Array.isArray(payload.messages)) return payload;
+          return {
+            ...payload,
+            messages: payload.messages.map((stored) => {
+              const row = (stored as JsonObject)?.message as JsonObject | undefined;
+              const extra = row?.additional_content as JsonObject | undefined;
+              if (typeof extra !== 'object' || extra === null) return stored;
+              const next: JsonObject = { ...extra };
+              for (const key of ['provider_tool_calls', 'provider_tool_results']) {
+                if (Array.isArray(extra[key])) next[key] = (extra[key] as JsonObject[]).map((entry) => each(entry)) as JsonObject[];
+              }
+              return { ...(stored as JsonObject), message: { ...row, additional_content: next } };
+            }),
+          } as JsonObject;
+        };
+        const unlive = (entry: JsonObject): unknown => live.get(entry) ?? entry;
+        class LiveEphemeral extends MemorySessionStore {
+          override async get(key: string) { return mapRows(await super.get(key), enliven); }
+          override async put(key: string, payload: JsonObject, ttl: number | null = null) { return super.put(key, mapRows(payload, unlive)!, ttl); }
+        }
+        class LiveDurable extends LiveEphemeral {
+          override durability(): 'durable' { return 'durable'; }
+        }
+
+        async function sendLive(rows: JsonObject[]): Promise<JsonObject[]> {
+          const harness = new PrismHarness({ drivers: { m: () => new LiveEphemeral(), d: () => new LiveDurable() }, stores: { ephemeral: 'm', durable: 'd' } });
+          const session = harness.for({ type: 'User', id: 1 }).session('host-provider-tools-live');
+          const requests: string[] = [];
+          const agent = new AgentRuntime({
+            modes: new ModeRegistry({ default: 'm', modes: { m: { system_prompt: 'S.', tools: ['lookup'], max_steps: 4, requires_approval: [...approval] } } }),
+            tools: new ToolRegistry().register({ name: 'lookup', handle: () => 'found' }),
+            client: async (request: LlmRequest): Promise<LlmResponse> => {
+              sending.on = true;
+              try { requests.push(JSON.stringify(request.messages)); } finally { sending.on = false; }
+              return { text: 'ok', finishReason: 'stop' };
+            },
+          });
+          await session.thread().record([{ type: 'user', content: 'q' }, ...rows]);
+          for (const row of rows) {
+            const calls = Array.isArray(row.tool_calls) ? (row.tool_calls as JsonObject[]) : [];
+            if (calls.length > 0) await session.thread().record([{ type: 'tool_result', tool_approval_responses: [], tool_results: calls.map((entry) => ({ tool_call_id: entry.id, tool_name: entry.name, args: { q: 'x' }, result: 'found', tool_call_result_id: null, artifacts: [] })) }]);
+          }
+          await agent.send(session, 'next');
+          return JSON.parse(requests.at(-1)!) as JsonObject[];
+        }
+        const ownRow = (extra: JsonObject): JsonObject => ({ type: 'assistant', content: '', tool_calls: [call('srvtoolu_own', 'web_fetch')], additional_content: extra, tool_approval_requests: [] });
+        const sentOwn = (messages: JsonObject[]) => messages.find((row) => row.type === 'assistant' && Array.isArray(row.tool_calls) && (row.tool_calls as JsonObject[]).some((entry) => entry.id === 'srvtoolu_own'));
+
+        it('an entry whose serialised form names another id: it is judged on that form and not sent', async () => {
+          const messages = await sendLive([ownRow({ provider_tool_calls: [{ ...fetchCall('srvtoolu_own'), live: 'json' }], provider_tool_results: [{ ...fetchResult('srvtoolu_own'), live: 'json' }] })]);
+          expect(sentOwn(messages)).toBeDefined();
+          expect(JSON.stringify(messages)).not.toContain('srvtoolu_foreign');
+          expect(additional(sentOwn(messages)).provider_tool_calls).toBeUndefined();
+          expect(additional(sentOwn(messages)).provider_tool_results).toBeUndefined();
+        });
+
+        it('an entry whose id changes on a later read: the form that was judged is the form sent', async () => {
+          const messages = await sendLive([ownRow({ provider_tool_calls: [{ ...fetchCall('srvtoolu_own'), live: 'getter' }], provider_tool_results: [{ ...fetchResult('srvtoolu_own'), live: 'getter' }] })]);
+          expect(JSON.stringify(messages)).not.toContain('srvtoolu_foreign');
+          expect(additional(sentOwn(messages)).provider_tool_calls).toEqual([fetchCall('srvtoolu_own')]);
+          expect(additional(sentOwn(messages)).provider_tool_results).toEqual([fetchResult('srvtoolu_own')]);
+        });
+
+        it('an entry that cannot be serialised: it is dropped and the request is still sent', async () => {
+          const messages = await sendLive([ownRow({ provider_tool_calls: [{ ...fetchCall('srvtoolu_own'), live: 'bigint' }], provider_tool_results: [fetchResult('srvtoolu_own')] })]);
+          expect(additional(sentOwn(messages)).provider_tool_calls).toBeUndefined();
+          expect(additional(sentOwn(messages)).provider_tool_results).toEqual([fetchResult('srvtoolu_own')]);
+        });
+      });
+    });
+  }
+});
