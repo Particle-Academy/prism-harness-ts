@@ -419,22 +419,25 @@ describe('G-500: approvals decided into a failed run (PHP #181 ChildCallRevocati
     expect((await lastResults(r)).alpha).toBe(UNACCOUNTED);
   });
 
-  it('refuses a marked step that lost its stamp as tampered (offer_probe_required): its approval is refused, and even a denial never resumes it, unlike a legacy step', async () => {
+  it('refuses a marked step that lost its stamp as tampered (offer_probe_required): its approval and a denial are both refused, with nothing written, unlike a legacy step', async () => {
     const r = await rig({revoked: null});
     await editStep(r, (message) => { delete message[UNSUPPLIED]; return message; });
     await expect(r.approveAll()).rejects.toMatchObject({code: 'offer_probe_required', message: OFFER_UNVERIFIABLE});
 
     expect(await r.resume()).toMatchObject({code: 'offer_probe_required', message: OFFER_UNVERIFIABLE});
     expect(r.handlers).toEqual({alpha: 0, bravo: 0, charlie: 0});
-    await denyAll(r);
+    // A denial is refused too, with nothing written, and the step stays refused.
+    const before = (await r.session().thread().messages()).length;
+    await expect(denyAll(r)).rejects.toMatchObject({code: 'offer_probe_required', message: OFFER_UNVERIFIABLE});
+    expect((await r.session().thread().messages()).length).toBe(before);
     expect(await r.resume()).toMatchObject({code: 'offer_probe_required', message: OFFER_UNVERIFIABLE});
     expect(r.handlers).toEqual({alpha: 0, bravo: 0, charlie: 0});
   });
 
-  it('once denied, a marked step that lost its stamp stays refused, while a step an earlier version parked is answered deny-only', async () => {
+  it('a marked step that lost its stamp refuses even a denial and stays refused, while a step an earlier version parked is answered deny-only', async () => {
     const tampered = await rig({revoked: null});
     await editStep(tampered, (message) => { delete message[UNSUPPLIED]; return message; });
-    await denyAll(tampered);
+    await expect(denyAll(tampered)).rejects.toMatchObject({code: 'offer_probe_required', message: OFFER_UNVERIFIABLE});
     expect(await tampered.resume()).toMatchObject({code: 'offer_probe_required', message: OFFER_UNVERIFIABLE});
     expect(tampered.handlers).toEqual({alpha: 0, bravo: 0, charlie: 0});
     expect(await tampered.results()).toEqual({});

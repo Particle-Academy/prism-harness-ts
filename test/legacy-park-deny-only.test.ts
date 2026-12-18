@@ -200,6 +200,20 @@ describe('a paused step with no offer record the harness can verify can only be 
     expect(await r.results()).toEqual({alpha: [DENIED], bravo: [DENIED], charlie: [DENIED]});
   });
 
+  it('a denial on a step an earlier version parked and approved also denies the approvals it did not name, so the resume answers the step', async () => {
+    const r = await rig('0.11.x row without the harness flag', {approvedBefore: true});
+
+    await r.decide({alpha: false});
+    expect(await r.resume()).toBeNull();
+    expect(r.handlers).toEqual({alpha: 0, bravo: 0, charlie: 0});
+    expect(await r.results()).toEqual({alpha: [DENIED], bravo: [CONVERTED], charlie: [CONVERTED]});
+
+    // The step is closed: a later approval and resume run nothing.
+    await r.decide({alpha: true, bravo: true, charlie: true}).catch(() => undefined);
+    await r.resume();
+    expect(r.handlers).toEqual({alpha: 0, bravo: 0, charlie: 0});
+  });
+
   it('a new message supersedes a step an earlier version parked and approved', async () => {
     const r = await rig('0.11.x row without the harness flag', {approvedBefore: true});
 
