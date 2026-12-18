@@ -20,9 +20,10 @@ type Writer = 'decision row' | 'standalone decision row' | 'row with a result be
 
 async function rig(shape: Shape) {
   const handlers = {alpha: 0};
-  const state = {requests: 0};
-  const client = async (): Promise<LlmResponse> => {
+  const state = {requests: 0, sent: [] as JsonObject[][]};
+  const client = async (request: {messages: readonly JsonObject[]}): Promise<LlmResponse> => {
     state.requests += 1;
+    state.sent.push([...request.messages]);
     if (state.requests === 1) return {text: '', finishReason: 'tool_calls', costUsd: 0, toolCalls: [{id: 'c-alpha', name: 'alpha', arguments: {}}]};
     return {text: 'done', finishReason: 'stop', costUsd: 0};
   };
@@ -117,6 +118,27 @@ describe('an approval a host writes into the thread never runs a call', () => {
     expect(await r.results()).toEqual([HISTORY]);
     expect(r.state.requests).toBe(2);
   });
+
+  for (const writer of ['decision row', 'standalone decision row', 'row with a result beside it'] as Writer[]) {
+    it(`keeps the host's row exactly as recorded in the thread and the replay, and answers its call with the history text (${writer})`, async () => {
+      const r = await rig('runtime step');
+      const id = await r.approvalId();
+      await r.hostApproves(writer);
+
+      expect(await r.resume()).toBeNull();
+      expect(r.handlers.alpha).toBe(0);
+      expect(await r.results()).toEqual([HISTORY]);
+      // The thread as every reader takes it: the host's row, decision as written.
+      const decisions = (await r.session().thread().readerRows()).filter((row) => row.harness !== true).flatMap((row) => (row.type === 'tool_approval_response' ? [row]
+        : Array.isArray(row.tool_approval_responses) ? row.tool_approval_responses as JsonObject[] : []));
+      expect(decisions).toContainEqual(expect.objectContaining({approval_id: id, approved: true, reason: null}));
+      expect(JSON.stringify(decisions)).not.toContain(HISTORY);
+      // What the model is sent on the resumed step: the decision as written, the call's outcome the history text.
+      const replayed = JSON.stringify(r.state.sent.at(-1));
+      expect(replayed).toContain(JSON.stringify({approval_id: id, approved: true, reason: null}));
+      expect(replayed).toContain(JSON.stringify(HISTORY).slice(1, -1));
+    });
+  }
 
   it('a host approval is no longer pending: the decision API refuses it', async () => {
     const r = await rig('runtime step');
