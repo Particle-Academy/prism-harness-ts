@@ -135,7 +135,7 @@ export type HarnessErrorCode =
   | 'budget_unpriced'
   /** A named agent reached its `spend_ceiling` in this run tree (G-321 E). */
   | 'agent_spend_ceiling_exceeded'
-  /** A run asked for more prompt caching than its mode allows (G-391.2). The same code in every language. */
+  /** A run asked for more prompt caching than its mode allows. The same code in every language. */
   | 'cache_policy_widened'
   /** An agent plan operation was refused (G-360); the same codes in every language. */
   | import('./plans/refusal.js').PlanRefusalCode

@@ -111,7 +111,7 @@ export interface LlmRequest {
    */
   providerOptions: Readonly<JsonObject>;
   /**
-   * How to lay the request out for the provider's prompt cache (G-391.2), the
+   * How to lay the request out for the provider's prompt cache, the
    * same JSON the PHP reference's `PromptLayout::toArray()` returns:
    * `systemBlocks` (send these as the system prompt, block #1 marked with its
    * `cacheTtl` where the provider takes marks), `contextMessages` (system
@@ -1550,7 +1550,7 @@ export class AgentRuntime {
       const modePrompt = this.#skills === undefined ? mode.systemPrompt : this.#skills.augmentPrompt(mode.systemPrompt, mode.skills);
       const systemPrompt = planContext.trim() === '' ? modePrompt
         : (modePrompt === '' ? planContext : `${modePrompt}\n\n${planContext}`);
-      // G-391.2: refused before anything is recorded when the session asks
+      // Refused before anything is recorded when the session asks
       // for more caching than the mode allows.
       const cachePolicy = mode.cache.narrowedBy(await session.cachePolicy());
       const hostMarks = hostMarksFromOptions(mode.providerOptions);
@@ -1757,7 +1757,7 @@ export class AgentRuntime {
           }
         }
 
-        // G-391.2: laid out once per run, after the offer is final. The plan
+        // Laid out once per run, after the offer is final. The plan
         // context is Volatile; the policy is the mode's, narrowed by the session.
         const layout = buildPromptLayout(provider, model, modePrompt,
           planContext === '' ? [] : [{ text: planContext, stable: false }],

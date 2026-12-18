@@ -528,9 +528,11 @@ the same JSON the PHP reference's `PromptLayout::toArray()` returns:
 - `conversationMark`: set Anthropic's top-level automatic `cache_control`.
 - `promptCacheKey`: send as OpenAI's or Mistral's `prompt_cache_key`. It is
   derived only from what every user of the mode shares (provider, model, the
-  offered tool names in order, the mode prompt), never from a session,
-  participant, tenant, thread, Stable context or a secret, so it cannot link
-  one person's requests to another's.
+  names of the tools offered when the run starts, in order, and the mode
+  prompt with its skills' SKILL.md text), never from a session, participant,
+  tenant, thread, Stable context or a secret, so it cannot link one person's
+  requests to another's. The key is fixed for the run: it does not change
+  when a skill read releases more tools later in the run.
 - `dropped`: harness marks given up to stay within Anthropic's four
   breakpoints, or because a host mark's TTL order forbids them. A host's own
   marks (`provider_options.cache_control`, `tool_result_cache_type`) count

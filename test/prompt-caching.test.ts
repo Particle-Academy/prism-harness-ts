@@ -26,8 +26,8 @@ class DurableMemoryStore extends MemorySessionStore {
   }
 }
 
-// G-391.2: prompt caching, entered where a host enters (runtime.send) and read
-// off the request the model client receives. Shapes: sandbox/g387/g391-2-READY.txt.
+// Prompt caching, entered where a host enters (runtime.send) and read
+// off the request the model client receives. Shapes: the PHP reference's `PromptLayout`.
 
 interface Vector {
   input: {
@@ -73,7 +73,7 @@ function rig(
   return { requests, runtime, session };
 }
 
-describe('prompt caching (G-391.2)', () => {
+describe('prompt caching', () => {
   it('produces the reference layout for every corpus vector, byte for byte', () => {
     expect(Object.keys(corpus).length).toBeGreaterThan(0);
     for (const [name, vector] of Object.entries(corpus)) {

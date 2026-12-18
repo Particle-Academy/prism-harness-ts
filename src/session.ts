@@ -310,7 +310,7 @@ export class Session {
   }
 
   /**
-   * The cache policy this session's runs ask for (G-391.2), or null for the
+   * The cache policy this session's runs ask for, or null for the
    * mode's. A run may NARROW its mode's policy and never widen it: a wider
    * request is refused with `cache_policy_widened` when the run starts. A
    * stored policy that no longer reads is the narrowest one.
