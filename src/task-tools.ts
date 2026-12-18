@@ -170,7 +170,9 @@ export function agentCompletionTool(options: CompletionToolOptions): ToolFactory
     // write on the lease. A source of another kind, or a store source whose
     // release() a subclass overrides (so the host's own checks there still
     // apply), cannot: its release() runs while the run's lease, and every
-    // ancestor's, is held and found unexpired under its lock.
+    // ancestor's, is held and found unexpired under its lock. So a release
+    // slower than the lock wait makes another take or renewal of those leases
+    // fail session_locked within that wait; it is bounded, and never hangs.
     const fence = activeRunFence();
     if (source instanceof StoreTaskSource && source.release === StoreTaskSource.prototype.release) {
       await source.releaseAsRun(task, worker, outcome, fence);

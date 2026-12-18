@@ -1223,10 +1223,11 @@ export class Session {
       // cancel lock every slot write of this build takes (ruling R5).
       // Only the slot that holds it: a runner start's provisional run is
       // never overwritten by the run it replaced.
-      // A guarded plain put, not a fenced one: a parked run holds no lease,
-      // so there is none to assert. It is decided from the slot as stored at
-      // the write, under the state lock, and writes nothing unless that slot
-      // is still this run's, still running.
+      // Decided from the slot as stored at the write, under the state lock,
+      // and writes nothing unless that slot is still this run's, still
+      // running. Fenced by the run's lease only when this Session object
+      // holds one for it; a parked run usually holds none, and then the
+      // write is the guarded one alone.
       if (legacyParked && stored !== null && stored.id === runId && !Object.hasOwn(stored, 'provisional')) {
         await this.#changeState((now) => {
           const slot = now.run;
@@ -1873,11 +1874,11 @@ export class Session {
   }
 
   /**
-   * The fence of the run this Session object is running now: the lease it
-   * took most recently and still holds, or null when it holds none (a host's
-   * own session object). A write a run makes through this object (its plan,
-   * from its plan tools, its plan context and its plan bookkeeping) is fenced
-   * by it; a host's write through an object of its own is not. @internal
+   * The lease this Session object took most recently and still holds, or
+   * null when it holds none (a host's own session object). Only a fallback,
+   * for a write made outside any run's turn and with no run named: a run's
+   * own write is fenced by that run's lease (runFence, or the turn executing
+   * now), never by whichever lease is newest. @internal
    */
   heldRunFence(): RunWriteFence | null {
     let last: string | null = null;
@@ -2200,8 +2201,9 @@ export class Session {
     if (this.#runOwners.enabled()) await RunIndex.remove(this.#rawDurable, this.key(), id);
 
     // G-360: when the run is over, the plan reads the thread it left: the
-    // approvals the run staged, and the ones a new message ended.
-    await this.#plans?.afterTurn(this);
+    // approvals the run staged, and the ones a new message ended. Written as
+    // the run that ended, fenced by its own lease.
+    await this.#plans?.afterTurn(this, this.runFence(id));
 
     return this;
   }

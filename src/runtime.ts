@@ -1506,7 +1506,7 @@ export class AgentRuntime {
       // with a new user message ends every pending approval, so the plan is
       // reconciled as if nothing were pending before it is rendered.
       const plans = session.planService();
-      const planContext = plans === null ? '' : await plans.context(session, prompt);
+      const planContext = plans === null ? '' : await plans.context(session, prompt, runFence);
       // G-391.4: each of the mode's skills, as the reference loads them.
       const modePrompt = this.#skills === undefined ? mode.systemPrompt : this.#skills.augmentPrompt(mode.systemPrompt, mode.skills);
       const systemPrompt = planContext.trim() === '' ? modePrompt
