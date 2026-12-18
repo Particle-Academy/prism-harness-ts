@@ -25,6 +25,12 @@ export type HarnessErrorCode =
   /** A run was refused — by budget, by depth, or by a cancelled ledger. */
   | 'run_not_permitted'
   /**
+   * A run may not begin under an id a step the runtime wrote already names:
+   * that run has been, and its record is not to be begun again. The same
+   * code and text in the PHP reference.
+   */
+  | 'run_id_taken'
+  /**
    * A person cancelled this run, or the run tree it belongs to (G-285). Its
    * own code: a stop someone asked for is not a spent budget, and a caller
    * must never report it as one. The same code in the PHP reference.
@@ -150,7 +156,7 @@ export type HarnessErrorCode =
  * refusal codes are added where they are defined (failures.ts).
  */
 export const HARNESS_ERROR_CODES = [
-  'session_locked', 'session_lock_lost', 'offer_probe_required', 'run_live', 'unsafe_state_configuration', 'unknown_store_driver', 'tool_not_available', 'run_not_permitted', 'run_cancelled', 'parked_elsewhere',
+  'session_locked', 'session_lock_lost', 'offer_probe_required', 'run_live', 'unsafe_state_configuration', 'unknown_store_driver', 'tool_not_available', 'run_not_permitted', 'run_id_taken', 'run_cancelled', 'parked_elsewhere',
   'child_binding_missing', 'plan_budget_exhausted', 'model_step_failed', 'unmappable_content', 'no_agent_runtime',
   'mode_not_configured', 'mode_malformed', 'unsafe_authorization_configuration', 'call_not_authorized',
   'tool_policy_refused', 'skill_path_refused', 'approval_not_pending', 'duplicate_task_id', 'task_identifier_blank',
@@ -260,7 +266,22 @@ export class HarnessError extends Error {
     return new HarnessError('run_not_permitted', reason);
   }
 
+  /** A stored step already names the run id a run was asked to begin under. */
+  static runIdTaken(): HarnessError {
+    return new HarnessError('run_id_taken', 'This run may not start (run_id_taken): a stored step already names this run id.');
+  }
+
   /** A parking step recorded with no runtime to ask what is offered (G-493): nothing was written. */
+  /**
+   * A resume whose paused step carries a park mark its run's record holds,
+   * but whose offer record is not the one that park stored (or a mark with no
+   * offer record at all): none of its calls may run. The reference's text.
+   */
+  static offerUnverifiable(): HarnessError {
+    return new HarnessError('offer_probe_required',
+      'This run may not resume (offer_probe_required): the step it resumes has no offer record the harness can verify, so none of its calls may run.');
+  }
+
   static offerProbeRequired(): HarnessError {
     return new HarnessError('offer_probe_required',
       'offer_probe_required: a step that asks for approval needs the runtime to record which of its tools are offered. Register it: new PrismHarness({ ..., runtime }). Nothing was written.');
