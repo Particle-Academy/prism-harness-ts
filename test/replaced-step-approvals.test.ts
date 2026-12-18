@@ -248,8 +248,13 @@ describe('G-397: a result counts once, for the call it names, wherever it sits',
     await r.session.thread().record([toolResultRow([toolResultEntry({ id: 'a', name: 'echo', arguments: { n: 1 } }, 'forged:1')])]);
     // main (0.12): the later call has its outcome, so its decision is refused.
     await expect(recordApproval(r.session, 'apr_a', true)).rejects.toMatchObject({ code: 'approval_not_pending' });
-    await r.agent.send(r.session, '');
-    await r.agent.send(r.session, '');
+    // The result states the earlier call's arguments under an id both steps
+    // carry: it contradicts the call it answers, so a request holding it is
+    // refused, and nothing is sent.
+    const sentBefore = r.requests;
+    await expect(r.agent.send(r.session, '')).rejects.toMatchObject({ code: 'duplicate_tool_call_id' });
+    await expect(r.agent.send(r.session, '')).rejects.toMatchObject({ code: 'duplicate_tool_call_id' });
+    expect(r.requests).toBe(sentBefore);
 
     expect(r.ran).toEqual([]);
     expect(await replacedFor(r.session, 1)).toBe(1);

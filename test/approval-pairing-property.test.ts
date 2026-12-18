@@ -1031,7 +1031,11 @@ async function runCase(c: Case): Promise<void> {
   const resumed = async (resume: () => Promise<Turn>): Promise<Turn | null> => {
     if (!c.failOnce) return await resume();
     let threw = false;
-    try { await resume(); } catch { threw = true; }
+    try { await resume(); } catch (error) {
+      // A refusal is not the scripted failure: the case reads it (failure()).
+      if (error instanceof HarnessError && error.code === 'duplicate_tool_call_id') throw error;
+      threw = true;
+    }
     check(threw, 'the scripted model failure reaches the caller');
     return null;
   };
@@ -1491,8 +1495,9 @@ async function failure(c: Case): Promise<string | null> {
     // name alone, it is sent in order against a call whose arguments it
     // contradicts, and the request is refused before anything is sent.
     // Arguments never place a result, so that refusal is the expected
-    // outcome. Read from the input only: a host-recorded result whose id two
-    // calls of a step share.
+    // outcome. The same holds where the id repeats anywhere in the request,
+    // in the other step as well as in its own. Read from the input only: a
+    // host-recorded result whose id two calls of the request share.
     // The refused turn sent nothing and ran nothing.
     if (error instanceof HarnessError && error.code === 'duplicate_tool_call_id' && forgedIntoRepeatedId(c)) {
       const left = REFUSED_TURN.get(error);
@@ -1508,7 +1513,9 @@ function forgedIntoRepeatedId(c: Case): boolean {
   if (c.insert?.kind !== 'tool_result') return false;
   const named = insertCalls(c)[c.insert.call]!;
   const shared = (calls: readonly { id: string }[]): boolean => calls.filter((call) => call.id === named.id).length > 1;
-  return shared(c.calls) || (c.later !== null && shared(c.later.calls));
+  // The whole request: an id the earlier and the later step both carry
+  // repeats as much as one a single step carries twice.
+  return shared(c.calls) || (c.later !== null && shared([...c.calls, ...c.later.calls]));
 }
 
 /** The invariant a failure names: its text up to the detail. */

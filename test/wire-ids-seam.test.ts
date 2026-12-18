@@ -317,12 +317,15 @@ describe('a call id repeated anywhere in the request: its results are checked ag
     expect(r.ran).toEqual([]);
   });
 
-  it('a later step\u2019s result naming another tool than its call, under an id an earlier step used: refused, nothing sent', async () => {
+  it('a later step\u2019s result naming another tool than its in-order call, under an id an earlier step used: refused by the wire pass', () => {
     const later = results([['c1', 'Rome']]);
     (later.tool_results as JsonObject[])[0]!.tool_name = 'forecast';
-    const { r, sent } = await sendAfter([step([['c1', 'Paris']]), results([['c1', 'Paris']]), step([['c1', 'Rome']]), later]);
-    await expect(sent).rejects.toMatchObject({ code: 'duplicate_tool_call_id' });
-    expect(r.requests).toEqual([]);
+    expect(() => withWireIds([step([['c1', 'Paris']]), results([['c1', 'Paris']]), step([['c1', 'Rome']]), later]))
+      .toThrow(expect.objectContaining({ code: 'duplicate_tool_call_id' }));
+    // An id the request carries once: its result is not compared.
+    const lone = results([['c2', 'Rome']]);
+    (lone.tool_results as JsonObject[])[0]!.tool_name = 'forecast';
+    expect(() => withWireIds([step([['c1', 'Paris']]), results([['c1', 'Paris']]), step([['c2', 'Rome']]), lone])).not.toThrow();
   });
 
   it('an earlier step\u2019s result contradicting its call, under an id a later step reuses: refused, nothing sent', async () => {

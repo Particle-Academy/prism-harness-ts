@@ -18,7 +18,11 @@ import type { JsonObject, JsonValue } from './json.js';
  * id are each renamed by the same rule, so the item id keeps its `fc_`
  * prefix. Each result is sent with its call's wire ids: same-id results
  * answer that id's calls of the turn in order, and one whose own tool name
- * or arguments are not its in-order call's is refused, never re-paired. A result pairs only with the
+ * or arguments are not its in-order call's is refused, never re-paired. That
+ * check covers the whole request: wherever a call's id (or its result id)
+ * is carried by more than one call of the request, in another turn as well
+ * as in its own, its result is compared with it; only a call whose ids
+ * appear once in the request leaves its result uncompared. A result pairs only with the
  * calls of the latest turn: a run of assistant rows with tool calls that only
  * a tool-result row ends (an assistant message between two of them does not;
  * the shared Responses vectors' rule). A result naming no call of its turn is sent under its own
@@ -39,6 +43,7 @@ import type { JsonObject, JsonValue } from './json.js';
  * @internal
  */
 export function withWireIds(rows: readonly JsonObject[]): JsonObject[] {
+  const repeated = repeatedCallIds(rows);
   const used = new Set<string>();
   const claim = (id: string): string => {
     if (!used.has(id)) {
@@ -83,7 +88,7 @@ export function withWireIds(rows: readonly JsonObject[]): JsonObject[] {
         const wire = claim(call.id);
         const resultId = typeof call.result_id === 'string' ? call.result_id : null;
         const wireResult = resultId === null ? null : resultId === call.id ? wire : claim(resultId);
-        own.push({ id: call.id, resultId, wire, wireResult, name: typeof call.name === 'string' ? call.name : null, argumentsKey: call.arguments_malformed === true ? null : canonicalKey(call.arguments) });
+        own.push({ id: call.id, resultId, wire, wireResult, name: typeof call.name === 'string' ? call.name : null, argumentsKey: call.arguments_malformed === true ? null : canonicalKey(call.arguments), repeats: repeated.ids.has(call.id) || (resultId !== null && repeated.resultIds.has(resultId)) });
         if (wire === call.id && wireResult === resultId) return call;
         return { ...call, id: wire, ...(resultId === null ? {} : { result_id: wireResult }) };
       });
@@ -124,8 +129,9 @@ export function withWireIds(rows: readonly JsonObject[]): JsonObject[] {
         const call = calls[index]!;
         // Same-id results answer that id's calls in order and are never
         // re-paired by what they carry: one whose own tool name or arguments
-        // are not its in-order call's is ambiguous.
-        if (calls.length > 1 && contradicts(call, result)) throw HarnessError.duplicateToolCallId();
+        // are not its in-order call's is ambiguous, whether the id repeats in
+        // its turn or anywhere else in the request.
+        if ((calls.length > 1 || call.repeats) && contradicts(call, result)) throw HarnessError.duplicateToolCallId();
         const resultId = result.tool_call_result_id;
         const wireResult = typeof resultId === 'string' && resultId === call.resultId ? call.wireResult : resultId;
         if (call.wire === id && wireResult === resultId) return result;
@@ -141,6 +147,46 @@ export function withWireIds(rows: readonly JsonObject[]): JsonObject[] {
   return out;
 }
 
+/**
+ * Refuses (`duplicate_tool_call_id`) rows holding a result that contradicts
+ * the call it answers where that call's id repeats, in its step or anywhere
+ * else in the request: the refusal withWireIds() would make whatever results
+ * are still to be written. Checked on rows whose last step may still wait on
+ * results, so nothing is counted and nothing is paired by position: a
+ * result goes to the only call of its step with its id, or, where the id
+ * repeats in the step, to the next call with its id and tool name (a result
+ * with no tool name is left unchecked here).
+ *
+ * @internal
+ */
+export function assertNoContradiction(rows: readonly JsonObject[]): void {
+  const repeated = repeatedCallIds(rows);
+  let calls: (TurnCall & { taken: boolean })[] = [];
+  for (const row of rows) {
+    if (row.type === 'assistant' && Array.isArray(row.tool_calls)) {
+      const named = row.tool_calls.filter((call): call is JsonObject => isObject(call) && typeof call.id === 'string');
+      if (named.length === 0) continue;
+      calls = named.map((call) => {
+        const resultId = typeof call.result_id === 'string' ? call.result_id : null;
+        return { id: call.id as string, resultId, wire: '', wireResult: null, name: typeof call.name === 'string' ? call.name : null, argumentsKey: call.arguments_malformed === true ? null : canonicalKey(call.arguments), repeats: repeated.ids.has(call.id as string) || (resultId !== null && repeated.resultIds.has(resultId)), taken: false };
+      });
+      continue;
+    }
+    if (row.type !== 'tool_result' || !Array.isArray(row.tool_results)) continue;
+    for (const result of row.tool_results) {
+      if (!isObject(result) || typeof result.tool_call_id !== 'string') continue;
+      const withId = calls.filter((call) => call.id === result.tool_call_id);
+      if (withId.length === 0) continue;
+      let call: (typeof calls)[number] | undefined;
+      if (withId.length === 1) call = withId[0];
+      else if (typeof result.tool_name === 'string' && result.tool_name !== '') call = withId.find((candidate) => !candidate.taken && candidate.name === result.tool_name);
+      if (call === undefined) continue;
+      call.taken = true;
+      if ((withId.length > 1 || call.repeats) && contradicts(call, result)) throw HarnessError.duplicateToolCallId();
+    }
+  }
+}
+
 interface TurnCall {
   id: string;
   resultId: string | null;
@@ -150,6 +196,30 @@ interface TurnCall {
   name: string | null;
   /** The call's arguments in canonical JSON, or null when they are not a map (or are recorded as unusable). */
   argumentsKey: string | null;
+  /** Whether another call of the request carries its id, or its result id. */
+  repeats: boolean;
+}
+
+/**
+ * The ids, and apart from them the result ids, more than one tool call of the
+ * request carries, by the ids as stored.
+ */
+function repeatedCallIds(rows: readonly JsonObject[]): { ids: Set<string>; resultIds: Set<string> } {
+  const seen = { ids: new Set<string>(), resultIds: new Set<string>() };
+  const repeated = { ids: new Set<string>(), resultIds: new Set<string>() };
+  const count = (kind: 'ids' | 'resultIds', id: string): void => {
+    if (seen[kind].has(id)) repeated[kind].add(id);
+    seen[kind].add(id);
+  };
+  for (const row of rows) {
+    if (row.type !== 'assistant' || !Array.isArray(row.tool_calls)) continue;
+    for (const call of row.tool_calls) {
+      if (!isObject(call) || typeof call.id !== 'string') continue;
+      count('ids', call.id);
+      if (typeof call.result_id === 'string') count('resultIds', call.result_id);
+    }
+  }
+  return repeated;
 }
 
 /**
