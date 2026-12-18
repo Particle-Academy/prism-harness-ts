@@ -133,6 +133,9 @@ describe('A21: an ungated call with no started row and no result, from a line be
         ],
         additional_content: {},
         tool_approval_requests: [{ approval_id: 'apr_1', tool_call_id: 'c1', arguments_format: 1 }],
+        // The record of the calls not offered at the park (none): without
+        // one, an approved call on this step refuses (G-493).
+        harness_unsupplied: [],
       }, 'run_1'],
       [{ type: 'tool_result', tool_results: [], tool_approval_responses: [{ approval_id: 'apr_1', approved: true, reason: null }] }, null],
     ];

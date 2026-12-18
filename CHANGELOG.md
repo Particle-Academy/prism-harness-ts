@@ -2,6 +2,101 @@
 
 ## Unreleased
 
+### Changed: stored row forms and the registered runtime are checked when parking approvals
+
+- `thread().record()` classifies, records and stores each row in its JSON
+  form, taken once, the form every reader reads. A row holding a value with
+  no JSON form (a BigInt, a cycle, a `toJSON()` that throws) is refused with
+  `unserialisable_value` and the text "A value in this message cannot be
+  stored as JSON, so the message was not recorded."; a row that is not a
+  JSON object once serialised is refused with a `TypeError`. Nothing is
+  written in either case.
+- Which tools were offered when a step parked is answered only by the runtime
+  registered with the harness (or the one the session was bound to by the
+  runtime that first served it), at the park and again at the resume. A
+  runtime that only sends on the session can narrow that answer, never widen
+  it. A parked step with no record of its unsupplied calls resumes within
+  the offer the harness recorded on it, and the resuming runtime's offer is
+  never used in its place.
+- An approved call on a paused step that carries no recorded tool offer now
+  refuses with `offer_probe_required` and the text "This run may not resume
+  (offer_probe_required): the step it resumes has no offer record the
+  harness can verify, so none of its calls may run."; denying it still
+  clears the step. Upgrading: a child parked by a released 0.11.x whose
+  parked row carries no harness flag can no longer be approved after
+  upgrading, only denied. The same holds for approvals recorded in the rows
+  0.3.0 wrote.
+- The record of a host step is made against the step as it is read, without
+  the copies of earlier calls it carries.
+- A resume acts only on the paused step it found before taking the session
+  lock. When another writer has recorded a different paused step by the
+  time the lock is held, the resume refuses with `offer_probe_required` and
+  writes nothing. The skills the parking run read, recorded on its parked
+  row, are read from the step as the lock holds it.
+- A call of a tool the run holds back until a skill is read, made before
+  that skill was read, is answered in the same run with the PHP reference's
+  text "Tool (<name>) not found". It is never parked or put to a person,
+  never runs, and the run continues.
+- Host-supplied values are copied once, as plain data, where they enter: a
+  model client's response (each tool call's fields, its arguments, its
+  provider content), a turn's attachments (checked as they will be stored),
+  and decisions (`recordApproval()`, `recordDecisions()`, `decide()`,
+  `streamDecision()`), whose fields are read once and whose `approved` must
+  be a boolean on every path; anything else is refused with a `TypeError`
+  and nothing is written.
+- A host value object (a tool call, an approval request, a tool result, or
+  a decision, an approval response in a row included) whose fields disagree
+  with its own JSON form, on the fields the harness reads, is refused with
+  the new code `inconsistent_host_value` before anything is recorded, run or
+  evented. Fields the harness does not read are not compared. An
+  identifier (a tool call's id, name, result id or reasoning id; an
+  approval id; a tool call id; a tool result's tool name and call result
+  id), when it is present and not null, must be a primitive string: an
+  object standing in for one (a `String` object included), a Symbol, a
+  number or a boolean is refused the same way. It is checked on the row as
+  it is stored, whatever the value looked like in memory. A model
+  client's tool call with no JSON form is refused the same way, unless only
+  its arguments have none (those are recorded as unusable and never run).
+- A tool result with no JSON form (a BigInt, a cycle, a `toJSON()` that
+  throws) is recorded as the tool failing, with the fixed text "The tool's
+  result could not be serialised, so it was not recorded.", and the run
+  continues. Nothing of the value is stored.
+- A tool result whose JSON form would differ from the value is recorded the
+  same way, as the tool failing with that fixed text: a function or Symbol
+  anywhere in it (at the top level, or nested in an object or array at any
+  depth), `undefined` in an array slot or as an array hole, a number with no
+  JSON form (`NaN`, `Infinity`, including what a `Number` object converts to
+  through `Symbol.toPrimitive`), an invalid `Date` value (written as `null`),
+  a built-in object whose state JSON cannot see (a `Map` or `Set`; a `Map`,
+  `Set`, `Array`, `String` or `RegExp` String iterator; an iterator helper,
+  the segments of an `Intl.Segmenter`, a `WeakMap`, `WeakSet`, `WeakRef`,
+  `FinalizationRegistry`, `Promise`, `Error`, `RegExp`, `ArrayBuffer`,
+  `SharedArrayBuffer`, `DataView`, typed array, `KeyObject`, `CryptoKey`,
+  `Headers`, `URLSearchParams`, `Response`, generator or `arguments`
+  object), an array with a named property or an own enumerable Symbol-keyed
+  property (both left out of the JSON form), or text that is not well-formed (a lone
+  surrogate in a returned string, a nested string, a `String` object or a
+  key), which has no UTF-8 form. A `Number` or `String` object is converted
+  as `JSON.stringify` converts it, and refused where that conversion throws
+  (a `Number` object converting to a BigInt). Each check applies to what is
+  serialised, after `toJSON()`: a valid `Date`, or a built-in whose
+  `toJSON()` returns a plain form, is kept as that form. A class instance, an
+  object with no prototype and a `Proxy` of a plain object or array are
+  serialised by their own enumerable properties, as before. An object is
+  recorded only when its tag is `Object` or `Array` and it is not a
+  built-in by prototype (also behind a `Proxy` that reports it) or by an
+  internal slot the runtime exposes, which holds for a value from another
+  realm whatever its tag says. Other calls in
+  the same step keep their own results, and no call runs again. The check
+  is a few look-ups per value, so a large result is recorded promptly.
+- An object property whose value is `undefined` is left out of the recorded
+  result, as `JSON.stringify` writes it. A tool that returns `undefined`
+  itself is recorded as `null`; the PHP reference reports a tool returning
+  anything but a string or a ToolOutput as the tool failing, a constraint of
+  its tools' return type.
+- When a provider response item's identifiers name both a usable and a
+  refused call, both calls are refused. A step is sealed once, as it is
+  written, and sealing its own output again changes nothing.
 ### Changed: a run's own durable writes are fenced by its lease
 
 - Every durable write a run makes for itself lands only while it still holds
@@ -110,6 +205,22 @@
   name, never normalised. `SkillRegistry.declaredTools()` /
   `SkillRegistry.parseDeclaredTools()`, pinned by the cross-language
   `harness-step-input` corpus.
+- What a parked step records as offered applies the same holds, through one
+  answer for the runtime's own park, a host's park and a park by a runtime
+  that does not answer for the session: a held-back tool counts as offered
+  only when a `skill_read` in the parking run released it, through a skill
+  the runtime that runs it holds that tool behind. A host's park releases
+  nothing.
+- The row a run parks on records the skills that run read
+  (`harness_skills_read`: one `{skill, declaration}` object per skill,
+  sorted by skill, written only when it read any), the declaration being
+  the SHA-256 of the tool names the skill declared when it was read, sorted
+  and de-duplicated, as a JSON array: the PHP reference's form. A resumed
+  run releases a held-back tool only through a skill it declares for that
+  tool among them, with the same declaration, and carries those reads onto
+  the next row it parks on; a skill whose declaration changed between the
+  park and the resume, a step the runtime did not write, or one with no
+  record releases nothing, whatever the step's stored offer holds.
 
 ### Added: durable cross-process cancel (G-285)
 
@@ -665,7 +776,7 @@
 
 ## 0.12.0
 
-Includes every fix released on the 0.11 line in 0.11.1 and 0.11.2.
+Includes every fix released on the 0.11 line in 0.11.1, 0.11.2 and 0.11.3.
 
 ### Changed: one authority for a run's step allowance (G-387)
 

@@ -513,9 +513,11 @@ describe('approvals', () => {
     expect(JSON.stringify(results)).toContain('Not run: echo is not available to this run.');
   });
 
-  it('resumes an approval recorded by 0.3.0, in the rows it wrote', async () => {
+  it('refuses an approval recorded by 0.3.0, in the rows it wrote: the step has no record of what was offered', async () => {
     // 0.3.0 kept the request in its own row, keyed by the CALL id, and answered
-    // it in a tool_approval_response row.
+    // it in a tool_approval_response row. Those rows carry no record of the
+    // tools offered at the park, so an approved call refuses
+    // (offer_probe_required, G-493) before anything runs.
     const session = await aSession('guarded');
     const counts: Record<string, number> = {};
 
@@ -526,10 +528,10 @@ describe('approvals', () => {
       { type: 'tool_approval_response', approval_id: 'c1', approved: true, reason: null },
     ]);
 
-    const resumed = await guardedRuntime(async () => ({ text: 'Finished.', finishReason: 'stop' }), counts).send(session, '');
+    await expect(guardedRuntime(async () => ({ text: 'Finished.', finishReason: 'stop' }), counts).send(session, ''))
+      .rejects.toMatchObject({ code: 'offer_probe_required' });
 
-    expect(counts).toEqual({ echo: 1 });
-    expect(resumed.text).toBe('Finished.');
+    expect(counts).toEqual({});
   });
 });
 

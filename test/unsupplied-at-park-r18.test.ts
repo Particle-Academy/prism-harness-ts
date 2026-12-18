@@ -202,7 +202,7 @@ describe('G-493: a call whose tool no source supplied when its step parked never
   }
 
   for (const registered of [true, false]) {
-    it(`(c) a legacy parked step stored without the flag keeps E2: ${registered ? 'run when its tool is supplied at the resume' : 'not offered when it is not'}`, async () => {
+    it(`(c) a host step stored without the flag has no recorded offer: an approved call is refused (offer_probe_required) and never runs, ${registered ? 'even when its tool is supplied at the resume' : 'and its tool is not supplied'}`, async () => {
       const r = rig();
       // The thread as an earlier build stored it: no flag on the step.
       await r.durable.put(`${r.session().key()}:thread`, { messages: [
@@ -211,10 +211,11 @@ describe('G-493: a call whose tool no source supplied when its step parked never
       ] });
       await recordApproval(r.session(), 'apr_h', true);
       if (registered) r.registerPhantom();
-      await r.runtime.send(r.session(), '');
+      // The resuming runtime's offer is never read in place of the step's own.
+      await expect(r.runtime.send(r.session(), '')).rejects.toMatchObject({ code: 'offer_probe_required' });
 
-      expect(r.ran).toEqual(registered ? ['phantom:Rome'] : []);
-      expect(await outcomes(r.session(), 'h1')).toEqual([registered ? 'boo' : NOT_OFFERED]);
+      expect(r.ran).toEqual([]);
+      expect(await outcomes(r.session(), 'h1')).toEqual([]);
     });
   }
 

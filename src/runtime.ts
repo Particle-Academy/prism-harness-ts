@@ -2,13 +2,14 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { validateAgent } from './address.js';
 import type { JsonObject, JsonValue } from './json.js';
-import { isJsonObject } from './json.js';
+import { isJsonObject, jsonForm } from './json.js';
+import { DECISION_FIELDS, assertAgrees, readFields, readToolCall } from './host-values.js';
 import { fenceRun, recordingInRun, withThreadSnapshots } from './thread.js';
 import type { Clock } from './store-task-source.js';
 import type { Thread, ThreadMessage } from './thread.js';
 import {
   assistantRow,
-  approvalToolScope, approvalRunSteps, pausedRunState, turnDecisions,
+  approvalToolScope, approvalRunSteps, pausedRunState, turnDecisions, pausedSkillsRead, SKILLS_READ_KEY, declarationDigest,
   threadView,
   replayView,
   requestView,
@@ -44,12 +45,12 @@ import {
   stepCalls,
   unusableCallRecord,
   sealedCalls,
-  storedAsRun,
   type ToolCallRow,
   UNBOUND_APPROVAL_RESULT,
   NOT_OFFERED_RESULT,
   notOfferedEntry,
   unsuppliedAtPark,
+  UNSUPPLIED_AT_PARK_KEY,
   ownRequests,
   revocableApprovalIds,
   stepResultsByPosition as answeredCalls,
@@ -63,7 +64,6 @@ import {
   unansweredUngatedCalls,
   interruptedEntry,
   PARK_MARK_KEY,
-  UNSUPPLIED_AT_PARK_KEY,
   offerDigest,
 } from './thread-rows.js';
 import { usableArguments } from './tool-arguments.js';
@@ -88,6 +88,7 @@ import { planApprovalGate } from './plans/tools.js';
 import { inRunTool, type SkillRegistry } from './skills.js';
 import { ToolOffer } from './tool-offer.js';
 import { InjectedInput, type InjectionConfig } from './injected-input.js';
+import { RESULT_NOT_SERIALISABLE, resultText } from './unserialisable-result.js';
 
 /**
  * What the runtime needs from a model, and NOTHING MORE.
@@ -294,6 +295,67 @@ function responseToolCalls(value: unknown): LlmToolCall[] {
     }
   }
   throw new TypeError('The model client returned tool calls that are not a list.');
+}
+
+/**
+ * A model client's response, each top-level field read ONCE (the boundary
+ * rule, json.ts): its provider content and document as their JSON form, its
+ * tool calls kept as the value read (responseToolCalls() then reads that
+ * value once, and plainToolCalls() copies each call). A response that is not
+ * an object is refused.
+ */
+function plainResponse(value: unknown): LlmResponse {
+  if (value === null || typeof value !== 'object') throw new TypeError('The model client returned a response that is not an object.');
+  const raw = value as Record<string, unknown>;
+  const text = raw.text;
+  const finishReason = raw.finishReason;
+  const costUsd = raw.costUsd;
+  const toolCalls = raw.toolCalls;
+  const additionalContent = raw.additionalContent === undefined ? undefined : jsonForm(raw.additionalContent);
+  const structured = raw.structured === undefined ? undefined : jsonForm(raw.structured);
+  return {
+    text: text as string,
+    finishReason: finishReason as string,
+    ...(costUsd === undefined ? {} : { costUsd: costUsd as number | null }),
+    ...(toolCalls === undefined ? {} : { toolCalls: toolCalls as readonly LlmToolCall[] }),
+    ...(additionalContent === undefined ? {} : { additionalContent: additionalContent as JsonObject }),
+    ...(structured === undefined ? {} : { structured }),
+  };
+}
+
+/**
+ * Each call as plain data, each field read ONCE (the boundary rule): its id,
+ * name and provider ids as the values read, so the gate, the stored row and
+ * the run see one value; a toJSON() on the call is never asked (the row is
+ * built from this copy). Its arguments are read once here too, and are made
+ * plain data where they are USED (usable arguments are JSON by definition;
+ * see the turn's step), never here: arguments with no JSON form must stay
+ * recognisable as unusable. A call that is not an object is passed on.
+ */
+function plainToolCalls(calls: readonly LlmToolCall[]): LlmToolCall[] {
+  return calls.map((call) => {
+    if (call === null || typeof call !== 'object') return call;
+    // Refused (inconsistent_host_value) when its fields disagree with its
+    // JSON form (host-values.ts).
+    const read = readToolCall(call);
+    const copy: Record<string, unknown> = { id: read.id, name: read.name, arguments: read.arguments };
+    for (const key of ['resultId', 'reasoningId'] as const) {
+      const value = read[key];
+      if (value !== undefined) copy[key] = value;
+    }
+    const summary = (call as unknown as Record<string, unknown>).reasoningSummary;
+    if (summary !== undefined) copy.reasoningSummary = summary === null ? null : jsonForm(summary) ?? null;
+    return copy as unknown as LlmToolCall;
+  });
+}
+
+/** Usable arguments as their JSON form, taken once; undefined (unusable) when they have none. */
+function plainArguments(value: JsonObject): unknown {
+  try {
+    return jsonForm(value);
+  } catch {
+    return undefined;
+  }
 }
 
 /** The system clock in whole Unix seconds (the run lease's default clock). */
@@ -786,20 +848,67 @@ export class AgentRuntime {
   /**
    * Which of `names` are in this session's offer now (G-493): what a step's
    * park write records for each of its calls. Read as a resume reads it (a
-   * listed tool no source supplies is not offered), the plan tools included;
-   * an offer that cannot be read serves nothing (fail closed).
+   * listed tool no source supplies is not offered), the plan tools included,
+   * with this runtime's holds applied (G-391.4): a tool its mode's skills
+   * declare is offered only when `released` (the held-back names a
+   * skill_read in the PARKING run released, each with the skills that
+   * released it) names it through a skill THIS runtime holds it behind. A
+   * host's park has no such run, so it releases nothing. An offer that
+   * cannot be read serves nothing (fail closed).
    * @internal Asked by the thread the session hands out, as it parks a step.
    */
-  async offersNow(session: Session, names: readonly string[]): Promise<Set<string>> {
+  async offersNow(session: Session, names: readonly string[], released: ReadonlyMap<string, ReadonlySet<string>> = new Map()): Promise<Set<string>> {
     try {
       const mode = this.#modes.forAgent(session.agent).resolve(await session.mode());
       const plans = session.planService();
       const planTools = plans === null ? [] : await plans.tools(session, mode.name);
-      const offered = new Set((await this.#offer(session, mode, undefined, planTools, true)).tools.map((tool) => tool.name));
-      return new Set(names.filter((name) => offered.has(name)));
+      const resolved = (await this.#offer(session, mode, undefined, planTools, true)).tools;
+      // The same holds as the run's own offer (ToolOffer.settle).
+      const declared = this.#declared(mode);
+      const offer = new ToolOffer();
+      offer.settle(resolved, declared, false);
+      const all = new Set(resolved.map((tool) => tool.name));
+      const current = new Set(offer.current().map((tool) => tool.name));
+      // A held-back name is released only through a skill this runtime
+      // declares it in.
+      const releasedHere = (name: string): boolean => [...(released.get(name) ?? [])].some((skill) => declared.get(skill)?.includes(name) === true);
+      return new Set(names.filter((name) => current.has(name) || (all.has(name) && releasedHere(name))));
     } catch {
       return new Set();
     }
+  }
+
+  /**
+   * The tools a step this runtime parks records as offered (G-493). Only the
+   * runtime that ANSWERS for the session says what was offered: the one
+   * registered with the harness, or the one the session was bound to by the
+   * first runtime that served it (Session.servedBy). When that is this
+   * runtime, its turn's own offer is that answer. When it is another, the
+   * answer is the other runtime's offer now, narrowed by this turn's own: a
+   * runtime that merely sends never widens it, so a tool only it offers is
+   * recorded as not supplied, and never runs, whoever resumes.
+   */
+  async #offeredAtPark(session: Session, offered: readonly HarnessTool[], released: ReadonlyMap<string, ReadonlySet<string>>): Promise<string[]> {
+    const own = offered.map((tool) => tool.name);
+    // ONE answer for every park (offersNow): this runtime's own when it
+    // answers for the session, the answering runtime's otherwise, each with
+    // its holds applied and only this run's releases.
+    const answering = session.planRuntime() ?? this;
+    const served = await answering.offersNow(session, own, released);
+    return own.filter((name) => served.has(name));
+  }
+
+  /**
+   * Whether the runtime that answers for the session offers each of `names`
+   * now, when that runtime is not this one (#offeredAtPark): null when this
+   * runtime answers (its own offer is the answer). Asked at a resume, so a
+   * resume by a runtime that merely sends never runs what the answering
+   * runtime does not offer, whatever the step's record says.
+   */
+  async #answeringOffer(session: Session, names: readonly string[], released: ReadonlyMap<string, ReadonlySet<string>>): Promise<ReadonlySet<string> | null> {
+    const answering = session.planRuntime();
+    if (answering === null || answering === this) return null;
+    return answering.offersNow(session, [...new Set(names)], released);
   }
 
   /** Inspect the offer without a run/handler or logical mutation; reads may purge expired entries. */
@@ -1638,7 +1747,11 @@ export class AgentRuntime {
       // G-391.4: the tools the mode's skills declare are held back from the
       // resolved offer until a skill_read of the skill succeeds in this run.
       const toolOffer = new ToolOffer();
-      offered = toolOffer.settle(offered, this.#declared(mode), scoped);
+      // A RESUME is judged here, without the lock, and acts under it: what
+      // its parking run read is taken from the step the locked read holds,
+      // and that must be the step judged here (#resolveApprovals).
+      const judged = started === null && prompt === '' ? judgedStep(stored) : null;
+      offered = toolOffer.settle(offered, this.#declared(mode), scoped, scoped && judged === null ? pausedSkillsRead(stored) : new Map());
       const called: string[] = [];
 
       // The tools this turn calls run inside it: a subagent tool reads the
@@ -1674,7 +1787,7 @@ export class AgentRuntime {
         // superseded and unanswered: answered once, first (0.11.x shape).
         if (started === null) await this.#answerReplacedSteps(session, mode, runId, stepping?.locked === true);
         const cancelRequested = (): Promise<boolean> => turn.ledger.cancelRequested();
-        if (started === null && prompt === '' && !(await cancelRequested()) && !turn.ledger.cancelled && !outOfTime) offered = await this.#resolveApprovals(session, mode, offered, runId, called, scope?.legacy === true, cancelRequested, steps, stepping?.locked === true, toolNames, toolOffer);
+        if (started === null && prompt === '' && !(await cancelRequested()) && !turn.ledger.cancelled && !outOfTime) offered = await this.#resolveApprovals(session, mode, offered, runId, called, scope?.legacy === true, cancelRequested, steps, stepping?.locked === true, toolNames, toolOffer, judged ?? undefined);
 
         if (prompt !== '') {
           // With attachments, the shape prism-ts's UserMessage.toObject() writes:
@@ -1931,7 +2044,7 @@ export class AgentRuntime {
       const request = delivered ? await thread.readerRows() : sent;
 
       steps?.stepStart();
-      const response = await this.#client({
+      const answered = await this.#client({
         systemPrompt,
         // G-415: a host row is sent without provider content not its own.
         messages: requestView(request),
@@ -1943,6 +2056,10 @@ export class AgentRuntime {
         ...(schema === undefined ? {} : { schema }),
       });
 
+      // THE BOUNDARY (json.ts, jsonForm): the client's response is read ONCE,
+      // as plain data, and only the copy is gated, stored, sent and run.
+      // The cost is recorded first: the step was paid for whatever it holds.
+      const response = plainResponse(answered);
       run.ledger.recordSteps(1);
       run.ledger.recordCost(response.costUsd ?? null, session.agent);
       text = response.text;
@@ -1953,14 +2070,21 @@ export class AgentRuntime {
       const unusable = new Set<LlmToolCall>();
       // A call is refused, too, when the provider item it is read from carries
       // arguments core refuses (G-494): the stored row says so, so it never runs.
-      const received = responseToolCalls(response.toolCalls);
+      const received = plainToolCalls(responseToolCalls(response.toolCalls));
       const refusedByItems = sealedCalls(
         received.map((call) => ({ id: call.id, result_id: call.resultId ?? null, arguments: call.arguments as unknown })),
         isJsonObject(response.additionalContent) ? response.additionalContent as JsonObject : null,
       ).refused;
       const toolCalls = received.map((call, at) => {
-        const usable = refusedByItems.has(at) ? null : usableArguments(call.arguments);
-        if (usable !== null) return usable === call.arguments ? call : { ...call, arguments: usable };
+        // Usable arguments are plain JSON data: taken as their JSON form ONCE
+        // (the boundary rule), and checked again as that form, so the host
+        // policy, the digest, the stored row and the run read one value.
+        const checked = refusedByItems.has(at) ? null : usableArguments(call.arguments);
+        // Arguments decoded from a string are already the parse's own plain
+        // data; only an object the client handed over is copied.
+        const plain = checked === null ? undefined : typeof call.arguments === 'string' ? checked : plainArguments(checked);
+        const usable = plain === undefined ? null : usableArguments(plain);
+        if (usable !== null) return { ...call, arguments: usable };
         const recorded: LlmToolCall = { ...call, arguments: {} };
         unusable.add(recorded);
         return recorded;
@@ -1977,8 +2101,17 @@ export class AgentRuntime {
       // replacement applies from the next call (G-326).
       const autoAllowed = new Set<LlmToolCall>();
       const gated: LlmToolCall[] = [];
+      // A call of a tool this run holds back (G-391.4), made before a skill
+      // that releases it was read: the run offers no such tool, so the call
+      // is answered here as the reference answers a tool it cannot find. It
+      // is never parked, never put to a person, and never runs.
+      const withheld = new Set<LlmToolCall>();
       for (const call of failedFinish === null ? toolCalls : []) {
         if (unusable.has(call)) continue;
+        if (toolOffer?.withheld(call.name) === true) {
+          withheld.add(call);
+          continue;
+        }
         const tool = offered.find((candidate) => candidate.name === call.name);
         // A plan tool gates itself (G-360), in place of the mode's list and
         // the host policy: neither can ask about it or let it through.
@@ -2024,10 +2157,17 @@ export class AgentRuntime {
         row.tool_calls = (row.tool_calls as ToolCallRow[]).map((call, at) => (unusable.has(toolCalls[at]!) ? unusableCallRecord(call) : call));
       }
       // Nor in the provider-native items kept for the replay (G-472,
-      // thr-0056; G-494): each call item holds what its call runs with.
-      Object.assign(row, storedAsRun(row));
+      // thr-0056; G-494): each call item holds what its call runs with. ONE
+      // seal: Thread.record() seals the row as it is written (storedAsRun),
+      // and what it stores is what was checked here (sealing is a fixed
+      // point, and refusedByItems above is the same seal of the same calls
+      // and items), so the runtime does not seal it a second time.
       if (requests.length > 0) {
         row.harness_tool_names = offered.map(tool => tool.name);
+        // The skills this run read (G-391.4), the parking run's a resume
+        // carried included: only these release a held-back tool on its resume.
+        const read = toolOffer?.skillsRead() ?? [];
+        if (read.length > 0) row[SKILLS_READ_KEY] = read;
         // The steps this run has used, its children's included, which its
         // resume continues from; and what it has left of its allowance, plan
         // narrowing included, which nothing reads to decide a budget (G-387).
@@ -2066,7 +2206,10 @@ export class AgentRuntime {
       // may write a replaced denial BEFORE it (a step another writer
       // recorded during the model request is superseded by this one), so the
       // step is the last row appended, the one assistant row of the write.
-      const recordedStep = (await recordingInRun(runId, () => thread.record([row], runId, { offered: offered.map((tool) => tool.name) }))).filter((entry) => entry.message.type === 'assistant').at(-1);
+      // What was offered is answered by the runtime that answers for the
+      // session, never by one that merely sent (#offeredAtPark).
+      const offeredAtPark = requests.length > 0 ? await this.#offeredAtPark(session, offered, toolOffer?.released() ?? new Map()) : offered.map((tool) => tool.name);
+      const recordedStep = (await recordingInRun(runId, () => thread.record([row], runId, { offered: offeredAtPark }))).filter((entry) => entry.message.type === 'assistant').at(-1);
       // A park this write made carries a fresh mark: the run's durable record
       // carries the same one, and the digest of the offer it stored, so a
       // record recreated or rewritten without them never resumes that step's
@@ -2142,7 +2285,7 @@ export class AgentRuntime {
       // runs. And when the write fails (TS run20 F3b), nothing of the batch
       // has run: each call is answered "not run" (best effort), so it never
       // reads as a call with no outcome.
-      const ungated = toolCalls.filter((candidate) => !gated.includes(candidate) && !unusable.has(candidate));
+      const ungated = toolCalls.filter((candidate) => !gated.includes(candidate) && !unusable.has(candidate) && !withheld.has(candidate));
       let runnable = new Set<LlmToolCall>(ungated);
       if (ungated.length > 0 && recordedStep !== undefined) {
         const open: LlmToolCall[] = [];
@@ -2177,6 +2320,12 @@ export class AgentRuntime {
         if (unusable.has(call)) {
           const entry = toolResultEntry(call, `Not run: the arguments for ${call.name} are not a JSON object.`);
           steps?.toolResult(call.id, entry.result, { ok: false, code: 'tool_failed', refused: false });
+          results.push({ entry, at, started: false });
+          continue;
+        }
+        if (withheld.has(call)) {
+          const entry = toolResultEntry(call, toolNotFoundResult(call.name));
+          steps?.toolResult(call.id, entry.result, { ok: false, code: 'tool_not_available', refused: true });
           results.push({ entry, at, started: false });
           continue;
         }
@@ -2388,6 +2537,7 @@ export class AgentRuntime {
     alreadyLocked = false,
     requested?: readonly string[],
     toolOffer?: ToolOffer,
+    judged?: JudgedStep,
   ): Promise<HarnessTool[]> {
     // A read without the lock first: nearly every send() has nothing to resolve
     // and should not wait on the session lock to find that out.
@@ -2401,6 +2551,19 @@ export class AgentRuntime {
     // SessionLocked, and nothing runs. A streamed turn already holds that lock
     // for the whole turn, and the lock is not reentrant, so it resolves in place.
     const resolve = async (live: Session): Promise<HarnessTool[]> => {
+      // The step the resume judged without the lock must be the one held
+      // now (the same place, the same row): a step any writer recorded since
+      // is never acted on by a judgement made about other rows. Refused
+      // before anything is written. What the parking run read releases its
+      // held-back tools only from this locked read.
+      if (judged !== undefined) {
+        const locked = await live.thread().readerRows();
+        if (!sameStep(judgedStep(locked), judged)) throw HarnessError.offerRecordMissing();
+        if (toolOffer !== undefined) {
+          toolOffer.releaseRead(pausedSkillsRead(locked));
+          offered = toolOffer.current();
+        }
+      }
       const work = await this.#unresolved(live, mode);
 
       if (work === null) {
@@ -2408,6 +2571,19 @@ export class AgentRuntime {
         // with no outcome (round 17): answered interrupted, once.
         await recordingInRun(runId, () => live.thread().record([toolResultRow([])], runId, { build: (rows) => ungatedAnswers(rows, mode) }));
         return offered;
+      }
+
+      // NO RECORD of the step's unsupplied calls: what was offered at the park
+      // is read ONLY from the step itself, never from the runtime resuming
+      // it. A row the harness wrote with its recorded offer (harness_tool_names)
+      // resumes within those names (the bounded offer below). With no
+      // recorded offer (a host's step, or one whose record is gone), an
+      // approved call has no offer it could be checked against: the resume is
+      // refused (offer_probe_required), before anything runs or is written.
+      // Denials and unanswered calls need no offer, and are answered as before.
+      if (!work.recorded && work.scope?.legacy !== false
+        && work.approvalIds.some((id) => id !== undefined && work.decisions.get(id)?.approved === true)) {
+        throw HarnessError.offerRecordMissing();
       }
 
       // Work can change while waiting. Its calls, decisions AND scope must
@@ -2429,6 +2605,9 @@ export class AgentRuntime {
       // interrupted and never runs again. No claim, no ttl.
       const thread = live.thread();
       const resolved: { entry: ToolResultEntry; at: number; started: boolean }[] = [];
+      // At the resume too, only the answering runtime says what is offered:
+      // a call it does not offer is not offered here, whichever runtime resumes.
+      const answering = await this.#answeringOffer(live, work.calls.map((call) => call.name), toolOffer?.released() ?? new Map());
       // A linked CHILD, by its durable link and never by a run context (a
       // host resuming a parked child supplies none): its tools are a grant
       // from the parent, and a refusal withdraws it.
@@ -2482,7 +2661,8 @@ export class AgentRuntime {
           const entry = { ...toolResultEntry(input, REPEATED_CALL_ID_RESULT), [NOT_RUN_KEY]: REPEATED_CALL_ID, ...(approvalId === undefined ? {} : { approval_id: approvalId }) };
           steps?.toolResult(call.id, entry.result, { ok: false, code: 'approval_denied', refused: true });
           resolved.push({ entry, at, started: false });
-        } else if (work.unsupplied.has(at) || (!offered.some((tool) => tool.name === call.name) && (requested === undefined || requested.includes(call.name)))) {
+        } else if (work.unsupplied.has(at) || (answering !== null && !answering.has(call.name))
+          || (!offered.some((tool) => tool.name === call.name) && (requested === undefined || requested.includes(call.name)))) {
           // A call whose tool no source supplied when its step parked (G-493)
           // is answered the same way, whatever was decided or registered since.
           // NOT OFFERED (G-472 E2, the reference's rule): a tool the mode lists
@@ -2709,6 +2889,7 @@ export class AgentRuntime {
     unbound: Set<number>;
     /** Indices (among the step's calls) of calls whose tool no source supplied when the step parked (G-493). */
     unsupplied: Set<number>;
+    recorded: boolean;
   } | null> {
     // The rows as the readers take them: only the harness's own marks count.
     const rows = await session.thread().readerRows();
@@ -2778,7 +2959,9 @@ export class AgentRuntime {
     // The row at index i is at thread position i + 1 (Thread assigns them so).
     return calls.length === 0 ? null : { calls, results, decisions, approvalIds, repeated: pairing.repeated, scope: approvalToolScope(rows), unusable: unusableStoredCalls(rows), ambiguous: ambiguousCalls(assistant), position: stored + 1, indices, unbound,
       // By identity, never by position: the view drops a host's copied calls (G-493).
-      unsupplied: new Set(open.filter(({ call, approvalId }) => unsupplied(call.id, approvalId)).map(({ index }) => index)) };
+      unsupplied: new Set(open.filter(({ call, approvalId }) => unsupplied(call.id, approvalId)).map(({ index }) => index)),
+      // Whether the step carries the record of its unsupplied calls (G-493).
+      recorded: Object.hasOwn(rows[stored]!, UNSUPPLIED_AT_PARK_KEY) };
   }
 
   /**
@@ -2836,14 +3019,29 @@ export class AgentRuntime {
     // the tree would not run, a refused task completion) says so there, and
     // nothing another call, run or session does can reach it.
     // While it runs, a successful skill_read inside it is this run's (G-391.4).
-    const skillRead = toolOffer === undefined ? null : (skill: string): void => { toolOffer.read(skill); };
+    // With the declaration the skill has as read: what a resume compares.
+    const skillRead = toolOffer === undefined ? null : (skill: string): void => { toolOffer.read(skill, declarationDigest(this.#skills?.declaredTools(skill) ?? [])); };
     const settled = await settleWithRefusalScope(async () => await inRunTool(skillRead, async () => await tool.handle(call.arguments)));
 
     if (settled.ok) {
       const result = settled.value;
+      // Serialised ONCE, and only that text is stored and sent. A value with
+      // no JSON form (a BigInt, a cycle, a toJSON that throws or returns
+      // nothing) is known only now, after the handler ran: the call's one
+      // outcome is the tool failing, with a fixed text. Nothing of the value,
+      // and no error text (it can hold values), is stored; never interrupted.
+      const text = resultText(result);
+      if (text === undefined) {
+        return {
+          // The bare text, stored and sent as it is (no failure prefix): the
+          // same bytes in every language.
+          entry: toolResultEntry(call, RESULT_NOT_SERIALISABLE),
+          outcome: settled.refused ? REFUSED_CALL : { ok: false, code: 'tool_failed', refused: false },
+        };
+      }
 
       return {
-        entry: toolResultEntry(call, typeof result === 'string' ? result : JSON.stringify(result ?? null)),
+        entry: toolResultEntry(call, text),
         outcome: settled.refused ? REFUSED_CALL : { ok: true },
       };
     }
@@ -3004,7 +3202,7 @@ export async function recordApproval(
   approved: boolean,
   reason: string | null = null,
 ): Promise<void> {
-  await writeDecisionsLocked(session, [{ approvalId, approved, reason }]);
+  await writeDecisionsLocked(session, assertDecisions([{ approvalId, approved, reason }]));
 }
 
 /**
@@ -3243,16 +3441,28 @@ function assertDecisions(decisions: unknown): ApprovalDecision[] {
     throw new TypeError('A decision list needs at least one decision.');
   }
 
-  return decisions.map((decision: unknown) => {
-    const candidate = decision as Partial<ApprovalDecision> | null;
-    if (candidate === null || typeof candidate !== 'object'
-      || typeof candidate.approvalId !== 'string' || candidate.approvalId === ''
-      || typeof candidate.approved !== 'boolean'
-      || (candidate.reason !== undefined && candidate.reason !== null && typeof candidate.reason !== 'string')) {
-      throw new TypeError('A decision is { approvalId: nonempty string, approved: boolean, reason?: string | null }.');
+  // THE BOUNDARY (json.ts, jsonForm; host-values.ts): each decision's
+  // fields are read ONCE, and only that copy is checked, pending-checked,
+  // evented and written. A decision whose fields disagree with its own JSON
+  // form is refused (inconsistent_host_value), before anything else.
+  const shape = 'A decision is { approvalId: nonempty string, approved: boolean, reason?: string | null }.';
+  return Array.from(decisions as readonly unknown[], (decision: unknown) => {
+    if (decision === null || typeof decision !== 'object') throw new TypeError(shape);
+    const read = readFields(decision, DECISION_FIELDS);
+    let form: JsonValue | undefined;
+    try {
+      form = jsonForm(decision);
+    } catch {
+      throw HarnessError.inconsistentHostValue('decision');
+    }
+    assertAgrees('decision', read, form);
+    const { approvalId, approved, reason } = read;
+    if (typeof approvalId !== 'string' || approvalId === '' || typeof approved !== 'boolean'
+      || (reason !== undefined && reason !== null && typeof reason !== 'string')) {
+      throw new TypeError(shape);
     }
 
-    return { approvalId: candidate.approvalId, approved: candidate.approved, reason: candidate.reason ?? null };
+    return { approvalId, approved, reason: reason ?? null };
   });
 }
 
@@ -3383,4 +3593,21 @@ async function cancelReallyRequested(session: Session, runId: string, run: RunCo
   } catch {
     return false;
   }
+}
+
+/** The paused step a resume judges: its place and its row, as stored. */
+type JudgedStep = { at: number | null; row: string | null };
+
+function judgedStep(rows: readonly JsonObject[]): JudgedStep {
+  const at = pausedStepIndex(rows);
+  return { at, row: at === null ? null : JSON.stringify(rows[at]) };
+}
+
+function sameStep(a: JudgedStep, b: JudgedStep): boolean {
+  return a.at === b.at && a.row === b.row;
+}
+
+/** What the reference answers a call of a tool it cannot find (PrismException::toolNotFound()), byte for byte. */
+function toolNotFoundResult(name: string): string {
+  return `Tool (${name}) not found`;
 }
