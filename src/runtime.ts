@@ -2714,7 +2714,7 @@ export class AgentRuntime {
       }));
 
       return { record, value: waiting };
-    });
+    }, runId);
     if (awaiting.length === 0) return null;
     const deadlineAt = Math.min(...awaiting.map((call) => call.deadlineAt));
     // The claims THIS run made on the session's own list wait with it (F11):
@@ -3370,7 +3370,8 @@ export class AgentRuntime {
       status: 'starting',
       output: null,
     };
-    // DURABLE BEFORE THE JOB STARTS.
+    // DURABLE BEFORE THE JOB STARTS, and only while this run holds its
+    // lease: a run another worker took over records nothing and starts nothing.
     const opened = await session.changePendingTools<boolean | 'cancelled'>(async (record) => {
       // A cancelled run's record (hashes only, F3) gives way to a new pending call.
       const live = record !== null && record.cancelled === true ? null : record;
@@ -3381,7 +3382,7 @@ export class AgentRuntime {
       next.calls = [...recordCalls(next), entry];
 
       return { record: next, value: true };
-    });
+    }, runId);
     if (opened !== true) {
       capability = '';
       return refused(opened === 'cancelled' ? CANCEL_REFUSED : NOT_HERE);

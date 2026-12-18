@@ -1700,20 +1700,41 @@ export class Session {
    * Change the pending-tools record under its own lock: `change` returns the
    * record to store (null removes it) and a value.
    *
+   * `runId`: a write of that run's own, made from inside its turn. The record
+   * is stored only while the run lease this Session object took for it still
+   * holds, checked in the same step as the write (putIfLease); otherwise
+   * nothing is stored and session_lock_lost is thrown. A run another worker
+   * took over never records a pending call, nor holds a step.
+   *
    * @internal The runtime.
    */
-  async changePendingTools<T>(change: (record: JsonObject | null) => Promise<{ record: JsonObject | null | undefined; value: T }>): Promise<T> {
+  async changePendingTools<T>(change: (record: JsonObject | null) => Promise<{ record: JsonObject | null | undefined; value: T }>, runId?: string): Promise<T> {
     this.#assertWritable();
     const name = this.#pendingToolsKey();
+    const token = runId === undefined ? undefined : this.#runLeases.get(runId);
+    if (runId !== undefined && token === undefined) throw HarnessError.sessionLockLost();
     return this.#durable.withLock(name, async () => {
       const before = await this.#durable.get(name);
       const { record, value } = await change(before === null ? null : structuredClone(before));
       // undefined: unchanged.
       if (record === null && before !== null) await this.#durable.forget(name);
-      else if (record !== null && record !== undefined) await this.#durable.put(name, record);
+      else if (record !== null && record !== undefined) await this.#putPendingTools(name, record, token);
 
       return value;
     }, 10, 5);
+  }
+
+  /** Store the record, conditioned on the run lease `token` when there is one. */
+  async #putPendingTools(name: string, record: JsonObject, token: string | undefined): Promise<void> {
+    if (token === undefined) {
+      await this.#durable.put(name, record);
+    } else if (this.#durable.putIfLease !== undefined) {
+      if (!(await this.#durable.putIfLease(name, record, this.#leaseKeyIn(this.#rawDurable), token))) throw HarnessError.sessionLockLost();
+    } else {
+      warnUnconditioned(this.#durable);
+      if (!(await this.holdsRunLease(token))) throw HarnessError.sessionLockLost();
+      await this.#durable.put(name, record);
+    }
   }
 
   /**
