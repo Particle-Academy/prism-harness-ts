@@ -13,6 +13,48 @@
   (`media_unsupported`); both are new `HarnessError` codes.
 - This port has no USD call cap yet, so the runtime does not call it.
 
+### Changed: a run's own durable writes are fenced by its lease
+
+- Every durable write a run makes for itself lands only while it still holds
+  its session lease: its entry in the session's run history, the records of a
+  subagent it starts with their confirmation and undo, the model's
+  `complete_task` tool, its plan records (the plan, the live-plans index, and
+  the writes of the plan tools, the turn's plan context and its end-of-turn
+  bookkeeping), and the budget it gives back (run tree, delegation and plan
+  step settles, the release of a start's holds). A run that lost its lease
+  writes nothing and is refused `session_lock_lost`. Holds a run takes are not
+  fenced. A host's own writes are not fenced.
+- The `complete_task` tool still calls a task source's own `release()` when a
+  subclass of `StoreTaskSource` overrides it, or the source is of another
+  kind; that call runs while the run's lease, and every lease above it, is
+  held, under their locks. Keep such a `release()` short: those locks last
+  10 seconds, and while it runs, renewals and fenced writes on those leases
+  wait for it, up to 5 seconds, then fail with `session_locked`.
+- A subagent start refused because the calling run lost its lease ends that
+  run with `session_lock_lost` instead of becoming a tool result. A plan tool
+  whose write is refused returns the refusal as its result.
+- A subagent's lease is nested under its parent's, up to the root: the child's
+  own writes land only while its lease and every lease above it are held,
+  checked under each ancestor's lease lock in the same step as the write.
+- A child start that fails and cannot be undone because the parent's lease no
+  longer holds fails with `session_lock_lost`; the start's own failure is kept
+  as the error's `cause`. `HarnessError.sessionLockLost()` takes an optional
+  `cause`.
+- The session lock stays a short mutex that is never extended; the run lease
+  is what authorises a run's writes, a resumed turn's and a decision's
+  included.
+- A run's lease is held only while it has not expired, even when no other
+  worker took the session. A single model or tool call longer than `lock_ttl`
+  is now refused. Set `lock_ttl` above your longest single call.
+- A renewal extends a lease only while it is still the run's own and
+  unexpired; a lapsed lease is never brought back. Runs now also renew before
+  an approved call starts.
+- A run renews bottom-up, its own lease first and then each lease above it to
+  the root, so a parent waiting on a child keeps its session.
+- `Session.forget()` now takes the state's lock, so a forget and a run's state
+  write apply one after the other.
+- A run settles its budget holds before it releases its lease.
+
 ### Changed: the public tool registry drops a name nothing supplies
 
 - `ToolRegistry.resolve()` and `resolveDetailed()` leave a name nothing
