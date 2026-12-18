@@ -5,6 +5,15 @@
 ### Upgrading
 
 - A step approved but not yet started under 0.11.x will not run after the upgrade: finish it, or re-ask, before upgrading.
+- An approval recorded into the thread other than through the decision API (`decide()`, `recordApproval()`, `recordDecisions()`, `streamDecision()`) never runs a call, on any step, including a step an earlier version stored. Approvals an earlier version recorded are history too: resume or finish those steps before upgrading.
+
+### Changed: only the decision API authorizes a call
+
+- The decision API stores a person's decisions as the harness's own row. An
+  approval on any other row, a host's `thread().record()` included, is read as
+  a denial and its call is answered "Not run: this call's approval was
+  recorded as history, not decided through the harness." without running. A
+  denial written that way stays a denial.
 
 ### Changed: a paused step with no offer record the harness can verify can only be denied
 

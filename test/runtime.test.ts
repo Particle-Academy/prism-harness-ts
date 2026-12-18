@@ -2,6 +2,7 @@ import { mkdtemp } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { describe, expect, it } from 'vitest';
+import { HISTORY_APPROVAL_RESULT } from '../src/thread.js';
 import {
   AgentRuntime,
   MAX_DEPTH,
@@ -517,8 +518,10 @@ describe('approvals', () => {
     it(`reads a decision recorded by 0.3.0, in the rows it wrote: its step can only be denied (${approved ? 'approved' : 'denied'})`, async () => {
       // 0.3.0 kept the request in its own row, keyed by the CALL id, and
       // answered it in a tool_approval_response row. Its step has no offer
-      // record the harness can verify: an approval is refused, a denial
-      // answers the call and the run moves on.
+      // record the harness can verify, and a decision written into the
+      // thread other than through the decision API is history: an approval
+      // reads as a denial, the call is answered without running, and the
+      // run moves on.
       const session = await aSession('guarded');
       const counts: Record<string, number> = {};
 
@@ -531,9 +534,9 @@ describe('approvals', () => {
 
       const resuming = guardedRuntime(async () => ({ text: 'Finished.', finishReason: 'stop' }), counts).send(session, '');
 
-      if (approved) await expect(resuming).rejects.toMatchObject({ code: 'offer_probe_required' });
-      else expect((await resuming).text).toBe('Finished.');
+      expect((await resuming).text).toBe('Finished.');
       expect(counts).toEqual({});
+      if (approved) expect(JSON.stringify((await session.thread().messages()).map((m) => m.message))).toContain(JSON.stringify(HISTORY_APPROVAL_RESULT).slice(1, -1));
     });
   }
 });

@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { validateAgent } from './address.js';
 import type { JsonObject, JsonValue } from './json.js';
 import { isJsonObject } from './json.js';
-import { fenceRun, recordingInRun, withThreadSnapshots } from './thread.js';
+import { fenceRun, recordingDecisions, recordingInRun, withThreadSnapshots } from './thread.js';
 import type { Clock } from './store-task-source.js';
 import type { Thread, ThreadMessage } from './thread.js';
 import {
@@ -3212,11 +3212,13 @@ async function writeDecisionsIn(session: Session, given: readonly ApprovalDecisi
   // The pending check AGAIN inside the thread lock, against every stored row
   // (G-404): any write that superseded the step since the read above (a
   // host's row, a new message) refuses the whole batch, nothing written.
-  await session.thread().record([toolResultRow([], decisions.map((decision) => ({
+  // Through the decision window: stored as the harness's own decision row,
+  // the only kind that authorizes a call.
+  await recordingDecisions(() => session.thread().record([toolResultRow([], decisions.map((decision) => ({
     approval_id: decision.approvalId,
     approved: decision.approved,
     reason: decision.reason ?? null,
-  })))], run?.id ?? null, { guard: (now) => { assertPending(now, given); assertPending(now, revoked); if (markedWithoutRecord(now)) throw HarnessError.offerUnverifiable(); }, fence });
+  })))], run?.id ?? null, { guard: (now) => { assertPending(now, given); assertPending(now, revoked); if (markedWithoutRecord(now)) throw HarnessError.offerUnverifiable(); }, fence }));
 
   // A plan held on one of these approvals reads the decision from the thread,
   // before the run resumes (G-360).
