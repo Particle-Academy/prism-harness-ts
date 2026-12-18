@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -5,7 +6,7 @@ import {
   AgentRuntime, MemorySessionStore, ModeRegistry, PrismHarness, RunBudget, RunContext, RunLedger, SkillRegistry, ToolRegistry, recordApproval,
   type Durability, type JsonObject, type LlmRequest, type Session,
 } from '../src/index.js';
-import { pausedSkillsRead, pendingApprovalIds } from '../src/thread-rows.js';
+import { declarationDigest, pausedSkillsRead, pendingApprovalIds } from '../src/thread-rows.js';
 
 // A resume judges its paused step from a read without the session lock, then
 // acts under the lock. The step it acts on must be the step it judged, and
@@ -158,5 +159,14 @@ describe('the skills a parking run read', () => {
       { skill: 'c', declaration: 7 }, { skill: 'd', declaration: D1 }, { skill: 'd', declaration: D1 }, { skill: 'e', declaration: D1 }, { skill: 'e', declaration: D2 },
     ] }))).toEqual({ d: D1 });
     expect(read(step({ harness: true, harness_skills_read: { skill: 'travel', declaration: D1 } }))).toEqual({});
+  });
+});
+
+describe('the digest of a skill\'s declaration', () => {
+  it('matches the reference\'s worked examples byte for byte', () => {
+    expect(declarationDigest(['booking'])).toBe('ff0601ab34e6419ef2e689a3c2135199e908447a7ec8ff7950147a1dadca1fcf');
+    expect(declarationDigest(['search', 'booking', 'search'])).toBe('69562b4a03fd8d1918f9edb5001989814ec612de2789f25a69162ff4c31f53d3');
+    expect(declarationDigest([])).toBe('4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945');
+    expect(declarationDigest(['travel.book', 'Booking', 'booking'])).toBe(createHash('sha256').update('["Booking","booking","travel.book"]').digest('hex'));
   });
 });
