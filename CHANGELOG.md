@@ -40,6 +40,11 @@
   an approved call starts.
 - A run renews bottom-up, its own lease first and then each lease above it to
   the root, so a parent waiting on a child keeps its session.
+- On an installation that reaps, each renewal also extends the end of the
+  lease the run's recorded owner carries (`run.owner.lease_until`), in the
+  same conditional step, so the run reaper judges a renewing run live. It
+  updates only a running record of that run, never shortens the end, and
+  keeps the lease id. `RunOwners.leaseUntil()` is new.
 - `Session.forget()` now takes the state's lock, so a forget and a run's state
   write apply one after the other.
 - A run settles its budget holds before it releases its lease.
