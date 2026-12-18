@@ -31,11 +31,18 @@ const TTL = 60;
 
 class Store extends MemorySessionStore {
   beforePut: ((key: string) => Promise<void>) | null = null;
+  /** Runs once, before the next lock taken on `key`, outside it. */
+  beforeLock: { key: string; run: () => Promise<void> } | null = null;
   constructor(private readonly kind: Durability) { super(); }
   override durability(): Durability { return this.kind; }
   override async put(key: string, payload: JsonObject, ttlSeconds: number | null = null): Promise<void> {
     if (this.beforePut !== null) await this.beforePut(key);
     return super.put(key, payload, ttlSeconds);
+  }
+  override async withLock<T>(key: string, callback: () => Promise<T>, ttl?: number, wait?: number): Promise<T> {
+    const hook = this.beforeLock !== null && this.beforeLock.key === key ? this.beforeLock : null;
+    if (hook !== null) { this.beforeLock = null; await hook.run(); }
+    return super.withLock(key, callback, ttl, wait);
   }
 }
 
@@ -143,8 +150,8 @@ function reaping() {
   const session = (): Session => harness.for({ type: 'User', id: 1 }).session('liveness') as unknown as Session;
   // Another host, whose registry reads the worker as expired: the run is
   // judged live only by its lease.
-  const reaper = () => new RunReaper({
-    ephemeral, durable, installationId: 'inst-a', now: () => clock.now, host: 'host-b', skewMargin: SKEW,
+  const reaper = (ahead = 0) => new RunReaper({
+    ephemeral, durable, installationId: 'inst-a', now: () => clock.now + ahead, host: 'host-b', skewMargin: SKEW,
     probe: new ProcRunProbe(() => null, () => WORKER_START),
     registry: { beat: async () => {}, verdict: async () => 'expired' },
   });
@@ -272,5 +279,61 @@ describe('the run reaper judges liveness from the renewed run lease', () => {
       await session.renewRunLease('run_a', token, TTL, w.clock.now + 2);
       expect(JSON.stringify(await w.ephemeral.get(w.stateKey))).toBe(state);
     }
+  });
+});
+
+describe('the run reaper judges the lease end again under its locks', () => {
+  it('a renewal that lands after the reaper judged the run dead, before it took its locks, keeps the run live: nothing is reaped, nothing is written', async () => {
+    const w = reaping();
+    const session = w.session();
+    const token = await session.takeRunLease('run_a', TTL, w.clock.now, false, () => w.clock.now);
+    await session.beginRun('run_a', 'm', 'openai', 'gpt-5', undefined, undefined, false, {}, TTL);
+    w.clock.now += 10;
+    // The reaper's clock runs 85 s ahead of the owner's: before the renewal
+    // the run is past its lease end and the skew; after it, within them.
+    const renewed: string[] = [];
+    w.ephemeral.beforeLock = { key: session.key(), run: async () => { renewed.push(await settle(session.renewRunLease('run_a', token, TTL, w.clock.now))); } };
+
+    const decisions = await w.reaper(85).sweep();
+
+    expect(renewed).toEqual(['ok']);
+    expect(decisions.map((d) => d.verdict)).toEqual(['live']);
+    const run = (await w.ephemeral.get(w.stateKey))!.run as JsonObject;
+    expect(run.status).toBe('running');
+    expect((run.owner as JsonObject).lease_until).toBe(w.clock.now + TTL);
+    expect(await session.holdsRunLease(token, 'run_a', w.clock.now)).toBe(true);
+    expect(await settle(session.renewRunLease('run_a', token, TTL, w.clock.now))).toBe('ok');
+  });
+
+  it('control: the same reaper with no renewal reaps the run, and a late renewal brings nothing back', async () => {
+    const w = reaping();
+    const session = w.session();
+    const token = await session.takeRunLease('run_a', TTL, w.clock.now, false, () => w.clock.now);
+    await session.beginRun('run_a', 'm', 'openai', 'gpt-5', undefined, undefined, false, {}, TTL);
+    w.clock.now += 10;
+
+    expect((await w.reaper(85).sweep()).map((d) => d.verdict)).toEqual(['reaped']);
+    expect(await settle(session.renewRunLease('run_a', token, TTL, w.clock.now))).toBe('session_lock_lost');
+    expect(((await w.ephemeral.get(w.stateKey))!.run as JsonObject).status).toBe('failed');
+  });
+
+  it('a run that renewed and then stalled is live up to its renewed lease end and the skew, reaped one second later, and a late renewal revives nothing', async () => {
+    const w = reaping();
+    const session = w.session();
+    const token = await session.takeRunLease('run_a', TTL, w.clock.now, false, () => w.clock.now);
+    await session.beginRun('run_a', 'm', 'openai', 'gpt-5', undefined, undefined, false, {}, TTL);
+    for (let i = 0; i < 5; i += 1) {
+      w.clock.now += TTL - 1;
+      await session.renewRunLease('run_a', token, TTL, w.clock.now);
+    }
+    w.clock.now += TTL + SKEW;
+    expect((await w.reaper().sweep()).map((d) => d.verdict)).toEqual(['live']);
+
+    w.clock.now += 1;
+    expect((await w.reaper().sweep()).map((d) => d.verdict)).toEqual(['reaped']);
+    const ended = JSON.stringify(await w.ephemeral.get(w.stateKey));
+    expect(await settle(session.renewRunLease('run_a', token, TTL, w.clock.now))).toBe('session_lock_lost');
+    expect(JSON.stringify(await w.ephemeral.get(w.stateKey))).toBe(ended);
+    expect(((await w.ephemeral.get(w.stateKey))!.run as JsonObject).status).toBe('failed');
   });
 });
