@@ -16,9 +16,9 @@ const sentRows = (rows: JsonObject[]): JsonObject[] => withWireIds(resultsInCall
  */
 
 const FILE = new URL('./fixtures/harness-wire-id-vectors.json', import.meta.url);
-// prism-parity 4f700c9, line endings as LF. The `responses`
+// prism-parity eb4be9d, line endings as LF. The `responses`
 // and `mistral` sections are core's (raw provider items), not the request view's.
-const PINNED = '75d28fe84922fe2e9b8397c900ff05ca9159e799f97141ceae9c0236f581238b';
+const PINNED = '8a2525c69c880a86c251703efaad92c93ba46935f7a41ebdef78db8b381a47f4';
 
 interface Call { id: string; name?: string; arguments?: JsonObject; call_id?: string }
 interface Message { role: 'user' | 'assistant' | 'tool_results'; content?: string; tool_calls?: Call[]; content_blocks?: JsonObject[]; output_items?: JsonObject[]; results?: { id: string; name?: string; arguments?: JsonObject; call_id?: string; content: string }[] }
@@ -61,7 +61,20 @@ const CALL_ID_FALLBACK = [
   'core-responses-call-id-falls-back-to-id-contradiction',
   'core-responses-call-id-falls-back-to-id-contradiction-reversed',
 ];
-const viewable = [...plain, ...vectors.core.vectors.filter((vector) => STORED_NO_CALL.includes(vector.id) || CALL_ID_FALLBACK.includes(vector.id))];
+/**
+ * And the vectors of a stored block or item under a call's id that holds no
+ * call: another tool name is refused unreplayable_stored_content whatever its
+ * arguments (the name decides first); and a block naming no tool, judged
+ * after a contradiction earlier in the request.
+ */
+const STORED_OTHER_NAME = [
+  'core-anthropic-stored-block-other-name',
+  'core-anthropic-stored-block-other-name-and-arguments',
+  'core-responses-stored-item-other-name',
+  'core-responses-stored-item-other-name-and-arguments',
+  'core-order-contradiction-before-unanswered-stored-block-without-name',
+];
+const viewable = [...plain, ...vectors.core.vectors.filter((vector) => STORED_NO_CALL.includes(vector.id) || CALL_ID_FALLBACK.includes(vector.id) || STORED_OTHER_NAME.includes(vector.id))];
 
 /** Vector messages as the rows the request view holds. A Responses result names its call by call_id. */
 function rowsOf(messages: readonly Message[]): JsonObject[] {
@@ -162,7 +175,9 @@ describe('the shared core vectors the request view can hold', () => {
       'core-repeated-id-across-steps-contradiction-openai-chat',
       ...STORED_NO_CALL,
       ...CALL_ID_FALLBACK,
+      ...STORED_OTHER_NAME,
     ]));
+    expect(vectors.core.vectors.map((vector) => vector.id)).not.toContain('core-anthropic-stored-block-ties-by-id-and-arguments');
   });
 
   it.each(viewable.map((vector) => [vector.id, vector] as const))('%s', (_id, vector) => {
@@ -237,28 +252,3 @@ describe('wire ids, over random id sequences (seeded)', () => {
   });
 });
 
-/**
- * A vendored core vector this harness deliberately departs from until the
- * shared vectors move: a stored tool_use block naming another tool than the
- * call whose id and arguments it carries is refused here
- * (unreplayable_stored_content: the tool name decides first, and such a
- * block never ties to its call), where the vendored copy still sends it as
- * that call's block. Pinned by the vector's own bytes, so this fails the
- * moment the vector changes; it then joins the vectors checked above.
- */
-const PENDING_DIVERGENCE: Record<string, { sha256: string; refused: string }> = {
-  'core-anthropic-stored-block-ties-by-id-and-arguments': { sha256: '1d8a7b713b287327126e2456f2ce29bf674a7af72c44c34f39da656387664009', refused: 'unreplayable_stored_content' },
-};
-
-describe('vendored core vectors this harness departs from, pending the shared vectors', () => {
-  it.each(Object.entries(PENDING_DIVERGENCE))('%s', (id, pending) => {
-    const vector = vectors.core.vectors.find((candidate) => candidate.id === id);
-    expect(vector, `${id} is no longer vendored`).toBeDefined();
-    // Still the vendored expectation this harness departs from: a tie.
-    expect(createHash('sha256').update(JSON.stringify(vector)).digest('hex'), `${id} changed: check it against the harness and move it to the vectors checked above`).toBe(pending.sha256);
-    expect(vector!.expected.refused).toBeUndefined();
-    expect(viewable.map((candidate) => candidate.id)).not.toContain(id);
-    // What the harness does instead.
-    expect(() => sentRows(rowsOf(vector!.messages))).toThrow(expect.objectContaining({ code: pending.refused }));
-  });
-});
