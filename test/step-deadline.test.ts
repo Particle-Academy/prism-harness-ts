@@ -24,7 +24,7 @@ import {
 import { stopCodeOf } from '../src/runtime.js';
 
 /*
- * G-430: a per-step deadline, from the caller, else the run's remaining
+ * A per-step deadline, from the caller, else the run's remaining
  * maxSeconds. Every test reads what reached the CLIENT seam: the LlmRequest a
  * recording client was handed, entering at send()/sendStructured()/streamSteps().
  */
@@ -78,7 +78,7 @@ function streamingUntilAborted(received: string) {
 /** A client that ignores the signal and never answers. */
 const hanging = (): Promise<LlmResponse> => new Promise(() => {});
 
-describe('G-430 step deadline reaches the client', () => {
+describe('the step deadline reaches the client', () => {
   it('passes a mode\'s step deadline, with an aborting signal, on send()', async () => {
     const seen: LlmRequest[] = [];
     const session = await aSession();
@@ -159,7 +159,7 @@ describe('G-430 step deadline reaches the client', () => {
   });
 });
 
-describe('G-430 hostile values are refused before anything is sent', () => {
+describe('hostile values are refused before anything is sent', () => {
   it.each([
     ['huge', 1e9], ['one past a day', 86400.001], ['infinite', Infinity], ['negative infinite', -Infinity],
     ['not a number', NaN], ['zero', 0], ['negative zero', -0], ['negative', -1], ['below a millisecond', 0.0001],
@@ -191,7 +191,7 @@ describe('G-430 hostile values are refused before anything is sent', () => {
   );
 });
 
-describe('G-430 when the deadline passes', () => {
+describe('when the deadline passes', () => {
   it('ends a run whose remaining maxSeconds ran out mid-step EXACTLY as a spent time budget, with the partial text', async () => {
     const events: HarnessEvent[] = [];
     const bus = new HarnessEvents();
@@ -298,7 +298,7 @@ describe('G-430 when the deadline passes', () => {
   });
 });
 
-describe('G-430 which limit bound the step', () => {
+describe('which limit bound the step', () => {
   it('labels a step the one-day cap bound as the step\'s own, and a step the run\'s time bound as the run\'s', async () => {
     const { stepDeadlineFor } = await import('../src/step-deadline.js');
     const huge = stepDeadlineFor(null, RunContext.root('cap', new RunBudget(10, null, 10_000_000)));
@@ -323,7 +323,7 @@ class ProviderTimeout extends Error {
   override name = 'TimeoutError';
 }
 
-describe('G-430 only a deadline is relabelled', () => {
+describe('only a deadline is relabelled', () => {
   it.each([[840, 'run-bound', 2], [0.05, 'step-bound', 3600]] as const)(
     'fails the run on a late failure that is not the deadline (%s %s)',
     async (requested, _label, maxSeconds) => {
@@ -395,7 +395,7 @@ describe('G-430 only a deadline is relabelled', () => {
   });
 });
 
-describe('G-430 a late answer\'s reported cost is charged (cross-language ruling)', () => {
+describe('a late answer\'s reported cost is charged', () => {
   it('charges the cost a late answer reports, and treats one with none as unmetered', async () => {
     // A cost that is not a finite number is no cost at all: unmetered, never 0.
     for (const [cost, metered] of [[0.25, true], [null, false], [Number.NaN, false], [Infinity, false], [-Infinity, false]] as const) {
@@ -412,7 +412,7 @@ describe('G-430 a late answer\'s reported cost is charged (cross-language ruling
   });
 });
 
-describe('G-430 end to end: a subagent child stopped by its deadline', () => {
+describe('end to end: a subagent child stopped by its deadline', () => {
   it.each([[0.05, 'step-bound', 3600], [840, 'run-bound', 3]] as const)(
     'never hands the parent its partial text, and the cost cap fails closed (%s %s)',
     async (childDeadline, _label, maxSeconds) => {
@@ -467,7 +467,7 @@ describe('G-430 end to end: a subagent child stopped by its deadline', () => {
   );
 });
 
-describe('G-430 review round 3', () => {
+describe('late answers, plain values and cause walks', () => {
   it('keeps only the cost of a refused late answer: its text and tool calls never ride on the error', async () => {
     const run = RunContext.root('late-leak', new RunBudget(10, 5, 3600));
     const failure = await runtime(onAbort((resolve) => {
@@ -522,7 +522,7 @@ describe('G-430 review round 3', () => {
   });
 });
 
-describe('G-430 review round 4: nothing a client builds steers the classification', () => {
+describe('nothing a client builds steers the classification', () => {
   it('leaves a late failure whose prototype trap throws as the client\'s own', async () => {
     const hostile = new Proxy(new AuthFailure('401'), {
       getPrototypeOf() { throw new Error('hostile trap'); },
@@ -549,7 +549,7 @@ describe('G-430 review round 4: nothing a client builds steers the classificatio
   });
 });
 
-describe('G-430 review round 5', () => {
+describe('only the run that stopped is labelled', () => {
   it('labels only the row of the run that stopped: its error rethrown by another run labels nothing', async () => {
     const first = await aSession();
     const stopped = await runtime(hanging).send(first.withStepDeadline(0.05), 'go').catch((error: unknown) => error);
@@ -567,7 +567,7 @@ describe('G-430 review round 5', () => {
   });
 });
 
-describe('G-430 review round 6', () => {
+describe('later steps and relabelled errors', () => {
   it('shrinks each later step\'s deadline by the run time spent before it, and the run binds it once less is left', async () => {
     const seen: LlmRequest[] = [];
     let call = 0;
@@ -600,7 +600,7 @@ describe('G-430 review round 6', () => {
   });
 });
 
-describe('G-430 an on-time answer\'s cost (parity with Python)', () => {
+describe('an on-time answer\'s cost (parity with Python)', () => {
   it.each([
     ['NaN', Number.NaN], ['Infinity', Infinity], ['-Infinity', -Infinity], ['a bigint', 10n ** 400n], ['a bool', true], ['a string', '0.1'],
   ] as const)('charges an on-time cost that is %s as unmetered', async (_label, cost) => {
@@ -632,13 +632,10 @@ describe('G-430 an on-time answer\'s cost (parity with Python)', () => {
 });
 
 /*
- * A run whose session lease another worker took while its step was in flight
- * writes no end and announces none, whether the step's own deadline or the
- * run's time stopped it, or the client simply failed. The caller gets the
- * lease loss. Entered as the real caller enters: the client, mid-step, lets a
- * second worker on the same session take the lease (a new token).
+ * A run that no longer holds its lease writes nothing and reports
+ * `session_lock_lost`, however its step ended.
  */
-describe('a step stopped after the run lost its session lease', () => {
+describe('a run that no longer holds its lease', () => {
   async function twoWorkers(): Promise<{ session: Session; other: Session }> {
     const directory = await mkdtemp(join(tmpdir(), 'prism-harness-deadline-lease-'));
     const harness = new PrismHarness({
@@ -750,13 +747,10 @@ describe('a step stopped after the run lost its session lease', () => {
 });
 
 /*
- * Only the harness's OWN lease loss turns a refused end into a lease loss. A
- * store (or anything under failRun) that throws a HarnessError it built with
- * the same code is an ordinary write failure: the run still announces
- * run.failed, and the caller still gets the step's own failure. The lookalike
- * is built from the public API, as a host's store could build it.
+ * Only the harness's own lease loss changes how a failed run ends: any other
+ * write failure leaves run.failed and the step's own failure.
  */
-describe('a failed run whose end write throws a lookalike lease loss', () => {
+describe('only the harness\'s own lease loss changes how a failed run ends', () => {
   /** A memory store whose write of a failed run row throws HarnessError('session_lock_lost'), not the harness's own. */
   class LookalikeOnFailedRow extends MemorySessionStore {
     thrown: unknown = null;

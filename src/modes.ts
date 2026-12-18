@@ -7,7 +7,7 @@ import { validateAgent } from './address.js';
 import { RegistrationCollision, registrationOwner } from './registration.js';
 import { stepDeadlineSeconds } from './step-deadline.js';
 
-/** A mode's step deadline, refused as a malformed mode when it is not one (G-430). */
+/** A mode's step deadline, refused as a malformed mode when it is not one. */
 function modeStepDeadline(name: string, declared: unknown): number | null {
   try {
     return stepDeadlineSeconds(declared, `harness mode [${name}]`);
@@ -34,7 +34,7 @@ export interface ModeConfig {
   /** Whether runs in this mode may keep an agent plan (G-360). Off unless true; anything but a boolean is refused. */
   plans?: boolean;
   /**
-   * The longest one model step in this mode may take, in seconds (G-430): from
+   * The longest one model step in this mode may take, in seconds: from
    * 0.001 to 86400. Outranks the agent's and the app's `step_deadline`; never the
    * run's remaining `maxSeconds`. Anything else is refused when the mode is read.
    */
@@ -77,7 +77,7 @@ export class AgentMode {
     readonly agents: readonly string[] = [],
     /** Whether runs in this mode may keep an agent plan (G-360). Off unless set. */
     readonly plans: boolean = false,
-    /** The longest one model step in this mode may take, in seconds (G-430); null leaves it to the agent or app. */
+    /** The longest one model step in this mode may take, in seconds; null leaves it to the agent or app. */
     readonly stepDeadline: number | null = null,
   ) {}
 

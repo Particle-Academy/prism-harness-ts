@@ -141,7 +141,7 @@ export type HarnessErrorCode =
   | 'budget_unpriced'
   /** A named agent reached its `spend_ceiling` in this run tree (G-321 E). */
   | 'agent_spend_ceiling_exceeded'
-  /** A model step did not finish within its own step deadline (G-430). Never a run's spent time budget. */
+  /** A model step did not finish within its own step deadline. Never a run's spent time budget. */
   | 'step_deadline_exceeded'
   /** An agent plan operation was refused (G-360); the same codes in every language. */
   | import('./plans/refusal.js').PlanRefusalCode
@@ -179,9 +179,9 @@ export interface HarnessErrorOptions {
   document?: string;
   /** Every way a document missed its schema, on a structured failure. */
   problems?: readonly string[];
-  /** What a model step had delivered when it was stopped (G-430). */
+  /** What a model step had delivered when it was stopped. */
   partialText?: string | null;
-  /** The class label of a client error a step deadline replaced (G-430). */
+  /** The class label of a client error a step deadline replaced. */
   deadlineFailure?: string | null;
 }
 
@@ -208,11 +208,11 @@ export class HarnessError extends Error {
 
   /**
    * The text a model step had delivered when it was stopped by its step
-   * deadline (G-430), when its client said; null otherwise. It is NOT in the
+   * deadline, when its client said; null otherwise. It is NOT in the
    * thread: the step never finished, so nothing of it replays as an answer.
    */
   readonly partialText: string | null;
-  /** The class label of a client error a step deadline replaced (G-430), never its message. */
+  /** The class label of a client error a step deadline replaced, never its message. */
   readonly deadlineFailure: string | null;
 
   constructor(code: HarnessErrorCode, message: string, options: HarnessErrorOptions = {}) {
@@ -281,7 +281,7 @@ export class HarnessError extends Error {
     return new HarnessError('run_not_permitted', reason);
   }
 
-  /** One model step ran past its own deadline (G-430); the client's failure is the cause. */
+  /** One model step ran past its own deadline; the client's failure is the cause. */
   static stepDeadlineExceeded(seconds: number, partialText: string | null, cause: unknown, deadlineFailure: string | null = null): HarnessError {
     const shown = String(Number(seconds.toFixed(3)));
     return new HarnessError('step_deadline_exceeded', `A model step did not finish within its ${shown}-second step deadline.`, { cause, partialText, deadlineFailure });

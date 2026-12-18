@@ -49,7 +49,7 @@ export function failureName(error: unknown, code: string | null = errorCode(erro
 
 /**
  * The class name of `error` alone, never its code: what a step deadline
- * records as `deadline_failure` (G-430), as Python's `class_label` does. A
+ * records as `deadline_failure`, as Python's `class_label` does. A
  * code is the harness's word, and a client's error is not to choose one.
  *
  * @internal

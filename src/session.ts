@@ -181,7 +181,7 @@ export interface SessionOptions {
  *  - the thread and stored capabilities are DURABLE.
  */
 export class Session {
-  /** This object's step deadline (G-430); never stored. */
+  /** This object's step deadline; never stored. */
   #stepDeadline: number | null = null;
   readonly address: SessionAddress;
   readonly actor: object;
@@ -300,8 +300,8 @@ export class Session {
   }
 
   /**
-   * Hold every model step of the calls made through THIS object to `seconds`
-   * (G-430): from 0.001 to 86400, or null to clear it. It outranks the mode's
+   * Hold every model step of the calls made through THIS object to `seconds`,
+   * from 0.001 to 86400, or null to clear it. It outranks the mode's
    * and the app's `step_deadline`, and never the run's remaining `maxSeconds`.
    *
    * Not written to the session's state: another worker, another Session object
@@ -1600,7 +1600,7 @@ export class Session {
     return this.#finishRun(id, 'completed', {
       finish_reason: finishReason,
       tool_calls: [...toolCalls],
-      // G-430: the CLASS label of a client error a step deadline replaced, never its message.
+      // The CLASS label of a client error a step deadline replaced, never its message.
       ...(deadlineFailure === null ? {} : { deadline_failure: deadlineFailure }),
     });
   }

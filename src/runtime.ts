@@ -92,7 +92,7 @@ import { LateStepAnswer, finiteCostOf, isDeadlineFailure, isLateStepAnswer, part
 
 /**
  * The step deadline errors this runtime threw itself, by identity, with the
- * run that threw each and the label it records on that run's row (G-430). An
+ * run that threw each and the label it records on that run's row. An
  * error a client built (a forged `step_deadline_exceeded`, say) is never in
  * it, so the row never takes a label from anywhere but the runtime; and one
  * run's error rethrown by another run's client labels neither.
@@ -169,7 +169,7 @@ export interface LlmRequest {
    */
   schema?: Readonly<JsonObject>;
   /**
-   * The longest this step may take, in seconds (G-430), when one applies: the
+   * The longest this step may take, in seconds, when one applies: the
    * caller's, the mode's or the app's `step_deadline`, cut to the run's
    * remaining `maxSeconds`. A client on prism-ts passes it as
    * `clientOptions: { timeout }`. The harness holds the step to it whether or
@@ -239,7 +239,7 @@ export interface AgentResponse {
   stoppedBecause: string | null;
   /**
    * Present only when the run's time ran out DURING a model step whose client
-   * reported what it had received (G-430): that text, for a closing call of
+   * reported what it had received: that text, for a closing call of
    * the caller's own. Not in the thread; it never replays as an answer.
    */
   partialText?: string;
@@ -443,7 +443,7 @@ export interface RuntimeConfig {
    */
   spend_ceiling?: number | null;
   /**
-   * The longest one model step may take, in seconds (G-430): from 0.001 to
+   * The longest one model step may take, in seconds: from 0.001 to
    * 86400. A mode's `step_deadline` and `session.withStepDeadline()` outrank it;
    * the run's remaining `maxSeconds` always cuts it. Refused when the runtime
    * is built if it is anything else.
@@ -1920,13 +1920,13 @@ export class AgentRuntime {
     }
   }
 
-  /** The step deadline this session's run asks for (G-430): this object's, the mode's, the agent's or the app's. */
+  /** The step deadline this session's run asks for: this object's, the mode's, the agent's or the app's. */
   #requestedStepDeadline(session: Session, mode: AgentMode): number | null {
     return session.stepDeadline() ?? mode.stepDeadline ?? stepDeadlineSeconds(this.#setting(session, 'step_deadline'), 'runtime config');
   }
 
   /**
-   * One model step held to its deadline (G-430): the client gets the deadline
+   * One model step held to its deadline: the client gets the deadline
    * and a signal that aborts when it passes, and is raced against it, so a
    * client that ignores both is still stopped. A client failure before the
    * deadline is rethrown as it was.
@@ -2052,7 +2052,7 @@ export class AgentRuntime {
         ...(run.budget.maxOutputTokensPerCall === null ? {} : { maxOutputTokens: run.budget.maxOutputTokensPerCall }),
         ...(schema === undefined ? {} : { schema }),
       };
-      // Recomputed before every step: the run's remaining time shrinks (G-430).
+      // Recomputed before every step: the run's remaining time shrinks.
       const deadline = stepDeadlineFor(this.#requestedStepDeadline(session, mode), run);
       let response: LlmResponse;
       if (deadline === null) {
@@ -3029,12 +3029,12 @@ export class AgentRuntime {
     /**
      * False when `stoppedBecause` is not a budget stop (DECISION 8: replaced /
      * parked_elsewhere). A stop code when the caller already knows which stop
-     * it is (G-430: a run-bound step deadline is always 'time').
+     * it is (a run-bound step deadline is always 'time').
      */
     budgetStop: boolean | RunStop = true,
-    /** The text a step stopped by the run's time had delivered (G-430). */
+    /** The text a step stopped by the run's time had delivered. */
     partialText: string | null = null,
-    /** The class label of the client error that step deadline replaced (G-430). */
+    /** The class label of the client error that step deadline replaced. */
     deadlineFailure: string | null = null,
   ): Promise<AgentResponse> {
     await session.completeRun(runId, finishReason, called, deadlineFailure);

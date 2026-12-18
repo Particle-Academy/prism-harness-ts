@@ -7,7 +7,7 @@ export const STEP_DEADLINE_MINIMUM_SECONDS = 0.001;
 export const STEP_DEADLINE_MAXIMUM_SECONDS = 86400;
 
 /**
- * A configured or requested step deadline (G-430): null or undefined is unset;
+ * A configured or requested step deadline: null or undefined is unset;
  * a finite number from 0.001 to 86400 is itself. Anything else is refused,
  * zero included: a step cannot turn its deadline off. Numbers only; a string
  * is refused rather than parsed.
