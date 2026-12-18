@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-### Added: `mediaInputBound`, the media input cost bound (G-391.1)
+### Added: `mediaInputBound`, the media input cost bound
 
 - `mediaInputBound(parts, price, { provider, baseTokens, serverTools, inspector, counter })`
   returns the most input tokens and USD a call carrying documents, audio or
