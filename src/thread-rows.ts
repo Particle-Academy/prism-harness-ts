@@ -1,6 +1,6 @@
 import type { JsonObject, JsonValue } from './json.js';
 import { createHash } from 'node:crypto';
-import { usableArguments } from './tool-arguments.js';
+import { UNUSABLE_ARGUMENTS_RECORD, phpArgumentsJson, usableArguments } from './tool-arguments.js';
 import { canonicalJson } from './tool-policy.js';
 
 /**
@@ -21,6 +21,13 @@ export type ToolCallRow = {
   id: string;
   name: string;
   arguments: JsonObject;
+  /**
+   * Set (true) only in the views (threadView(), the request view) on a call
+   * whose stored arguments could not be used; `arguments` is then the RAW
+   * stored value, not an object. An LlmClient must refuse such a call rather
+   * than send it (prism-ts: malformed_tool_call_arguments).
+   */
+  arguments_malformed?: true;
   result_id: string | null;
   reasoning_id: string | null;
   reasoning_summary: JsonValue[] | null;
@@ -71,6 +78,9 @@ export function callArgsDigest(args: JsonValue | undefined): string {
  *
  * @internal
  */
+/** A paused call whose tool is not offered to the resume (G-472 E2; the reference's Thread::NOT_OFFERED_RESULT). @internal */
+export const NOT_OFFERED_RESULT = 'Tool call was not run because its tool is not offered';
+
 export const UNBOUND_APPROVAL_RESULT = 'Not run: this call is not the one that was approved, or it is no longer open.';
 
 /** `request` bound to `call` (CALL_BINDING_KEY last). @internal */
@@ -171,11 +181,212 @@ export function assistantRow(
   };
 }
 
+/**
+ * A call whose arguments are unusable, as it is recorded and viewed (round 18,
+ * thr-0055): UNUSABLE_ARGUMENTS_RECORD in place of its arguments, flagged
+ * `arguments_malformed: true`, its other keys in place. @internal
+ */
+export function unusableCallRecord(call: ToolCallRow): ToolCallRow {
+  const { id, name, arguments: _arguments, arguments_malformed: _flag, ...rest } = call;
+  return { id, name, arguments: UNUSABLE_ARGUMENTS_RECORD, arguments_malformed: true, ...rest } as unknown as ToolCallRow;
+}
+
+/**
+ * The item types that carry a call the harness runs (G-494), and the
+ * top-level fields its arguments are read from (the fields that DECIDE the
+ * call). A nested `function.arguments` is read too, on every one of them.
+ */
+const CALL_ITEMS: Readonly<Record<string, readonly string[]>> = {
+  function_call: ['arguments'],
+  tool_use: ['input', 'partial_json'],
+  function: [],
+};
+
+/** Every top-level field an item can carry a call's arguments in (G-503). */
+const ARGUMENT_FIELDS = ['arguments', 'input', 'partial_json'] as const;
+
+/** The provider-native lists of a row's additional content. */
+const ITEM_LISTS = ['output_items', 'content_blocks', 'tool_calls'] as const;
+
+/** A call as sealing reads it: its ids and the arguments it arrived with. */
+type SealCall = { id: string; result_id: string | null; arguments: unknown; arguments_malformed?: unknown };
+
+/**
+ * An assistant row's calls and provider-native content as STORED (G-472,
+ * thr-0056; G-494, G-503), the reference's UnusableArguments::sealed()
+ * spelled the same: what ran, never the model's text, and never decided by
+ * matching values. Only the three item lists are read (`output_items`,
+ * `content_blocks`, `tool_calls`).
+ *
+ * A CALL ITEM (a Responses `function_call`, an Anthropic `tool_use`, a Chat
+ * Completions `function` entry) is tied to its call the way its provider ties
+ * them: a Responses item by `call_id` (the call's result id), then `id`; a
+ * block or a Chat entry by `id`; when calls repeat an identity, the first one
+ * no earlier item took, and once every such call is taken, the first of them
+ * (so one call carried in several lists, or a streamed block beside its final
+ * one, is sealed in each). Every argument field it carries (`arguments`,
+ * `input`, `partial_json`, a nested `function.arguments`; a null field is
+ * skipped) holds its call's stored form in the form the provider carries it:
+ * the reference core's argumentsAsJson() text where the field is text, the
+ * object where it is an object, UNUSABLE_ARGUMENTS_RECORD when the call is
+ * refused. An item no call claims is sealed field by field on its own value.
+ *
+ * IDENTITY BEATS THE LABEL for a refused call (G-503): ANY item (a call
+ * item, or one with a case-varied or unknown label, a custom tool's item, a
+ * label that is not text) whose `call_id` or `id` equals a refused call's id
+ * or result id (crossed too) has every argument field sealed with the
+ * marker. A usable call is owned only uncrossed. Any other item (a custom tool's free-text `input` naming no refused
+ * call, any unrelated `{}`) is kept exactly as written.
+ *
+ * A call is refused when its own arguments are unusable, when it is already
+ * flagged, or when a call item names it and carries refused arguments in a
+ * field its call is read from (a nested `function.arguments` decides only on
+ * a `function` entry). `refused` lists those calls by index.
+ * @internal
+ */
+export function sealedCalls<T extends SealCall>(calls: readonly T[], content: JsonObject | null): { refused: Set<number>; content: JsonObject | null } {
+  const refused = new Set<number>();
+  calls.forEach((call, k) => { if (call.arguments_malformed === true || usableArguments(call.arguments) === null) refused.add(k); });
+  if (content === null) return { refused, content };
+  // The calls an item names under EITHER identity (G-503, crossed too: its
+  // call_id or id equal to a call's id or result id). Only refusal reads it;
+  // a usable call is owned only uncrossed (itemOwner).
+  const named = (item: JsonObject): number[] => {
+    const names = [item.call_id, item.id].filter((name): name is string => typeof name === 'string' && name !== '');
+    return calls.flatMap((call, k) => (names.some((name) => name === call.id || name === call.result_id) ? [k] : []));
+  };
+  const claimed = new Set<number>();
+  const slots: { list: string; at: number; path: string[]; owner: number | null; value: JsonValue; usable: JsonObject | null; names: number[] }[] = [];
+  const others: { list: string; at: number; item: JsonObject }[] = [];
+  for (const list of ITEM_LISTS) {
+    const items = content[list];
+    if (!Array.isArray(items)) continue;
+    items.forEach((item, at) => {
+      if (!isObject(item)) return;
+      if (typeof item.type !== 'string' || !Object.hasOwn(CALL_ITEMS, item.type)) { others.push({ list, at, item }); return; }
+      const type = item.type;
+      const owner = itemOwner(item, type, calls, claimed);
+      const names = named(item);
+      const fields: [string[], JsonValue, boolean][] = [];
+      for (const field of ARGUMENT_FIELDS) {
+        if (Object.hasOwn(item, field) && item[field] !== null) fields.push([[field], item[field]!, CALL_ITEMS[type]!.includes(field)]);
+      }
+      if (isObject(item.function) && Object.hasOwn(item.function, 'arguments') && item.function.arguments !== null) {
+        // A Chat Completions entry's call is read from here; on any other
+        // item it is a copy, never what decides the call.
+        fields.push([['function', 'arguments'], item.function.arguments!, type === 'function']);
+      }
+      for (const [path, value, decides] of fields) {
+        const usable = usableArguments(value);
+        if (decides && usable === null) {
+          if (owner !== null) refused.add(owner);
+          for (const k of names) refused.add(k);
+        }
+        slots.push({ list, at, path, owner, value, usable, names });
+      }
+    });
+  }
+  // Identity beats the label for a refused call (G-503).
+  for (const { list, at, item } of others) {
+    const names = named(item);
+    if (!names.some((k) => refused.has(k))) continue;
+    for (const field of ARGUMENT_FIELDS) {
+      if (Object.hasOwn(item, field) && item[field] !== null) slots.push({ list, at, path: [field], owner: null, value: item[field]!, usable: null, names });
+    }
+    if (isObject(item.function) && Object.hasOwn(item.function, 'arguments') && item.function.arguments !== null) {
+      slots.push({ list, at, path: ['function', 'arguments'], owner: null, value: item.function.arguments!, usable: null, names });
+    }
+  }
+  if (slots.length === 0) return { refused, content };
+
+  const out: JsonObject = { ...content };
+  for (const list of ITEM_LISTS) if (Array.isArray(content[list])) out[list] = [...(content[list] as JsonValue[])];
+  for (const { list, at, path, owner, value, usable, names } of slots) {
+    const given: unknown = owner !== null ? calls[owner]!.arguments : value;
+    const source = owner !== null ? usableArguments(given) : usable;
+    // An item naming a refused call under either identity is sealed (G-503).
+    const form: JsonValue = (owner !== null && refused.has(owner)) || names.some((k) => refused.has(k)) || source === null
+      ? UNUSABLE_ARGUMENTS_RECORD
+      // What ran, in the form the provider carries it.
+      : typeof value === 'string' ? phpArgumentsJson(given) ?? UNUSABLE_ARGUMENTS_RECORD : source;
+    const items = out[list] as JsonValue[];
+    const item = items[at] as JsonObject;
+    items[at] = path.length === 1 ? { ...item, [path[0]!]: form } : { ...item, function: { ...(item.function as JsonObject), arguments: form } };
+  }
+  return { refused, content: out };
+}
+
+/**
+ * The call an item belongs to, tied the way its provider ties them: a
+ * Responses item by `call_id` (the call's result id), then by `id`; an
+ * Anthropic block or a Chat Completions entry by `id`. When calls repeat an
+ * identity, each item takes the first such call no earlier item took.
+ */
+function itemOwner(item: JsonObject, type: string, calls: readonly SealCall[], claimed: Set<number>): number | null {
+  const keys: [string, (call: SealCall) => string | null][] = type === 'function_call'
+    ? [['call_id', (call) => call.result_id], ['id', (call) => call.id]]
+    : [['id', (call) => call.id]];
+  for (const [field, of] of keys) {
+    const name = item[field];
+    if (typeof name !== 'string' || name === '') continue;
+    let first: number | null = null;
+    for (let k = 0; k < calls.length; k++) {
+      if (of(calls[k]!) !== name) continue;
+      first ??= k;
+      if (!claimed.has(k)) { claimed.add(k); return k; }
+    }
+    if (first !== null) return first;
+  }
+  return null;
+}
+
+/**
+ * A row as it is STORED (G-472, thr-0056: store what ran), whoever writes it:
+ * each call's arguments as what it runs with, its decoded object ("", null,
+ * [], {} and "0" as {}), or UNUSABLE_ARGUMENTS_RECORD flagged
+ * `arguments_malformed` when it is refused; its provider items sealed by
+ * sealedCalls(); each result entry's `args` as what ran. No raw argument text
+ * is persisted.
+ * @internal
+ */
+export function storedAsRun(message: JsonObject): JsonObject {
+  if (message.type === 'assistant') {
+    const rows = Array.isArray(message.tool_calls) ? message.tool_calls : [];
+    const content = isObject(message.additional_content) ? message.additional_content : null;
+    if (!rows.some(isObject) && content === null) return message;
+    const calls = rows.map((call) => (isObject(call)
+      ? { id: text(call.id), result_id: typeof call.result_id === 'string' ? call.result_id : null, arguments: call.arguments, arguments_malformed: call.arguments_malformed }
+      : { id: '', result_id: null, arguments: {} }));
+    const sealed = sealedCalls(calls, content);
+    const next: JsonObject = { ...message };
+    if (Array.isArray(message.tool_calls)) {
+      next.tool_calls = rows.map((call, k) => {
+        if (!isObject(call)) return call;
+        if (sealed.refused.has(k)) return unusableCallRecord(call as unknown as ToolCallRow) as unknown as JsonObject;
+        return { ...call, arguments: usableArguments(call.arguments)! };
+      });
+    }
+    if (content !== null) next.additional_content = sealed.content;
+    return next;
+  }
+  if (message.type === 'tool_result' && Array.isArray(message.tool_results) && message.tool_results.some((entry) => isObject(entry) && Object.hasOwn(entry, 'args'))) {
+    return {
+      ...message,
+      tool_results: message.tool_results.map((entry) => (isObject(entry) && Object.hasOwn(entry, 'args') ? { ...entry, args: usableArguments(entry.args) ?? {} } : entry)),
+    };
+  }
+  return message;
+}
+
 export function toolResultEntry(call: ToolCallInput, result: string): ToolResultEntry {
   return {
     tool_call_id: call.id,
     tool_name: call.name,
-    args: { ...call.arguments },
+    // The call's arguments as a JSON object, or {} when they are not one (a
+    // malformed call's recorded "]" included; G-472 F4): the representation
+    // every other result path writes, and the reference's and the Python
+    // port's (withoutMalformedArguments / usable_arguments(...) or {}).
+    args: usableArguments(call.arguments) ?? {},
     result,
     tool_call_result_id: call.resultId ?? null,
     artifacts: [],
@@ -231,12 +442,17 @@ export function threadView(rows: readonly JsonObject[]): JsonObject[] {
   // answered (round 17): each call once.
   let step: AssistantRow | null = null;
   let sent = new Set<number>();
+  // Which of the step's calls an earlier result row of the segment answered
+  // (round 18, A3: the readers' assignment, assignRow()).
+  let answered: boolean[] = [];
   // Each decision as it STANDS (round 16, item 10; the reference's fold): a
   // decision recorded after its call's outcome is never shown.
   const standing = standingDecisions(rows);
   const flush = (): void => {
     if (run.length === 0) return;
-    const merged = answering(unreplayed(run.reduce((earlier, later) => fold(earlier, later)), replayed, decided), step, sent);
+    const merged = step === null
+      ? unreplayed(run.reduce((earlier, later) => fold(earlier, later)), replayed, decided)
+      : answeringRows(run, step, answered, sent, decided);
     if (merged !== null) view.push(merged);
     run = [];
   };
@@ -263,6 +479,7 @@ export function threadView(rows: readonly JsonObject[]): JsonObject[] {
       decided = new Set();
       step = normalised as AssistantRow;
       sent = new Set();
+      answered = step.tool_calls.map(() => false);
     }
     view.push(normalised);
   }
@@ -280,6 +497,317 @@ export function threadView(rows: readonly JsonObject[]): JsonObject[] {
  */
 function replayView$(rows: readonly JsonObject[], synthesise = true): JsonObject[] {
   return threadView(placedRows(rows, synthesise));
+}
+
+/**
+ * A host row withoutCopiedCalls() reads as no row (onlyACopy): never sent.
+ * Applied to what is sent only (requestView), never to replayView, whose
+ * rows the resolution maps back to the stored rows by assistant ordinal.
+ */
+function isNoRow(row: JsonObject): boolean {
+  return row.type === 'assistant' && row.harness !== true && onlyACopy(row);
+}
+
+/**
+ * The model steps the turn at the transcript tail has taken so far (G-409,
+ * carried from 0.11.x #95), since the turn's last user row, whether the turn
+ * is paused, finished or ran out of steps: each assistant row the runtime
+ * recorded (one per model step) and each tool-call step another writer
+ * recorded. An assistant text row a host recorded is not a model step. An
+ * empty send continues that turn, so it starts from this count.
+ *
+ * @internal
+ */
+export function turnSteps(rows: readonly JsonObject[]): number {
+  let steps = 0;
+  for (let index = rows.length - 1; index >= 0; index -= 1) {
+    const row = rows[index]!;
+    if (row.type === 'user') break;
+    if (row.type === 'assistant' && (row.harness === true || isToolStep(row))) steps += 1;
+  }
+  return steps;
+}
+
+/**
+ * What the runtime SENDS a provider (G-415, carried from 0.11.x #103, #105,
+ * #106 and #107): replayView(), with each assistant row a host recorded (not
+ * the runtime: `harness` is not true on its reader row) stripped of provider
+ * content that is not its own (withoutHostToolItems). Rows the runtime wrote
+ * are sent byte for byte as stored; the stored rows never change.
+ *
+ * @internal
+ */
+function requestView$(rows: readonly JsonObject[]): JsonObject[] {
+  return threadView(withoutRepeatedItemIds(placedRows(rows).filter((row) => !isNoRow(row)).map((row) => (row.harness === true || row.type !== 'assistant' ? row : withoutHostToolItems(row)))));
+}
+
+/**
+ * G-418, replay level (round 18, r18-READY section 1 (b)), the last pass
+ * over the PLACED rows, in sent order: a host assistant row whose provider
+ * content carries an item id (contentItemIds()) a row the runtime wrote, or
+ * an earlier host row, already carries loses output_items and
+ * content_blocks (a host copy of a text row: its message item is sent
+ * once); a host row then left with no call and no text is not sent. Rows
+ * the runtime wrote are never changed. (An exact host copy of a CALL is
+ * already gone, at the reader level: withoutCopiedCalls().)
+ */
+function withoutRepeatedItemIds(rows: readonly JsonObject[]): JsonObject[] {
+  const seen = new Set<string>();
+  for (const row of rows) if (row.harness === true && row.type === 'assistant') for (const id of providerItemIds(row)) seen.add(id);
+  const out: JsonObject[] = [];
+  for (const row of rows) {
+    if (row.harness === true || row.type !== 'assistant') { out.push(row); continue; }
+    let next = row;
+    const additional = isObject(row.additional_content) ? row.additional_content : null;
+    if (additional !== null && contentItemIds(additional).some((id) => seen.has(id))) {
+      const { output_items: _items, content_blocks: _blocks, ...rest } = additional;
+      next = { ...row, additional_content: rest };
+    }
+    for (const id of providerItemIds(next)) seen.add(id);
+    // Nothing of its own left: no tool_calls entry at all (a non-object
+    // entry counts, as the reference's ofHostRows() counts it) and no text.
+    if ((!Array.isArray(next.tool_calls) || next.tool_calls.length === 0) && (typeof next.content !== 'string' || next.content === '')) continue;
+    out.push(next);
+  }
+  return out;
+}
+
+/** Reader rows withoutCopiedCalls() left with no call: no step and no segment boundary. */
+const COPY_EMPTIED = new WeakSet<JsonObject>();
+/** Of those, the rows that re-carry an earlier row's approval or provider item ids: no row, text included. */
+const COPY_OF_ROW = new WeakSet<JsonObject>();
+
+/** A row's approval ids as the reference reads them: each scalar approval_id, as a string. */
+function askedApprovalIds(row: JsonObject): string[] {
+  const ids: string[] = [];
+  if (!Array.isArray(row.tool_approval_requests)) return ids;
+  for (const request of row.tool_approval_requests) {
+    if (!isObject(request)) continue;
+    const id = request.approval_id;
+    if (typeof id === 'string') ids.push(id);
+    else if (typeof id === 'number') ids.push(String(id));
+    else if (typeof id === 'boolean') ids.push(id ? '1' : '');
+  }
+  return ids;
+}
+
+/** PHP's trim(): the characters it strips from both ends. */
+function phpTrim(text: string): string {
+  return text.replace(/^[ \t\n\r\0\x0B]+|[ \t\n\r\0\x0B]+$/g, '');
+}
+
+
+/**
+ * G-418, reader level (round 18, sixth edition, G-472 F2; the reference's
+ * ProviderItems::withoutCopiedCalls(), applied before EVERY reader and the
+ * replay). A HOST assistant row's tool call is a COPY, and no call at all,
+ * when an EARLIER row (the runtime's or a host's) carries a call with the same
+ * non-empty id, tool name and canonical arguments (a JSON-string arguments
+ * value decoded first), whether that earlier call is still open or was
+ * answered: sent again, its id would appear twice, and a provider that
+ * requires unique ids refuses every later request of the session. A reused id
+ * under another tool or with other arguments is ANOTHER call (G-392). Two
+ * identical calls in ONE row are both calls. A copied call is removed from the
+ * row's tool_calls (the list shape stays), with every approval request that
+ * names it and no kept call; a row that lost a call loses its output_items
+ * and content_blocks, and a row left with no tool_calls entry at all and no
+ * text is no row (COPY_EMPTIED). Rows the runtime wrote are never changed.
+ *
+ * @internal
+ */
+export function withoutCopiedCalls(rows: readonly JsonObject[]): JsonObject[] {
+  // No host row holds a call with an id: nothing can be a copy, and no
+  // argument is digested (a long argument list is read once, not twice).
+  if (!rows.some((row) => row.harness !== true && row.type === 'assistant' && Array.isArray(row.tool_calls)
+    && row.tool_calls.some((call) => isObject(call) && nonEmpty(call.id) !== null))) return [...rows];
+  const carried = new Set<string>();
+  // Approval ids and provider item ids earlier rows with a tool_calls list
+  // carry (the reference's $askedIds / $itemIds).
+  const askedIds = new Set<string>();
+  const itemIds = new Set<string>();
+  let changed = false;
+  const out = rows.map((row) => {
+    if (row.type !== 'assistant' || !Array.isArray(row.tool_calls)) return row;
+    const asked = askedApprovalIds(row);
+    const items = isObject(row.additional_content) ? contentItemIds(row.additional_content) : [];
+    const copiesState = asked.some((id) => askedIds.has(id)) || items.some((id) => itemIds.has(id));
+    for (const id of asked) askedIds.add(id);
+    for (const id of items) itemIds.add(id);
+    const removed: string[] = [];
+    const kept: JsonValue[] = [];
+    const own: string[] = [];
+    for (const call of row.tool_calls) {
+      const k = isObject(call) ? copyKey(call) : null;
+      if (row.harness !== true && k !== null && carried.has(k)) { removed.push(text((call as JsonObject).id)); continue; }
+      if (k !== null) own.push(k);
+      kept.push(call);
+    }
+    for (const k of own) carried.add(k);
+    if (removed.length === 0) return row;
+    changed = true;
+    const keptIds = new Set(kept.filter(isObject).map((call) => text(call.id)));
+    const next: JsonObject = { ...row, tool_calls: kept };
+    // No entry at all left (the reference's `$kept === []`): a non-object
+    // entry the row kept is still an entry, so a row that mixed them with a
+    // copy reads as an assistant row without calls, and ends the step before it.
+    if (kept.length === 0) {
+      COPY_EMPTIED.add(next);
+      // Text too, when the row re-carries an earlier row's approval or
+      // provider item ids: it is a copy of that whole row.
+      if (copiesState) COPY_OF_ROW.add(next);
+    }
+    if (Array.isArray(row.tool_approval_requests)) {
+      next.tool_approval_requests = row.tool_approval_requests.filter((request) => !isObject(request)
+        || typeof request.tool_call_id !== 'string' || !removed.includes(request.tool_call_id) || keptIds.has(request.tool_call_id));
+    }
+    if (isObject(row.additional_content)) {
+      const { output_items: _items, content_blocks: _blocks, ...rest } = row.additional_content;
+      next.additional_content = rest;
+    }
+    return next;
+  });
+  return changed ? out : [...rows];
+}
+
+/**
+ * The arguments part of a copy key (round 18, coordinator ruling on callKey;
+ * G-472, thr-0065): a call is keyed as WHAT RAN, the object core runs it
+ * with ("", "0", "null", null, [] and {} all as {}), so a host {} copy of a
+ * call an earlier build stored with its raw "0" or "null" is a copy. A call
+ * core refuses is keyed by a marker and its stored value, never as {} (two
+ * refused calls stored with different raw text are different calls; stored
+ * as "]", they are one).
+ */
+function argumentsKey(value: JsonValue | undefined): string {
+  const usable = usableArguments(value);
+  if (usable !== null) return sortedJson(usable);
+  return `\u0000raw:${JSON.stringify(value)}`;
+}
+
+/** A call's identity as a copy is judged (the reference's callKey()): null for no non-empty string id. */
+function copyKey(call: JsonObject): string | null {
+  if (typeof call.id !== 'string' || call.id === '') return null;
+  const id = call.id;
+  const name = typeof call.name === 'string' ? call.name : '';
+  return `${id.length}:${id}|${name.length}:${name}|${argumentsKey(call.arguments)}`;
+}
+
+/** Every provider item id an assistant row would send (r18-READY section 1): non-empty strings only. */
+function providerItemIds(row: JsonObject): string[] {
+  const ids: string[] = [];
+  for (const call of stepCalls(row)) for (const key of ['id', 'result_id', 'reasoning_id'] as const) { const id = nonEmpty(call[key]); if (id !== null) ids.push(id); }
+  if (isObject(row.additional_content)) ids.push(...contentItemIds(row.additional_content));
+  return ids;
+}
+
+/** The ids of an assistant row's provider content: output_items ids (and function_call call_ids), content_blocks ids. */
+function contentItemIds(additional: JsonObject): string[] {
+  const ids: string[] = [];
+  for (const item of list(additional.output_items)) {
+    const id = nonEmpty(item.id);
+    if (id !== null) ids.push(id);
+    const callId = typeof item.type === 'string' && item.type.endsWith('_call') ? nonEmpty(item.call_id) : null;
+    if (callId !== null) ids.push(callId);
+  }
+  for (const block of list(additional.content_blocks)) { const id = nonEmpty(block.id); if (id !== null) ids.push(id); }
+  return ids;
+}
+
+function nonEmpty(value: JsonValue | undefined): string | null {
+  return typeof value === 'string' && value !== '' ? value : null;
+}
+
+/**
+ * `row` as the model is sent it (G-415). A client built on prism-ts replays an
+ * assistant message's provider-native content as given: OpenAI Responses
+ * `additional_content.output_items` and Anthropic
+ * `additional_content.content_blocks` (from a 'fallback' block on, every
+ * block). Content a host copied from another step could send a tool call with
+ * no result, replace the row's own text, or send a reasoning item twice.
+ *
+ * So an assistant row a host recorded keeps its provider content ONLY when it
+ * is that row's own: its tool items are the row's tool calls exactly (id and
+ * name, as a multiset; calls by the one step rule, stepCalls()), its text is
+ * the row's content, read as prism-ts reads it, its content_blocks hold no
+ * 'fallback' block (prism-ts sends a different set of blocks from one on),
+ * and it carries no reasoning (OpenAI reasoning items; Anthropic thinking,
+ * thinking_signature, thinking_blocks, or thinking and redacted_thinking
+ * blocks), which cannot be checked. Otherwise all of those keys are dropped
+ * and the client maps the row from `content` and `tool_calls`. A host row's
+ * tool calls are always sent without a reasoning id or summary, for the same
+ * reason. Every other key is kept.
+ */
+function withoutHostToolItems(row: JsonObject): JsonObject {
+  return withoutCallReasoning(withoutForeignContent(row));
+}
+
+/** A host row's tool calls without a reasoning id or summary (G-415); entries that are not objects are left as they are. */
+function withoutCallReasoning(row: JsonObject): JsonObject {
+  if (!Array.isArray(row.tool_calls)) return row;
+  const carries = (call: JsonValue): boolean => isObject(call)
+    && ((call.reasoning_id !== undefined && call.reasoning_id !== null) || (call.reasoning_summary !== undefined && call.reasoning_summary !== null));
+  if (!row.tool_calls.some(carries)) return row;
+  return { ...row, tool_calls: row.tool_calls.map((call) => (carries(call) ? { ...(call as JsonObject), reasoning_id: null, reasoning_summary: null } : call)) };
+}
+
+/** A host row without provider content that is not its own (see withoutHostToolItems). */
+function withoutForeignContent(row: JsonObject): JsonObject {
+  if (!isObject(row.additional_content)) return row;
+  const additional = row.additional_content;
+  const own = callPrints(stepCalls(row).map((call) => [text(call.id), text(call.name)]));
+  const content = typeof row.content === 'string' ? row.content : '';
+  const outputItems = additional.output_items;
+  const contentBlocks = additional.content_blocks;
+  const openaiOwn = !Array.isArray(outputItems) || (
+    !outputItems.some((item) => isObject(item) && item.type === 'function_call_output')
+    // Every tool-shaped item counts (round 18 ruling): each `*_call` item
+    // but function_call_output, so an item no call of the row matches
+    // (web_search_call, an unknown kind) fails closed.
+    && callPrints(outputItems.filter(isObject).filter((item) => typeof item.type === 'string' && item.type.endsWith('_call')).map((item) => [text(item.id), text(item.name)])) === own
+    && (openaiText(outputItems) === content || openaiMessageText(outputItems) === content));
+  // A fallback block changes which blocks prism-ts sends (from the last one
+  // on, every block; before it, no tool_use), so blocks that hold one are
+  // never judged the host's own content to send.
+  const anthropicOwn = !Array.isArray(contentBlocks) || (
+    !contentBlocks.some((block) => isObject(block) && (block.type === 'fallback' || block.type === 'tool_result'))
+    // Every `*tool_use` block counts (server_tool_use, mcp_tool_use, ...).
+    && callPrints(contentBlocks.filter(isObject).filter((block) => typeof block.type === 'string' && block.type.endsWith('tool_use')).map((block) => [text(block.id), text(block.name)])) === own
+    && contentBlocks.filter(isObject).filter((block) => block.type === 'text').map((block) => (typeof block.text === 'string' ? block.text : '')).join('') === content);
+  // Reasoning cannot be checked against the row: a host row carrying any is
+  // never sent with its provider content.
+  const reasoning = REASONING_KEYS.some((key) => additional[key] !== undefined && additional[key] !== null)
+    || (Array.isArray(outputItems) && outputItems.some((item) => isObject(item) && item.type === 'reasoning'))
+    || (Array.isArray(contentBlocks) && contentBlocks.some((block) => isObject(block) && (block.type === 'thinking' || block.type === 'redacted_thinking')))
+    // Round 18 (r18-READY section 2.1): a tool call carrying a reasoning id.
+    || stepCalls(row).some((call) => call.reasoning_id !== undefined && call.reasoning_id !== null);
+  if (openaiOwn && anthropicOwn && !reasoning) return row;
+  const kept: JsonObject = { ...additional };
+  for (const key of PROVIDER_CONTENT_KEYS) delete kept[key];
+  return { ...row, additional_content: kept };
+}
+
+/** Anthropic's reasoning keys on an assistant row's additional_content. */
+const REASONING_KEYS = ['thinking', 'thinking_signature', 'thinking_blocks'] as const;
+
+/** What a prism client replays from an assistant row as given: left out together (G-415). */
+const PROVIDER_CONTENT_KEYS = ['output_items', 'content_blocks', ...REASONING_KEYS] as const;
+
+/** A multiset of (id, name) pairs, as one comparable string. */
+function callPrints(pairs: [string, string][]): string {
+  return pairs.map(([id, name]) => `${id.length}:${id}${name.length}:${name}`).sort().join('|');
+}
+
+/** An OpenAI reply's text as the reference reads it (r18-READY 2.2): the output_text parts of its message items, concatenated. */
+function openaiMessageText(items: readonly JsonValue[]): string {
+  return items.filter(isObject).filter((item) => item.type === 'message').flatMap((item) => list(item.content))
+    .filter((part) => part.type === 'output_text' && typeof part.text === 'string').map((part) => part.text as string).join('');
+}
+
+/** An OpenAI reply's text as prism-ts reads it: the first content part of the last output item. */
+function openaiText(items: readonly JsonValue[]): string {
+  const last = items.filter(isObject).at(-1);
+  const first = Array.isArray(last?.content) ? last.content[0] : undefined;
+  return isObject(first) && typeof first.text === 'string' ? first.text : '';
 }
 
 /**
@@ -389,7 +917,7 @@ function replayOrder(rows: readonly JsonObject[], synthesise = true): readonly J
     if (!isToolStep(row)) continue;
     // Directly after the step: its results, then what is synthesised for
     // its calls with none; every other row follows, in stored order.
-    out.push(...firstResults(owned.get(index) ?? []));
+    out.push(...(owned.get(index) ?? []));
     const extra = synthesised.get(index);
     if (extra !== undefined) out.push(extra);
   }
@@ -398,73 +926,55 @@ function replayOrder(rows: readonly JsonObject[], synthesise = true): readonly J
 }
 
 /**
- * One step's result rows, as the placement merge sends them (DECISION 7,
- * round 17): a later row leaves out every result an EARLIER row of the
- * step already held (the same key, call id + tool name + canonical
- * arguments, occurrence by occurrence), so the model is sent the FIRST
- * result, the one the outcome readers count, never a later same-key one
- * (a copy a host wrote after a row of another kind). A row left with no
- * results and no decisions is dropped; any other row keeps its keys.
+ * One run of consecutive result rows of a step's segment, as it is SENT
+ * (G-387 rounds 17 and 18): ONE row holding, for each call, the FIRST result
+ * that answers it, with THAT call's ids (its id and its result id, so a
+ * result stored without the provider's call id is never sent with a null
+ * one), and the decisions the segment has not shown yet.
+ *
+ * Which call a result answers is the READERS' assignment (round 18, A3;
+ * assignRow(), the reference's CallPairing::answered()), row by row in
+ * stored order, carried across the segment's rows: a result whose call an
+ * earlier row already answered (a later same-key result, decision 7), or
+ * that answers no call of its step (a result naming a call the step does
+ * not have), is never sent; it stays stored, and is no other step's outcome.
+ * A run that held results and is left with none, and no decision, is not
+ * sent; a run that held none is sent as folded.
  */
-function firstResults(rows: readonly JsonObject[]): JsonObject[] {
-  const held = new Map<string, number>();
-  const out: JsonObject[] = [];
-  for (const row of rows) {
-    if (!Array.isArray(row.tool_results)) { out.push(row); continue; }
-    const entries = list(row.tool_results);
-    const here = new Map<string, number>();
-    const kept = entries.filter((entry) => {
-      const key = foldKey(entry);
-      here.set(key, (here.get(key) ?? 0) + 1);
-      return here.get(key)! > (held.get(key) ?? 0);
-    });
-    for (const [key, count] of here) held.set(key, Math.max(held.get(key) ?? 0, count));
-    if (kept.length === entries.length) { out.push(row); continue; }
-    if (kept.length === 0 && list(row.tool_approval_responses).length === 0) continue;
-    out.push({ ...row, tool_results: kept });
-  }
-  return out;
-}
-
-/**
- * `row` with only the results that answer a call of `step` the segment has
- * not answered yet, each call once (G-387 round 17, the reference's
- * ToolResultRuns::answering): a result answers the first such call with its
- * id, tool name and arguments, then its id and tool name, then its id. A
- * result that answers no call of its step (a second result for a call, or
- * one naming a call the step does not have) is never sent: no provider
- * accepts an output for a call that is not directly before it; it stays
- * stored, and is no other step's outcome. A result that answers a call is
- * sent WITH THAT CALL'S IDS (its id and its result id), so a result stored
- * without the provider's call id is never sent with a null one. A row left
- * with no results and no decisions is not sent. Results before any step are
- * sent as they are.
- */
-function answering(row: ToolResultRow | null, step: AssistantRow | null, sent: Set<number>): ToolResultRow | null {
-  if (row === null || step === null || row.tool_results.length === 0) return row;
-  const calls = step.tool_calls;
-  const args = calls.map((call) => sortedJson(call.arguments));
-  const free = (test: (call: ToolCallRow, at: number) => boolean): number => calls.findIndex((call, at) => !sent.has(at) && test(call, at));
-  let changed = false;
+function answeringRows(run: readonly ToolResultRow[], step: AssistantRow, answered: boolean[], sent: Set<number>, decided: Set<string>): ToolResultRow | null {
+  const calls = step.tool_calls as unknown as JsonObject[];
+  // The canonical key of each call's arguments AS STORED (argumentsKey(): the
+  // readers' key), not of the replayed form, which reads unreadable
+  // arguments as {}: one canonicaliser for the readers and what is sent.
+  const args = STORED_ARGUMENT_KEYS.get(step) ?? step.tool_calls.map((call) => argumentsKey(call.arguments as JsonValue));
   const results: ToolResultEntry[] = [];
-  for (const entry of row.tool_results) {
-    const digest = sortedJson(entry.args);
-    let at = free((call, index) => call.id === entry.tool_call_id && call.name === entry.tool_name && args[index] === digest);
-    if (at === -1) at = free((call) => call.id === entry.tool_call_id && call.name === entry.tool_name);
-    if (at === -1) at = free((call) => call.id === entry.tool_call_id);
-    if (at === -1) { changed = true; continue; }
-    sent.add(at);
-    const call = calls[at]!;
-    if (entry.tool_call_id !== call.id || entry.tool_call_result_id !== call.result_id) {
-      results.push({ ...entry, tool_call_id: call.id, tool_call_result_id: call.result_id });
-      changed = true;
-    } else {
-      results.push(entry);
+  const decisions = new Map<string, ApprovalDecisionEntry>();
+  let held = false;
+  for (const row of run) {
+    if (row.tool_results.length > 0) held = true;
+    const positions = assignRow(calls, args, row.tool_results as unknown as JsonObject[], answered);
+    row.tool_results.forEach((entry, index) => {
+      const at = positions[index]!;
+      if (at === -1) return;
+      answered[at] = true;
+      if (sent.has(at)) return;
+      sent.add(at);
+      const call = step.tool_calls[at]!;
+      // Sent with the call's ids AND its tool name (round 18, A11): a result
+      // the id-only last resort paired is that call's, for the readers and
+      // for a provider that pairs by name.
+      results.push(entry.tool_call_id === call.id && entry.tool_call_result_id === call.result_id && entry.tool_name === call.name ? entry
+        : { ...entry, tool_call_id: call.id, tool_name: call.name, tool_call_result_id: call.result_id });
+    });
+    for (const entry of row.tool_approval_responses) {
+      if (decided.has(entry.approval_id)) continue;
+      decisions.set(entry.approval_id, entry);
     }
   }
-  if (!changed) return row;
+  for (const id of decisions.keys()) decided.add(id);
+  if (held && results.length === 0 && decisions.size === 0) return null;
 
-  return results.length === 0 && row.tool_approval_responses.length === 0 ? null : toolResultRow(results, row.tool_approval_responses);
+  return toolResultRow(results, [...decisions.values()]);
 }
 
 /**
@@ -673,6 +1183,67 @@ function unansweredUngatedCalls$(rows: readonly JsonObject[], needsApproval: (na
 }
 
 /** The interrupted answer for a stored call (the replay's, as stored). @internal */
+/**
+ * The key on a step's row naming its calls whose tool no source supplied when
+ * the step parked (G-493; the reference's Thread::UNSUPPLIED_AT_PARK): each
+ * by IDENTITY, `{ tool_call_id, approval_id? }` (the approval its request
+ * asks, when it has one), never by position, since a reader's view of the
+ * step drops a host's copied calls and a position would shift onto another
+ * call. Written only by Thread.record(), with the park row, from the
+ * harness's own reading of the offer, never from anything the writer passed:
+ * a call it names never runs, whatever is decided or registered later. A step
+ * stored without it (an earlier build) is read as E2 reads it, by the offer
+ * at the resume. @internal
+ */
+export const UNSUPPLIED_AT_PARK_KEY = 'harness_unsupplied';
+
+/**
+ * Whether a call of `row` (its id, and the approval it is paired with when it
+ * has one) had no tool supplied when the step parked (G-493): never for a
+ * row stored without the flag; named by the flag (by call id, and by approval
+ * id when both sides carry one); and always for a flag that is not a list of
+ * such names (fail closed). @internal
+ */
+export function unsuppliedAtPark(row: JsonObject | undefined): (callId: string, approvalId?: string) => boolean {
+  if (row === undefined || !Object.hasOwn(row, UNSUPPLIED_AT_PARK_KEY)) return () => false;
+  const flag = row[UNSUPPLIED_AT_PARK_KEY];
+  const named = (entry: JsonValue): entry is JsonObject => isObject(entry) && typeof entry.tool_call_id === 'string'
+    && (!Object.hasOwn(entry, 'approval_id') || typeof entry.approval_id === 'string');
+  if (!Array.isArray(flag) || !flag.every(named)) return () => true;
+  const names = flag as JsonObject[];
+  return (callId, approvalId) => names.some((entry) => entry.tool_call_id === callId
+    && (typeof entry.approval_id !== 'string' || approvalId === undefined || entry.approval_id === approvalId));
+}
+
+/**
+ * The flag a parking step stores (G-493): each call whose tool `served` does
+ * not hold, by its id and the approval its request asks (paired as the
+ * readers pair them: the first request naming its id no earlier call took).
+ * @internal
+ */
+export function unsuppliedNames(message: JsonObject, served: ReadonlySet<string>): JsonObject[] {
+  const calls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
+  const requests = (Array.isArray(message.tool_approval_requests) ? message.tool_approval_requests : []).filter(isObject);
+  const taken = new Set<number>();
+  const out: JsonObject[] = [];
+  for (const call of calls) {
+    // An entry that is not an object is no call: nothing runs for it, so it is never named.
+    if (!isObject(call)) continue;
+    const id = text(call.id);
+    const at = requests.findIndex((request, index) => !taken.has(index) && text(request.tool_call_id) === id);
+    if (at !== -1) taken.add(at);
+    if (typeof call.name === 'string' && call.name !== '' && served.has(call.name)) continue;
+    const approval = at === -1 ? undefined : requests[at]!.approval_id;
+    out.push(typeof approval === 'string' ? { tool_call_id: id, approval_id: approval } : { tool_call_id: id });
+  }
+  return out;
+}
+
+/** The answer to a paused call whose tool is not offered (G-472 E2, G-493). @internal */
+export function notOfferedEntry(call: JsonObject): ToolResultEntry {
+  return { ...interruptedEntry(call), result: NOT_OFFERED_RESULT };
+}
+
 export function interruptedEntry(call: JsonObject): ToolResultEntry {
   return {
     tool_call_id: text(call.id),
@@ -780,7 +1351,7 @@ class StepAnswers {
   constructor(row: JsonObject) {
     this.calls = stepCalls(row);
     this.has = this.calls.map(() => null);
-    this.#args = this.calls.map((call) => JSON.stringify(usableArguments(call.arguments) ?? {}));
+    this.#args = this.calls.map((call) => argumentsKey(call.arguments));
   }
 
   /** Apply one row the step owns; `honoured`: its mark named this step. */
@@ -794,25 +1365,51 @@ class StepAnswers {
     }
     const entries = Array.isArray(row.tool_results) ? list(row.tool_results)
       : Object.hasOwn(row, 'tool_call_id') ? [{ tool_call_id: row.tool_call_id ?? null, tool_name: row.name ?? null }] : [];
-    // Every result answers the FIRST call with no outcome it matches (round
-    // 16, the reference's rule, thr-0026): a second row of the same result
-    // answers an identical second call. (An answer row writes only results
-    // its step does not hold yet, newResults(), so nothing the runtime writes
-    // is read twice.)
-    for (const entry of entries) {
-      const id = text(entry.tool_call_id);
-      // A started call is still open to ITS result (the real one, wherever it lands).
-      const open = (position: number): boolean => has[position] !== 'result' && text(calls[position]!.id) === id;
-      const first = (test: (call: JsonObject, position: number) => boolean): number => {
-        const unstarted = calls.findIndex((call, position) => has[position] === null && open(position) && test(call, position));
-        return unstarted !== -1 ? unstarted : calls.findIndex((call, position) => open(position) && test(call, position));
-      };
-      let found = first((call, position) => call.name === entry.tool_name && this.#args[position] === JSON.stringify(isObject(entry.args) ? entry.args : {}));
-      if (found === -1) found = first((call) => call.name === entry.tool_name);
-      if (found === -1) found = first(() => true);
-      if (found !== -1) has[found] = 'result';
+    // ONE ASSIGNMENT (round 18, A3; the reference's CallPairing::answered()):
+    // the same rule the replay sends by (assignRow()). A result that answers
+    // a call an earlier row already answered is a repeat: no new outcome.
+    const answered = has.map((answer) => answer === 'result');
+    for (const position of assignRow(calls, this.#args, entries, answered)) {
+      if (position !== -1) has[position] = 'result';
     }
   }
+}
+
+/**
+ * The call each result of ONE result row answers (G-387 round 18, A3 and
+ * ruling 6: ONE assignment for the readers and for what is sent; the
+ * reference's CallPairing::assignRow()), in PASSES over the whole row,
+ * strictest first. Pass 1 (args), for each result that carries an
+ * arguments map, in row order: the first call with its id, tool name and
+ * arguments among the calls no EARLIER row answered and this row has not
+ * taken, else the first such call this row has not taken (a call an earlier
+ * row answered: a repeated result). Pass 2 (tool), for each result still
+ * unassigned, in row order: the same search by id and tool name. Pass 3
+ * (id): the same search by id. So a result's exact call is never taken first
+ * by another result's looser match. -1: no pass assigns it (no call).
+ *
+ * `args`: each call's arguments as compared (JSON of its usable
+ * arguments); `answered`: which calls an earlier row answered.
+ *
+ * @internal
+ */
+export function assignRow(calls: readonly JsonObject[], args: readonly string[], entries: readonly JsonObject[], answered: readonly boolean[]): number[] {
+  const taken = new Set<number>();
+  const assigned = entries.map(() => -1);
+  const pass = (test: (entry: JsonObject, call: JsonObject, position: number) => boolean, applies: (entry: JsonObject) => boolean = () => true): void => {
+    entries.forEach((entry, index) => {
+      if (assigned[index] !== -1 || !applies(entry)) return;
+      const find = (open: boolean): number => calls.findIndex((call, position) => !taken.has(position)
+        && (!open || !answered[position]) && text(call.id) === text(entry.tool_call_id) && test(entry, call, position));
+      let at = find(true);
+      if (at === -1) at = find(false);
+      if (at !== -1) { taken.add(at); assigned[index] = at; }
+    });
+  };
+  pass((entry, call, position) => text(call.name) === text(entry.tool_name) && args[position] === resultArgumentsKey(entry), (entry) => resultArgumentsKey(entry) !== null);
+  pass((entry, call) => text(call.name) === text(entry.tool_name));
+  pass(() => true);
+  return assigned;
 }
 
 /**
@@ -855,6 +1452,13 @@ interface RowIndex {
  * array shares one pass; across calls nothing is kept, so a caller that
  * edits its array between two calls (even in place, at the same length)
  * is never answered from a stale index.
+ *
+ * THE READERS MUST STAY SYNCHRONOUS (round 18, A12). The cache is module
+ * state scoped by a depth counter, not by an async context: a reader that
+ * awaited inside reading() would let another caller's reader run in the gap,
+ * share (or drop) this call's indexes, and answer from an index built for a
+ * rows array that one of them has since edited. Make a reader async only
+ * after moving this cache to an AsyncLocalStorage scope.
  */
 let INDEXES = new WeakMap<readonly JsonObject[], RowIndex>();
 let DEPTH = 0;
@@ -929,7 +1533,10 @@ function buildIndex(rows: readonly JsonObject[]): RowIndex {
     answers.push(row.type === 'tool_result' && !isReplacedStepRow(row) ? owner ?? segment : null);
     if (row.type === 'assistant') {
       lastAssistant = at;
-      if (!isToolStep(row)) { segment = null; continue; }
+      // A host step whose every call was an exact copy (G-418) is no step,
+      // and no boundary either: its results belong to the step before it
+      // (r18-READY section 1 (a); the reference's owners()).
+      if (!isToolStep(row)) { if (!COPY_EMPTIED.has(row)) segment = null; continue; }
       segment = at;
       steps.set(at, new StepAnswers(row));
       const own: JsonObject[] = [];
@@ -976,12 +1583,23 @@ function buildIndex(rows: readonly JsonObject[]): RowIndex {
  */
 function pausedStepIndex$(rows: readonly JsonObject[]): number | null {
   for (let index = rows.length - 1; index >= 0; index -= 1) {
-    const type = rows[index]!.type;
-    if (type === 'user') return null;
-    if (type === 'assistant') return index;
+    const row = rows[index]!;
+    if (row.type === 'user') return null;
+    // A host row that was only a copy is no row (G-418; G-472 F3): never the
+    // paused step, so the step it copied stays the one being decided.
+    if (row.type === 'assistant' && !onlyACopy(row)) return index;
   }
 
   return null;
+}
+
+/**
+ * A reader row withoutCopiedCalls() left with no call and either no text (as
+ * PHP's trim() reads it) or a re-carried approval or provider item id: read
+ * as no row. @internal
+ */
+export function onlyACopy(row: JsonObject): boolean {
+  return COPY_EMPTIED.has(row) && (COPY_OF_ROW.has(row) || typeof row.content !== 'string' || phpTrim(row.content) === '');
 }
 
 /**
@@ -1045,7 +1663,7 @@ function revocableApprovalIds$(rows: readonly JsonObject[]): string[] {
 }
 
 /** Stored approval authority, kept separate from the provider replay view. */
-function approvalToolScope$(rows: readonly JsonObject[]): { names: string[]; legacy: boolean } | null {
+function approvalToolScope$(rows: readonly JsonObject[]): { names: string[]; legacy: boolean; requested: string[] } | null {
   // The paused step (G-397), as stored, and the same row in the view (which
   // folds a 0.3.0 request row into the assistant row before it).
   const step = pausedStepIndex(rows);
@@ -1056,22 +1674,23 @@ function approvalToolScope$(rows: readonly JsonObject[]): { names: string[]; leg
   const asked = askedBefore(rows, step);
   const requests = list(row.tool_approval_requests).filter((request) => typeof request.approval_id !== 'string' || !asked.has(request.approval_id));
   if (requests.length === 0) return null;
+  // The tools of EVERY call the step's requests were issued for, approved or
+  // not (round 18, A2: gated for the whole run that resolves the step).
+  const requestedCalls = new Set(requests.map(request => request.tool_call_id));
+  const requested = [...new Set(list(row.tool_calls).filter(call => requestedCalls.has(call.id) && typeof call.name === 'string' && call.name !== '' && call.name !== '*')
+    .map(call => call.name as string))];
   const stored = rows[step]!;
   const scope = stored.harness_tool_names;
   if (Array.isArray(scope) && scope.every((name): name is string => typeof name === 'string' && name !== '' && name !== '*')) {
-    return {names: [...new Set(scope)], legacy: false};
+    return {names: [...new Set(scope)], legacy: false, requested};
   }
   // A step that repeats a call id approves nothing (G-392).
-  if (pairStepApprovals(list(row.tool_calls), requests).repeated) return {names: [], legacy: true};
+  if (pairStepApprovals(list(row.tool_calls), requests).repeated) return {names: [], legacy: true, requested: []};
   // No trusted offer (a host's step, or one an older worker wrote; round 17,
-  // the reference's rule): the tools of EVERY call its requests were issued
-  // for, approved or not, so the resolution answers each request (a denial,
-  // or no response) and no request is left with a call unanswered. A call
-  // still runs only on its own approval.
-  const requestedCalls = new Set(requests.map(request => request.tool_call_id));
-  const names = list(row.tool_calls).filter(call => requestedCalls.has(call.id) && typeof call.name === 'string' && call.name !== '' && call.name !== '*')
-    .map(call => call.name as string);
-  return {names: [...new Set(names)], legacy: true};
+  // the reference's rule): the requested tools, so the resolution answers
+  // each request (a denial, or no response) and no request is left with a
+  // call unanswered. A call still runs only on its own approval.
+  return {names: requested, legacy: true, requested};
 }
 
 /**
@@ -1747,11 +2366,30 @@ function repeatedIdDenials$(rows: readonly JsonObject[]): Set<string> {
   return denied;
 }
 
+/**
+ * A result entry's arguments key for assignRow()'s exact pass: argumentsKey()
+ * of its arguments AS STORED (coordinator ruling: one canonicaliser; a string
+ * that decodes to JSON is that value, any other scalar its marked raw value),
+ * null when it carries none (the result then skips the exact pass). A replayed entry carries its stored
+ * form's key (normalise() reads non-map arguments as {}): one canonicaliser
+ * for the readers and what is sent.
+ */
+function resultArgumentsKey(entry: JsonObject): string | null {
+  if (STORED_RESULT_KEYS.has(entry)) return STORED_RESULT_KEYS.get(entry)!;
+  return entry.args === undefined || entry.args === null ? null : argumentsKey(entry.args);
+}
+
+const STORED_RESULT_KEYS = new WeakMap<object, string | null>();
+
+/** Each normalised step's argument keys as STORED (argumentsKey()), for the replay's assignment. */
+const STORED_ARGUMENT_KEYS = new WeakMap<object, string[]>();
+
 function normalise(row: JsonObject, view: JsonObject[]): JsonObject | null {
   switch (row.type) {
     case 'assistant': {
       const requests = stepRequests(row);
-      return assistantRow(
+      const keys = stepCalls(row).map((call) => argumentsKey(call.arguments));
+      const normalised = assistantRow(
         typeof row.content === 'string' ? row.content : '',
         stepCalls(row).map((call) => ({
           id: text(call.id),
@@ -1768,6 +2406,17 @@ function normalise(row: JsonObject, view: JsonObject[]): JsonObject | null {
           ...(request.arguments_format === ARGUMENTS_AS_SENT ? { arguments_format: ARGUMENTS_AS_SENT } : {}),
         })),
       );
+      // A call whose stored arguments are not usable (malformed_tool_call_arguments)
+      // is viewed as the reference records it (round 18, thr-0055): the marker
+      // UNUSABLE_ARGUMENTS_RECORD flagged `arguments_malformed: true`, never the
+      // raw text and never a made-up {}. A client never sends the marker: prism-ts
+      // refuses an unanswered one and sends an answered one with no arguments.
+      const stored = stepCalls(row);
+      if (stored.some((call) => usableArguments(call.arguments) === null)) {
+        normalised.tool_calls = normalised.tool_calls.map((call, at) => (usableArguments(stored[at]!.arguments) === null ? unusableCallRecord(call) : call));
+      }
+      STORED_ARGUMENT_KEYS.set(normalised, keys);
+      return normalised;
     }
 
     case 'tool_result':
@@ -1775,8 +2424,9 @@ function normalise(row: JsonObject, view: JsonObject[]): JsonObject | null {
       // the step it answers: never shown as that later step's results.
       if (isReplacedStepRow(row)) return null;
       if (Array.isArray(row.tool_results) || Array.isArray(row.tool_approval_responses)) {
-        return toolResultRow(
-          list(row.tool_results).map((entry) => ({
+        const stored = list(row.tool_results);
+        const normalised = toolResultRow(
+          stored.map((entry) => ({
             tool_call_id: text(entry.tool_call_id),
             tool_name: text(entry.tool_name),
             args: isObject(entry.args) ? entry.args : {},
@@ -1786,19 +2436,26 @@ function normalise(row: JsonObject, view: JsonObject[]): JsonObject | null {
           })),
           list(row.tool_approval_responses).map(decision),
         );
+        normalised.tool_results.forEach((entry, index) => STORED_RESULT_KEYS.set(entry, resultArgumentsKey(stored[index]!)));
+        return normalised;
       }
 
       // 0.3.0 and earlier: one row per call, with no arguments on it.
-      return toolResultRow([
-        {
-          tool_call_id: text(row.tool_call_id),
-          tool_name: text(row.name),
-          args: {},
-          result: text(row.result),
-          tool_call_result_id: null,
-          artifacts: [],
-        },
-      ]);
+      {
+        const legacy = toolResultRow([
+          {
+            tool_call_id: text(row.tool_call_id),
+            tool_name: text(row.name),
+            args: {},
+            result: text(row.result),
+            tool_call_result_id: null,
+            artifacts: [],
+          },
+        ]);
+        // Stored with no arguments: no exact pass, as the readers read it.
+        STORED_RESULT_KEYS.set(legacy.tool_results[0]!, null);
+        return legacy;
+      }
 
     case 'tool_approval_request': {
       // 0.3.0 and earlier kept the request in its own row, keyed by the CALL id.
@@ -1846,6 +2503,7 @@ function nullableText(value: JsonValue | undefined): string | null {
 
 // Every exported reader runs as one reader call (reading(), round 17).
 export const replayView = ((...args: Parameters<typeof replayView$>) => reading(() => (replayView$ as (...a: unknown[]) => unknown)(...args))) as typeof replayView$;
+export const requestView = ((...args: Parameters<typeof requestView$>) => reading(() => (requestView$ as (...a: unknown[]) => unknown)(...args))) as typeof requestView$;
 export const placedRows = ((...args: Parameters<typeof placedRows$>) => reading(() => (placedRows$ as (...a: unknown[]) => unknown)(...args))) as typeof placedRows$;
 export const askedBefore = ((...args: Parameters<typeof askedBefore$>) => reading(() => (askedBefore$ as (...a: unknown[]) => unknown)(...args))) as typeof askedBefore$;
 export const ownRequests = ((...args: Parameters<typeof ownRequests$>) => reading(() => (ownRequests$ as (...a: unknown[]) => unknown)(...args))) as typeof ownRequests$;
