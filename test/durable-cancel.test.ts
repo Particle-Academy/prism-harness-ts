@@ -295,8 +295,9 @@ async function storedBytes(directory: string): Promise<Record<string, string>> {
     const root = join(directory, part);
     const entries = await readdir(root, { recursive: true, withFileTypes: true }).catch(() => []);
     for (const entry of entries) {
-      if (!entry.isFile() || /lock/i.test(entry.name)) continue;
       const path = join(entry.parentPath, entry.name);
+      // Locks are not stored state: a lock file, or the owner record inside a held lock's directory.
+      if (!entry.isFile() || /lock/i.test(entry.name) || /lock/i.test(entry.parentPath.slice(root.length))) continue;
       out[path.slice(directory.length)] = (await readFile(path)).toString('base64');
     }
   }

@@ -376,23 +376,25 @@ describe('item 3: ungated calls and the interrupted replay', () => {
     expect(everyCallAnswered(r.requests.at(-1)!)).toEqual([]);
   });
 
-  it('N1: a tool\'s own nested send parks a NEW gated step mid-run: every provider request stays valid, the inner step stays pending and is never replaced by the outer turn, and approving it runs it once', async () => {
-    const r = new Rig();
+  it('N1: a tool\'s own nested send is refused; a NEW gated step a host writes mid-run: every provider request stays valid, the inner step stays pending and is never replaced by the outer turn, and approving it runs it once', async () => {
+    const r = new Rig(8, { lock_wait: 0 });
     const [a1] = await r.parked();
     await recordApproval(r.session(), a1!, true);
     let inner: string[] = [];
     r.duringEcho = async () => {
-      r.calls([['echo', { n: 9 }, 'c9']]);
-      const response = await r.runtime.send(r.session(), 'Inner.');
-      r.during.push(response.finishReason);
-      inner = response.pendingApprovals.map((pending) => pending.id);
+      // The turn holds the session lock: the tool's own send is refused,
+      // calling no model. The newer gated step is written by a host instead.
+      r.during.push(await r.runtime.send(r.session(), 'Inner.').then((response) => response.finishReason, code));
+      await r.session().thread().record([{ type: 'assistant', content: '', tool_calls: [{ id: 'c9', name: 'echo', arguments: { n: 9 } }], additional_content: {},
+        tool_approval_requests: [{ approval_id: 'apr_c9', tool_call_id: 'c9', arguments_format: 1 }] }]);
+      inner = ['apr_c9'];
     };
     const requests = r.requests.length;
     // The outer resume takes no further model step (the reference's rule:
     // `parked_elsewhere`); what it ran is recorded.
     expect(await r.runtime.send(r.session(), '').then(() => 'ran', code)).toBe('parked_elsewhere');
-    expect(r.during).toEqual(['awaiting_approval']);
-    expect(r.requests.length).toBe(requests + 1);
+    expect(r.during).toEqual(['session_locked']);
+    expect(r.requests.length).toBe(requests);
     for (const request of r.requests) expect(everyCallAnswered(request)).toEqual([]);
     let rows = await r.rows();
     expect(outcomes(rows, 1)).toEqual(['ran:1']);

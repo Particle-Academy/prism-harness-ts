@@ -11,6 +11,7 @@ import {
   type LlmResponse,
   type Session,
 } from '../src/index.js';
+import { hostDecides } from './support/host-decision.js';
 
 // G-404: a write that could supersede a step while its approved call is
 // running, or between a new message's writes, never gives a call a second
@@ -127,7 +128,9 @@ describe('G-404: a new message writes the answers before its own row', () => {
     let between: unknown = 'not reached';
     vi.spyOn(Thread.prototype, 'record').mockImplementation(async function (this: Thread, ...args: Parameters<Thread['record']>) {
       if (args[0].some((row) => row.type === 'user' && row.content === 'A new message.')) {
-        between = await recordApproval(r.session, pending!.id, true).then(() => 'accepted', (error: unknown) => (error as { code?: string }).code);
+        // A host's write of the decision row: the turn holds the session lock
+        // for its whole turn, so the decision path would wait for it.
+        between = await hostDecides(r.session, pending!.id, true).then(() => 'accepted', (error: unknown) => (error as { code?: string }).code);
       }
       return record.apply(this, args);
     });

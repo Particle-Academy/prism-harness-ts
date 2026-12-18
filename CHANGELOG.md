@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+### Changed: a message waits for the turn that holds its session
+
+- A turn that brings a new message (`send()`, `sendStructured()`, as
+  `streamSteps()` already did) holds the session lock for its whole turn. A
+  message sent while another turn or resume holds the session waits for it up
+  to the agent's `lock_wait`, then is refused `session_locked`, having called
+  no model and recorded nothing; a resume waits for a new message the same
+  way. A child turn the subagent runner starts is admitted by its start gate,
+  as before.
+- A new message is refused `run_live`, writing nothing, while another run on
+  the session still holds a live run lease (a run whose session lock lapsed
+  while it kept renewing, or a resume that runs without the lock), as a resume
+  already was. It no longer joins that lease.
+- A tool that calls `send()` on its own session from inside its turn is
+  refused `session_locked` after `lock_wait`, as recording a decision there
+  already was.
+
 ### Changed: a run's own durable writes are fenced by its lease
 
 - Every durable write a run makes for itself lands only while it still holds

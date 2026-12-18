@@ -259,7 +259,7 @@ describe('A1 / G-414: the turn\'s own writes are fenced by the run lease', () =>
 });
 
 describe('A10: a resume while another run on the session holds an unexpired lease is refused run_live', () => {
-  it('a second Session object\'s resume during a live run writes nothing and raises run_live; the live run ends as it would alone', async () => {
+  it('a second Session object\'s resume during a live run writes nothing and is refused; the live run ends as it would alone', async () => {
     const w = rig(true);
     // A's step: a gated call (parks) and an ungated quick call whose run resumes
     // the session through B's runtime and a fresh Session object.
@@ -275,7 +275,9 @@ describe('A10: a resume while another run on the session holds an unexpired leas
     const sessionA = w.a.session();
     const outer = await w.a.runtime.send(sessionA, 'go');
 
-    expect(second).toBe('run_live');
+    // The live run's turn holds the session lock (a new message takes it for
+    // its whole turn), so the resume is refused at the lock, before the lease.
+    expect(second).toBe('session_locked');
     expect(rowsAfterSecond).toBe(rowsDuring);
     // The live run parked on its own gated call, undisturbed: c1 was not answered "No approval response provided".
     expect(outer.finishReason).toBe('awaiting_approval');
@@ -285,7 +287,7 @@ describe('A10: a resume while another run on the session holds an unexpired leas
   });
 
   it('after the live run\'s lease lapses on the clock, the resume proceeds as before', async () => {
-    // An ordinary turn holds no session lock: only its run lease keeps a resume out.
+    // A resume with nothing parked takes no session lock: only the live run's lease keeps it out.
     const w = rig(false);
     w.a.queue.push({ text: '', finishReason: 'tool_calls', toolCalls: [{ id: 'A1', name: 'slow', arguments: { n: 1 } }] });
     let bOutcome = '';
@@ -300,14 +302,22 @@ describe('A10: a resume while another run on the session holds an unexpired leas
     expect(await stored(w.a.session(), 'A1')).toEqual([]);
   });
 
-  it('a new message during a live run is not refused: it joins the live lease and both runs keep it', async () => {
+  it('a new message during a live run waits for the turn that holds the session: with lock_wait 0 it is refused session_locked, writing nothing, and the live run ends as it would alone', async () => {
     const w = rig(false);
     w.a.queue.push({ text: '', finishReason: 'tool_calls', toolCalls: [{ id: 'A1', name: 'slow', arguments: { n: 1 } }] });
     w.b.queue.push({ text: 'B answer', finishReason: 'stop' });
     let bOutcome = '';
-    w.during(async () => { bOutcome = await code(w.b.runtime.send(w.b.session(), 'from B')); });
+    let rowsDuring = -1;
+    let rowsAfter = -1;
+    w.during(async () => {
+      rowsDuring = (await w.b.session().thread().messages()).length;
+      bOutcome = await code(w.b.runtime.send(w.b.session(), 'from B'));
+      rowsAfter = (await w.b.session().thread().messages()).length;
+    });
     const response = await w.a.runtime.send(w.a.session(), 'go');
-    expect(bOutcome).toBe('ok');
+    expect(bOutcome).toBe('session_locked');
+    expect(rowsAfter).toBe(rowsDuring);
+    expect(w.b.requests).toHaveLength(0);
     expect(response.finishReason).toBe('stop');
     expect(await stored(w.a.session(), 'A1')).toEqual(['slow:1']);
   });

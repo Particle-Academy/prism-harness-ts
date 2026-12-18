@@ -77,7 +77,7 @@ class Rig {
   /** What a hook produced (a write's outcome, a nested send's finish or code). */
   seen: string[] = [];
 
-  constructor(maxSteps = 8) {
+  constructor(maxSteps = 8, config: { lock_wait?: number } = {}) {
     const modes = new ModeRegistry({
       default: 'work',
       modes: { work: { system_prompt: 'Work.', tools: ['echo', 'free', 'other'], max_steps: maxSteps, requires_approval: ['echo', 'other'] } },
@@ -92,7 +92,7 @@ class Rig {
       .register({ name: 'free', handle: async (args: JsonObject) => { this.freed.push(Number(args.n)); await hooked('free'); return `free:${String(args.n)}`; } })
       .register({ name: 'other', handle: () => 'other' });
     this.runtime = new AgentRuntime({
-      modes, tools, events: this.events,
+      modes, tools, events: this.events, config,
       client: async (request) => {
         this.requests.push(request);
         return this.queue.shift() ?? { text: 'Done.', finishReason: 'stop' };
@@ -193,12 +193,10 @@ function act(r: Rig, action: Action): () => Promise<void> {
     if (action === 'user') r.seen.push(await thread.record([{ type: 'user', content: 'Host row.' }]).then(() => 'recorded', code));
     if (action === 'text') r.seen.push(await thread.record([{ type: 'assistant', content: 'Host note.', tool_calls: [], tool_approval_requests: [] }]).then(() => 'recorded', code));
     if (action === 'user_text') r.seen.push(await thread.record([{ type: 'user', content: 'Host row.' }, { type: 'assistant', content: 'Host answer.', tool_calls: [], tool_approval_requests: [] }]).then(() => 'recorded', code));
-    if (action === 'nested_text') {
-      r.queue.unshift({ text: 'Inner answer.', finishReason: 'stop' });
-      r.seen.push(await r.runtime.send(r.session(), 'Inner.').then((response) => response.finishReason, code));
-    }
-    if (action === 'nested_park') {
-      r.queue.unshift(r.calls([['echo', { n: 9 }, 'c9']]));
+    // A tool's own send on its session: the turn holds the session lock for
+    // its whole turn, so the nested turn is refused session_locked (lock_wait
+    // 0 here), calls no model and writes nothing.
+    if (action === 'nested_text' || action === 'nested_park') {
       r.seen.push(await r.runtime.send(r.session(), 'Inner.').then((response) => response.finishReason, code));
     }
   };
@@ -207,14 +205,15 @@ function act(r: Rig, action: Action): () => Promise<void> {
 describe('item 1: each result is placed directly after its own step', () => {
   for (const action of ACTIONS) {
     it(`approved call, ${action} while it runs: every request sent answers every call in its own result run`, async () => {
-      const r = new Rig();
+      const r = new Rig(8, { lock_wait: 0 });
       r.queue.push(r.calls([['echo', { n: 1 }, 'c1']]));
       const parked = await r.runtime.send(r.session(), 'Go');
       await recordApproval(r.session(), parked.pendingApprovals[0]!.id, true);
       r.during.echo = act(r, action);
       r.queue.push({ text: 'Resumed.', finishReason: 'stop' });
       const resumed = await r.runtime.send(r.session(), '').then((response) => response.finishReason, code);
-      expect(resumed).toBe(action === 'nested_park' ? 'parked_elsewhere' : 'stop');
+      expect(resumed).toBe('stop');
+      if (action === 'nested_text' || action === 'nested_park') expect(r.seen).toEqual(['session_locked']);
       r.queue.push({ text: 'Later answer.', finishReason: 'stop' });
       await r.runtime.send(r.session(), 'Later.');
       expect(r.echoed).toEqual([1]);
@@ -223,12 +222,13 @@ describe('item 1: each result is placed directly after its own step', () => {
     });
 
     it(`ungated call, ${action} while it runs: every request sent answers every call in its own result run`, async () => {
-      const r = new Rig();
+      const r = new Rig(8, { lock_wait: 0 });
       r.queue.push(r.calls([['free', { n: 1 }, 'f1']]));
       r.during.free = act(r, action);
       r.queue.push({ text: 'Outer.', finishReason: 'stop' });
       const first = await r.runtime.send(r.session(), 'Go').then((response) => response.finishReason, code);
-      expect(first).toBe(action === 'nested_park' ? 'parked_elsewhere' : 'stop');
+      expect(first).toBe('stop');
+      if (action === 'nested_text' || action === 'nested_park') expect(r.seen).toEqual(['session_locked']);
       r.queue.push({ text: 'Later answer.', finishReason: 'stop' });
       await r.runtime.send(r.session(), 'Later.');
       expect(r.freed).toEqual([1]);
@@ -332,18 +332,24 @@ describe('item 2: the nested-park stop never trusts a run id', () => {
 // ---------------------------------------------------------------------------
 
 describe('item 3: nested parks and ungated outcomes', () => {
-  it('NP1: an UNGATED call\'s own send parks a newer step in the step\'s first pass: never awaiting_approval on an ended approval; the inner step is not replaced', async () => {
-    const r = new Rig();
+  it('NP1: an UNGATED call\'s own send is refused; a newer step parked in the step\'s first pass: never awaiting_approval on an ended approval; the inner step is not replaced', async () => {
+    const r = new Rig(8, { lock_wait: 0 });
     r.queue.push(r.calls([['free', { n: 1 }, 'f1'], ['echo', { n: 2 }, 'c2']]));
     let inner: string[] = [];
+    let nested = '';
     r.during.free = async () => {
-      r.queue.unshift(r.calls([['echo', { n: 9 }, 'c9']]));
-      const response = await r.runtime.send(r.session(), 'Inner.');
-      inner = response.pendingApprovals.map((pending) => pending.id);
+      // The tool's own send on its session is refused: the turn holds the
+      // session lock. The newer step it would have parked is written by a
+      // host instead, so the turn still meets a newer step that waits.
+      nested = await r.runtime.send(r.session(), 'Inner.').then((response) => response.finishReason, code);
+      await r.session().thread().record([{ type: 'assistant', content: '', tool_calls: [{ id: 'c9', name: 'echo', arguments: { n: 9 } }], additional_content: {},
+        tool_approval_requests: [{ approval_id: 'apr_c9', tool_call_id: 'c9', arguments_format: 1 }] }]);
+      inner = ['apr_c9'];
     };
     const outer = await r.runtime.send(r.session(), 'Go');
     const rows = await r.rows();
     const pending = pendingApprovalIds(rows);
+    expect(nested).toBe('session_locked');
     expect(inner).toHaveLength(1);
     expect(pending).toEqual(inner);
     // DECISION 8: not awaiting approval; the newer step's approvals wait.
@@ -544,11 +550,15 @@ describe('decision 8: a parked turn whose step was replaced meanwhile', () => {
 describe('decision 8 as amended: approvals decided while the turn stops', () => {
   for (const path of ['send', 'sendStructured'] as const) {
     for (const by of ['a listener', 'an ungated tool'] as const) {
-      it(`${path}, approved by ${by}: still awaiting approval, nothing undecided, the resume runs it once`, async () => {
-        const r = new Rig();
+      it(`${path}, approved by ${by}: still awaiting approval, the resume runs it once`, async () => {
+        // An ungated tool deciding on its own session is refused: the turn
+        // holds the session lock (lock_wait 0 here), so the approval stays
+        // the person's. A listener's decision waits for the turn to end.
+        const r = by === 'an ungated tool' ? new Rig(8, { lock_wait: 0 }) : new Rig();
+        const refused: string[] = [];
         const writes: Promise<unknown>[] = [];
         const approveAll = async (): Promise<void> => {
-          for (const id of pendingApprovalIds(await r.rows())) await recordApproval(r.session(), id, true);
+          for (const id of pendingApprovalIds(await r.rows())) await recordApproval(r.session(), id, true).catch((error: { code?: string }) => { refused.push(code(error)); });
         };
         if (by === 'a listener') {
           r.events.listen((event) => {
@@ -564,11 +574,16 @@ describe('decision 8 as amended: approvals decided while the turn stops', () => 
         const response = path === 'send' ? await r.runtime.send(r.session(), 'Go') : await r.runtime.sendStructured(r.session(), 'Go', schema);
         await Promise.all(writes);
         expect({ finishReason: response.finishReason, stoppedBecause: response.stoppedBecause }).toEqual({ finishReason: 'awaiting_approval', stoppedBecause: null });
-        // An ungated tool's decision lands before the re-read, so nothing is
-        // undecided; a listener's async decision may land after it, so the
-        // approval may still be listed (it was undecided when read). Never
+        // A listener's async decision lands after the turn, so the approval
+        // may still be listed (it was undecided when read). An ungated tool's
+        // is refused: the approval is still pending, for the person. Never
         // "replaced" either way.
-        if (by === 'an ungated tool') expect(response.pendingApprovals).toEqual([]);
+        if (by === 'an ungated tool') {
+          expect(refused).toEqual(['session_locked']);
+          expect(response.pendingApprovals).toHaveLength(1);
+          expect(r.echoed).toEqual([]);
+          await recordApproval(r.session(), response.pendingApprovals[0]!.id, true);
+        }
         expect(pendingApprovalIds(await r.rows())).toEqual([]);
         expect(r.echoed).toEqual([]);
         r.queue.push({ text: 'Done.', finishReason: 'stop' });

@@ -49,7 +49,14 @@ class Store extends MemorySessionStore {
     const hook = key.endsWith(':ephemeral') ? this.onStateWrite : null;
     if (hook !== null) { this.onStateWrite = null; await hook(); }
   }
+  /**
+   * The next lock on this key is granted at once, as a store whose locks
+   * expire grants it once the holder's ttl has run out: a dead worker's
+   * session lock does not keep the reaper out for ever.
+   */
+  lapsed: string | null = null;
   override async withLock<T>(key: string, callback: () => Promise<T>, ttl?: number, wait?: number): Promise<T> {
+    if (this.lapsed === key) { this.lapsed = null; return await callback(); }
     return super.withLock(key, async () => {
       this.#held.add(key);
       try { return await callback(); } finally { this.#held.delete(key); }
@@ -122,7 +129,11 @@ describe('G-391.6 checklist item 4: the run reaper bumps the R18 lease mirror th
     const r = new Rig();
     let reaped: string[] = [];
     // The worker is reaped while its tool runs; its result row is its next own write.
-    r.during = async () => { reaped = verdicts(await r.reaper().sweep()); };
+    r.during = async () => {
+      // The worker's turn holds the session lock; a dead worker's lapses.
+      r.ephemeral.lapsed = r.session().key();
+      reaped = verdicts(await r.reaper().sweep());
+    };
     r.queue.push({ text: '', finishReason: 'tool_calls', toolCalls: [{ id: 'c1', name: 'search', arguments: { q: 'x' } }] }, { text: 'Never kept.', finishReason: 'stop' });
     const outcome = await r.runtime.send(r.session(), 'go').then((response) => response.finishReason, code);
 

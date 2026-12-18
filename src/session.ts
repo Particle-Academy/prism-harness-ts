@@ -924,8 +924,9 @@ export class Session {
    * Keep a run's tree under its OWN durable key (G-381), so starting a run
    * never rewrites the session's durable record (child refs, binding,
    * capabilities a host may change from another process). Written in
-   * beginRun under a store lock on its own key, since send() holds no
-   * session lock and two turns may begin on one session at once. The newest
+   * beginRun under a store lock on its own key, since not every turn holds
+   * the session lock (a runner start, a resume with no tree, a turn whose lock
+   * lapsed) and two turns may begin on one session at once. The newest
    * RUN_HISTORY runs are kept, by an explicit sequence rather than key
    * order, and a run whose approvals the thread is still parked on is never
    * dropped: a resume that keeps failing must not forget the tree it resumes.
@@ -936,8 +937,8 @@ export class Session {
     // pinning a run that parked a moment ago, which has the newest seq.
     const parked = new Set(await this.#parkedRunIds());
     const name = this.#runTreesKey();
-    // Under a lock on that key: send() holds no session lock, and two turns
-    // beginning together on one session must both be kept.
+    // Under a lock on that key: not every turn holds the session lock, and
+    // two turns beginning together on one session must both be kept.
     await this.#durable.withLock(name, async () => {
       const stored = (await this.#durable.get(name)) ?? {};
       const runs: JsonObject = isJsonObject(stored.runs) ? { ...stored.runs } : {};
@@ -1584,9 +1585,11 @@ export class Session {
    * took (holdsRunLease). The run reaper (G-391.5) bumps it to `{ token }`, so
    * a reaped run's next own write is refused.
    *
-   * While any other run's entry is unexpired the lease is LIVE: a new message
-   * joins it (the same token, its own entry), and a resume (`resume`) is
-   * refused with run_live, writing nothing. Once every entry has lapsed (or
+   * While any other run's entry is unexpired the lease is LIVE: a turn
+   * taking it with `resume` (a resume or a new message) is refused with
+   * run_live, writing nothing, so it never runs beside that run; a runner
+   * start, which the start gate admitted, joins it (the same token, its own
+   * entry). Once every entry has lapsed (or
    * after a reaper's bump) the next run takes a NEW token, so every run still
    * holding the old one finds its writes refused.
    */
