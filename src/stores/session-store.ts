@@ -83,6 +83,22 @@ export interface SessionStore {
    *    expires a dead holder's lock after `ttlSeconds`, releases only its own
    *    hold, and resolves with the callback's value or rejects with its error
    *    unchanged.
+   *  - Keys the harness makes up are locked like any other, including keys no
+   *    record is stored under: `<sessionKey>:lease-lock` (`<leaseKey>-lock`),
+   *    `<sessionKey>:lease-mirror-lock` and `<sessionKey>:write-fence-lock`
+   *    among them.
+   *  - putIfLease / appendLogIfLease, when offered, check the token and write
+   *    as one step: under `<leaseKey>-lock` through this method, or in a
+   *    transaction (README "The run lease"). `leaseKey` is the lease record,
+   *    its `<sessionKey>:lease-mirror` copy, or a decision's
+   *    `<sessionKey>:write-fence`. They are called with the written
+   *    key's own lock held, so they take `<leaseKey>-lock` and nothing else.
+   *  - Lock order: a key's own lock first, then the lease locks: each
+   *    ancestor run's `<leaseKey>-lock`, root first, then the writing run's
+   *    own (the lease record's, or its copy's). Taking a lease, the harness
+   *    holds `<leaseKey>-lock` while it updates the copy under
+   *    `<sessionKey>:lease-mirror-lock`. A key's own lock is never taken while
+   *    one of these `-lock` locks is held.
    */
   withLock<T>(
     key: string,

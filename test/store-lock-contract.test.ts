@@ -14,24 +14,38 @@ import {
   type LlmResponse,
 } from '../src/index.js';
 
-// G-387 round-16 final review (PHP reference: sandbox/g387/info5a-READY.txt).
+// In PHP, core runs `concurrent()` tools in CHILD PROCESSES, which hold
+// none of the runtime's hooks, so their journal row is written by the
+// parent. TypeScript has no such path: every ungated call runs in THIS
+// process, one after another, after ONE write of all their started rows. A
+// tool that says it is concurrent (a PHP habit) changes nothing. Proved at
+// the public seam (send) and by a scan that fails the day src imports a
+// worker or process API.
 //
-//  Info 5a: in PHP, core runs `concurrent()` tools in CHILD PROCESSES, which
-//  hold none of the runtime's hooks, so their journal row is written by the
-//  parent. TypeScript has no such path: every ungated call runs in THIS
-//  process, one after another, after ONE write of all their started rows. A
-//  tool that says it is concurrent (a PHP habit) changes nothing. Proved at
-//  the public seam (send) and by a scan that fails the day src imports a
-//  worker or process API.
-//
-//  with_lock contract (README "Store lock contract"): not reentrant on one
-//  key, released on a throw, the callback's error rethrown unchanged.
+// The withLock contract (README "Store lock contract"): not reentrant on one
+// key, released on a throw, the callback's error rethrown unchanged.
 //
 // No network; every store is in memory.
 
 const network = vi.fn(() => { throw new Error('A test tried to use the network.'); });
 beforeEach(() => { vi.stubGlobal('fetch', network); });
 afterEach(() => { expect(network).not.toHaveBeenCalled(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
+
+const SRC = join(import.meta.dirname, '..', 'src');
+const OUT_OF_PROCESS_API = String.raw`(node:)?(worker_threads|child_process|cluster)`;
+// A static import or re-export (`import ... from`, `export ... from`), a
+// require(), a dynamic import(), or a Worker constructed directly.
+const OUT_OF_PROCESS = new RegExp([
+  String.raw`\bfrom\s+['"]${OUT_OF_PROCESS_API}['"]`,
+  String.raw`\bimport\s+['"]${OUT_OF_PROCESS_API}['"]`,
+  String.raw`\brequire\(\s*['"]${OUT_OF_PROCESS_API}['"]`,
+  String.raw`\bimport\(\s*['"]${OUT_OF_PROCESS_API}['"]`,
+  String.raw`\bnew\s+Worker\s*\(`,
+].join('|'));
+const IDENTITY_QUERY = new Set([
+  join(SRC, 'stores', 'file-lock-identity.ts'),
+  join(SRC, 'stores', 'file-lock-windows-identity.ts'),
+]);
 
 class Store extends MemorySessionStore {
   constructor(private readonly kind: Durability) { super(); }
@@ -82,7 +96,7 @@ function rig() {
   return { queue, seen, runtime, session };
 }
 
-describe('Info 5a: no ungated call runs outside this process', () => {
+describe('no ungated call runs outside this process', () => {
   it('runs every ungated call, a "concurrent" one included, in this process and thread, one at a time, each after its started row', async () => {
     const r = rig();
     r.queue.push({ text: '', finishReason: 'tool_calls', toolCalls: [
@@ -113,13 +127,13 @@ describe('Info 5a: no ungated call runs outside this process', () => {
         if (entry.isDirectory()) { walk(path); continue; }
         if (!entry.name.endsWith('.ts')) continue;
         const source = readFileSync(path, 'utf8');
-        if (/from\s+['"](node:)?(worker_threads|child_process|cluster)['"]|require\(\s*['"](node:)?(worker_threads|child_process|cluster)['"]|new\s+Worker\s*\(/.test(source)) offending.push(path);
+        if (OUT_OF_PROCESS.test(source)) offending.push(path);
       }
     };
-    walk(join(import.meta.dirname, '..', 'src'));
-    // FileSessionStore's Windows identity query runs a fixed system command; it
+    walk(SRC);
+    // FileSessionStore's lock identity query runs a fixed system command; it
     // runs no tool call. Any OTHER file appearing here needs a journal review.
-    expect(offending.filter((path) => !/stores[\\/]file-/.test(path))).toEqual([]);
+    expect(offending.filter((path) => !IDENTITY_QUERY.has(path))).toEqual([]);
   });
 });
 

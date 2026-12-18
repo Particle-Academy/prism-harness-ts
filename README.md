@@ -367,9 +367,10 @@ that has no stored result that interrupted result, so every request answers
 every call. Every such call runs in this process, one after another: unlike
 PHP, where core runs a `concurrent()` tool in a child process and the parent
 writes its journal row, TypeScript has no worker or child-process path for a
-tool call, and a tool that says `concurrent: true` is run the same way. If a newer step on the session (a tool's own `send()`, another
-run, a host) parks for a person while a run is going, that run takes no
-further model step: it fails with `parked_elsewhere` (a `HarnessError` code)
+tool call, and a tool that says `concurrent: true` is run the same way. If a
+newer step on the session (a tool's own `send()`, another run, a host) parks
+for a person while a run is going, that run takes no further model step: it
+fails with `parked_elsewhere` (a `HarnessError` code)
 after recording what it ran, and never replaces a step that was just
 reported as awaiting approval; a step's own run also re-reads what is
 pending once its calls ran, so it never reports an approval that is no
@@ -1382,6 +1383,26 @@ custom store must keep:
   included; let a dead holder's lock expire after `ttlSeconds`; release only its
   own hold, never a lock another holder took after its own expired; and resolve
   with the callback's value, or reject with its error, unchanged.
+- **Keys the harness makes up.** `withLock` must accept any key and lock it
+  like any other, including keys no record is stored under:
+  `<sessionKey>:lease-lock` (the run lease's `<leaseKey>-lock`),
+  `<sessionKey>:lease-mirror-lock` and `<sessionKey>:write-fence-lock` among
+  them.
+- **The lease-conditioned writes.** `putIfLease` and `appendLogIfLease`, when
+  a store offers them, check the token at `leaseKey` and write as one step:
+  under `<leaseKey>-lock`, taken through the store's own `withLock`, or in a
+  transaction, as described under "The run lease". `leaseKey` is the lease
+  record (`<sessionKey>:lease`), its copy (`<sessionKey>:lease-mirror`), or
+  a decision's write fence (`<sessionKey>:write-fence`).
+  The harness calls them with the written key's own lock already held, so
+  they take the `<leaseKey>-lock` and nothing else.
+- **Lock order.** The harness takes a key's own lock first, then the lease
+  locks: the `<leaseKey>-lock` of each run above the writing run, root first,
+  then the writing run's own (the lease record's, or its copy's). Taking a
+  lease, it holds `<leaseKey>-lock` while it updates the copy under
+  `<sessionKey>:lease-mirror-lock`. It never takes a key's own lock while it
+  holds one of these `-lock` locks, so the two kinds never wait on each other.
+  A custom store keeps to the same order.
 
 ## Drivers
 
