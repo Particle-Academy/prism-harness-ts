@@ -27,6 +27,9 @@ export type HarnessEvent =
   | RunResumed
   | RunFinished
   | RunFailed
+  | RunReaped
+  | RunSuspect
+  | RunIndexOverflowed
   | RunCancelRequested
   | RunCancelled
   | RunStepped
@@ -38,7 +41,9 @@ export type HarnessEvent =
   | PlanUpdated
   | PlanBudgetExhausted
   | CacheMarksDropped
-  | ProviderCacheMarksDropped;
+  | ProviderCacheMarksDropped
+  | ToolsActivated
+  | RunInputInjected;
 
 /**
  * One decision about a call to a tool that needs approval (G-326).
@@ -159,8 +164,54 @@ export interface RunFinished extends HarnessAgentTag {
   steps: number;
   costUsd: number | null;
   at: string;
+  /** Injected messages (G-391.4) still undelivered when the run ended; the next turn opens with them. */
+  injectionsCarried: number;
 }
 
+/**
+ * The run reaper ended a `running` run whose worker is provably dead
+ * (G-391.5). Terminal, INSTEAD of `run.failed`: the record reads status
+ * `failed`, failure `reaped`. `reason`: `process_gone`, `host_expired` or
+ * `worker_gone`.
+ */
+export interface RunReaped extends HarnessAgentTag {
+  type: 'run.reaped';
+  sessionKey: string;
+  runId: string;
+  parentRunId: string | null;
+  rootRunId: string | null;
+  turnId: string | null;
+  reason: string;
+}
+
+/**
+ * A `running` run's lease has ended with NO positive death signal (G-391.5):
+ * reported, never ended. `reason`: `process_alive`, `process_unknown`,
+ * `host_live` or `host_unknown`.
+ */
+export interface RunSuspect extends Omit<RunReaped, 'type'> {
+  type: 'run.suspect';
+}
+
+/**
+ * The run reaper's index was full (G-391.5): `dropped` running runs were pushed
+ * out of it since the last sweep that said so, and the reaper will never look
+ * at them. Emitted once per sweep that finds any, so the cap is never silent.
+ * `max` is the index's cap (5000). Not a run's event: no run lineage.
+ * `sessionKey` is the index's own record key (`prism-harness:runs:running`),
+ * so every event in the union still carries a `sessionKey`.
+ */
+export interface RunIndexOverflowed {
+  type: 'run.index_overflowed';
+  sessionKey: string;
+  dropped: number;
+  max: number;
+}
+
+/**
+ * A run ended cancelled (G-285's shape). The reaper emits it, instead of
+ * `run.reaped`, for a dead run whose cancel had been requested.
+ */
 export interface RunFailed extends HarnessAgentTag {
   type: 'run.failed';
   runId: string;
@@ -330,6 +381,44 @@ export interface ProviderCacheMarksDropped extends HarnessAgentTag {
   model: string;
   step: number;
   marks: readonly ProviderDroppedMark[];
+}
+
+/**
+ * A skill the run read brought tools into its offer mid-turn (G-391.4).
+ *
+ * Only ever tools the run was authorised to offer when it started: the
+ * skill's declared tools that went through the same resolution, approval
+ * gating and authorisation as the rest of the offer, and were held back
+ * until the skill was read. Emitted when the next provider request offers
+ * them. Names only, in declared order.
+ */
+export interface ToolsActivated extends HarnessAgentTag {
+  type: 'tools.activated';
+  sessionKey: string;
+  runId: string;
+  skill: string;
+  names: readonly string[];
+  parentRunId: string | null;
+  rootRunId: string;
+}
+
+/**
+ * A person's message, injected while the run was working, was delivered to
+ * the model at a step boundary (G-391.4).
+ *
+ * Emitted once per message, AFTER the message is recorded in the thread and
+ * before the provider request that carries it. It names the step the message
+ * followed and nothing else: never the text, which is the person's content
+ * and is in the thread for anyone allowed to read it.
+ */
+export interface RunInputInjected extends HarnessAgentTag {
+  type: 'run.input_injected';
+  sessionKey: string;
+  runId: string;
+  /** The number of model steps the run had taken when the message was delivered. */
+  step: number;
+  parentRunId: string | null;
+  rootRunId: string;
 }
 
 export type HarnessListener = (event: HarnessEvent) => void;
