@@ -4,7 +4,7 @@ import { failureName } from '../failures.js';
 import type { HarnessEvents } from '../events.js';
 import type { JsonObject } from '../json.js';
 import type { ModeRegistry } from '../modes.js';
-import type { AgentResponse, AgentRuntime } from '../runtime.js';
+import { activeTurn, type AgentResponse, type AgentRuntime } from '../runtime.js';
 import type { ChildRefs, Session } from '../session.js';
 import { writeAsRun, type RunWriteFence } from '../lease-write.js';
 import { StepChannel, type RunStep } from '../steps.js';
@@ -153,16 +153,19 @@ export class Plans {
   /**
    * Write a plan, compare-and-set on its revision. Refused with `plan.conflict` when the stored revision is not the one read.
    *
-   * A write made through a session a run is running on (its plan tools, its
-   * plan context, its plan bookkeeping) is that run's own: it lands only
-   * while the run still holds its lease, else nothing is written and it is
-   * refused session_lock_lost. A host's write through a session of its own
-   * is not fenced.
+   * A write made by a run (its plan tools, its plan context, its plan
+   * bookkeeping) is that run's own: it lands only while THAT run still holds
+   * its own lease, else nothing is written and it is refused
+   * session_lock_lost. Another run's lease never stands in for it, nor
+   * refuses it. `fence` names the writing run's lease when the caller knows
+   * it; otherwise it is the run whose turn is executing now on this session,
+   * and outside any run the lease the session object holds, if any. A host's
+   * write through a session of its own is not fenced.
    */
-  async write(session: Session, plan: Plan, expectedRevision: number | null): Promise<void> {
+  async write(session: Session, plan: Plan, expectedRevision: number | null, fence?: RunWriteFence | null): Promise<void> {
     const store = session.planStore();
     const name = key(session.key());
-    const fence = session.heldRunFence();
+    if (fence === undefined) fence = Plans.#writerFence(session);
     await store.withLock(name, async () => {
       const current = (await store.get(name))?.plan;
       const live = typeof current === 'object' && current !== null && !Array.isArray(current) ? current as unknown as Plan : null;
@@ -177,18 +180,25 @@ export class Plans {
     this.#announce(session, plan);
   }
 
+  /** The lease a plan write is fenced by when its caller names none (see write()). */
+  static #writerFence(session: Session): RunWriteFence | null {
+    const turn = activeTurn(session.key());
+
+    return turn !== null ? turn.fence : session.heldRunFence();
+  }
+
   /** Load, transform, and write when the transform changed anything. */
-  async mutate(session: Session, change: (plan: Plan) => Plan): Promise<Plan | null> {
+  async mutate(session: Session, change: (plan: Plan) => Plan, fence?: RunWriteFence | null): Promise<Plan | null> {
     const plan = await this.load(session);
     if (plan === null) return null;
     const next = change(plan);
-    if (JSON.stringify(next) !== JSON.stringify(plan)) await this.write(session, next, plan.revision);
+    if (JSON.stringify(next) !== JSON.stringify(plan)) await this.write(session, next, plan.revision, fence);
 
     return next;
   }
 
   /** The plan brought in line with the thread, written when it moved. */
-  async reconciled(session: Session, superseding = false, runId: string | null = null): Promise<Plan | null> {
+  async reconciled(session: Session, superseding = false, runId: string | null = null, fence?: RunWriteFence | null): Promise<Plan | null> {
     const plan = await this.load(session);
     if (!PlanMachine.isLive(plan)) return plan;
     const rows = (await session.thread().readerRows());
@@ -199,7 +209,7 @@ export class Plans {
     // (G-392): never acted on, so never approved work.
     const ended = [...new Set([...endedByStart(rows), ...repeatedIdDenials(rows), ...supersededApprovals(rows)])];
 
-    return this.mutate(session, (current) => PlanMachine.reconcile(current, pending, decided, this.now(), runId, superseding, ended));
+    return this.mutate(session, (current) => PlanMachine.reconcile(current, pending, decided, this.now(), runId, superseding, ended), fence);
   }
 
   async #indexed(sessionKey: string, plan: Plan, fence: RunWriteFence | null): Promise<void> {
@@ -258,12 +268,16 @@ export class Plans {
 
   // -- Runtime hooks ---------------------------------------------------------------
 
-  /** After a run ends: bind the approvals the turn staged, and notice the ones a new message superseded. */
-  async afterTurn(session: Session): Promise<void> {
+  /**
+   * After a run ends: bind the approvals the turn staged, and notice the ones
+   * a new message superseded. `fence`: the lease of the run that ended, when
+   * the caller knows it (see write()).
+   */
+  async afterTurn(session: Session, fence?: RunWriteFence | null): Promise<void> {
     await this.#settleTurn(session);
     if (!this.enabled()) return;
     try {
-      await this.reconciled(session);
+      await this.reconciled(session, false, null, fence);
     } catch (error) {
       // A run that lost its lease is refused, as for any of its own writes.
       if (HarnessError.isLeaseLost(error)) throw error;
@@ -288,12 +302,14 @@ export class Plans {
    * The plan context for the turn about to start, or ''. A turn with a new
    * user message ends every pending approval, so the plan is reconciled as if
    * nothing were pending before it is rendered. Computed per run, never stored.
+   * `fence`: the lease of the run the turn is for, when the caller knows it
+   * (see write()).
    */
-  async context(session: Session, prompt: string): Promise<string> {
+  async context(session: Session, prompt: string, fence?: RunWriteFence | null): Promise<string> {
     if (!(await this.enabledFor(session))) return '';
     let plan: Plan | null;
     try {
-      plan = await this.reconciled(session, prompt !== '', await this.runId(session));
+      plan = await this.reconciled(session, prompt !== '', await this.runId(session), fence);
     } catch (error) {
       // A run that lost its lease is refused, as for any of its own writes.
       if (HarnessError.isLeaseLost(error)) throw error;

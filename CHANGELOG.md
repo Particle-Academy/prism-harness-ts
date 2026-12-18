@@ -13,6 +13,9 @@
   step settles, the release of a start's holds). A run that lost its lease
   writes nothing and is refused `session_lock_lost`. Holds a run takes are not
   fenced. A host's own writes are not fenced.
+- A run's own write is judged by that run's own lease alone: another run on
+  the same session neither lets it land nor refuses it. This holds for every
+  store a run writes to, a task store of the host's own included.
 - The `complete_task` tool still calls a task source's own `release()` when a
   subclass of `StoreTaskSource` overrides it, or the source is of another
   kind; that call runs while the run's lease, and every lease above it, is

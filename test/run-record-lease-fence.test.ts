@@ -52,8 +52,8 @@ function rig(failFirstRequest = false, conditioned = true) {
   const clock = { now: 1_800_000_000 };
   const ephemeral = new Store('volatile');
   const durable = new Store('durable');
-  // A durable store with no putIfLease: a run's own write is checked against
-  // its lease just before the store call instead of in the same step.
+  // A durable store with no putIfLease: a run's own write is made while its
+  // lease is held under the lease's lock, instead of in one store call.
   if (!conditioned) Object.defineProperty(durable, 'putIfLease', { value: undefined });
   const handlers = { alpha: 0, bravo: 0 };
   const state = { requests: 0, beforeRequest: null as Hook };
@@ -214,19 +214,21 @@ describe('with a durable store that has no putIfLease, a run record write is che
     const r = rig(false, false);
     expect(await r.send('go')).toBeNull();
     await r.approveAll();
-    let release: (() => Promise<void>) | null = null;
-    // Taken over while the `resolves` write is in the store call, after its
-    // check: the next write, `resolved_by`, is checked and refused.
+    let taking = null as Promise<() => Promise<void>> | null;
+    // Another worker takes the session over while the `resolves` write is in
+    // the store call: the takeover waits for that write to land, and the next
+    // write, `resolved_by`, is refused.
     r.durable.matches = (text) => text.includes('"resolves"');
-    r.durable.onRecordWrite = async () => { release = await r.takeOver(); };
+    r.durable.onRecordWrite = async () => { taking = r.takeOver(); };
 
     expect(await r.send('')).toMatchObject({ code: 'session_lock_lost' });
-    expect(release).not.toBeNull();
+    expect(taking).not.toBeNull();
+    const release = await taking!;
     expect(r.handlers).toEqual({ alpha: 0, bravo: 0 });
     const marked = Object.entries(await r.records()).filter(([, entry]) => Object.hasOwn(entry, 'resolved_by'));
     expect(marked).toEqual([]);
 
-    await release!();
+    await release();
     r.clock.now += 60;
     expect(await r.send('')).toBeNull();
     expect(r.handlers).toEqual({ alpha: 1, bravo: 1 });
