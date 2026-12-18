@@ -2,6 +2,68 @@
 
 ## Unreleased
 
+### Changed: the public tool registry drops a name nothing supplies
+
+- `ToolRegistry.resolve()` and `resolveDetailed()` leave a name nothing
+  supplies out of the result, never granting anything for it, as the PHP
+  reference does; they no longer throw `tool_not_available` for it. An agent
+  namespace's registry (`forAgent(name)`) still refuses a name it does not
+  register, as the reference's does. A turn is unchanged: a tool the mode
+  lists that nothing supplies is not offered, and a name the caller adds
+  that the mode does not list is still refused with `tool_not_available`.
+
+### Fixed: host rows that copy calls read as the PHP reference reads them
+
+- A host assistant row whose `tool_calls` hold an exact copy of an earlier
+  call beside non-object entries (`['x', copy, null, 1]`) keeps those
+  entries when the copy is removed, as the PHP and Python harnesses do: it
+  reads as an assistant row without calls, so the step before it reads
+  replaced and its call is never run.
+- A host row left with no `tool_calls` entry at all once its copies are
+  removed is read as no row (it neither replaces the step before it nor is
+  sent) when its text is empty as PHP's `trim()` reads it, or when it
+  re-carries an approval id or provider item id an earlier row carries; it
+  is then a copy of that whole row. With text and no re-carried id, it is a
+  text row.
+
+### Added: a person's message at the next step (G-391.4)
+
+- `session.inject(runId, message)` gives a running run a person's message from
+  any process. It is written to the session's durable inbox under the cancel
+  lock and delivered at the run's next step boundary, after the step's tool
+  results and before the next provider request, recorded first as the
+  person's `user` row (never harness-written, with
+  `injected: { id, origin, injected_at, after_step }`). Delivery is
+  effectively once: under the cancel lock, an entry the thread already holds
+  (same id and text, on a user row with a run id) is cleared, never delivered
+  again, so a worker dying between the record and the inbox write never
+  repeats a message. Returns `queued`,
+  `not-running`, `refused`, `full` or `unsupported`.
+- Plain text only, within `injection.max_bytes` UTF-8 bytes (default 16384,
+  hard maximum 65536), not blank by an explicit codepoint set; at most
+  `injection.max_pending` undelivered (default 5, hard maximum 20). A run
+  parked on an approval, cancelled or ended is `not-running`; an id this
+  session never issued is `refused`.
+- A message the turn ends before delivering opens the next turn
+  (`injection.on_turn_end` = `next_turn`, the default) or takes one more step
+  (`continue`, once per run, through every gate). `AgentResponse` and
+  `run.finished` carry `injectionsCarried`. Structured turns never deliver
+  mid-turn. New event `run.input_injected` (no text).
+
+### Added: skills bring authorised tools mid-turn (G-391.4)
+
+- New runtime option `skills: SkillRegistry`. A mode's skills are wired as the
+  reference wires them: `SKILL.md` in the system prompt and a `skill_read`
+  tool, offered through the same pipeline as every other tool.
+- Tools a skill declares in its `SKILL.md` front matter (`tools: [...]` or a
+  block list) are held back from the run's resolved offer until a `skill_read`
+  of that skill succeeds inside one of the run's tool calls, then offered from
+  the next request (`tools.activated`). Only names the run was already
+  authorised to offer can be activated; a declared name must be exactly a tool
+  name, never normalised. `SkillRegistry.declaredTools()` /
+  `SkillRegistry.parseDeclaredTools()`, pinned by the cross-language
+  `harness-step-input` corpus.
+
 ### Added: durable cross-process cancel (G-285)
 
 - `session.cancel(runId)` stops a run from any process: a durable flag the run
@@ -140,6 +202,31 @@
   run and sent as a list; any other shape that is not a list is refused
   before anything is stored.
 - An unlocked resume reads the stored thread once fewer.
+### Added: a reaper for runs whose worker died (G-391.5)
+
+- Every run records its owner when it begins (`run.owner`: installation id,
+  host, pid, process start identity, lease id, lease end).
+- `PrismHarness({ runs: { installationId } })`, `harness.runReaper().sweep()`
+  and `harness.beatWorkers()`. A `running` run is ended only when it is this
+  installation's, not parked, past its lease by more than the skew margin, has
+  a positive death signal, and its session lock is free; it then reads
+  `failed` / `reaped` with `run.reaped` (or `cancelled` with `run.cancelled`
+  when a cancel was requested). Otherwise it is `suspect` (`run.suspect`) and
+  never ended. Off until an installation id is set.
+- A run the reaper ended is never overwritten: a worker that wakes after it
+  throws `session_lock_lost`, and writes no failure and emits no `run.failed`.
+- A pid the reaper cannot see because `/proc` is mounted with `hidepid` is
+  never read as a dead worker (`unknown`, so the run stays `suspect`).
+- The run index never overflows silently: entries past the 5000 cap are
+  counted, and the next sweep emits `run.index_overflowed` once
+  (`{ sessionKey, dropped, max }`). Runs that ended on their own leave the
+  index in one write per sweep.
+- A run that could not be indexed is logged at warning under the stable key
+  `prism-harness.run_index_write_failed` (`{ session_key, run_id, error }`,
+  the error's name only). Such a run is never reaped: alert on the key.
+- On an installation that reaps, a run's end is read and written under the
+  session's cancel lock, the lock the reaper ends a run under, so a worker
+  finishing while the reaper sweeps ends the run exactly once.
 
 ### Fixed: every request a provider is sent answers every call, in its own step (G-387 round 17)
 

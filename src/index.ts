@@ -15,16 +15,18 @@ export { SessionStoreManager, SLOT_DURABLE, SLOT_EPHEMERAL } from './stores/stor
 export type { StoreFactory, StoreManagerOptions } from './stores/store-manager.js';
 
 export { Session } from './session.js';
-export type { ApprovalStatus, CancelOutcome, Participant, RunState, SessionOptions } from './session.js';
+export type { ApprovalStatus, CancelOutcome, InjectOutcome, InjectionEntry, Participant, RunState, SessionOptions } from './session.js';
 
 export { Thread } from './thread.js';
 export type { ThreadMessage } from './thread.js';
 
 export { AgentHarness, PendingSession, PrismHarness } from './harness.js';
+export { ProcRunProbe, RUN_INDEX_DROPPED_KEY, RUN_INDEX_KEY, RUN_INDEX_MAX, RUN_INDEX_WRITE_FAILED_LOG, RunIndex, RunOwners, RunReaper, StoreWorkerRegistry, decide as decideReap, hidesPids, runOwnerFrom } from './runs.js';
+export type { ProcessIdentity, ReapDecision, ReapVerdict, RunOwner, RunProbe, RunReaperOptions, WorkerRegistry } from './runs.js';
 export { ParticipantAdapters, ParticipantRef, SessionAddress } from './address.js';
 export { AddressLimitExceeded, IndexLockScopeUnsupported, IndexRecoveryRequired, StoreAddressIndex } from './address-index.js';
 export type { AddressIndexPage } from './address-index.js';
-export type { AgentHarnessConfig, HarnessOptions } from './harness.js';
+export type { AgentHarnessConfig, HarnessOptions, RunsConfig } from './harness.js';
 
 export { AgentMode, ModeRegistry } from './modes.js';
 export type { ModeConfig, ModeRegistryConfig } from './modes.js';
@@ -52,9 +54,12 @@ export type {
   RunCancelled,
   RunFailed,
   RunFinished,
+  RunReaped,
   RunResumed,
   RunStarted,
   RunStepped,
+  RunSuspect,
+  RunIndexOverflowed,
   ToolApprovalAsked,
   ToolApprovalExpired,
   ToolApproved,
@@ -63,6 +68,8 @@ export type {
   ToolDenied,
   PlanBudgetExhausted,
   PlanUpdated,
+  ToolsActivated,
+  RunInputInjected,
 } from './events.js';
 
 export {
@@ -155,6 +162,7 @@ export { agentCompletionTool } from './task-tools.js';
 export type { CompletionToolOptions } from './task-tools.js';
 
 export { SkillRegistry } from './skills.js';
+export { InjectedInput, type InjectableMessage, type InjectionConfig } from './injected-input.js';
 
 export { SubagentRunner } from './subagent-runner.js';
 export type { SubagentOutcome, SubagentResult } from './subagent-runner.js';

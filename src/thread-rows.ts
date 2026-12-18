@@ -500,6 +500,15 @@ function replayView$(rows: readonly JsonObject[], synthesise = true): JsonObject
 }
 
 /**
+ * A host row withoutCopiedCalls() reads as no row (onlyACopy): never sent.
+ * Applied to what is sent only (requestView), never to replayView, whose
+ * rows the resolution maps back to the stored rows by assistant ordinal.
+ */
+function isNoRow(row: JsonObject): boolean {
+  return row.type === 'assistant' && row.harness !== true && onlyACopy(row);
+}
+
+/**
  * The model steps the turn at the transcript tail has taken so far (G-409,
  * carried from 0.11.x #95), since the turn's last user row, whether the turn
  * is paused, finished or ran out of steps: each assistant row the runtime
@@ -529,7 +538,7 @@ export function turnSteps(rows: readonly JsonObject[]): number {
  * @internal
  */
 function requestView$(rows: readonly JsonObject[]): JsonObject[] {
-  return threadView(withoutRepeatedItemIds(placedRows(rows).map((row) => (row.harness === true || row.type !== 'assistant' ? row : withoutHostToolItems(row)))));
+  return threadView(withoutRepeatedItemIds(placedRows(rows).filter((row) => !isNoRow(row)).map((row) => (row.harness === true || row.type !== 'assistant' ? row : withoutHostToolItems(row)))));
 }
 
 /**
@@ -565,6 +574,27 @@ function withoutRepeatedItemIds(rows: readonly JsonObject[]): JsonObject[] {
 
 /** Reader rows withoutCopiedCalls() left with no call: no step and no segment boundary. */
 const COPY_EMPTIED = new WeakSet<JsonObject>();
+/** Of those, the rows that re-carry an earlier row's approval or provider item ids: no row, text included. */
+const COPY_OF_ROW = new WeakSet<JsonObject>();
+
+/** A row's approval ids as the reference reads them: each scalar approval_id, as a string. */
+function askedApprovalIds(row: JsonObject): string[] {
+  const ids: string[] = [];
+  if (!Array.isArray(row.tool_approval_requests)) return ids;
+  for (const request of row.tool_approval_requests) {
+    if (!isObject(request)) continue;
+    const id = request.approval_id;
+    if (typeof id === 'string') ids.push(id);
+    else if (typeof id === 'number') ids.push(String(id));
+    else if (typeof id === 'boolean') ids.push(id ? '1' : '');
+  }
+  return ids;
+}
+
+/** PHP's trim(): the characters it strips from both ends. */
+function phpTrim(text: string): string {
+  return text.replace(/^[ \t\n\r\0\x0B]+|[ \t\n\r\0\x0B]+$/g, '');
+}
 
 
 /**
@@ -580,8 +610,8 @@ const COPY_EMPTIED = new WeakSet<JsonObject>();
  * identical calls in ONE row are both calls. A copied call is removed from the
  * row's tool_calls (the list shape stays), with every approval request that
  * names it and no kept call; a row that lost a call loses its output_items
- * and content_blocks, and a row left with no call and no text is no row
- * (COPY_EMPTIED). Rows the runtime wrote are never changed.
+ * and content_blocks, and a row left with no tool_calls entry at all and no
+ * text is no row (COPY_EMPTIED). Rows the runtime wrote are never changed.
  *
  * @internal
  */
@@ -591,9 +621,18 @@ export function withoutCopiedCalls(rows: readonly JsonObject[]): JsonObject[] {
   if (!rows.some((row) => row.harness !== true && row.type === 'assistant' && Array.isArray(row.tool_calls)
     && row.tool_calls.some((call) => isObject(call) && nonEmpty(call.id) !== null))) return [...rows];
   const carried = new Set<string>();
+  // Approval ids and provider item ids earlier rows with a tool_calls list
+  // carry (the reference's $askedIds / $itemIds).
+  const askedIds = new Set<string>();
+  const itemIds = new Set<string>();
   let changed = false;
   const out = rows.map((row) => {
     if (row.type !== 'assistant' || !Array.isArray(row.tool_calls)) return row;
+    const asked = askedApprovalIds(row);
+    const items = isObject(row.additional_content) ? contentItemIds(row.additional_content) : [];
+    const copiesState = asked.some((id) => askedIds.has(id)) || items.some((id) => itemIds.has(id));
+    for (const id of asked) askedIds.add(id);
+    for (const id of items) itemIds.add(id);
     const removed: string[] = [];
     const kept: JsonValue[] = [];
     const own: string[] = [];
@@ -608,7 +647,15 @@ export function withoutCopiedCalls(rows: readonly JsonObject[]): JsonObject[] {
     changed = true;
     const keptIds = new Set(kept.filter(isObject).map((call) => text(call.id)));
     const next: JsonObject = { ...row, tool_calls: kept };
-    if (!kept.some(isObject)) COPY_EMPTIED.add(next);
+    // No entry at all left (the reference's `$kept === []`): a non-object
+    // entry the row kept is still an entry, so a row that mixed them with a
+    // copy reads as an assistant row without calls, and ends the step before it.
+    if (kept.length === 0) {
+      COPY_EMPTIED.add(next);
+      // Text too, when the row re-carries an earlier row's approval or
+      // provider item ids: it is a copy of that whole row.
+      if (copiesState) COPY_OF_ROW.add(next);
+    }
     if (Array.isArray(row.tool_approval_requests)) {
       next.tool_approval_requests = row.tool_approval_requests.filter((request) => !isObject(request)
         || typeof request.tool_call_id !== 'string' || !removed.includes(request.tool_call_id) || keptIds.has(request.tool_call_id));
@@ -1606,9 +1653,13 @@ function pausedStepIndex$(rows: readonly JsonObject[]): number | null {
   return null;
 }
 
-/** A reader row withoutCopiedCalls() left with no call and no text: read as no row. @internal */
+/**
+ * A reader row withoutCopiedCalls() left with no call and either no text (as
+ * PHP's trim() reads it) or a re-carried approval or provider item id: read
+ * as no row. @internal
+ */
 export function onlyACopy(row: JsonObject): boolean {
-  return COPY_EMPTIED.has(row) && (typeof row.content !== 'string' || row.content === '');
+  return COPY_EMPTIED.has(row) && (COPY_OF_ROW.has(row) || typeof row.content !== 'string' || phpTrim(row.content) === '');
 }
 
 /**
