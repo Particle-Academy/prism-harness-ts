@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -54,9 +55,13 @@ interface PairingCase {
   expected: unknown;
 }
 
-const corpus = JSON.parse(
-  readFileSync(new URL('./fixtures/harness-approval-pairing.json', import.meta.url), 'utf8'),
-) as { cases: PairingCase[] };
+const CORPUS_TEXT = readFileSync(new URL('./fixtures/harness-approval-pairing.json', import.meta.url), 'utf8');
+// prism-parity 158557f (suites/harness-approval-pairing/cases.json), line
+// endings as LF: its bytes, and the rows it holds, so a row that goes
+// missing fails here rather than passing unnoticed.
+const CORPUS_SHA256 = '166b58bf11aaae5260be2f1bd519779b4c641341d30d1026dc46c5bc8f08ac36';
+const CORPUS_IDS = Array.from({ length: 35 }, (_, k) => `apr-${String(k + 1).padStart(4, '0')}`);
+const corpus = JSON.parse(CORPUS_TEXT) as { cases: PairingCase[] };
 
 /** An in-memory store that declares itself durable, for an offline run. */
 class DurableMemory extends MemorySessionStore {
@@ -435,8 +440,12 @@ describe('harness-approval-pairing corpus', () => {
     });
   }
 
-  it('has rows', () => {
-    expect(corpus.cases.length).toBeGreaterThan(0);
+  it('is the vendored file, byte for byte', () => {
+    expect(createHash('sha256').update(CORPUS_TEXT.replace(/\r\n/g, '\n'), 'utf8').digest('hex')).toBe(CORPUS_SHA256);
+  });
+
+  it('holds every row, apr-0001 to apr-0035, once each and in order', () => {
+    expect(corpus.cases.map((row) => row.id)).toEqual(CORPUS_IDS);
   });
 
   for (const row of corpus.cases) {
