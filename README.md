@@ -606,7 +606,10 @@ written, and whenever one is read, the harness removes: each block's own
 object); every one anywhere in a tool result (a block carrying `tool_use_id`,
 or whose type is `tool_result` or ends in `_tool_result`) and in every
 `provider_tool_results` entry, whatever it is called; and the same in a list
-of blocks nested in either list. A `cache_control` key in any ASCII letter
+of blocks nested in either list. Every cache mark at any depth across a
+replayed provider tool call or result entry (`provider_tool_calls`,
+`provider_tool_results`) is removed; a `*_use` block's `input` is kept as
+sent. A `cache_control` key in any ASCII letter
 case (`Cache_Control`, `CACHE_CONTROL`) is stripped the same way and never
 sent, because a decoder that ignores case reads it as the mark. Lookalikes are
 data and are kept: a key spelled with a Greek omicron or a fullwidth letter,
@@ -619,6 +622,39 @@ harness hands your client.
 
 Each request carries its own copy of the layout, so a client may change it
 freely. A client that predates the layout reads `systemPrompt` and is unchanged.
+
+Anything Prism core drops while it builds a request is reported in a
+`provider.cache_marks_dropped` event, once for each request that dropped
+something, just before it is sent. This covers marks in tool output, which are
+data and never a breakpoint, and breakpoints Anthropic's budget gave up. The
+report reaches the harness through your client. The harness always sets
+`request.onCacheMarksDropped`; it is optional on the type, so a request you
+build by hand still compiles. Hand it to prism-ts, or call it yourself as
+`request.onCacheMarksDropped?.(dropped)`:
+
+```ts
+const pending = Prism.text().using(request.provider, request.model);
+if (request.onCacheMarksDropped) pending.withOnCacheMarksDropped(request.onCacheMarksDropped);
+```
+
+The harness stores a tool result's output as JSON text, and core looks for
+marks only in structured values, not inside a string. So your client must
+decode JSON-string tool output (`JSON.parse`) before handing it to core:
+core can only see, and therefore report, a mark in tool output it was given
+as a value. A client that passes the string through sends the mark as
+plain text, and core reports nothing for it. The event carries
+`sessionKey`, `runId`, `provider`, `model`, `step` (the request within the
+call: 0 for the first; the lowest step among its marks), `marks` and, for a
+named agent, `harnessAgent`. `marks` are core's marks as core reports them:
+`{origin, reason, type, id, step}` for a mark in tool output, or
+`{origin, location, reason, step}` for a breakpoint. It holds codes only, never
+the tool output itself: any other key a client passes on is left out, and a
+mark that is not core's shape is dropped. A code is letters, digits and
+`_ . : -`, 1 to 128 of them. A `type`, `id` or `location` that is not one is
+null, and a mark whose `origin` or `reason` is not one is dropped. A report with
+no marks is no event. The hook reports only while your client's call is open:
+called after the call has settled, it does nothing. A listener that throws is
+reported, and the request is still sent.
 
 **Stable context and sensitive modes.** Context is Volatile unless its source
 explicitly declares it Stable; nothing is Stable by default. Stable text
@@ -897,6 +933,53 @@ answered, and refuse the whole batch when any one decision is like that. Nothing
 is written and nothing is sent, so a made-up id cannot cancel a real one, and a
 decision with nothing pending starts no model turn.
 
+## Reaping runs whose worker died
+
+A worker killed mid-run (a SIGKILL at a job timeout, an out-of-memory kill, a lost host) leaves
+its run reading `running`. The run reaper ends such runs. It is off until you name this
+deployment:
+
+```ts
+const harness = new PrismHarness({ /* stores, runtime */ runs: { installationId: 'billing-prod' } });
+
+// On one host, on a schedule:
+await harness.runReaper({ events }).sweep();             // or sweep({ dryRun: true })
+
+// On EVERY worker host, as its own scheduled process (never inside a worker):
+await harness.beatWorkers();
+```
+
+Each run records its owner when it begins: the installation id, host, pid, the process's start
+identity, a lease id, and when its lease ends (the agent's `lock_ttl`, default 300 s). The
+reaper ends a run only when **all** of these hold: it is still `running` and **this
+installation's**; it is **not parked** on a person's decision (a parked run here reads
+`running`, and is never reaped); its lease ended more than `skewMargin` (30 s) ago on the
+reaper's clock; there is a **positive death signal** (on the reaper's own host, the recorded
+`{pid, process start}` pair is gone, so a reused pid never counts, and a pid merely hidden by a
+`/proc` mounted with `hidepid` is never read as gone; on another host, that host's
+heartbeat lapsed or your `WorkerRegistry` says the worker is gone); and the session lock can be
+taken without waiting. Anything else whose lease ended is **suspect**: `run.suspect` is
+emitted, and the run is never ended.
+
+A reaped run reads status `failed`, failure `reaped`, and `run.reaped` is emitted instead of
+`run.failed`. A run whose cancel was already requested ends `cancelled` with `run.cancelled`.
+A worker that wakes after its run was reaped cannot overwrite that end: its run throws
+`HarnessError` `session_lock_lost`. Approvals and spend are never changed by the reaper. It
+settles records only: nothing here signals or kills a process. The clock, `RunProbe` and
+`WorkerRegistry` are all injectable.
+
+The reaper finds runs through an index of running runs, kept in the same durable store as the
+session's own state: a named agent's session is indexed like any other, and a session on a
+harness with stores of its own is reaped by a `RunReaper` built over those same stores. The
+index holds at most 5000 runs (`RUN_INDEX_MAX`). Past that, the oldest entries are dropped, and
+a dropped run is never reaped. That is never silent: the next sweep emits
+`run.index_overflowed` once, with `dropped` (how many runs were dropped since the last
+announcement), `max` (the cap) and `sessionKey` (the index's own record key).
+
+A run whose index write fails still runs, but is never reaped. It is logged with `console.warn`
+under the key `prism-harness.run_index_write_failed` (`RUN_INDEX_WRITE_FAILED_LOG`), with
+`session_key`, `run_id` and `error` (the error's name, never its message): alert on that key.
+
 ## Cancelling a run
 
 A run executing in one process can be stopped from another: a web request
@@ -968,6 +1051,118 @@ nobody can cancel another participant's run through it, but whether this user
 may stop THIS run is a question only your application can answer. Authorize
 before calling, as for `recordApproval()`. Nothing a thread row or a tool result
 says can set the flag: only `cancel()` writes it.
+
+## A person's message while the run works
+
+A person who types while a long tool loop runs need not wait for the turn to
+end, or cancel it and lose its work. Give the running run their message:
+
+```ts
+// In the web request, after YOUR authorization check:
+const outcome = await session.inject(runId, 'Also check Paris.'); // or { type: 'user', content: '...' }
+```
+
+- **Delivered at the next step boundary.** The message goes into the session's
+  durable, ordered inbox (written under a cancel's lock, so another process
+  sees it). The run delivers it after the step's tool results and before its
+  next provider request, after the tool results, the only place a provider
+  accepts new user text there.
+- **Recorded as the person's words, first.** The thread gets a `user` row
+  before the request that carries it is sent, with
+  `injected: { id, origin: 'person', injected_at, after_step }` beside the
+  message. It is NEVER a harness-written row: no trust the harness gives its
+  own rows reaches it. A worker that dies before the boundary loses nothing;
+  the inbox still holds it.
+- **Effectively once.** Delivery runs under the cancel lock, and each row
+  carries its inbox entry's random id. A worker that dies between recording a
+  message and clearing the inbox does not deliver it twice: the next delivery
+  finds the row (a user row with a run id, that id AND that text) and only
+  clears the entry. A row with other words naming the same id suppresses
+  nothing.
+- **When the turn ends first.** A message the turn finished before delivering
+  is not lost. By default (`injection.on_turn_end` = `next_turn`) the session's
+  next turn delivers it at its first request, after that turn's own input. With
+  `continue`, the run takes one more step for it, through every budget gate, at
+  most once per run. `AgentResponse.injectionsCarried` and the `run.finished`
+  event's `injectionsCarried` say how many were left undelivered.
+- **Content, never control.** It changes only what the model reads. The run's
+  mode, tool offer, approvals, tool policy and budgets stay those it started
+  with. "Stop" typed here is text to the model; stopping is `cancel()`. A run
+  parked on an approval is `not-running`: the decision API is the only way past
+  an approval, never chat.
+- **A host API, never a tool.** No tool, subagent or model output can reach it.
+- **The outcome.** `queued`. `not-running`: this session's run, but ended,
+  cancelled or parked on an approval. `refused`: the id is not one of this
+  session's runs (this port's run ids are lowercase v4 UUIDs, matched exactly),
+  or the message is not plain text within the cap (attachments, attributes,
+  provider options, a lone surrogate, blank, or over `injection.max_bytes`
+  UTF-8 bytes, default 16384, hard maximum 65536). Blank means only the
+  codepoints U+0009-000D, U+0020, U+00A0, U+200B-200D, U+2060 and U+FEFF: an
+  explicit set, never `trim()`. `full`: the inbox already holds
+  `injection.max_pending` messages (default 5, hard maximum 20). `unsupported`:
+  the session has no runtime, or its lock store reports `lockScope()`
+  `unsupported`.
+- **Event.** `run.input_injected` (`runId`, `step`) once per message
+  delivered, never with its text.
+- **Structured turns** do not deliver mid-turn. What a structured turn leaves
+  in the inbox, the next `send()` or `streamSteps()` turn delivers.
+
+```ts
+const runtime = new AgentRuntime({
+  client, modes, tools,
+  injection: { max_pending: 5, max_bytes: 16384, on_turn_end: 'next_turn' },
+});
+```
+
+**Who may inject is your decision**, as for `cancel()`: the principal that may
+prompt this session. Authorize before calling.
+
+## Skills that bring tools
+
+Pass a `SkillRegistry` to the runtime and a mode's `skills` are wired as the PHP
+reference wires them: each skill's `SKILL.md` is added to the system prompt,
+and a `skill_read` tool (`skill`, `path`) reads the files they reference. A
+session with no named agent gets `skill_read` whenever its mode names skills; a
+named agent's mode must list `skill_read` among its tools. It reads only the
+mode's own skills, and goes through the same offer as every other tool: the
+mode's ceiling, the caller's narrowing, approval gating, authorisation and the
+stored offer of a step being resumed.
+
+```ts
+const runtime = new AgentRuntime({ client, modes, tools, skills: new SkillRegistry('/path/to/skills') });
+```
+
+A skill can declare tools in its `SKILL.md` front matter:
+
+```markdown
+---
+name: travel
+tools: [booking]
+---
+```
+
+(or a block list: `tools:` then `  - booking` lines). A declaration is NEVER a
+grant.
+
+- The run resolves its whole offer once, at start, through that one pipeline.
+  The tools its mode's skills declare are then **held back** from the first
+  request.
+- A successful `skill_read` of a skill, made by a tool call of this run, brings
+  that skill's held-back tools into the next request, and `tools.activated`
+  (`skill`, `names`) is emitted. A read that failed, was not approved, named a
+  skill outside the mode, or was made outside any run activates nothing.
+- **Only names the pipeline produced can be held back, so only those can ever
+  be activated.** A skill declaring a tool the run was not authorised for,
+  outside the mode or narrowed away by the caller, never brings it in. A
+  declared name must be EXACTLY a tool name (letters, digits, `_ . : -`, at
+  most 128); a padded or look-alike name is dropped, never normalised.
+- An activated gated tool stays gated, and the tool policy applies to it
+  unchanged. The offer stored beside a pending approval is the step's,
+  activations included, so a resume offers exactly what was offered when it
+  asked.
+- The mode never changes mid-turn. A changed tool list rebuilds the provider's
+  prompt cache.
+- `effectiveTools()` reports the whole resolved offer, nothing held back.
 
 ## Run steps for a UI
 
