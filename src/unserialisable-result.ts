@@ -39,6 +39,8 @@ const BUILT_IN_PROTOTYPES: ReadonlySet<unknown> = new Set([
   Object.getPrototypeOf(''[Symbol.iterator]()),
   Object.getPrototypeOf('a'.matchAll(/a/g)),
   ...iteratorHelperPrototype(),
+  // Intl.Segmenter's segments: its prototype has no tag of its own.
+  ...(typeof Intl.Segmenter === 'function' ? [Object.getPrototypeOf(new Intl.Segmenter().segment(''))] : []),
 ]);
 
 /** Past this many prototypes the chain is not an ordinary one, and is refused. */
@@ -119,9 +121,10 @@ function hasEnumerableSymbolKey(value: object): boolean {
  * an array hole, or as the whole value a toJSON returns at the top level; a
  * number JSON has no form for (NaN, Infinity), including what a boxed
  * Number converts to; an invalid Date value (written as `null`); a built-in
- * object whose state JSON cannot see, such as a Map, Set, Map, Set, Array,
- * String or RegExp String iterator, iterator helper, Promise, Error, RegExp,
- * ArrayBuffer, typed array, KeyObject, Headers or generator, found by its tag and its
+ * object whose state JSON cannot see, such as a Map or Set; a Map, Set,
+ * Array, String or RegExp String iterator; an iterator helper, the segments
+ * of an Intl.Segmenter, a Promise, Error, RegExp, ArrayBuffer, typed array,
+ * KeyObject, Headers or generator, found by its tag and its
  * prototype (also behind a Proxy that reports them) and by its internal slot
  * where the runtime exposes one, which holds for a value from another realm
  * whatever its tag says; an array with a named

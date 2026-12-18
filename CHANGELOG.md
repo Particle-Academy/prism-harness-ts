@@ -67,13 +67,14 @@
   depth), `undefined` in an array slot or as an array hole, a number with no
   JSON form (`NaN`, `Infinity`, including what a `Number` object converts to
   through `Symbol.toPrimitive`), an invalid `Date` value (written as `null`),
-  a built-in object whose state JSON cannot see (a `Map`, `Set`, `Map`,
-  `Set`, `Array`, `String` or `RegExp` String iterator, iterator helper,
-  `WeakMap`, `WeakSet`, `WeakRef`, `FinalizationRegistry`, `Promise`,
-  `Error`, `RegExp`, `ArrayBuffer`, `SharedArrayBuffer`, `DataView`, typed
-  array, `KeyObject`, `CryptoKey`, `Headers`, `URLSearchParams`,
-  `Response`, generator or `arguments` object), an array with a named property or an own enumerable Symbol-keyed property
-  (both left out of the JSON form), or text that is not well-formed (a lone
+  a built-in object whose state JSON cannot see (a `Map` or `Set`; a `Map`,
+  `Set`, `Array`, `String` or `RegExp` String iterator; an iterator helper,
+  the segments of an `Intl.Segmenter`, a `WeakMap`, `WeakSet`, `WeakRef`,
+  `FinalizationRegistry`, `Promise`, `Error`, `RegExp`, `ArrayBuffer`,
+  `SharedArrayBuffer`, `DataView`, typed array, `KeyObject`, `CryptoKey`,
+  `Headers`, `URLSearchParams`, `Response`, generator or `arguments`
+  object), an array with a named property or an own enumerable Symbol-keyed
+  property (both left out of the JSON form), or text that is not well-formed (a lone
   surrogate in a returned string, a nested string, a `String` object or a
   key), which has no UTF-8 form. A `Number` or `String` object is converted
   as `JSON.stringify` converts it, and refused where that conversion throws
