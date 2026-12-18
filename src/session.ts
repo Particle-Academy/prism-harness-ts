@@ -9,6 +9,7 @@ import type { AppendLogStore, SessionStore } from './stores/session-store.js';
 import { StoreTaskSource } from './store-task-source.js';
 import type { StoreTaskSourceOptions } from './store-task-source.js';
 import { HarnessError } from './errors.js';
+import { CachePolicy } from './prompt-cache.js';
 import { Thread, forgetThreadSnapshot, warnUnconditioned } from './thread.js';
 import { endedByStart, pausedApprovalIds, pendingApprovalIds, revocableApprovalIds, standingDecisions, stepRequests, storedBinding, supersededApprovals, unresolvedApprovalIds } from './thread-rows.js';
 import type { ThreadMessage } from './thread.js';
@@ -306,6 +307,26 @@ export class Session {
 
   async usingProvider(provider: string): Promise<this> {
     return this.#write('provider', provider);
+  }
+
+  /**
+   * The cache policy this session's runs ask for, or null for the
+   * mode's. A run may NARROW its mode's policy and never widen it: a wider
+   * request is refused with `cache_policy_widened` when the run starts. A
+   * stored policy that no longer reads is the narrowest one.
+   */
+  async cachePolicy(): Promise<CachePolicy | null> {
+    const cache = (await this.state()).cache;
+    if (typeof cache !== 'object' || cache === null || Array.isArray(cache)) return null;
+    try {
+      return CachePolicy.fromConfig(cache);
+    } catch {
+      return CachePolicy.off();
+    }
+  }
+
+  async usingCache(policy: CachePolicy | null): Promise<this> {
+    return this.#write('cache', policy === null ? null : policy.toArray());
   }
 
   async state(): Promise<JsonObject> {

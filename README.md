@@ -495,6 +495,131 @@ sent to the provider once. Return a call's provider ids as `resultId`,
 `reasoningId` and `reasoningSummary`, and provider state for the turn as
 `additionalContent`: they are recorded and come back in `messages`.
 
+## Prompt caching
+
+A mode declares what its runs may cache at the provider; the default is the
+system prompt for five minutes, the moving conversation mark on, and an
+automatic prompt-cache key:
+
+```ts
+modes: { chat: { system_prompt: '...', cache: { system: '1h', conversation: 'on', key: 'auto' } } }
+```
+
+- `cache.system` is `off`, `5m` or `1h`; `cache.conversation` is `off` or
+  `on`; `cache.key` is `off` or `auto`. An unknown key or value is refused
+  with `mode_malformed`, never ignored.
+- `sensitive: true` never caches context or conversation (see below).
+- `context_position` is `conversation` (the default) or `system_prompt`, the
+  old behaviour, where volatile context is appended to the system prompt.
+- A session may NARROW its mode's policy (`await session.usingCache(CachePolicy.off())`), never widen it: a
+  wider one is refused with `cache_policy_widened` before anything is sent or
+  recorded.
+
+The harness has no provider dependency, so it does not write cache hints
+itself. It hands your model client the intended layout on `request.layout`,
+the same JSON the PHP reference's `PromptLayout::toArray()` returns:
+
+- `systemBlocks`: send these as the system prompt, in order, instead of
+  `systemPrompt`. Block #1 is the stable prefix; its `cacheTtl` (`5m`, `1h` or null)
+  is the breakpoint to set where the provider takes marks.
+- `contextMessages`: volatile context (the agent plan) as system messages, to
+  insert at `request.contextIndex`, right after the newest user message. Volatile
+  context is never sent as user text.
+- `conversationMark`: set Anthropic's top-level automatic `cache_control`.
+- `promptCacheKey`: send as OpenAI's or Mistral's `prompt_cache_key`. It is
+  derived only from what every user of the mode shares (provider, model, the
+  names of the tools offered when the run starts, in order, and the mode
+  prompt with its skills' SKILL.md text), never from a session, participant,
+  tenant, thread, Stable context or a secret, so it cannot link one person's
+  requests to another's. The key is fixed for the run: it does not change
+  when a skill read releases more tools later in the run.
+- `dropped`: harness marks given up to stay within Anthropic's four
+  breakpoints, or because a host mark's TTL order forbids them. A host's own
+  marks (`provider_options.cache_control`, `tool_result_cache_type`) count
+  first; the harness drops its own, never yours. `tool_result_cache_type`
+  counts whether or not the request holds a tool result. These two options
+  are all the harness can see: a mark your client or a custom provider adds
+  only inside its own mapping is not counted, so count any mark your client
+  adds against the same four.
+- A run that drops any of its own marks emits one `cache.marks_dropped`
+  event (`sessionKey`, `runId`, `provider`, `model`, `dropped`, and
+  `harnessAgent` for a named agent): the same `{ mark, reason }` codes,
+  never prompt text. A run that drops none emits nothing.
+
+Provider content the harness stores and replays (`content_blocks`,
+`thinking_blocks`, `provider_tool_results`) keeps no cache mark. When a row is
+written, and whenever one is read, the harness removes: each block's own
+`cache_control`; every one at any depth in a block's `content` (a list or an
+object); every one anywhere in a tool result (a block carrying `tool_use_id`,
+or whose type is `tool_result` or ends in `_tool_result`) and in every
+`provider_tool_results` entry, whatever it is called; and the same in a list
+of blocks nested in either list. Every cache mark at any depth across a
+replayed provider tool call or result entry (`provider_tool_calls`,
+`provider_tool_results`) is removed; a `*_use` block's `input` is kept as
+sent. A `cache_control` key in any ASCII letter
+case (`Cache_Control`, `CACHE_CONTROL`) is stripped the same way and never
+sent, because a decoder that ignores case reads it as the mark. Lookalikes are
+data and are kept: a key spelled with a Greek omicron or a fullwidth letter,
+with a zero-width space or a trailing space, or `cache_controls`. A tool
+call's `input` (a `*_use` block's) is never touched: an argument named
+`cache_control`, in any case, is kept byte for byte, wherever the call sits.
+So are a thinking `signature` and data outside a block's content (a
+citation). No mark from a provider's own answer reaches the request the
+harness hands your client.
+
+Each request carries its own copy of the layout, so a client may change it
+freely. A client that predates the layout reads `systemPrompt` and is unchanged.
+
+Anything Prism core drops while it builds a request is reported in a
+`provider.cache_marks_dropped` event, once for each request that dropped
+something, just before it is sent. This covers marks in tool output, which are
+data and never a breakpoint, and breakpoints Anthropic's budget gave up. The
+report reaches the harness through your client. The harness always sets
+`request.onCacheMarksDropped`; it is optional on the type, so a request you
+build by hand still compiles. Hand it to prism-ts, or call it yourself as
+`request.onCacheMarksDropped?.(dropped)`:
+
+```ts
+const pending = Prism.text().using(request.provider, request.model);
+if (request.onCacheMarksDropped) pending.withOnCacheMarksDropped(request.onCacheMarksDropped);
+```
+
+The harness stores a tool result's output as JSON text, and core looks for
+marks only in structured values, not inside a string. So your client must
+decode JSON-string tool output (`JSON.parse`) before handing it to core:
+core can only see, and therefore report, a mark in tool output it was given
+as a value. A client that passes the string through sends the mark as
+plain text, and core reports nothing for it. The event carries
+`sessionKey`, `runId`, `provider`, `model`, `step` (the request within the
+call: 0 for the first; the lowest step among its marks), `marks` and, for a
+named agent, `harnessAgent`. `marks` are core's marks as core reports them:
+`{origin, reason, type, id, step}` for a mark in tool output, or
+`{origin, location, reason, step}` for a breakpoint. It holds codes only, never
+the tool output itself: any other key a client passes on is left out, and a
+mark that is not core's shape is dropped. A code is letters, digits and
+`_ . : -`, 1 to 128 of them. A `type`, `id` or `location` that is not one is
+null, and a mark whose `origin` or `reason` is not one is dropped. A report with
+no marks is no event. The hook reports only while your client's call is open:
+called after the call has settled, it does nothing. A listener that throws is
+reported, and the request is still sent.
+
+**Stable context and sensitive modes.** Context is Volatile unless its source
+explicitly declares it Stable; nothing is Stable by default. Stable text
+joins the cached system block, so it is shared with every later request that
+hits that cache: never declare per-user or per-tenant text Stable. A mode
+flagged `sensitive` goes further, whatever its sources declare:
+
+- every context is Volatile, so none of it sits in the cached block;
+- conversation caching is off (declaring it on is refused with
+  `mode_malformed`);
+- a host cache mark after the system prompt (`provider_options.cache_control`,
+  `tool_result_cache_type`, or a marked message) is refused with
+  `cache_policy_widened` before anything is sent, because it would cache the
+  context and the conversation. It is read from the request's shape, for
+  every provider whatever it is registered as, and the option counts whatever
+  value holds it (a plain object, a Map, a class instance);
+- context never feeds the prompt-cache key, sensitive or not.
+
 ## Structured turns
 
 When the answer is a document rather than prose, hand the turn a schema:

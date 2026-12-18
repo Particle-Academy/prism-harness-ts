@@ -64,7 +64,7 @@ import { usableArguments } from './tool-arguments.js';
 import { admitAttachments } from './attachments.js';
 import { HarnessError } from './errors.js';
 import { errorCode, failureName, runFailure } from './failures.js';
-import type { HarnessEvent, HarnessEvents, ToolDecisionEvent } from './events.js';
+import type { HarnessEvent, HarnessEvents, ProviderDroppedMark, ToolDecisionEvent } from './events.js';
 import { ToolPolicy, argsDigest } from './tool-policy.js';
 import type { AgentMode, ModeRegistry } from './modes.js';
 import { inOwnTurnScope, type ChildRefs, type Session } from './session.js';
@@ -79,6 +79,7 @@ import type { HarnessTool, ResolvedTool, ToolAuthorizer, ToolRegistry } from './
 import { settleWithRefusalScope } from './refusals.js';
 import { RunStepTagger, StepChannel, type RunStep, type ToolCallOutcome } from './steps.js';
 import { planApprovalGate } from './plans/tools.js';
+import { buildPromptLayout, contextIndex, hostMarksFromOptions, providerDroppedMarks, refuseSensitiveMarks, type PromptLayoutShape } from './prompt-cache.js';
 import { inRunTool, type SkillRegistry } from './skills.js';
 import { ToolOffer } from './tool-offer.js';
 import { InjectedInput, type InjectionConfig } from './injected-input.js';
@@ -110,6 +111,22 @@ export interface LlmRequest {
    */
   providerOptions: Readonly<JsonObject>;
   /**
+   * How to lay the request out for the provider's prompt cache, the
+   * same JSON the PHP reference's `PromptLayout::toArray()` returns:
+   * `systemBlocks` (send these as the system prompt, block #1 marked with its
+   * `cacheTtl` where the provider takes marks), `contextMessages` (system
+   * messages to insert at `contextIndex`), `conversationMark` (Anthropic's
+   * top-level automatic `cache_control`), `promptCacheKey` (OpenAI/Mistral
+   * `prompt_cache_key`) and `dropped`.
+   *
+   * A client that reads `layout` sends `systemBlocks` INSTEAD of
+   * `systemPrompt`, and counts any cache mark of its own against Anthropic's
+   * four. A client that predates it reads `systemPrompt` and is unchanged.
+   */
+  layout: PromptLayoutShape;
+  /** Where `layout.contextMessages` go in `messages`: after the last user message. Null when there are none to insert there. */
+  contextIndex: number | null;
+  /**
    * The JSON Schema a structured turn asks the answer to satisfy.
    *
    * Absent on an ordinary turn. A client passes it to its provider's structured
@@ -118,6 +135,21 @@ export interface LlmRequest {
    * before the caller sees it.
    */
   schema?: Readonly<JsonObject>;
+  /**
+   * Where the client passes on what its provider library dropped from this
+   * request before sending it (for prism-ts, hand this to
+   * `withOnCacheMarksDropped()`). The harness emits it as a
+   * `provider.cache_marks_dropped` event, once per call with marks and never
+   * for an empty list, with each mark's codes only. It never throws, so it
+   * never stops the request; a client that does not call it is unchanged.
+   * It reports only while the client's call is open: called after the call
+   * has settled, it does nothing.
+   *
+   * Optional on the type so a request built by hand (a client's own test)
+   * still compiles; the harness always sets it. Call it as
+   * `request.onCacheMarksDropped?.(dropped)`.
+   */
+  onCacheMarksDropped?: (dropped: readonly ProviderDroppedMark[]) => void;
 }
 
 export interface LlmToolCall {
@@ -467,6 +499,37 @@ export class AgentRuntime {
       at: new Date().toISOString(),
       ...(session.agent === null ? {} : { harnessAgent: session.agent }),
     });
+  }
+
+  /**
+   * Pass on to the host what core dropped from one request of this run
+   * (`provider.cache_marks_dropped`): core's report, once per report, never
+   * for an empty one. Core calls this before the request is sent, and a hook
+   * that throws would stop the send, so nothing here throws: the marks are
+   * read defensively, and a listener's failure is reported by `emit()`.
+   */
+  #reportProviderDrops(session: Session, runId: string, provider: string, model: string, dropped: unknown): void {
+    try {
+      const marks = providerDroppedMarks(dropped);
+      if (marks.length === 0) return;
+      this.#events?.emit({
+        type: 'provider.cache_marks_dropped',
+        sessionKey: session.key(),
+        runId,
+        provider,
+        model,
+        step: marks.reduce((lowest, mark) => Math.min(lowest, mark.step), marks[0]!.step),
+        marks,
+        ...(session.agent === null ? {} : { harnessAgent: session.agent }),
+      });
+    } catch (error) {
+      // Observation only: the request it reports on is still sent.
+      try {
+        process.emitWarning(`prism-harness could not report the cache marks core dropped: ${failureName(error)}.`);
+      } catch {
+        // A host's warning handler that throws is the host's; the request goes on.
+      }
+    }
   }
 
   /** @internal The injection settings (G-391.4), read by `Session.inject()`. */
@@ -1487,6 +1550,11 @@ export class AgentRuntime {
       const modePrompt = this.#skills === undefined ? mode.systemPrompt : this.#skills.augmentPrompt(mode.systemPrompt, mode.skills);
       const systemPrompt = planContext.trim() === '' ? modePrompt
         : (modePrompt === '' ? planContext : `${modePrompt}\n\n${planContext}`);
+      // Refused before anything is recorded when the session asks
+      // for more caching than the mode allows.
+      const cachePolicy = mode.cache.narrowedBy(await session.cachePolicy());
+      const hostMarks = hostMarksFromOptions(mode.providerOptions);
+      refuseSensitiveMarks(provider, mode.sensitive, hostMarks);
       // The plan tools, when the host and this mode turned plans on. They gate
       // themselves, so the mode's approval list and the host policy never
       // wrap them; the authorizer still filters them like any other tool.
@@ -1689,7 +1757,27 @@ export class AgentRuntime {
           }
         }
 
-        return this.#loop(session, mode, turn, runId, provider, model, offered, called, systemPrompt, schema, steps, stored.length, toolOffer);
+        // Laid out once per run, after the offer is final. The plan
+        // context is Volatile; the policy is the mode's, narrowed by the session.
+        const layout = buildPromptLayout(provider, model, modePrompt,
+          planContext === '' ? [] : [{ text: planContext, stable: false }],
+          cachePolicy, offered.map((tool) => tool.name),
+          hostMarks, mode.contextPosition, prompt !== '', mode.sensitive);
+        // Once per run, as the reference: the layout is laid out once per run
+        // and each request gets a copy. Codes only, never prompt text.
+        if (layout.dropped.length > 0) {
+          this.#events?.emit({
+            type: 'cache.marks_dropped',
+            sessionKey: session.key(),
+            runId,
+            provider,
+            model,
+            dropped: layout.dropped.map((drop) => ({ mark: drop.mark, reason: drop.reason })),
+            ...tag,
+          });
+        }
+
+        return this.#loop(session, mode, turn, runId, provider, model, offered, called, systemPrompt, layout, schema, steps, stored.length, toolOffer);
       });
     } catch (error) {
       // THE MODEL'S OWN WORDS DO NOT BELONG IN A RUN ROW OR AN EVENT. A schema
@@ -1838,6 +1926,7 @@ export class AgentRuntime {
     initialOffer: readonly HarnessTool[],
     called: string[],
     systemPrompt: string,
+    layout: PromptLayoutShape,
     schema?: Readonly<JsonObject>,
     steps?: RunStepTagger,
     history = Number.POSITIVE_INFINITY,
@@ -1907,17 +1996,32 @@ export class AgentRuntime {
       const request = delivered ? await thread.readerRows() : sent;
 
       steps?.stepStart();
-      const response = await this.#client({
-        systemPrompt,
-        // G-415: a host row is sent without provider content not its own.
-        messages: requestView(request),
-        tools: offered,
-        provider,
-        model,
-        providerOptions: mode.providerOptions,
-        ...(run.budget.maxOutputTokensPerCall === null ? {} : { maxOutputTokens: run.budget.maxOutputTokensPerCall }),
-        ...(schema === undefined ? {} : { schema }),
-      });
+      const messages = requestView(request);
+      // The cache-mark hook reports only while this call is open: once the
+      // call settles (answered or failed), a client that kept the hook can no
+      // longer put an event on a run that has moved on.
+      let hookOpen = true;
+      let response: LlmResponse;
+      try {
+        // Each request its own copy: a client that edits the layout it was
+        // handed never changes a later step of the same run.
+        response = await this.#client({
+          systemPrompt,
+          // G-415: a host row is sent without provider content not its own.
+          messages,
+          layout: structuredClone(layout),
+          contextIndex: contextIndex(layout, messages),
+          tools: offered,
+          provider,
+          model,
+          providerOptions: mode.providerOptions,
+          ...(run.budget.maxOutputTokensPerCall === null ? {} : { maxOutputTokens: run.budget.maxOutputTokensPerCall }),
+          ...(schema === undefined ? {} : { schema }),
+          onCacheMarksDropped: (dropped) => { if (hookOpen) this.#reportProviderDrops(session, runId, provider, model, dropped); },
+        });
+      } finally {
+        hookOpen = false;
+      }
 
       run.ledger.recordSteps(1);
       run.ledger.recordCost(response.costUsd ?? null, session.agent);
