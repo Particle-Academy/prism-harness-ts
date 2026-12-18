@@ -152,14 +152,14 @@ export interface RunStepped extends HarnessAgentTag {
   step: RunStep;
   /**
    * True only on a `step_finish` whose model step ended cleanly with nothing
-   * in it: no visible text, no tool call (G-391.3). On the event, never in
+   * in it: no visible text, no tool call. On the event, never in
    * the step: the RunStep wire contract (g282.1) is unchanged.
    */
   blank: boolean;
 }
 
 /**
- * A run asked the model again after a blank end_turn (G-391.3): one per
+ * A run asked the model again after a blank end_turn: one per
  * continuation, before it is sent. It carries NO text, the model's or the
  * continuation's; `attempt` of `max` says how far the bounded loop has gone.
  * Observation only: a listener that throws never stops the run.
@@ -188,7 +188,7 @@ export interface RunFinished extends HarnessAgentTag {
   costUsd: number | null;
   at: string;
   /**
-   * What the host must do with the run (G-391.3): `completed`, `empty`,
+   * What the host must do with the run: `completed`, `empty`,
    * `awaiting_approval`, `max_steps`, `max_tokens`, `refusal`.
    * `finishReason` reads `empty` on an empty run, never `stop`.
    */

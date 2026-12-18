@@ -1,7 +1,7 @@
 import type { JsonObject, JsonValue } from './json.js';
 
 /**
- * A blank end_turn (G-391.3): a model step that ended cleanly with nothing in
+ * A blank end_turn: a model step that ended cleanly with nothing in
  * it. No text a person can see, no tool call, no document. Before this, the
  * run completed as `stop` with an empty answer, recorded as success.
  *
@@ -34,14 +34,14 @@ export const BlankTurns = {
    * ZERO WIDTH NON-JOINER, ZERO WIDTH JOINER, WORD JOINER and the BOM.
    *
    * Spelled out, and spelled identically in all three harnesses, never a
-   * language's own trim() (the G-36 lesson): each trim() strips a different
+   * language's own trim(): each trim() strips a different
    * set (JavaScript's strips U+3000 and U+2028 too), so three ports would
    * disagree on what "blank" is. Anything not listed here is content.
    */
   INVISIBLE: Object.freeze([0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x20, 0xA0, 0x200B, 0x200C, 0x200D, 0x2060, 0xFEFF]) as readonly number[],
 
   /**
-   * What a blank turn is SENT as (G-391.3, measured 2026-12-16): one
+   * What a blank turn is SENT as (measured 2026-12-16): one
    * assistant message holding this text and nothing else (no tool calls, no
    * additional content, no thinking). Never stored, never configurable: the
    * thread keeps the blank turn as it was, flagged `harness_blank`.
@@ -118,7 +118,7 @@ function nothing(value: JsonValue | null | undefined): boolean {
 const TOKEN = /^[A-Za-z0-9_.:-]{1,64}$/;
 
 /**
- * How a run ended, in the fields every harness reports the same way (G-391.3).
+ * How a run ended, in the fields every harness reports the same way.
  *
  * `stopReason` is the normalised provider truth: `end_turn`, `max_tokens`,
  * `max_turn_requests` or `refusal`; a failed step carries none (null).

@@ -78,7 +78,7 @@ const ROW_MARKS: readonly string[] = [ANSWERS_STEP_KEY, STARTED_KEY, ENDED_BY_ST
   // The reference's own marks (0.26.x replaced, its write-ahead journal):
   // never written here, read as absent on any row the runtime did not write.
   'harness_replaced', 'harness_journal',
-  // G-391.3: a blank turn kept for audit, and a continuation the harness
+  // A blank turn kept for audit, and a continuation the harness
   // wrote after one. A host row carrying them reads as neither.
   'harness_blank', 'harness_origin', 'harness_reason'];
 

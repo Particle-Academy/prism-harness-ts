@@ -197,7 +197,7 @@ export interface AgentResponse {
    */
   decidedAwaitingResume: boolean;
   /**
-   * What the host must do with the run (G-391.3): `completed`, `empty`,
+   * What the host must do with the run: `completed`, `empty`,
    * `awaiting_approval`, `max_steps`, `max_tokens`, `refusal` or `failed`.
    * A host MUST read this (or `empty`): an empty run's text is empty and it
    * is not success.
@@ -210,10 +210,10 @@ export interface AgentResponse {
    * this runtime: the LlmClient contract carries no raw provider response.
    */
   providerStopReason: string | null;
-  /** Blank end_turn continuations the run took (G-391.3). */
+  /** Blank end_turn continuations the run took. */
   blankContinuations: number;
   /**
-   * The run ended EMPTY (G-391.3): its last step was a blank end_turn and the
+   * The run ended EMPTY: its last step was a blank end_turn and the
    * bounded continuations did not recover it. `finishReason` then reads
    * `empty`, never `stop`.
    */
@@ -222,7 +222,7 @@ export interface AgentResponse {
   isError: boolean;
 }
 
-/** A run's blank end_turn settings (G-391.3), decided once before it begins. */
+/** A run's blank end_turn settings, decided once before it begins. */
 interface BlankSettings {
   limit: number;
   text: string;
@@ -1318,7 +1318,7 @@ export class AgentRuntime {
     // child only once the start has committed (G-387 round 7).
     const start = context != null && RunTrees.contextKind(context) === 'runner' ? RunStarts.startOf(context) : null;
     const mode = this.#modes.forAgent(session.agent).resolve(start?.mode ?? await session.mode());
-    // G-391.3: the mode's blank end_turn limit, lowered (never raised) by
+    // The mode's blank end_turn limit, lowered (never raised) by
     // what the session asked for. A run asking for more is refused here,
     // before a run exists and before any request.
     const blank: BlankSettings = { limit: BlankTurns.limitFor(mode.blankContinuations, await session.blankContinuations()), text: mode.continuationText };
@@ -1911,7 +1911,7 @@ export class AgentRuntime {
     let continued = false;
     let text = '';
     let finishReason = 'stop';
-    // Blank end_turn continuations this run has taken (G-391.3).
+    // Blank end_turn continuations this run has taken.
     let blankContinued = 0;
 
     for (;;) {
@@ -2060,7 +2060,7 @@ export class AgentRuntime {
       // Nor in the provider-native items kept for the replay (G-472,
       // thr-0056; G-494): each call item holds what its call runs with.
       Object.assign(row, storedAsRun(row));
-      // G-391.3: a step that ended cleanly with nothing in it. Kept, and
+      // A step that ended cleanly with nothing in it. Kept, and
       // flagged beside the message for audit, in the runtime's own write:
       // thread.ts honours the mark only on a row the runtime wrote.
       const blankStep = failedFinish === null && BlankTurns.isBlank(finishReason, response.text, toolCalls, response.additionalContent,
@@ -2143,7 +2143,7 @@ export class AgentRuntime {
       if (toolCalls.length === 0) {
         steps?.stepFinish(response.text, blankStep);
         if (blankStep) {
-          // G-285: a cancel wins over a continuation. Then the bound, then
+          // A cancel wins over a continuation. Then the bound, then
           // every budget (steps, time, cost): every continuation is a real step.
           // Cancel FIRST, before the bound and the step budget: the run ends
           // as a cancelled run ends at any step boundary today (the pre-step
@@ -2980,8 +2980,8 @@ export class AgentRuntime {
 
   /**
    * Whether a cancel is waiting for this run, read before a blank end_turn
-   * continuation (G-391.3): the run tree's ledger, and a person's durable
-   * cancel from this process or another (G-285), through the ledger's own
+   * continuation: the run tree's ledger, and a person's durable
+   * cancel from this process or another, through the ledger's own
    * cancelRequested() read.
    */
   async #cancelWaiting(run: RunContext): Promise<boolean> {
@@ -2989,7 +2989,7 @@ export class AgentRuntime {
   }
 
   /**
-   * `run.continued` (G-391.3), before the continuation is sent. No text of any
+   * `run.continued`, before the continuation is sent. No text of any
    * kind. Observation only: whatever a host's own HarnessEvents throws is
    * reported by class name and the run carries on.
    */
@@ -3026,7 +3026,7 @@ export class AgentRuntime {
     stoppedBecause: string | null,
     /** False when `stoppedBecause` is not a budget stop (DECISION 8: replaced / parked_elsewhere). */
     budgetStop = true,
-    /** G-391.3: continuations taken, and whether the run ended empty. */
+    /** Continuations taken, and whether the run ended empty. */
     blank: { continued: number; empty: boolean } = { continued: 0, empty: false },
   ): Promise<AgentResponse> {
     await session.completeRun(runId, finishReason, called);

@@ -25,8 +25,8 @@ export interface ModeConfig {
   /** Whether runs in this mode may keep an agent plan (G-360). Off unless true; anything but a boolean is refused. */
   plans?: boolean;
   /**
-   * How many times a run in this mode asks again after a blank end_turn
-   * (G-391.3): a whole number from 0 (off) to 3. Default 1. A run may lower
+   * How many times a run in this mode asks again after a blank end_turn:
+   * a whole number from 0 (off) to 3. Default 1. A run may lower
    * it, never raise it.
    */
   blank_continuations?: number;
@@ -71,8 +71,8 @@ export class AgentMode {
     /** Whether runs in this mode may keep an agent plan (G-360). Off unless set. */
     readonly plans: boolean = false,
     /**
-     * How many times a run in this mode asks again after a blank end_turn
-     * (G-391.3): 0 (off) to BlankTurns.MAX. A run may lower it, never raise it.
+     * How many times a run in this mode asks again after a blank end_turn:
+     * 0 (off) to BlankTurns.MAX. A run may lower it, never raise it.
      */
     readonly blankContinuations: number = BlankTurns.DEFAULT_LIMIT,
     /** The continuation's text: a constant from config, never built from a turn. */
@@ -277,7 +277,7 @@ function agentsFor(name: string, declared: unknown): string[] {
 }
 
 /**
- * A mode's blank end_turn continuation (G-391.3): `blank_continuations`, a
+ * A mode's blank end_turn continuation: `blank_continuations`, a
  * whole number from 0 to BlankTurns.MAX (default 1), and `continuation_text`,
  * a string with visible text (default "Please continue."). Anything else is
  * refused, never coerced: a string "3" or a 4 would otherwise lift the bound a

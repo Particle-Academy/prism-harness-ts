@@ -23,7 +23,7 @@ import {
 } from '../src/index.js';
 import { stopCodeOf } from '../src/runtime.js';
 
-// G-391.3: a blank end_turn. A provider can end a step cleanly with nothing in
+// A blank end_turn. A provider can end a step cleanly with nothing in
 // it (no text a person can see, no tool call), most often straight after tool
 // results. Before this the run completed as `stop` with an empty answer:
 // silent success. Ported from the PHP reference's tests/BlankEndTurnTest.php
@@ -310,7 +310,7 @@ describe('a blank end_turn is continued, bounded, and never read as success', ()
     expect(ofType(seen, 'run.continued')).toHaveLength(0);
   });
 
-  // Cancel is read FIRST, before the bound and the step budget, as G-391.4's
+  // Cancel is read FIRST, before the bound and the step budget, as the
   // continue step reads it. Here the cancel is the run tree ledger's (a
   // host's RunContext); the run ends as a cancelled ledger ends any step
   // today: budget_exhausted, stoppedBecause and stop code `cancelled`.
@@ -341,7 +341,7 @@ describe('a blank end_turn is continued, bounded, and never read as success', ()
     expect(ofType(seen, 'run.finished')[0]).toMatchObject({ outcome: 'cancelled', stopReason: 'cancelled' });
   });
 
-  // A person's durable cancel (G-285: session.cancel(runId), from another
+  // A person's durable cancel (session.cancel(runId), from another
   // session object): the run's end reads it as run_cancelled.
   // Both paths: a structured turn takes no late-input step, so only the
   // blank-step cancel read itself sees the durable flag there.
@@ -697,7 +697,7 @@ it('never sends harness text right after tool_result blocks', async () => {
   }
 });
 
-// The projection (G-391.3, measured 2026-12-16: sandbox/g387/g391-3-measure).
+// The projection (the placeholder was chosen by measurement).
 // A blank turn is SENT as one fixed harness assistant turn, "(no reply)", and
 // STORED as what it was: empty, flagged. Live and replay send the same bytes.
 describe('the projection: a blank turn is sent as the fixed placeholder', () => {

@@ -264,7 +264,7 @@ export class RunStepTagger {
     this.#emit('error', { error: { code, message: RUN_STEP_ERROR_MESSAGE } });
   }
 
-  /** `blank`: the model step was a blank end_turn (G-391.3); carried on run.stepped only. */
+  /** `blank`: the model step was a blank end_turn; carried on run.stepped only. */
   stepFinish(text: string, blank = false): void {
     this.#emit('step_finish', { text }, performance.now(), RUN_STEP_CONTRACT_VERSION, blank);
   }

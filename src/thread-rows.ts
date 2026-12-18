@@ -504,7 +504,7 @@ function replayView$(rows: readonly JsonObject[], synthesise = true): JsonObject
 }
 
 /**
- * G-391.3, the projection: a blank turn THE RUNTIME wrote (an assistant row
+ * The projection: a blank turn THE RUNTIME wrote (an assistant row
  * flagged `harness_blank` in its own write: `harness: true` in the reader
  * view) is sent as the fixed placeholder and nothing else, its thinking
  * included. Live and replay build requests from the same rows, so both send
@@ -518,7 +518,7 @@ function projectBlank(row: JsonObject): JsonObject {
   return { ...assistantRow(BLANK_PLACEHOLDER, []), harness: true };
 }
 
-/** The blank-turn row marks are the runtime's own (G-391.3), never handed to a client. */
+/** The blank-turn row marks are the runtime's own, never handed to a client. */
 function withoutBlankMarks(row: JsonObject): JsonObject {
   if (!BLANK_MARKS.some((key) => Object.hasOwn(row, key))) return row;
   const view: JsonObject = {};
@@ -566,7 +566,7 @@ export function turnSteps(rows: readonly JsonObject[]): number {
  * @internal
  */
 function requestView$(rows: readonly JsonObject[]): JsonObject[] {
-  // G-391.3: the blank-turn projection, as replayView() applies it. After the
+  // The blank-turn projection, as replayView() applies it. After the
   // repeated-item pass, which reads the blank row's ORIGINAL items: a host
   // row reusing an item id of a blank turn the runtime wrote is read as a
   // copy and sent without its provider items (pinned in the blank-end-turn

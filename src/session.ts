@@ -311,7 +311,7 @@ export class Session {
 
   /**
    * The blank end_turn continuations this session's runs asked for, if they
-   * asked (G-391.3). Null: the mode's own limit. A stored value that is not
+   * asked. Null: the mode's own limit. A stored value that is not
    * a whole number from 0 to 3 reads as not asked.
    */
   async blankContinuations(): Promise<number | null> {
@@ -321,7 +321,7 @@ export class Session {
   }
 
   /**
-   * Ask for fewer blank end_turn continuations than the mode allows (G-391.3).
+   * Ask for fewer blank end_turn continuations than the mode allows.
    * A LOWER bound only: a run that asks for more than its mode allows is
    * refused when it starts, before any request, never given the larger number.
    *
