@@ -5,6 +5,7 @@ import type { Session } from './session.js';
 import { validateAgent } from './address.js';
 import { RegistrationCollision, registrationOwner } from './registration.js';
 import { carryPlanApprovalGate } from './plans/gates.js';
+import { toolSchema } from './tool-descriptors.js';
 
 /**
  * The shape this package needs from a tool.
@@ -394,9 +395,12 @@ export function authorizedTool(
   session: Session,
   authorizer: ToolAuthorizer,
 ): HarnessTool {
-  const wrapped: HarnessTool = {
+  // The schema, as a frozen copy, so a model client can describe the tool.
+  const parameters = toolSchema(tool);
+  const wrapped: HarnessTool & { readonly parameters?: Readonly<JsonObject> } = {
     name: tool.name,
     description: tool.description,
+    ...(parameters === null ? {} : { parameters }),
     // Carried through, because the host tool policy decides on them: a wrapper
     // that dropped `server` would let an unscoped entry match an MCP tool, and
     // one that dropped `tier` would let a destructive tool run unasked.

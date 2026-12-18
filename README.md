@@ -456,6 +456,32 @@ Every run event of a named agent carries `harnessAgent`. Legacy events do not.
 
 ## What your model client receives
 
+A client DESCRIBES tools and never runs them. `request.tools` holds one frozen
+`LlmToolDescriptor` per offered tool: `name`, `description` (or `null`), and
+`parameters`, the tool's JSON Schema (or `null`). It holds no handler and
+nothing that leads back to a tool. Send the descriptors to your provider, and
+return the calls the model asks for as `toolCalls`; the harness runs each one,
+after its gates and approvals, and sends the results back in `messages`. If
+your SDK can execute tool calls itself, give it tools with no handler, or one
+step per request.
+
+```ts
+const client: LlmClient = async (request) => {
+  const tools = request.tools.map(tool => ({ name: tool.name, description: tool.description ?? '', parameters: tool.parameters ?? { type: 'object', properties: {} } }));
+  // ...ask the provider with `tools`, then return its text and tool calls.
+  return { text: '', finishReason: 'tool_calls', toolCalls: [] };
+};
+```
+
+A tool declares its schema as a `parameters` JSON object, or with a
+`parametersAsSchema()` method; the descriptor holds a copy.
+
+`request.providerOptions` and `request.schema` are frozen copies as well, so
+the request shares nothing mutable with your configuration. Each copy must be
+plain JSON, at most 64 levels deep and 1 MiB: anything else (a cycle, NaN, a
+function) is refused with `json_value_refused`, or `mode_malformed` when it is
+a mode's `provider_options`.
+
 `request.messages` is the thread, oldest first, in the shape the PHP reference
 stores Prism's messages:
 
