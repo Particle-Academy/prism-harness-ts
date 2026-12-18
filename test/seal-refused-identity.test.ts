@@ -333,7 +333,7 @@ async function runOnce(toolCalls: LlmResponse['toolCalls'], additionalContent: J
 }
 
 describe('an identity key is kept only as text', () => {
-  it('an object or array under an identity key is dropped, with everything nested in it (stored bytes)', async () => {
+  it('an object or array under an identity key is dropped, with everything nested in it, and an item whose name is not text is not stored (stored bytes)', async () => {
     let deep: JsonValue = { raw: RAW };
     for (let k = 0; k < 600; k++) deep = { n: deep };
     const { row, held } = await recorded([call('toolu_1', null, RAW), call('fc_1', 'call_1', RAW)], {
@@ -347,32 +347,140 @@ describe('an identity key is kept only as text', () => {
         { type: 'note', id: 'zz', status: deep },
       ],
     });
-    expect(JSON.stringify(row.additional_content)).toBe('{"content_blocks":[{"type":"tool_use","id":"toolu_1","name":"echo","input":"]"},{"id":"toolu_1"},{"type":"tool_use","input":"]"}],"output_items":[{"type":"function_call","id":"fc_1","call_id":"call_1","arguments":"]"},{"type":"note","id":"zz"}]}');
+    expect(JSON.stringify(row.additional_content)).toBe('{"content_blocks":[{"type":"tool_use","id":"toolu_1","name":"echo","input":"]"},{"id":"toolu_1"},{"type":"tool_use","input":"]"}],"output_items":[{"type":"note","id":"zz"}]}');
     expect(withMark(held)).toEqual([]);
   });
 
-  it('anthropic: an object under status on a refused server tool use never reaches the wire', async () => {
+  it('a refused call\'s server tool use is not stored, nor its paired result, and the next request is accepted', async () => {
     const c = await core();
     const { step, requests, persisted, ran } = await runOnce(
       [{ id: 'toolu_1', name: 'echo', arguments: RAW as unknown as JsonObject }],
       { content_blocks: [
         { type: 'server_tool_use', id: 'toolu_1', name: 'echo', status: { raw: RAW }, input: RAW },
-        { type: 'web_search_tool_result', tool_use_id: 'toolu_1' },
+        { type: 'web_search_tool_result', tool_use_id: 'toolu_1', content: RAW },
       ] },
     );
     expect(ran).toEqual([]);
-    expect((step.additional_content as JsonObject).content_blocks).toEqual([
-      { type: 'server_tool_use', id: 'toolu_1', name: 'echo', input: ']' },
-      { type: 'web_search_tool_result', tool_use_id: 'toolu_1' },
-    ]);
+    expect((step.additional_content as JsonObject).content_blocks).toEqual([]);
     expect(persisted()).not.toContain(MARK);
     const sent = requests[1]!;
     expect(JSON.stringify(sent)).not.toContain(MARK);
     const messages = sent.map((row) => c.messageFromObject(row));
-    let body = '';
-    try { body = JSON.stringify(c.anthropic(messages.filter((m) => m.type !== 'system'))); } catch { body = ''; }
-    expect(body).not.toContain(MARK);
+    const body = c.anthropic(messages.filter((m) => m.type !== 'system'));
+    expect(unpaired('anthropic', body)).toEqual([]);
+    expect(JSON.stringify(body)).not.toContain(MARK);
   });
+});
+
+/** Every call, block or result in a mapped body that is left without its pair. */
+function unpaired(provider: string, body: JsonValue): string[] {
+  const out: string[] = [];
+  const entries = (Array.isArray(body) ? body : []).filter((entry): entry is JsonObject => typeof entry === 'object' && entry !== null && !Array.isArray(entry));
+  const blocksOf = (entry: JsonObject | undefined): JsonObject[] => (Array.isArray(entry?.content) ? (entry.content as JsonValue[]).filter((block): block is JsonObject => typeof block === 'object' && block !== null && !Array.isArray(block)) : []);
+  if (provider === 'anthropic') {
+    entries.forEach((entry, at) => {
+      const blocks = blocksOf(entry);
+      if (entry.role === 'assistant') {
+        const server = blocks.filter((block) => block.type === 'server_tool_use' || block.type === 'mcp_tool_use').map((block) => block.id);
+        const results = blocks.filter((block) => typeof block.type === 'string' && block.type.endsWith('_tool_result')).map((block) => block.tool_use_id);
+        for (const id of server) if (!results.includes(id)) out.push(`server block ${String(id)}`);
+        for (const id of results) if (!server.includes(id)) out.push(`server result ${String(id)}`);
+        const answered = blocksOf(entries[at + 1]).filter((block) => block.type === 'tool_result').map((block) => block.tool_use_id);
+        for (const block of blocks) if (block.type === 'tool_use' && !answered.includes(block.id!)) out.push(`tool_use ${String(block.id)}`);
+      }
+      if (entry.role === 'user') {
+        const asked = blocksOf(entries[at - 1]).filter((block) => block.type === 'tool_use').map((block) => block.id);
+        for (const block of blocks) if (block.type === 'tool_result' && !asked.includes(block.tool_use_id!)) out.push(`tool_result ${String(block.tool_use_id)}`);
+      }
+    });
+  } else if (provider === 'openai responses') {
+    const calls = entries.filter((entry) => entry.type === 'function_call').map((entry) => entry.call_id);
+    const outputs = entries.filter((entry) => entry.type === 'function_call_output').map((entry) => entry.call_id);
+    for (const id of calls) if (!outputs.includes(id)) out.push(`function_call ${String(id)}`);
+    for (const id of outputs) if (!calls.includes(id)) out.push(`function_call_output ${String(id)}`);
+  } else {
+    const calls = entries.flatMap((entry) => (Array.isArray(entry.tool_calls) ? (entry.tool_calls as JsonObject[]).map((call) => call.id) : []));
+    const results = entries.filter((entry) => entry.role === 'tool').map((entry) => entry.tool_call_id);
+    for (const id of calls) if (!results.includes(id)) out.push(`tool call ${String(id)}`);
+    for (const id of results) if (!calls.includes(id)) out.push(`tool message ${String(id)}`);
+  }
+  return out;
+}
+
+describe('a refused call\'s server tool block, and an item naming it whose name is not text, are not stored, nor their paired results', () => {
+  it('stored bytes: only what names no refused call is kept', async () => {
+    const { row, held } = await recorded([call('toolu_1', 'toolu_1', RAW), call('mcpu_1', 'mcpu_1', RAW), call('toolu_3', 'toolu_3', RAW)], {
+      content_blocks: [
+        { type: 'server_tool_use', id: 'toolu_1', name: 'clock', input: RAW },
+        { type: 'web_search_tool_result', tool_use_id: 'toolu_1', content: 'r1' },
+        { type: 'mcp_tool_use', id: 'mcpu_1', name: 'clock', server_name: 'srv', input: RAW },
+        { type: 'mcp_tool_result', tool_use_id: 'mcpu_1', content: 'r2' },
+        { type: 'tool_use', id: 'toolu_3', name: { n: RAW }, input: RAW },
+        { type: 'text', text: 'kept' },
+      ],
+    });
+    expect(JSON.stringify(row.additional_content)).toBe('{"content_blocks":[{"type":"text","text":"kept"}]}');
+    expect(withMark(held)).toEqual([]);
+  });
+
+  it('stored bytes: an identity key is kept only as text (the shared row)', async () => {
+    const raw = 'RAW-TEXT not json {';
+    const { row } = await recorded([{ id: 'fc_1', name: 'clock', arguments: raw as unknown as JsonObject, result_id: 'call_1' }], {
+      output_items: [
+        { id: 'fc_1', type: 'function_call', status: { note: raw }, call_id: 'call_1', name: 'clock', arguments: raw, tool_use_id: [raw] },
+        { id: 'it_2', type: { kind: raw }, call_id: 'call_1', name: 'clock', input: raw },
+      ],
+    });
+    expect(JSON.stringify(row.additional_content)).toBe('{"output_items":[{"id":"fc_1","type":"function_call","call_id":"call_1","name":"clock","arguments":"]"},{"id":"it_2","call_id":"call_1","name":"clock"}]}');
+  });
+
+  const DROPPED: Record<string, { calls: LlmResponse['toolCalls']; content: JsonObject; send: (c: Core, messages: unknown[], system: unknown[]) => JsonValue }> = {
+    anthropic: {
+      calls: [
+        { id: 'toolu_1', name: 'echo', arguments: RAW as unknown as JsonObject },
+        { id: 'mcpu_1', name: 'echo', arguments: RAW as unknown as JsonObject },
+        { id: 'toolu_3', name: 'echo', arguments: RAW as unknown as JsonObject },
+      ],
+      content: { content_blocks: [
+        { type: 'server_tool_use', id: 'toolu_1', name: 'echo', input: RAW },
+        { type: 'web_search_tool_result', tool_use_id: 'toolu_1', content: RAW },
+        { type: 'mcp_tool_use', id: 'mcpu_1', name: 'echo', server_name: 'srv', input: RAW },
+        { type: 'mcp_tool_result', tool_use_id: 'mcpu_1', content: RAW },
+        { type: 'tool_use', id: 'toolu_3', name: { n: RAW }, input: RAW },
+        { type: 'text', text: 'kept' },
+      ] },
+      send: (c, messages) => c.anthropic(messages),
+    },
+    'openai responses': {
+      calls: [{ id: 'fc_1', resultId: 'call_1', name: 'echo', arguments: RAW as unknown as JsonObject }],
+      content: { output_items: [{ type: 'function_call', id: 'fc_1', call_id: 'call_1', name: { n: RAW }, arguments: RAW }] },
+      send: (c, messages, system) => c.responses(messages, system),
+    },
+    'openai chat completions': {
+      calls: [{ id: 'call_1', name: 'echo', arguments: RAW as unknown as JsonObject }],
+      content: { tool_calls: [{ id: 'call_1', type: 'function', name: { n: RAW }, function: { name: 'echo', arguments: RAW } }] },
+      send: (c, messages, system) => c.chat(messages, system),
+    },
+    mistral: {
+      calls: [{ id: 'call_1', name: 'echo', arguments: RAW as unknown as JsonObject }],
+      content: { tool_calls: [{ id: 'call_1', type: 'function', name: { n: RAW }, function: { name: 'echo', arguments: RAW } }] },
+      send: (c, messages, system) => c.mistral(messages, system),
+    },
+  };
+  for (const [provider, shape] of Object.entries(DROPPED)) {
+    it(`${provider}: the next request is accepted by core, with nothing left unpaired and no raw argument text`, async () => {
+      const c = await core();
+      const { requests, persisted, ran } = await runOnce(shape.calls, shape.content);
+      expect(ran).toEqual([]);
+      expect(persisted()).not.toContain(MARK);
+      const sent = requests[1]!;
+      expect(JSON.stringify(sent)).not.toContain(MARK);
+      const messages = sent.map((row) => c.messageFromObject(row));
+      const body = shape.send(c, messages.filter((m) => m.type !== 'system'), messages.filter((m) => m.type === 'system'));
+      expect(unpaired(provider, body)).toEqual([]);
+      expect(JSON.stringify(body)).not.toContain(MARK);
+    });
+  }
 });
 
 describe('the seal judges the JSON form that is stored, read once', () => {
@@ -419,5 +527,62 @@ describe('the seal judges the JSON form that is stored, read once', () => {
     const cyclic: JsonObject = { type: 'message' };
     (cyclic as Record<string, unknown>).self = cyclic;
     await expect(runOnce([{ id: 'fc_1', resultId: 'call_1', name: 'echo', arguments: {} }], { extra: cyclic })).rejects.toThrow();
+  });
+});
+
+describe('a host row is judged and stored as its JSON form, read once', () => {
+  async function stored(message: unknown): Promise<{ row: JsonObject; held: string[] }> {
+    const { session, held } = harness();
+    await session().thread().record([{ type: 'user', content: 'q' }, message as JsonObject]);
+    const row = (await session().thread().messages()).map(({ message: m }) => m).find((m) => m.type === 'assistant')!;
+    return { row, held: held() };
+  }
+  const assistant = (calls: unknown, content: unknown = {}): JsonObject => ({ type: 'assistant', content: '', tool_calls: calls as JsonObject[], additional_content: content as JsonObject, tool_approval_requests: [] });
+
+  it('a call row with its own toJSON is stored as what it serialises to, sealed', async () => {
+    const row = { id: 'fc_1', result_id: 'call_1', name: 'echo', arguments: {}, toJSON: () => ({ id: 'fc_1', result_id: 'call_1', name: 'echo', arguments: RAW }) };
+    const { row: got, held } = await stored(assistant([row]));
+    expect(got.tool_calls).toMatchObject([{ id: 'fc_1', arguments: ']', arguments_malformed: true }]);
+    expect(withMark(held)).toEqual([]);
+  });
+
+  it('a message with its own toJSON is stored as what it serialises to, sealed', async () => {
+    const message = { ...assistant([{ id: 'fc_1', result_id: 'call_1', name: 'echo', arguments: {} }]), toJSON: () => assistant([{ id: 'fc_1', result_id: 'call_1', name: 'echo', arguments: RAW }]) };
+    const { row, held } = await stored(message);
+    expect(row.tool_calls).toMatchObject([{ id: 'fc_1', arguments: ']', arguments_malformed: true }]);
+    expect(withMark(held)).toEqual([]);
+  });
+
+  it('a tool_calls list that answers differently on a later read is read once', async () => {
+    const refused = { id: 'fc_1', result_id: 'call_1', name: 'echo', arguments: RAW };
+    let reads = 0;
+    const calls = new Proxy([refused], { get: (target, key, receiver) => (key === '0' ? (reads++ < 2 ? refused : RAW) : Reflect.get(target, key, receiver)) });
+    const { row, held } = await stored(assistant(calls));
+    expect(withMark(held)).toEqual([]);
+    for (const entry of row.tool_calls as JsonValue[]) expect(JSON.stringify(entry)).not.toContain(MARK);
+  });
+
+  it('a getter on a call\'s arguments is read once: what it said then is judged and stored', async () => {
+    let reads = 0;
+    const row = { id: 'fc_1', result_id: 'call_1', name: 'echo' } as JsonObject;
+    Object.defineProperty(row, 'arguments', { enumerable: true, get: () => (reads++ === 0 ? {} : RAW) });
+    const { row: got, held } = await stored(assistant([row]));
+    const [entry] = got.tool_calls as JsonObject[];
+    expect(entry!.arguments).not.toBeNull();
+    expect(entry!.arguments === ']').toBe(entry!.arguments_malformed === true);
+    expect(withMark(held)).toEqual([]);
+  });
+
+  it('a non-object additional_content is not stored', async () => {
+    const { row, held } = await stored(assistant([{ id: 'fc_1', result_id: 'call_1', name: 'echo', arguments: RAW }], [{ type: 'function_call', call_id: 'call_1', arguments: RAW }]));
+    const content = row.additional_content;
+    expect(content === undefined || (typeof content === 'object' && content !== null && !Array.isArray(content))).toBe(true);
+    expect(withMark(held)).toEqual([]);
+  });
+
+  it('a refused call row keeps only its own keys: any other key on it is not stored', async () => {
+    const { row, held } = await stored(assistant([{ id: 'fc_1', result_id: 'call_1', name: 'echo', arguments: RAW, raw: RAW, extra: { note: RAW } }]));
+    expect(JSON.stringify(row.tool_calls)).toBe('[{"id":"fc_1","name":"echo","arguments":"]","arguments_malformed":true,"result_id":"call_1"}]');
+    expect(withMark(held)).toEqual([]);
   });
 });
