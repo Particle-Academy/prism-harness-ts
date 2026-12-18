@@ -10,13 +10,17 @@ import {
   SubagentRunner,
   ToolAuthorizer,
   ToolRegistry,
+  StoreTaskSource,
   agentCompletionTool,
+  type AgentTask,
+  type AgentTaskSource,
   type Durability,
   type HarnessEvent,
   type JsonObject,
   type LlmRequest,
   type LlmResponse,
   type ModeConfig,
+  type TaskOutcome,
   type Session,
 } from '../src/index.js';
 
@@ -70,7 +74,7 @@ interface Worker { runtime: AgentRuntime; harness: PrismHarness; session: (scope
 const CHILD_SCOPE = 'chat::sub::research';
 
 /** Two workers (two runtimes, two harnesses) on one session's stores, sharing one clock. */
-function rig(client: Client) {
+function rig(client: Client, childTools: string[] = []) {
   const clock = { now: 1_800_000_000 };
   const ephemeral = new Store('volatile');
   const durable = new Store('durable');
@@ -78,7 +82,7 @@ function rig(client: Client) {
     default: 'chat',
     modes: {
       chat: { system_prompt: 'Parent.', tools: ['research', 'complete_task'], max_steps: 6, subagents: { research: { mode: 'research' } } } as ModeConfig,
-      research: { system_prompt: 'Child.', tools: [], max_steps: 4 } as ModeConfig,
+      research: { system_prompt: 'Child.', tools: childTools, max_steps: 4 } as ModeConfig,
     },
   });
   const make = (name: string): Worker => {
@@ -358,6 +362,97 @@ describe('the model\'s task tool', () => {
     toolsOf(a).registerFactory('complete_task', agentCompletionTool({ source, task, worker: 'w-1', authorizer: w.authorizer() }));
     await a.runtime.send(a.session(), 'from A');
     expect((await source.find(task.id()))?.state()).toBe('done');
+  });
+});
+
+describe('the model\'s task tool, against a task source of the host\'s own', () => {
+  /** A source of the host's own kind, over the session's task store; `beforeRelease` runs once, after the tool's own read of the task. */
+  function own(store: StoreTaskSource, seen: { released: number }, afterFind?: () => Promise<void>): AgentTaskSource {
+    let once = afterFind;
+    return {
+      claim: (worker: string, leaseSeconds?: number) => store.claim(worker, leaseSeconds),
+      find: async (id: string) => {
+        const found = await store.find(id);
+        const run = once;
+        once = undefined;
+        if (run !== undefined) await run();
+        return found;
+      },
+      release: async (task: AgentTask, worker: string, outcome: TaskOutcome) => { seen.released += 1; await store.release(task, worker, outcome); },
+    } as unknown as AgentTaskSource;
+  }
+
+  it('a run that lost its lease after the tool read the task never calls the source\'s release: the task stays claimed', async () => {
+    const w = rig(async (name) => name === 'A'
+      ? { text: '', finishReason: 'tool_calls', toolCalls: [{ id: 't1', name: 'complete_task', arguments: { outcome: 'done' } }] }
+      : { text: 'B done', finishReason: 'stop' });
+    const a = w.make('A');
+    const b = w.make('B');
+    const store = a.session().tasks();
+    await store.add('do it');
+    const task = (await store.claim('w-1'))!;
+    const seen = { released: 0 };
+    toolsOf(a).registerFactory('complete_task', agentCompletionTool({ source: own(store, seen, () => takeover(w, b)), task, worker: 'w-1', authorizer: w.authorizer() }));
+
+    expect(await outcome(a.runtime.send(a.session(), 'from A'))).toBe('session_lock_lost');
+    expect(seen.released).toBe(0);
+    expect((await store.find(task.id()))?.state()).toBe('claimed');
+  });
+
+  it('a subagent child whose parent lost its lease after the tool read the task never calls the source\'s release: the task stays claimed', async () => {
+    let parentCalls = 0;
+    const w = rig(async (name, request) => {
+      if (name === 'B') return { text: 'B done', finishReason: 'stop' };
+      if (isParent(request)) return parentCalls++ === 0 ? delegate : { text: 'parent done', finishReason: 'stop' };
+      return { text: '', finishReason: 'tool_calls', toolCalls: [{ id: 't1', name: 'complete_task', arguments: { outcome: 'done' } }] };
+    }, ['complete_task']);
+    const a = w.make('A');
+    const b = w.make('B');
+    const store = a.session().tasks();
+    await store.add('do it');
+    const task = (await store.claim('w-1'))!;
+    const seen = { released: 0 };
+    toolsOf(a).registerFactory('complete_task', agentCompletionTool({ source: own(store, seen, () => takeover(w, b)), task, worker: 'w-1', authorizer: w.authorizer() }));
+
+    await outcome(a.runtime.send(a.session(), 'from A'));
+    expect(seen.released).toBe(0);
+    expect((await store.find(task.id()))?.state()).toBe('claimed');
+  });
+
+  it('control: with the lease held the source\'s release closes the task once', async () => {
+    let calls = 0;
+    const w = rig(async () => (calls++ === 0
+      ? { text: '', finishReason: 'tool_calls', toolCalls: [{ id: 't1', name: 'complete_task', arguments: { outcome: 'done' } }] }
+      : { text: 'closed', finishReason: 'stop' }));
+    const a = w.make('A');
+    const store = a.session().tasks();
+    await store.add('do it');
+    const task = (await store.claim('w-1'))!;
+    const seen = { released: 0 };
+    toolsOf(a).registerFactory('complete_task', agentCompletionTool({ source: own(store, seen), task, worker: 'w-1', authorizer: w.authorizer() }));
+    await a.runtime.send(a.session(), 'from A');
+    expect(seen.released).toBe(1);
+    expect((await store.find(task.id()))?.state()).toBe('done');
+  });
+
+  it('a subclass of the store source that overrides release() is asked, and its refusal closes nothing', async () => {
+    let calls = 0;
+    const w = rig(async () => (calls++ === 0
+      ? { text: '', finishReason: 'tool_calls', toolCalls: [{ id: 't1', name: 'complete_task', arguments: { outcome: 'done' } }] }
+      : { text: 'after', finishReason: 'stop' }));
+    const a = w.make('A');
+    const base = a.session().tasks();
+    await base.add('do it');
+    const task = (await base.claim('w-1'))!;
+    let asked = 0;
+    class Audited extends StoreTaskSource {
+      override async release(): Promise<void> { asked += 1; throw new Error('The host refuses this release.'); }
+    }
+    const audited = Object.setPrototypeOf(base, Audited.prototype) as StoreTaskSource;
+    toolsOf(a).registerFactory('complete_task', agentCompletionTool({ source: audited, task, worker: 'w-1', authorizer: w.authorizer() }));
+    await outcome(a.runtime.send(a.session(), 'from A'));
+    expect(asked).toBe(1);
+    expect((await base.find(task.id()))?.state()).toBe('claimed');
   });
 });
 
