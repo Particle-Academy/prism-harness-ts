@@ -532,13 +532,52 @@ export function turnSteps(rows: readonly JsonObject[]): number {
  * What the runtime SENDS a provider (G-415, carried from 0.11.x #103, #105,
  * #106 and #107): replayView(), with each assistant row a host recorded (not
  * the runtime: `harness` is not true on its reader row) stripped of provider
- * content that is not its own (withoutHostToolItems). Rows the runtime wrote
+ * content that is not its own (withoutHostToolItems), and every row a host
+ * recorded stripped of provider tool calls and results that are not its own
+ * (withoutForeignProviderTools). Rows the runtime wrote
  * are sent byte for byte as stored; the stored rows never change.
  *
  * @internal
  */
 function requestView$(rows: readonly JsonObject[]): JsonObject[] {
-  return threadView(withoutRepeatedItemIds(placedRows(rows).filter((row) => !isNoRow(row)).map((row) => (row.harness === true || row.type !== 'assistant' ? row : withoutHostToolItems(row)))));
+  return threadView(withoutRepeatedItemIds(placedRows(rows).filter((row) => !isNoRow(row)).map((row) => {
+    if (row.harness === true) return row;
+    const own = withoutForeignProviderTools(row);
+    return own.type === 'assistant' ? withoutHostToolItems(own) : own;
+  })));
+}
+
+/** The provider tool keys a prism client replays from a row's additional_content as given. */
+const PROVIDER_TOOL_KEYS = ['provider_tool_calls', 'provider_tool_results'] as const;
+
+/**
+ * A host row (any type) with only the provider tool content of its OWN calls:
+ * a `provider_tool_calls` entry is kept when its id and name are those of one
+ * of the row's tool calls (stepCalls(), as withoutForeignContent() judges a
+ * tool item), a `provider_tool_results` entry when its tool_use_id is one of
+ * those calls' ids. A row with no tool calls (a note, a user row) keeps none.
+ * A key left with no entry is dropped; every other key is kept. Rows the
+ * runtime wrote never come here.
+ */
+function withoutForeignProviderTools(row: JsonObject): JsonObject {
+  if (!isObject(row.additional_content)) return row;
+  const additional = row.additional_content;
+  if (!PROVIDER_TOOL_KEYS.some((key) => Object.hasOwn(additional, key))) return row;
+  const calls = stepCalls(row);
+  const ownPrints = new Set(calls.map((call) => callPrints([[text(call.id), text(call.name)]])));
+  const ownIds = new Set(calls.map((call) => nonEmpty(call.id)).filter((id): id is string => id !== null));
+  const kept: JsonObject = { ...additional };
+  const toolCalls = Array.isArray(additional.provider_tool_calls)
+    ? additional.provider_tool_calls.filter((entry) => isObject(entry) && nonEmpty(entry.id) !== null && ownPrints.has(callPrints([[text(entry.id), text(entry.name)]])))
+    : [];
+  const toolResults = Array.isArray(additional.provider_tool_results)
+    ? additional.provider_tool_results.filter((entry) => isObject(entry) && typeof entry.tool_use_id === 'string' && ownIds.has(entry.tool_use_id))
+    : [];
+  delete kept.provider_tool_calls;
+  delete kept.provider_tool_results;
+  if (toolCalls.length > 0) kept.provider_tool_calls = toolCalls;
+  if (toolResults.length > 0) kept.provider_tool_results = toolResults;
+  return { ...row, additional_content: kept };
 }
 
 /**

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Changed: a host row sends only provider tool content that belongs to its own calls
+
+- A row a host records is sent with `additional_content.provider_tool_calls`
+  and `provider_tool_results` entries only when they belong to one of that
+  row's own tool calls (a call by id and name, a result by `tool_use_id`).
+  Rows the runtime wrote are sent as recorded; stored rows never change.
+
 ### Changed: a run's own durable writes are fenced by its lease
 
 - Every durable write a run makes for itself lands only while it still holds
