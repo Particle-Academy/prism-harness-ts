@@ -1025,12 +1025,16 @@ await session.completeTool(capability, reportText, RunContext.metadata(null, wor
   want it to have.
 - **The resumed turn runs alone.** It is checked again in the same locks as
   the run lease it takes: the run must still be the session's, awaiting its
-  tools and not cancelled, with no pending call, its own step last in the
-  thread, no message after it and no approval open. Otherwise nothing is
-  written, and when the run still waits, `run.resume_left_for_host` is
-  emitted. While the resumed turn holds its lease, a new message on the
-  session is refused with `run_live`, writing nothing; send it again once the
-  turn has ended.
+  tools and not cancelled, with no pending call, and its own step, and every
+  row after it, written by the harness for that run (a row you record, under
+  any run id, counts as the session moving on), with no approval open.
+  Otherwise nothing is written, and when the run still waits,
+  `run.resume_left_for_host` is emitted. The resumed turn holds the session
+  lock and its run lease until it ends. Meanwhile `send()` and
+  `sendStructured()` on the session are refused with `run_live`, writing
+  nothing, and `streamSteps()` (like every call that takes the session lock)
+  waits up to `lock_wait` and is then refused `session_locked`. Send again once
+  the turn has ended.
 - **Who completed it is yours to say.** `completeTool(capability, output,
   context)` and `expirePendingTools(context)` take an optional `RunContext`,
   and the call is attributed to its `actor`: authenticate the caller and pass

@@ -3951,8 +3951,9 @@ function dueCalls(record: JsonObject, now: number, cancelled: boolean, expirer: 
  * Whether the held run `target` may still be resumed, read in the locks its
  * resumed turn takes its run lease in: it is the session's run, still
  * awaiting its tools as stored and not cancelled; no pending call is left;
- * the last step in the thread is its own, with no message after it and no
- * approval open. Otherwise StaleResume, with nothing written.
+ * the last step in the thread, and every row after it, is one the harness
+ * wrote for that run, with no message after it and no approval open.
+ * Otherwise StaleResume, with nothing written.
  */
 async function stillResumable(session: Session, target: ResumeTarget): Promise<void> {
   if (await session.runStatus(target.runId) !== 'awaiting_tool' || await session.cancelRequestedFor(target.runId)) throw new StaleResume();
@@ -3960,8 +3961,12 @@ async function stillResumable(session: Session, target: ResumeTarget): Promise<v
   const { rows, runIds } = await session.thread().heldRows();
   let last = -1;
   for (let at = rows.length - 1; at >= 0; at -= 1) if (rows[at]!.type === 'assistant') { last = at; break; }
-  if (last === -1 || runIds[last] !== target.runId) throw new StaleResume();
-  if (rows.slice(last + 1).some((row) => row.type === 'user')) throw new StaleResume();
+  // Owned by the held run through rows the harness wrote only: a run id on a
+  // host's row is no evidence of anything, and any host row after the step
+  // means the session moved on.
+  const own = (at: number): boolean => rows[at]!.harness === true && runIds[at] === target.runId;
+  if (last === -1 || !own(last)) throw new StaleResume();
+  for (let at = last + 1; at < rows.length; at += 1) if (!own(at) || rows[at]!.type === 'user') throw new StaleResume();
   if (pendingApprovalIds(rows).length > 0 || unresolvedApprovalIds(rows).length > 0) throw new StaleResume();
 }
 

@@ -1979,14 +1979,17 @@ describe('a new message beside a resumed turn', () => {
     r.queue.push(r.calls(['write_doc', 'call_w']), { text: 'Report written.', finishReason: 'stop' }, { text: 'Beside.', finishReason: 'stop' });
     await r.runtime.send(r.session(), 'Write the report');
     let beside = '';
+    let structured = '';
     r.onRequest = async (index) => {
       if (index !== 1) return;
       beside = await code(r.runtime.send(r.session(), 'please echo'));
+      structured = await code(r.runtime.sendStructured(r.session(), 'please echo', { type: 'object' }));
     };
 
     expect(await r.session().completeTool(r.capabilities[0]!, 'doc written')).toBe('ok');
 
     expect(beside).toBe('run_live');
+    expect(structured).toBe('run_live');
     expect(r.requests).toHaveLength(2);
     const thread = await rows(r);
     expect(thread).not.toContain('user:please echo');
