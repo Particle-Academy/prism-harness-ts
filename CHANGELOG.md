@@ -62,6 +62,48 @@
 - Events `run.fell_back` and `run.fallback_skipped`; `ProviderUnavailable`,
   `FallbackBinding`, `LimitWindows` and `RunContext.withFallback()` exported.
 
+### Added: a blank end_turn is asked again, bounded, and otherwise ends `empty`
+
+- A step that ends cleanly with nothing visible in it (no text outside a fixed
+  12-codepoint set, no tool call, no document) is blank. The run sends the
+  mode's `continuation_text` (default `Please continue.`) and asks again, up to
+  `blank_continuations` times (0 to 3, default 1), each through every pre-step
+  gate. The limit, or a step, time or cost budget with nothing left, ends it
+  `empty` with no continuation written; a cancel, checked first, ends it
+  cancelled (`outcome` and `stopReason` `cancelled`, never `max_steps`).
+- An empty run's `finishReason` (response, `run.finished`, run row) reads
+  `empty`, never `stop`. Responses and `run.finished` carry `outcome`,
+  `stopReason`, `providerStopReason` and `blankContinuations`; responses also
+  carry `empty` and `isError`.
+- New event `run.continued` (no text). `run.stepped` carries `blank`, true only
+  on a blank step's `step_finish`; the step itself is unchanged.
+- The blank row is flagged `harness_blank`, the continuation row
+  `harness_origin` / `harness_reason`. They join the runtime-only marks: on a
+  row a host recorded they read as absent.
+- `session.usingBlankContinuations(n)` lowers the mode's limit; asking for more
+  is refused before the run begins. `BlankTurns` and `RunOutcome` are exported.
+- A structured turn that stays blank ends `empty` with `structured: null`, no
+  schema check.
+- What the client receives: a blank turn the runtime recorded is sent as one
+  assistant message `(no reply)` (`BlankTurns.PLACEHOLDER`) with no tool calls,
+  additional content or thinking, live and on replay alike (the blank last turn
+  of an empty run included). Storage is unchanged; the placeholder is never
+  stored. The blank-turn row marks are never sent to the client.
+- A cancel during the blank step is read before the limit and the step budget:
+  no continuation, and the run ends as a cancelled step does today, not
+  `empty`. A run tree ledger's cancel ends it `budget_exhausted`,
+  `stoppedBecause: 'cancelled'`; a person's durable cancel
+  (`session.cancel(runId)`, from any process) is read through the ledger's
+  `cancelRequested()` and ends it `run_cancelled` with `run.cancelled`, on a
+  structured turn too.
+- The continuation is written only while the blank row is still the thread's
+  last row. When another writer recorded a row in between, nothing is written
+  and the model is not asked again: a step parked there is never superseded
+  (the run stops with `parked_elsewhere`), and any other row ends the run
+  `empty`. It is one of the run's own rows, so it is
+  written through the run lease's write fence: a run whose lease was taken
+  after the blank row writes no continuation and fails `session_lock_lost`.
+
 ### Changed: a run's own durable writes are fenced by its lease
 
 - Every durable write a run makes for itself lands only while it still holds
