@@ -113,6 +113,23 @@ export function providerToolsForRun(declared: readonly ProviderToolDeclaration[]
 }
 
 /**
+ * The provider tools a subagent's run sends: its own, kept only where the
+ * run that started it sent a tool of the same name. `kept` is null when no
+ * run started it (the host ran the subagent itself), and then bounds
+ * nothing. Never refused: what the parent left out is simply not sent.
+ */
+export function providerToolsWithin(tools: readonly ProviderToolDeclaration[], kept: readonly string[] | null): ProviderToolDeclaration[] {
+  return kept === null ? [...tools] : tools.filter((tool) => kept.includes(providerToolIdentity(tool)));
+}
+
+/** A stored bound as the runtime reads it: null for none, a list of names, or none at all when it cannot be read. */
+export function storedProviderToolBound(value: unknown): string[] | null {
+  if (value === undefined || value === null) return null;
+
+  return Array.isArray(value) && value.every((name) => typeof name === 'string') ? [...value] as string[] : [];
+}
+
+/**
  * The cache marks the provider tools carry: a `cache_control` map in a
  * tool's options is a mark the client sends, at the tools level, ahead of
  * every other. Counted against the four like any host mark.

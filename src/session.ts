@@ -19,7 +19,7 @@ import { RunIndex, RunOwners } from './runs.js';
 import type { ModelBinding } from './subagents.js';
 import type { AgentRuntime } from './runtime.js';
 import { PlansDisabled } from './plans/refusal.js';
-import { requestedProviderTools } from './provider-tools.js';
+import { requestedProviderTools, storedProviderToolBound } from './provider-tools.js';
 import { InjectedInput, type InjectableMessage } from './injected-input.js';
 import type { PlanHandle, Plans } from './plans/plans.js';
 
@@ -523,6 +523,23 @@ export class Session {
   }
 
   /**
+   * The provider tool names the run that started this child sent, or null
+   * when none bounds it (a session the runner never started, or one a host
+   * ran the subagent on itself). Every turn on the child the runner does not
+   * start sends only what its mode declares within them. Kept in the DURABLE
+   * half with the binding. A record not yet confirmed, or a value that does
+   * not read as a list of names, bounds it to none.
+   *
+   * @internal Read by the runtime.
+   */
+  async childProviderTools(): Promise<string[] | null> {
+    const record = await this.#childRecord();
+    if (record === 'unconfirmed') return [];
+
+    return storedProviderToolBound(record.child_provider_tools);
+  }
+
+  /**
    * The depth the subagent runner started this session's child run at, or 0
    * for a session the runner never started. Every later turn on the child
    * runs at least this deep, so a resumed child cannot reset its nesting.
@@ -713,7 +730,7 @@ export class Session {
    *
    * @internal Written by the runtime when a runner start commits.
    */
-  async rememberChildStart(binding: ModelBinding | null, depth: number, ceiling: number, hold: { runId: string; steps: number; at: number }, ttlSeconds: number, refs: ChildRefs, mode: string | null = null, waiting: () => Promise<boolean> = async () => false, fence: RunWriteFence | null = null): Promise<ChildStart | 'busy' | 'waiting'> {
+  async rememberChildStart(binding: ModelBinding | null, depth: number, ceiling: number, hold: { runId: string; steps: number; at: number }, ttlSeconds: number, refs: ChildRefs, mode: string | null = null, waiting: () => Promise<boolean> = async () => false, fence: RunWriteFence | null = null, providerTools: readonly string[] | null = null): Promise<ChildStart | 'busy' | 'waiting'> {
     let result: ChildStart | 'busy' | 'waiting' = 'busy';
     this.#assertWritable();
     const name = this.#durableKey();
@@ -744,6 +761,9 @@ export class Session {
           tree: refs.tree === null ? null : { ...refs.tree },
           plan_ledger: refs.planLedger === null ? null : { ...refs.planLedger },
         },
+        // The provider tool names the starting run sent (null: no run
+        // started it); every later turn on the child keeps within them.
+        child_provider_tools: providerTools === null ? null : [...providerTools],
         // PROVISIONAL (round 9): every reader treats all of the above as
         // absent until this run's task row is in the child's thread. A
         // start that fails before it needs no second write to be safe.
@@ -2077,7 +2097,7 @@ export interface ChildStart {
 }
 
 /** The child records a runner start writes in its one locked write. */
-const CHILD_START_KEYS: readonly string[] = ['child_binding', 'child_depth', 'child_ceiling', 'child_steps', 'child_refs', 'child_provisional', 'child_confirmed_refs'];
+const CHILD_START_KEYS: readonly string[] = ['child_binding', 'child_depth', 'child_ceiling', 'child_steps', 'child_refs', 'child_provisional', 'child_confirmed_refs', 'child_provider_tools'];
 
 /** Stored child refs as the runtime reads them, or null when the value is not a refs record. */
 function storedRefs(refs: JsonValue | undefined): ChildRefs | null {

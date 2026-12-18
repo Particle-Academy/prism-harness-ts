@@ -172,6 +172,9 @@ export class SubagentRunner {
       turn?.fence ?? null,
       // And its renewal, which the child's own renewal chains up through.
       turn?.renew ?? null,
+      // The provider tools the calling run sent: the child sends only what
+      // its own mode declares within them, and so on down the tree.
+      turn?.providerTools ?? null,
     );
 
     // Built, never written: a refused start reads the child and leaves it as it was.

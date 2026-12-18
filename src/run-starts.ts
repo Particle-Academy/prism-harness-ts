@@ -94,6 +94,12 @@ interface StartMark {
    * many short steps keeps its session. A refusal stops the child.
    */
   renew: (() => Promise<void>) | null;
+  /**
+   * The provider tool names the starting run sent, or null when no run is
+   * starting the child. The child sends only what its own mode declares
+   * within them.
+   */
+  providerTools: readonly string[] | null;
 }
 
 /**
@@ -139,15 +145,15 @@ export const RunStarts = {
    * (written only once the start commits) and the host context the subagent
    * tool was wired with, whose stops the gate also reads.
    */
-  starting(context: RunContext, mode: string | null, host: RunContext | null, fence: RunWriteFence | null = null, renew: (() => Promise<void>) | null = null): RunContext {
-    START_MARKS.set(context, { mode, host, fence, renew });
+  starting(context: RunContext, mode: string | null, host: RunContext | null, fence: RunWriteFence | null = null, renew: (() => Promise<void>) | null = null, providerTools: readonly string[] | null = null): RunContext {
+    START_MARKS.set(context, { mode, host, fence, renew, providerTools: providerTools === null ? null : Object.freeze([...providerTools]) });
 
     return context;
   },
 
   /** What the runner marked on `context`, or a mark with no mode and no host. */
   startOf(context: RunContext): StartMark {
-    return START_MARKS.get(context) ?? { mode: null, host: null, fence: null, renew: null };
+    return START_MARKS.get(context) ?? { mode: null, host: null, fence: null, renew: null, providerTools: null };
   },
 };
 

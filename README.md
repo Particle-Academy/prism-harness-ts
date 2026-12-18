@@ -227,6 +227,26 @@ pending.withProviderTools(request.providerTools.map((tool) => new ProviderTool(t
   [code_execution] is not declared by this mode. A run may narrow its mode's provider tools,
   never add one." Names are matched exactly, so `'web_fetch '` or `'Web_Fetch'` is refused,
   not matched.
+
+  A stored narrowing is checked against the mode on every run. If it names a tool the
+  session's current mode does not declare (the session moved to another mode, or the tool was
+  removed from the mode), every run on that session is refused with
+  `provider_tool_undeclared` until the host changes it or clears it with
+  `usingProviderTools(null)`.
+- **A subagent is offered only provider tools its parent run kept.** A child run sends what its
+  own mode declares, and only those whose name is among the tools the run that started it
+  sent. A grandchild is bounded by what the child sent, and so on down the tree. A parent that
+  sent none leaves its children none, so a provider tool a subagent needs must also be
+  declared, and kept, by the parent. The bound is saved with the child's durable records, and
+  every later turn on the child (a new message, a resume after an approval) keeps it. A
+  subagent the host runs itself, outside any run, is bounded only by its own mode.
+- **Provider tools are not approved per call.** The provider runs them inside a single model
+  request, so the harness never sees an individual call before it happens: `requires_approval`,
+  the approval list and the `ToolAuthorizer` do not apply to them. Declaring a provider tool in a
+  mode is the approval. Bound each one with its own options (`max_uses`, `allowed_domains`,
+  and whatever else the provider offers). The run budget counts model steps and the cost the
+  client reports; it does not limit how many times the provider uses the tool within a step or
+  what that costs.
 - A tool is identified by its `name`, or by its `type` when it has none. Declaring the same
   one twice, a malformed entry, options that are not plain data, or `type` or `name` inside
   `options` is refused with `mode_malformed` when the mode is resolved.

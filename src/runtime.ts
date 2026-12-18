@@ -83,7 +83,7 @@ import { buildPromptLayout, contextIndex, hostMarksFromOptions, providerDroppedM
 import { inRunTool, type SkillRegistry } from './skills.js';
 import { ToolOffer } from './tool-offer.js';
 import { InjectedInput, type InjectionConfig } from './injected-input.js';
-import { providerToolMarks, providerToolsForRun, type ProviderToolDeclaration } from './provider-tools.js';
+import { providerToolIdentity, providerToolMarks, providerToolsForRun, providerToolsWithin, type ProviderToolDeclaration } from './provider-tools.js';
 
 /**
  * What the runtime needs from a model, and NOTHING MORE.
@@ -698,7 +698,7 @@ export class AgentRuntime {
    * runs in a parent turn's context instead: its cancel, time, steps and
    * cost stop the start too.
    */
-  async #startRunner(session: Session, runId: string, prompt: string, mode: AgentMode, run: RunContext, membership: TreeMembership, context: RunContext, start: { mode: string | null; host: RunContext | null; fence: RunWriteFence | null }, runnerBinding: ModelBinding | null, savedRefs: ChildRefs, holdTtl: number): Promise<RunnerStart> {
+  async #startRunner(session: Session, runId: string, prompt: string, mode: AgentMode, run: RunContext, membership: TreeMembership, context: RunContext, start: { mode: string | null; host: RunContext | null; fence: RunWriteFence | null; providerTools: readonly string[] | null }, runnerBinding: ModelBinding | null, savedRefs: ChildRefs, holdTtl: number): Promise<RunnerStart> {
     const host = start.host;
     // The lease of the run whose turn is starting this child: every write
     // the start makes (the child's records and mode, its undo, and the
@@ -771,7 +771,7 @@ export class AgentRuntime {
         savedRefs.tree, savedRefs.planLedger, await RunTrees.treeCancelled(session, savedRefs.tree));
       const committed = await session.rememberChildStart(runnerBinding, membership.depth, own.ceiling,
         { runId, steps: own.own_left, at: now }, holdTtl, refs, start.mode,
-        async () => (await pendingState(session, (await session.thread().readerRows()))) === 'answerable', fence);
+        async () => (await pendingState(session, (await session.thread().readerRows()))) === 'answerable', fence, start.providerTools);
       if (committed === 'busy') throw new StartRefused('child_busy', 'denied');
       if (committed === 'waiting') throw new StartRefused('child_waiting', 'denied');
       const steps = run.ledger.steps, cost = run.ledger.costUsd, unmetered = run.ledger.unmeteredRuns;
@@ -1380,8 +1380,12 @@ export class AgentRuntime {
     const model = await this.#choose(session, mode, binding, 'model');
     // The run's provider tools: the mode's, narrowed by the session. A name
     // the mode does not declare is refused HERE, before the run begins and
-    // before anything of it is written.
-    const providerTools = providerToolsForRun(mode.providerTools, await session.providerTools());
+    // before anything of it is written. A subagent's run then keeps only
+    // those the run that started it sent: named on the start when the runner
+    // starts it, else as that start saved them on the child (a new message,
+    // a resume), so no later turn on the child sends one its parent did not.
+    const providerToolBound = start !== null ? start.providerTools : await session.childProviderTools();
+    const providerTools = providerToolsWithin(providerToolsForRun(mode.providerTools, await session.providerTools()), providerToolBound);
     const runId = stepping?.runId ?? randomUUID();
     const tag = session.agent === null ? {} : { harnessAgent: session.agent };
     // G-381: which run tree this run belongs to, its budget route and its
@@ -1706,7 +1710,10 @@ export class AgentRuntime {
       // outside this scope an approved subagent would run in no tree, at the
       // depth and on the budget of the context the host wired its tool with.
       const turn = run;
-      return await activeTurns.run({ sessionKey: session.key(), runId, run: turn, fence: runFence, renew: renewLease }, async () => {
+      // The provider tools this run sends, by name: a subagent it starts
+      // sends none outside them.
+      const sentProviderTools = providerTools.map(providerToolIdentity);
+      return await activeTurns.run({ sessionKey: session.key(), runId, run: turn, fence: runFence, renew: renewLease, providerTools: sentProviderTools }, async () => {
         // A RESUME (an empty prompt) acts on the decisions recorded since the
         // run stopped, before any model call, so the results land after the
         // calls they answer. A new prompt supersedes the step instead
@@ -3267,7 +3274,7 @@ function assertDecisions(decisions: unknown): ApprovalDecision[] {
 }
 
 /** The turn whose tools are running, for the code those tools call. */
-const activeTurns = new AsyncLocalStorage<{ sessionKey: string; runId: string; run: RunContext; fence: RunWriteFence | null; renew: (() => Promise<void>) | null }>();
+const activeTurns = new AsyncLocalStorage<{ sessionKey: string; runId: string; run: RunContext; fence: RunWriteFence | null; renew: (() => Promise<void>) | null; providerTools: readonly string[] }>();
 
 /**
  * The run id and run context of the turn running on this session whose tool
@@ -3277,10 +3284,10 @@ const activeTurns = new AsyncLocalStorage<{ sessionKey: string; runId: string; r
  *
  * @internal Read by SubagentRunner.
  */
-export function activeTurn(sessionKey: string): { runId: string; run: RunContext; fence: RunWriteFence | null; renew: (() => Promise<void>) | null } | null {
+export function activeTurn(sessionKey: string): { runId: string; run: RunContext; fence: RunWriteFence | null; renew: (() => Promise<void>) | null; providerTools: readonly string[] } | null {
   const turn = activeTurns.getStore();
 
-  return turn === undefined || turn.sessionKey !== sessionKey ? null : { runId: turn.runId, run: turn.run, fence: turn.fence, renew: turn.renew };
+  return turn === undefined || turn.sessionKey !== sessionKey ? null : { runId: turn.runId, run: turn.run, fence: turn.fence, renew: turn.renew, providerTools: turn.providerTools };
 }
 
 /**
