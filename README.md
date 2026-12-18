@@ -381,7 +381,10 @@ request a provider is sent answers every call in that step's own result
 run; each call is answered once, and each result is sent with its call's
 ids (a stored result that answers no call of its step is not sent). A
 resume answers a paused step's calls that need nobody and still have no
-outcome (a host's own step) as interrupted. A step with no stored tool list
+outcome (a host's own step) as interrupted, and that answer is the call's one
+outcome: the first stored result stands. If your application runs such a call
+itself, record its result before any resume; one recorded afterwards is not
+sent to the model. A step with no stored tool list
 the runtime wrote is offered the tools of the calls its approval requests
 were issued for, approved or not; a call still runs only on its own
 approval. A call whose start a denial refused reads "Not run: this call was
@@ -412,7 +415,10 @@ only for the calls of the step whose rows it sits in, matched by exact
 arguments, then id and tool name, then id: one stored after a later step
 answers that later step's call (or nothing), never an earlier step's, so a
 result whose stored arguments happen to equal an earlier same-id call's
-cannot make an approved call run again. A start that completed is never undone by its own cleanup: a store
+cannot make an approved call run again. Stored arguments are compared as
+what they encode: a string holding a JSON object is that object, and an empty
+string is no arguments (`{}`), so a call stored as `""` and its copy stored as
+`{}` are one call; an empty string is sent as `{}`. A start that completed is never undone by its own cleanup: a store
 read that fails after its task row only ends its own view. A decision a person recorded that a resume
 could still act on refuses the start, as an approval waiting on a person
 does, so a re-delegation never ends a call a person decided. While its
@@ -458,6 +464,31 @@ stores Prism's messages:
 | `user` | `content`, and `additional_content` when the turn has attachments |
 | `assistant` | `content`, `tool_calls` (`id`, `name`, `arguments`, `result_id`, `reasoning_id`, `reasoning_summary`), `additional_content`, `tool_approval_requests` |
 | `tool_result` | `tool_results` (`tool_call_id`, `tool_name`, `args`, `result`, `tool_call_result_id`, `artifacts`), `tool_approval_responses` |
+
+A call's `arguments` is normally an object. When the arguments could not be
+used (they do not decode to a map of named values), the call carries
+`arguments_malformed: true` and `arguments` is the text `"]"`, the record the
+PHP reference keeps: the text the model sent is never stored, and `"]"` can
+never decode, so the call can never run. **Never send `"]"` as a call's
+arguments.** prism-ts refuses a flagged call that no result answers, with
+`malformed_tool_call_arguments`; one that is answered (the harness always
+answers it, with an error result) it sends with empty arguments beside that
+result. A client of your own should do the same, or refuse. An empty arguments
+string is not malformed: it is sent as `{}`.
+
+A step's provider items (`output_items`, `content_blocks` and `tool_calls` in
+`additional_content`) are stored sealed the same way. Every argument field of
+an item that belongs to a refused call holds `"]"`, matched by the call's
+identity (its id or its result id), whatever the item's type, so two items
+with one label never share a fate. A usable call's string arguments are stored
+as the PHP reference writes them with `json_encode`: `\/` for a slash,
+non-ASCII as lowercase `\uXXXX`, whole floats without `.0`. An integer up to
+the 64-bit range keeps every digit when it arrives as text; a number the
+JavaScript side already holds as a value is exact only up to 2^53.
+
+**`additional_content` beyond `output_items`, `content_blocks` and `tool_calls`
+is persisted exactly as supplied. Do not put raw provider responses there;
+they can carry the unvalidated text of refused tool calls.**
 
 Consecutive tool result rows reach the client as one, so each call's result is
 sent to the provider once. Return a call's provider ids as `resultId`,
@@ -636,11 +667,63 @@ A step that calls one stops with `finishReason: 'awaiting_approval'`. The calls
 that need nobody have already run. A parked turn lists only the approvals still
 pending when it returns. When a row replaced its step meanwhile, it is not
 awaiting approval: `finishReason` and `stoppedBecause` are `replaced`, or
-`parked_elsewhere` when another step's approvals are pending. When its step is
-still paused but every approval was decided before it returned, it stays
-`awaiting_approval` with no pending approvals: send an empty prompt to act on
-the decisions. Record a decision for every pending approval,
-then resume with an empty prompt:
+`parked_elsewhere` when another step still waits (an approval of it is
+undecided, or decided and not yet acted on). When its step is still paused but
+every approval was decided before it returned, it stays `awaiting_approval`
+with no pending approvals and `decidedAwaitingResume: true`: send an empty
+prompt to act on the decisions, and do not wait for approvals to appear (a
+stream shows none).
+
+`parked_elsewhere` reaches you in one of two ways, and a caller should handle
+both:
+
+- **Returned**: the turn's own step stopped waiting (a row replaced it) while
+  another step still waits. `send()` resolves with `finishReason` and
+  `stoppedBecause` both `parked_elsewhere` and no pending approvals.
+- **Raised**: the run found a newer step waiting for a person before taking
+  its next model step. `send()` rejects with a `HarnessError` whose `code` is
+  `parked_elsewhere`, after recording what it ran.
+
+Either way, the step that waits is answered by its own approvals and a resume.
+
+A resumed run also gates every tool the resumed step's approvals asked about,
+for the whole run. When that step was not written by the runtime itself (a
+host's step, or one an older version wrote), each of those tools needs a
+person's approval for every call in the run, whatever the mode or the host
+`ToolPolicy` says: a tool a person denied is never called again without a new
+approval.
+
+A paused call whose tool the mode lists but nothing supplies to the session
+(or your authorizer does not offer) when its step is parked is answered "Tool
+call was not run because its tool is not offered" when the run resumes,
+whatever was decided. That is its one outcome: registering a tool under that
+name later never runs it. The step records which of its calls were not
+offered, by call id and approval id, so the outcome follows the call and not
+its position in the step. A new message instead of the resume is accepted and
+replaces the step. A tool the mode lists that nothing supplies is simply not
+offered, on any turn; a tool you add by name that the mode does not list is
+still refused with `tool_not_available`.
+
+**Register the runtime with the harness.** A step that asks for approval needs
+the runtime to record which of its tools are offered, and it can only do that
+for a session it serves:
+
+```ts
+const harness = new PrismHarness({ drivers, stores, runtime });
+```
+
+A step that asks for approval, written through a session whose harness has no
+runtime and which no runtime has served, is refused with
+`offer_probe_required`, and nothing is written. A session the runtime has
+already run a turn on is served by it too.
+
+A step you record yourself that asks a call again under an earlier call's id,
+tool and arguments is a copy, whether the earlier call is still open or was
+answered: it is no call, its approval requests are not pending, and it is never
+sent, so a provider never sees one call id twice. A reused id under another
+tool or with other arguments is a new call.
+
+Record a decision for every pending approval, then resume with an empty prompt:
 
 ```ts
 import { recordApproval } from '@particle-academy/prism-harness';
@@ -648,6 +731,7 @@ import { recordApproval } from '@particle-academy/prism-harness';
 const response = await runtime.send(session, 'Clean up the failed run');
 
 if (response.finishReason === 'awaiting_approval') {
+  // Empty when response.decidedAwaitingResume: everything is already decided.
   for (const pending of response.pendingApprovals) {
     await recordApproval(session, pending.id, true); // or false, 'not on production'
   }
@@ -672,6 +756,62 @@ session while its turn holds that session's lock waits the agent's configured
 `lock_wait`, not 30 s. A caller that cannot get the lock gets
 `session_locked`, and nothing is recorded; the error's text names no session,
 thread key or participant.
+
+### The run lease
+
+Every turn holds a run lease on its session for the agent's `lock_ttl`
+(seconds), renewed before each model step and each tool call. A tool call that
+outlasts `lock_ttl` lets the lease lapse, and another worker may then take the
+session. The run that lost its lease stores nothing more: its next write fails
+with a `HarnessError` coded `session_lock_lost` ("session_lock_lost: the
+harness run no longer owns the session lock."), and it records no failure of
+its own. A call it had started reads "Tool call was interrupted, it may have
+run". Set `lock_ttl` above your longest tool call.
+
+A resume (an empty prompt, or `streamDecision()`) while another run on the
+session still holds its lease, the same parked run resumed by another worker
+included, is refused with a `HarnessError` coded `run_live` ("This run may not
+resume (run_live): another run on its session is still live."), and nothing is
+written: `streamDecision()` records no decision first. This is the TypeScript
+port's name for the refusal of a concurrent resume. Resume again once
+that run has ended. A new message during a live run is not refused. Writes you
+make yourself through `thread().record()` are never refused. The lease is
+timed by the runtime's `clock` option (whole Unix seconds; the system clock by
+default). Renewing the lease writes only the lease record, and the run's own
+state writes start from what is stored at that moment, so a model, mode or
+capability another worker sets during a run is kept, and a run that no longer
+holds its lease does not end the run another worker began.
+
+Each of the run's own writes (its thread rows and its run state) is made only
+while the lease is still the one it took. The built-in stores check that and
+write in ONE step: `SessionStore` has two optional methods,
+
+```ts
+putIfLease?(key: string, payload: JsonObject, leaseKey: string, token: string, ttlSeconds?: number | null): Promise<boolean>;
+appendLogIfLease?(key: string, entries: readonly JsonObject[], leaseKey: string, token: string): Promise<boolean>; // on an append-log store
+```
+
+Each reads `leaseKey` in the same store, and writes only when it holds an
+object whose `token` is `token`, returning true; otherwise it writes nothing
+and returns false (it never throws for a lost lease). The check and the write
+must not be separable: hold `<leaseKey>-lock` (your `withLock`) across both, as
+`MemorySessionStore` and `FileSessionStore` do, or use a transaction. The
+harness keeps the lease token where each store can read it: the lease record
+in the store it locks in, and a copy at `<sessionKey>:lease-mirror` in any
+other store.
+
+A store of your own without these methods still works. The harness then checks
+the lease just before an ordinary `put` or `appendLog`, which leaves a window:
+another worker that takes the session while that one store call is in flight
+can have the write land anyway. It says so once per store, through
+`console.warn`. Implement `putIfLease` (and `appendLogIfLease` on an append-log
+store) to close it.
+
+A decision is written only while its writer still holds the session lock. A
+writer whose lock lapsed while another took the lock and decided writes
+nothing, and fails with `session_lock_lost`. The harness keeps a token for that
+at `<sessionKey>:write-fence` in the thread's store, and writes the decision
+with `putIfLease` / `appendLogIfLease` where the store has them.
 
 A decision must answer an approval the session is waiting on. `recordApproval()`,
 `recordDecisions()` and `streamDecision()` reject with a `HarnessError` coded
@@ -763,6 +903,237 @@ await session.completeTool(capability, reportText); // 'ok' | 'unknown' | 'expir
   with a lease from the hold's end.
 - `session.pendingTools()` lists the calls (`toolCallId`, `toolName`, `status`,
   `deadlineAt`, `handle`): never a hash, never a capability.
+
+## Reaping runs whose worker died
+
+A worker killed mid-run (a SIGKILL at a job timeout, an out-of-memory kill, a lost host) leaves
+its run reading `running`. The run reaper ends such runs. It is off until you name this
+deployment:
+
+```ts
+const harness = new PrismHarness({ /* stores, runtime */ runs: { installationId: 'billing-prod' } });
+
+// On one host, on a schedule:
+await harness.runReaper({ events }).sweep();             // or sweep({ dryRun: true })
+
+// On EVERY worker host, as its own scheduled process (never inside a worker):
+await harness.beatWorkers();
+```
+
+Each run records its owner when it begins: the installation id, host, pid, the process's start
+identity, a lease id, and when its lease ends (the agent's `lock_ttl`, default 300 s). The
+reaper ends a run only when **all** of these hold: it is still `running` and **this
+installation's**; it is **not parked** on a person's decision (a parked run here reads
+`running`, and is never reaped); its lease ended more than `skewMargin` (30 s) ago on the
+reaper's clock; there is a **positive death signal** (on the reaper's own host, the recorded
+`{pid, process start}` pair is gone, so a reused pid never counts, and a pid merely hidden by a
+`/proc` mounted with `hidepid` is never read as gone; on another host, that host's
+heartbeat lapsed or your `WorkerRegistry` says the worker is gone); and the session lock can be
+taken without waiting. Anything else whose lease ended is **suspect**: `run.suspect` is
+emitted, and the run is never ended.
+
+A reaped run reads status `failed`, failure `reaped`, and `run.reaped` is emitted instead of
+`run.failed`. A run whose cancel was already requested ends `cancelled` with `run.cancelled`.
+A worker that wakes after its run was reaped cannot overwrite that end: its run throws
+`HarnessError` `session_lock_lost`. Approvals and spend are never changed by the reaper. It
+settles records only: nothing here signals or kills a process. The clock, `RunProbe` and
+`WorkerRegistry` are all injectable.
+
+The reaper finds runs through an index of running runs, kept in the same durable store as the
+session's own state: a named agent's session is indexed like any other, and a session on a
+harness with stores of its own is reaped by a `RunReaper` built over those same stores. The
+index holds at most 5000 runs (`RUN_INDEX_MAX`). Past that, the oldest entries are dropped, and
+a dropped run is never reaped. That is never silent: the next sweep emits
+`run.index_overflowed` once, with `dropped` (how many runs were dropped since the last
+announcement), `max` (the cap) and `sessionKey` (the index's own record key).
+
+A run whose index write fails still runs, but is never reaped. It is logged with `console.warn`
+under the key `prism-harness.run_index_write_failed` (`RUN_INDEX_WRITE_FAILED_LOG`), with
+`session_key`, `run_id` and `error` (the error's name, never its message): alert on that key.
+
+## Cancelling a run
+
+A run executing in one process can be stopped from another: a web request
+stopping a run in a queue worker.
+
+```ts
+// In the web request, after YOUR authorization check:
+const outcome = await session.cancel(runId); // 'ok' | 'not-running' | 'no-turn' | 'unsupported' | 'refused'
+```
+
+- **The flag is durable.** `cancel()` writes it to the session's durable store
+  (`<sessionKey>:cancel`), so the process running the run reads it at its next
+  check. Nothing in memory is shared.
+- **Where it is checked.** Before every model step and before every tool call,
+  an approved call included. A tool call that is already running is **not
+  interrupted**: it finishes, its result is recorded, and the next tool or step
+  is refused with `Not run: the run was cancelled.` The run then ends
+  `cancelled`, and `send()`, `sendStructured()` and `streamSteps()` reject with
+  a `HarnessError` coded `run_cancelled`. A cancel that lands during the run's
+  last model call still ends the run `cancelled`; the answer that call produced
+  is kept in the thread. A run whose step would park on an approval ends
+  `cancelled` instead of parking. A cancelled run reads `status: 'cancelled'`
+  with `failure: 'cancelled'`, and an empty-prompt turn that would continue
+  it rejects with `run_cancelled` before anything begins: no run, no thread
+  row, no event, no provider call. A new prompt starts a new run as usual.
+- **Events.** `run.cancel_requested` fires the moment the flag is written, in
+  the process that wrote it, once. `run.cancelled` fires when the run stops,
+  instead of `run.finished` or `run.failed`. Both carry the run's `runId`,
+  `sessionKey`, `parentRunId`, `rootRunId` and `harnessAgent`, and `turnId`
+  when the run serves an ACP turn.
+- **The first terminal event is final.** `run.finished`, `run.failed` and
+  `run.cancelled` each end a run. A listener should treat the first one it
+  receives for a `runId` as final and ignore any later one for the same id.
+  During a deploy that mixes this release with TS harness ≤0.11.3, an old
+  process does not read the cancel flag: its run continues, and can write and
+  announce its own end after `cancelled`; `session.run()` keeps reading
+  `cancelled` for that run, because the cancel was recorded first. Drain every
+  ≤0.11.3 process before relying on cancel. Until every older harness process
+  is drained, cancel does not stop runs on those processes: their tools keep
+  running to the run's own end.
+- **A run parked on an approval** is cancelled at once. Its approvals read
+  `await session.approvalStatus(id) === 'cancelled'`, never `pending`, and
+  `recordApproval()`, `recordDecisions()`, `runtime.decide()` and
+  `streamDecision()` reject with `approval_not_pending` for them. A cancelled
+  run never resumes: an empty-prompt turn that would continue it rejects with
+  `run_cancelled`. A run whose approvals a person already decided, but that no
+  resume has acted on yet (`decide()` records a decision and runs nothing), is
+  still parked, and is cancelled the same way: the approved call never runs,
+  and its approval reads `cancelled`, because it never ran.
+- **The whole tree stops.** Cancelling a run stops the run tree it belongs to:
+  its subagents' child runs. A subagent child parked on an approval, in its own
+  session, is cancelled with the tree: its approvals read `cancelled` and cannot
+  be decided, and no later turn on the child continues that tree. A plan whose
+  step turn was cancelled, or whose step is held on an approval of a cancelled
+  run, is blocked with `run_cancelled`, and `resume()` continues it with a new
+  run.
+- **The outcome.** `ok`: the flag is set (a second cancel of a run still running
+  is `ok` too, and announces nothing again). `not-running`: one of this
+  session's runs (the current one, or one of its last 20) that has already
+  ended; nothing changed, and cancelling a finished run twice is `ok` then
+  `not-running`. `no-turn`: the session has no run. `unsupported`: the session
+  was built without a runtime, or its lock store reports `lockScope()`
+  `unsupported`. `refused`: the id is not one of this session's runs, whether
+  malformed, padded, upper-cased, made up or another session's. This port's run
+  ids are lowercase v4 UUIDs, matched exactly.
+
+**Who may cancel is your decision.** The session is scoped to a participant, so
+nobody can cancel another participant's run through it, but whether this user
+may stop THIS run is a question only your application can answer. Authorize
+before calling, as for `recordApproval()`. Nothing a thread row or a tool result
+says can set the flag: only `cancel()` writes it.
+
+## A person's message while the run works
+
+A person who types while a long tool loop runs need not wait for the turn to
+end, or cancel it and lose its work. Give the running run their message:
+
+```ts
+// In the web request, after YOUR authorization check:
+const outcome = await session.inject(runId, 'Also check Paris.'); // or { type: 'user', content: '...' }
+```
+
+- **Delivered at the next step boundary.** The message goes into the session's
+  durable, ordered inbox (written under a cancel's lock, so another process
+  sees it). The run delivers it after the step's tool results and before its
+  next provider request, after the tool results, the only place a provider
+  accepts new user text there.
+- **Recorded as the person's words, first.** The thread gets a `user` row
+  before the request that carries it is sent, with
+  `injected: { id, origin: 'person', injected_at, after_step }` beside the
+  message. It is NEVER a harness-written row: no trust the harness gives its
+  own rows reaches it. A worker that dies before the boundary loses nothing;
+  the inbox still holds it.
+- **Effectively once.** Delivery runs under the cancel lock, and each row
+  carries its inbox entry's random id. A worker that dies between recording a
+  message and clearing the inbox does not deliver it twice: the next delivery
+  finds the row (a user row with a run id, that id AND that text) and only
+  clears the entry. A row with other words naming the same id suppresses
+  nothing.
+- **When the turn ends first.** A message the turn finished before delivering
+  is not lost. By default (`injection.on_turn_end` = `next_turn`) the session's
+  next turn delivers it at its first request, after that turn's own input. With
+  `continue`, the run takes one more step for it, through every budget gate, at
+  most once per run. `AgentResponse.injectionsCarried` and the `run.finished`
+  event's `injectionsCarried` say how many were left undelivered.
+- **Content, never control.** It changes only what the model reads. The run's
+  mode, tool offer, approvals, tool policy and budgets stay those it started
+  with. "Stop" typed here is text to the model; stopping is `cancel()`. A run
+  parked on an approval is `not-running`: the decision API is the only way past
+  an approval, never chat.
+- **A host API, never a tool.** No tool, subagent or model output can reach it.
+- **The outcome.** `queued`. `not-running`: this session's run, but ended,
+  cancelled or parked on an approval. `refused`: the id is not one of this
+  session's runs (this port's run ids are lowercase v4 UUIDs, matched exactly),
+  or the message is not plain text within the cap (attachments, attributes,
+  provider options, a lone surrogate, blank, or over `injection.max_bytes`
+  UTF-8 bytes, default 16384, hard maximum 65536). Blank means only the
+  codepoints U+0009-000D, U+0020, U+00A0, U+200B-200D, U+2060 and U+FEFF: an
+  explicit set, never `trim()`. `full`: the inbox already holds
+  `injection.max_pending` messages (default 5, hard maximum 20). `unsupported`:
+  the session has no runtime, or its lock store reports `lockScope()`
+  `unsupported`.
+- **Event.** `run.input_injected` (`runId`, `step`) once per message
+  delivered, never with its text.
+- **Structured turns** do not deliver mid-turn. What a structured turn leaves
+  in the inbox, the next `send()` or `streamSteps()` turn delivers.
+
+```ts
+const runtime = new AgentRuntime({
+  client, modes, tools,
+  injection: { max_pending: 5, max_bytes: 16384, on_turn_end: 'next_turn' },
+});
+```
+
+**Who may inject is your decision**, as for `cancel()`: the principal that may
+prompt this session. Authorize before calling.
+
+## Skills that bring tools
+
+Pass a `SkillRegistry` to the runtime and a mode's `skills` are wired as the PHP
+reference wires them: each skill's `SKILL.md` is added to the system prompt,
+and a `skill_read` tool (`skill`, `path`) reads the files they reference. A
+session with no named agent gets `skill_read` whenever its mode names skills; a
+named agent's mode must list `skill_read` among its tools. It reads only the
+mode's own skills, and goes through the same offer as every other tool: the
+mode's ceiling, the caller's narrowing, approval gating, authorisation and the
+stored offer of a step being resumed.
+
+```ts
+const runtime = new AgentRuntime({ client, modes, tools, skills: new SkillRegistry('/path/to/skills') });
+```
+
+A skill can declare tools in its `SKILL.md` front matter:
+
+```markdown
+---
+name: travel
+tools: [booking]
+---
+```
+
+(or a block list: `tools:` then `  - booking` lines). A declaration is NEVER a
+grant.
+
+- The run resolves its whole offer once, at start, through that one pipeline.
+  The tools its mode's skills declare are then **held back** from the first
+  request.
+- A successful `skill_read` of a skill, made by a tool call of this run, brings
+  that skill's held-back tools into the next request, and `tools.activated`
+  (`skill`, `names`) is emitted. A read that failed, was not approved, named a
+  skill outside the mode, or was made outside any run activates nothing.
+- **Only names the pipeline produced can be held back, so only those can ever
+  be activated.** A skill declaring a tool the run was not authorised for,
+  outside the mode or narrowed away by the caller, never brings it in. A
+  declared name must be EXACTLY a tool name (letters, digits, `_ . : -`, at
+  most 128); a padded or look-alike name is dropped, never normalised.
+- An activated gated tool stays gated, and the tool policy applies to it
+  unchanged. The offer stored beside a pending approval is the step's,
+  activations included, so a resume offers exactly what was offered when it
+  asked.
+- The mode never changes mid-turn. A changed tool list rebuilds the provider's
+  prompt cache.
+- `effectiveTools()` reports the whole resolved offer, nothing held back.
 
 ## Run steps for a UI
 

@@ -3,13 +3,16 @@ import { randomUUID } from 'node:crypto';
 import { validateAgent } from './address.js';
 import type { JsonObject, JsonValue } from './json.js';
 import { isJsonObject } from './json.js';
-import { recordingInRun, withThreadSnapshots } from './thread.js';
+import { fenceRun, recordingInRun, withThreadSnapshots } from './thread.js';
+import type { Clock } from './store-task-source.js';
 import type { Thread, ThreadMessage } from './thread.js';
 import {
   assistantRow,
   approvalToolScope, approvalRunSteps, pausedRunState, turnDecisions,
   threadView,
   replayView,
+  requestView,
+  turnSteps,
   toolResultEntry,
   toolResultRow,
   type ApprovalDecisionEntry,
@@ -39,16 +42,23 @@ import {
   bindsCall,
   newResults,
   stepCalls,
+  unusableCallRecord,
+  sealedCalls,
+  storedAsRun,
+  type ToolCallRow,
   UNBOUND_APPROVAL_RESULT,
+  NOT_OFFERED_RESULT,
+  notOfferedEntry,
+  unsuppliedAtPark,
   ownRequests,
   revocableApprovalIds,
   stepResultsByPosition as answeredCalls,
+  stepAnswers,
   startedRow,
   UNSTARTED_RESULT,
   START_DENIED_RESULT,
   unansweredUngatedCalls,
   interruptedEntry,
-  stepAnswers,
   stepRequests,
 } from './thread-rows.js';
 import {
@@ -76,7 +86,7 @@ import { claimsOfThisTurn, trackingClaims } from './store-task-source.js';
 import { admitAttachments } from './attachments.js';
 import { HarnessError } from './errors.js';
 import { errorCode, failureName, runFailure } from './failures.js';
-import type { HarnessEvents, ToolDecisionEvent } from './events.js';
+import type { HarnessEvent, HarnessEvents, ToolDecisionEvent } from './events.js';
 import { ToolPolicy, argsDigest } from './tool-policy.js';
 import type { AgentMode, ModeRegistry } from './modes.js';
 import { inOwnTurnScope, type ChildRefs, type Session } from './session.js';
@@ -86,7 +96,7 @@ import { RunTrees, type RunTreeRef, type TreeMembership } from './run-trees.js';
 import { RunStarts, StartRefused } from './run-starts.js';
 import { RunBudgets, type AllowanceFacts } from './run-budgets.js';
 import { PLAN_BUDGET_EXHAUSTED, type RunContextKind } from './plans/budget.js';
-import type { HarnessTool, ToolAuthorizer, ToolRegistry } from './tools.js';
+import type { HarnessTool, ResolvedTool, ToolAuthorizer, ToolRegistry } from './tools.js';
 import { settleWithRefusalScope } from './refusals.js';
 import { RunStepTagger, StepChannel, type RunStep, type ToolCallOutcome } from './steps.js';
 import { planApprovalGate } from './plans/tools.js';
@@ -105,6 +115,9 @@ import {
   type FallbackTimer,
   type RateLimitWindow,
 } from './fallback.js';
+import { inRunTool, type SkillRegistry } from './skills.js';
+import { ToolOffer } from './tool-offer.js';
+import { InjectedInput, type InjectionConfig } from './injected-input.js';
 
 /**
  * What the runtime needs from a model, and NOTHING MORE.
@@ -209,6 +222,22 @@ export interface AgentResponse {
    * capability, never a hash.
    */
   awaitingTool: readonly AwaitingTool[];
+  /**
+   * How many injected messages (G-391.4) were still undelivered when the run
+   * ended: the turn finished before a step boundary took them. They are not
+   * lost: the session's next turn opens with them.
+   */
+  injectionsCarried: number;
+  /**
+   * True when the step this turn parked on is still the paused step but
+   * every approval it asked for was decided before the turn returned
+   * (decision 8 as amended; round 18, A20; the reference's
+   * decidedAwaitingResume): nothing is left to decide, and a resume (a send
+   * with an empty prompt) acts on the decisions. `finishReason` is then
+   * `awaiting_approval` with an EMPTY `pendingApprovals`: resume, and do not
+   * wait for approvals to appear. False otherwise.
+   */
+  decidedAwaitingResume: boolean;
 }
 
 /**
@@ -289,7 +318,52 @@ export interface AgentRuntimeOptions {
    * unix seconds. Defaults to the system clock.
    */
   now?: () => number;
+  /**
+   * Where the modes' skills are read from (G-391.4). With it, a mode that
+   * names skills gets each skill's SKILL.md in its system prompt and a
+   * `skill_read` tool for the files they reference, offered through the same
+   * pipeline as every other tool; the tools a skill declares are held back
+   * until the run reads it. Without it, skills are not wired (as before).
+   */
+  skills?: SkillRegistry;
+  /**
+   * A person's message injected into a running run with `Session.inject()`
+   * (G-391.4). `max_pending` (default 5, hard maximum 20), `max_bytes`
+   * (default 16384, hard maximum 65536) and `on_turn_end`: `next_turn` (the
+   * default: the next turn opens with what the turn did not deliver) or
+   * `continue` (the run takes one more step for it, through every gate, once
+   * per run).
+   */
+  injection?: InjectionConfig;
+  /**
+   * Whole Unix seconds, for the run lease (G-387 round 18): a turn's lease
+   * lasts `lock_ttl` seconds from when it was taken or last renewed (before
+   * every model step and every tool call). Defaults to the system clock.
+   */
+  clock?: Clock;
 }
+
+/**
+ * A response's tool calls as a LIST, in order (round 18, N1). A client may
+ * key them from 1, as a core does when a reasoning item comes first: a sparse
+ * array, or a JSON object {"1": call, "2": call}. Either is read as the list
+ * of its calls in key order; anything else that is not a list is refused
+ * before anything is stored, never stored as a map.
+ */
+function responseToolCalls(value: unknown): LlmToolCall[] {
+  if (value === undefined || value === null) return [];
+  if (Array.isArray(value)) return (value as (LlmToolCall | undefined)[]).filter((call): call is LlmToolCall => call !== undefined);
+  if (typeof value === 'object' && Object.getPrototypeOf(value) === Object.prototype) {
+    const keys = Object.keys(value);
+    if (keys.every((key) => /^(0|[1-9][0-9]{0,8})$/.test(key))) {
+      return keys.map(Number).sort((a, b) => a - b).map((key) => (value as Record<string, LlmToolCall>)[String(key)]!).filter((call) => call !== undefined);
+    }
+  }
+  throw new TypeError('The model client returned tool calls that are not a list.');
+}
+
+/** The system clock in whole Unix seconds (the run lease's default clock). */
+export const systemSeconds: Clock = () => Math.floor(Date.now() / 1000);
 
 /** One human decision on a pending approval. `approvalId` is `PendingApproval.id`. */
 export interface ApprovalDecision {
@@ -331,6 +405,14 @@ interface InStep {
 }
 
 const REFUSED_CALL: ToolCallOutcome = { ok: false, code: 'tool_call_refused', refused: true };
+
+/**
+ * What a tool call a person's cancel stopped records instead of running
+ * (G-285). The same words in every port (the reference's
+ * CancelGuardedTool::REFUSAL). The harness never reads a result back to
+ * decide a cancel: a tool returning these words is just a tool's text.
+ */
+export const CANCELLED_TOOL_RESULT = 'Not run: the run was cancelled.';
 
 /** A started row's check refused: the call is no longer open on its step. */
 const NOT_OPEN = Symbol('not open');
@@ -425,11 +507,26 @@ export class AgentRuntime {
   readonly #agents: Record<string, RuntimeConfig>;
   readonly #narrowRequestedTools: boolean;
   readonly #stepEvents: boolean;
+  readonly #skills?: SkillRegistry;
+  readonly #injection: InjectionConfig;
   #toolPolicy: ToolPolicy;
   readonly #fallbackTimer: FallbackTimer;
   readonly #limitWindows: LimitWindows;
   readonly #providerBaseUrl: ((provider: string) => string | null) | null;
   readonly #now: () => number;
+  readonly #clock: Clock;
+  /** Each live turn's lease renewal, by run id (G-387 round 18). */
+  readonly #leases = new Map<string, () => Promise<void>>();
+  /** Each live turn's lease condition, by run id: what a person's delivered row is written under. */
+  readonly #leaseConditions = new Map<string, { key: string; token: string }>();
+  /**
+   * The tools a resumed run must gate whatever its mode says (round 18, A2),
+   * by run id: `person` (the resumed step had no trusted offer) need a
+   * person's recorded approval, which neither the mode nor the host
+   * ToolPolicy waives; `ordinary` (a trusted offer) are gated as the mode
+   * gates, the ToolPolicy shortcut included.
+   */
+  readonly #resumeGates = new Map<string, { person: ReadonlySet<string>; ordinary: ReadonlySet<string> }>();
 
   constructor(options: AgentRuntimeOptions) {
     if (options.stepEvents !== undefined && typeof options.stepEvents !== 'boolean') throw new TypeError('stepEvents must be a boolean');
@@ -440,10 +537,13 @@ export class AgentRuntime {
     if (options.narrowRequestedTools === true && options.allowLegacyToolListWidening === true) throw new TypeError('narrowRequestedTools: true conflicts with allowLegacyToolListWidening: true.');
     this.#narrowRequestedTools = options.allowLegacyToolListWidening !== true;
     this.#client = options.client;
+    this.#clock = options.clock ?? systemSeconds;
     this.#modes = options.modes;
     this.#tools = options.tools;
     this.#authorizer = options.authorizer;
     this.#events = options.events;
+    this.#skills = options.skills;
+    this.#injection = { ...options.injection };
     this.#config = { ...options.config };
     this.#agents = Object.fromEntries(Object.entries(options.agents ?? {}).map(([agent, config]) => {
       validateAgent(agent); validateRuntimeConfig(config); return [agent, { ...config }];
@@ -623,6 +723,28 @@ export class AgentRuntime {
     });
   }
 
+  /**
+   * Run `work` as the held run `runId`'s own writes (G-391.6 A under the
+   * run lease, round 18): the settle of its held step, outside any turn of
+   * its own, writes its step's results and its end under a run lease taken
+   * for it here, fenced as a turn's own writes are, and released after. In
+   * the run's own turn, its turn's lease already holds.
+   *
+   * @internal
+   */
+  async asHeldRun<T>(session: Session, runId: string, work: () => Promise<T>): Promise<T> {
+    if (session.holdsLeaseFor(runId)) return work();
+    const ttl = this.#setting(session, 'lock_ttl') ?? RESOLUTION_LOCK_SECONDS;
+    const token = await session.takeRunLease(runId, ttl, this.#clock(), false);
+    const unfence = fenceRun(runId, async () => { if (!(await session.holdsRunLease(token))) throw HarnessError.sessionLockLost(); }, session.runLeaseCondition(token));
+    try {
+      return await work();
+    } finally {
+      unfence();
+      await session.releaseRunLease(runId, token);
+    }
+  }
+
   /** @internal Emits `run.cancelled` when a cancelled run's held calls are settled. */
   pendingCancelled(session: Session): (tag: { runId: string; parentRunId: string | null; rootRunId: string | null; turnId: string | null }, what: 'run' | 'held_tools', toolCallIds: readonly string[]) => void {
     return (tag, what, toolCallIds) => {
@@ -680,6 +802,35 @@ export class AgentRuntime {
         // A host's warning handler that throws is the host's.
       }
     }
+  }
+
+  /**
+   * Deliver an event on this runtime's listeners.
+   *
+   * @internal Used by `Session.cancel()`, which announces a cancel in the
+   * process that wrote it (G-285).
+   */
+  announce(event: HarnessEvent): void {
+    this.#events?.emit(event);
+  }
+
+  /** `run.cancelled`, with the run's tags, INSTEAD of `run.finished` or `run.failed` (G-285). */
+  #announceCancelled(session: Session, runId: string, run: RunContext, turnId: string | null): void {
+    this.#events?.emit({
+      type: 'run.cancelled',
+      runId,
+      sessionKey: session.key(),
+      parentRunId: run.parentRunId,
+      rootRunId: run.rootRunId,
+      turnId,
+      at: new Date().toISOString(),
+      ...(session.agent === null ? {} : { harnessAgent: session.agent }),
+    });
+  }
+
+  /** @internal The injection settings (G-391.4), read by `Session.inject()`. */
+  injectionConfig(): InjectionConfig {
+    return this.#injection;
   }
 
   /** The host tool policy in force. */
@@ -773,7 +924,7 @@ export class AgentRuntime {
    *   steps its own rows show. A malformed row count fails closed, as does
    *   a missing one on a child.
    */
-  async #allowanceFacts(session: Session, runId: string, mode: AgentMode, kind: RunContextKind, execution: RunContext | undefined, resumed: ReturnType<typeof pausedRunState>, rows: readonly JsonObject[], linked: boolean, holdTtl: number): Promise<{ facts: AllowanceFacts; claimed: boolean; readSteps: number | null }> {
+  async #allowanceFacts(session: Session, runId: string, mode: AgentMode, kind: RunContextKind, execution: RunContext | undefined, resumed: ReturnType<typeof pausedRunState>, rows: readonly JsonObject[], linked: boolean, holdTtl: number, continues = false): Promise<{ facts: AllowanceFacts; claimed: boolean; readSteps: number | null }> {
     const max: unknown = execution?.budget.maxSteps;
     // The context's steps as `contextLeft` is read from them: the run is
     // narrowed from THIS count, so a step spent on the context after the
@@ -801,7 +952,12 @@ export class AgentRuntime {
     // also writes the row count: an absent one there is not a legacy row.
     const rowClosed = resumed !== null && (resumed.stepsUsed === 'invalid' || (resumed.stepsUsed === null && facts.savedCeiling !== null));
     const rowUsed = resumed === null || rowClosed ? 0 : Math.max(resumed.stepsUsed === 'invalid' ? 0 : resumed.stepsUsed ?? 0, approvalRunSteps(rows) ?? 0);
-    if (facts.savedCeiling === null) return { facts: rowClosed ? closed(facts) : { ...facts, used: rowUsed }, claimed: false, readSteps };
+    // G-409 (carried from 0.11.x #95): an empty send with no run context
+    // CONTINUES the turn at the transcript tail, paused or not, so it starts
+    // from the model steps that turn has taken (turnSteps(), capped at the
+    // ceiling): no number of empty sends takes a turn past its step budget.
+    const turnUsed = continues ? Math.min(turnSteps(rows), RunBudgets.allowance({ ...facts, used: 0 }).ceiling) : 0;
+    if (facts.savedCeiling === null) return { facts: rowClosed ? closed(facts) : { ...facts, used: Math.max(rowUsed, turnUsed) }, claimed: false, readSteps };
 
     let claimedFacts: AllowanceFacts = closed(facts);
     await session.claimChildSteps(runId, Math.floor(Date.now() / 1000), holdTtl, (count) => {
@@ -848,6 +1004,9 @@ export class AgentRuntime {
     const agentUnmetered = session.agent !== null && ceiling !== null && run.ledger.agentUnmeteredRuns(session.agent) > 0;
     const costSpent = agentSpent || contexts.some((c) => c.budget.maxCostUsd !== null && !(Number.isFinite(c.budget.maxCostUsd) && c.ledger.costUsd < c.budget.maxCostUsd));
     const unenforceable = agentUnmetered || contexts.some((c) => c.budget.maxCostUsd !== null && c.ledger.unmeteredRuns > 0);
+    // A person's cancel of any run the contexts watch (G-285), read now:
+    // the gate's `cancelled` fact below then sees it.
+    for (const c of contexts) await c.ledger.cancelRequested();
     const busy = await session.childTurnLive(now, holdTtl);
     const rows = (await session.thread().readerRows());
     const pending = await pendingState(session, rows);
@@ -892,7 +1051,7 @@ export class AgentRuntime {
       // It re-checks, under the child's lock, a turn holding its count and an
       // approval a person could answer that parked since the read (round 8).
       const refs = RunTrees.keptRefs(membership, membership.spends === null ? null : plans?.ledgerOf(membership.spends) ?? null,
-        savedRefs.tree, savedRefs.planLedger, false);
+        savedRefs.tree, savedRefs.planLedger, await RunTrees.treeCancelled(session, savedRefs.tree));
       const committed = await session.rememberChildStart(runnerBinding, membership.depth, own.ceiling,
         { runId, steps: own.own_left, at: now }, holdTtl, refs, start.mode,
         async () => (await pendingState(session, (await session.thread().readerRows()))) === 'answerable');
@@ -955,18 +1114,43 @@ export class AgentRuntime {
     return this.#setting(session, 'lock_ttl') ?? RESOLUTION_LOCK_SECONDS;
   }
 
+  /**
+   * Which of `names` are in this session's offer now (G-493): what a step's
+   * park write records for each of its calls. Read as a resume reads it (a
+   * listed tool no source supplies is not offered), the plan tools included;
+   * an offer that cannot be read serves nothing (fail closed).
+   * @internal Asked by the thread the session hands out, as it parks a step.
+   */
+  async offersNow(session: Session, names: readonly string[]): Promise<Set<string>> {
+    try {
+      const mode = this.#modes.forAgent(session.agent).resolve(await session.mode());
+      const plans = session.planService();
+      const planTools = plans === null ? [] : await plans.tools(session, mode.name);
+      const offered = new Set((await this.#offer(session, mode, undefined, planTools, true)).tools.map((tool) => tool.name));
+      return new Set(names.filter((name) => offered.has(name)));
+    } catch {
+      return new Set();
+    }
+  }
+
   /** Inspect the offer without a run/handler or logical mutation; reads may purge expired entries. */
   async effectiveTools(session: Session, modeName?: string): Promise<EffectiveTool[]> {
     const mode = this.#modes.forAgent(session.agent).resolve(modeName ?? await session.mode());
     return (await this.#offer(session, mode)).descriptors;
   }
 
-  async #offer(session: Session, mode: AgentMode, requested?: readonly string[], planTools: readonly HarnessTool[] = []): Promise<{ tools: HarnessTool[]; descriptors: EffectiveTool[] }> {
+  async #offer(session: Session, mode: AgentMode, requested?: readonly string[], planTools: readonly HarnessTool[] = [], resume = false): Promise<{ tools: HarnessTool[]; descriptors: EffectiveTool[] }> {
     return session.resolveReadOnly(mode.name, async view => {
       const names = session.agent !== null || this.#narrowRequestedTools ? narrowedTools(mode.tools, requested) : (requested ?? mode.tools);
-      const detailed = await this.#tools.resolveDetailed(names, view);
+      // G-391.4: the mode's skill reader, offered like any other tool.
+      const reader = this.#reader(view.agent, mode, names);
+      const detailed = await this.#resolveForTurn(reader === null ? names : names.filter((name) => name !== 'skill_read'), view, resume, mode.tools);
       const tools = new Map([...detailed].map(([name, entry]) => [name, entry.tool]));
       const owners = new Map<string, { owner: string; source: string }>([...detailed.values()].map(entry => [entry.tool.name, { owner: entry.owner, source: entry.source }]));
+      if (reader !== null) {
+        tools.set(reader.name, reader);
+        owners.set(reader.name, { owner: 'harness', source: 'builtin' });
+      }
       // G-360: the plan tools, built for the live session; never during inspection.
       for (const tool of planTools) {
         tools.set(tool.name, tool);
@@ -980,6 +1164,111 @@ export class AgentRuntime {
       const descriptors = offered.map(tool => ({ name: tool.name, owner: owners.get(tool.name)!.owner, source: owners.get(tool.name)!.source }));
       return { tools: offered, descriptors };
     });
+  }
+
+  /**
+   * Deliver the session's injected messages (G-391.4): recorded in the thread
+   * as the PERSON'S rows first (never harness-written, so no trust the harness
+   * gives its own rows reaches them), then removed from the inbox, then
+   * announced. The request is built from the thread, so it carries them after
+   * the step's tool results. A crash before the record leaves them in the
+   * inbox; nothing is lost. EFFECTIVELY ONCE: each row carries its inbox
+   * entry's random id, and a delivery skips (and clears) an entry the thread
+   * already holds, so a crash between the record and the inbox write never
+   * delivers twice.
+   *
+   * Never while a step on the session waits on a person: a user row would
+   * replace that step, and chat must never stand in for a decision. True when
+   * anything was recorded.
+   */
+  async #deliver(session: Session, runId: string, run: RunContext): Promise<boolean> {
+    // A cheap read first: no lock at a boundary with nothing queued.
+    if ((await session.pendingInjections()).length === 0) return false;
+    const step = run.ledger.steps;
+    const lease = this.#leaseConditions.get(runId);
+    if (lease === undefined) throw HarnessError.sessionLockLost();
+    const delivered = await session.deliverInjections(async (fresh) => {
+      if (pendingApprovalIds(await session.thread().readerRows()).length > 0) return false;
+      // Outside recordingInRun: the row carries this run's id, never the
+      // harness's trust flag. Conditioned on the run's lease all the same: a
+      // run that lost it writes nothing (session_lock_lost), and the inbox
+      // keeps the message, since it is cleared only after this returns true.
+      await session.thread().record(fresh.map((entry): JsonObject => ({
+        type: 'user',
+        content: entry.text,
+        [InjectedInput.ROW_KEY]: { id: entry.id, origin: 'person', injected_at: entry.injected_at, after_step: step },
+      })), runId, { fence: lease });
+
+      return true;
+    });
+    for (const _entry of delivered) {
+      this.#events?.emit({
+        type: 'run.input_injected',
+        sessionKey: session.key(),
+        runId,
+        step,
+        parentRunId: run.parentRunId,
+        rootRunId: run.rootRunId,
+        ...(session.agent === null ? {} : { harnessAgent: session.agent }),
+      });
+    }
+
+    return delivered.length > 0;
+  }
+
+  /** Whether a finished turn takes one more step for injected input (G-391.4): only under `continue`, with input waiting and nothing waiting on a person. */
+  async #moreInput(session: Session): Promise<boolean> {
+    if (!InjectedInput.continuesOnTurnEnd(this.#injection)) return false;
+    if ((await session.pendingInjections()).length === 0) return false;
+
+    return pendingApprovalIds(await session.thread().readerRows()).length === 0;
+  }
+
+  /** By mode skill, the tools its SKILL.md declares (G-391.4); none without a skill registry. */
+  #declared(mode: AgentMode): Map<string, string[]> {
+    const declared = new Map<string, string[]>();
+    if (this.#skills === undefined) return declared;
+    for (const skill of mode.skills) declared.set(skill, this.#skills.declaredTools(skill));
+
+    return declared;
+  }
+
+  /**
+   * Bring the tools of the skills this run read since the last boundary into
+   * its offer (G-391.4), one `tools.activated` per skill. Returns what the
+   * next request offers.
+   */
+  #activate(session: Session, runId: string, run: RunContext, toolOffer: ToolOffer, offered: readonly HarnessTool[]): readonly HarnessTool[] {
+    const activated = toolOffer.apply();
+    if (activated.size === 0) return offered;
+    for (const [skill, names] of activated) {
+      this.#events?.emit({
+        type: 'tools.activated',
+        sessionKey: session.key(),
+        runId,
+        skill,
+        names,
+        parentRunId: run.parentRunId,
+        rootRunId: run.rootRunId,
+        ...(session.agent === null ? {} : { harnessAgent: session.agent }),
+      });
+    }
+
+    return toolOffer.current();
+  }
+
+  /**
+   * The `skill_read` tool this offer carries, or null (G-391.4), as the
+   * reference wires it: a session with no agent gets it whenever its mode
+   * names skills; a named agent's mode must list `skill_read` among its tools,
+   * and the caller's narrowing applies. Either way it reads only the mode's
+   * own skills.
+   */
+  #reader(agent: string | null, mode: AgentMode, names: readonly string[]): HarnessTool | null {
+    if (this.#skills === undefined) return null;
+    if (agent === null ? mode.skills.length === 0 : !(mode.tools.includes('skill_read') && names.includes('skill_read'))) return null;
+
+    return this.#skills.readerTool(mode.skills);
   }
 
   /**
@@ -1012,9 +1301,15 @@ export class AgentRuntime {
     const observer = this.#observerStepping(context);
     // The same test the turn uses for a bare context: none (null included) or metadata only.
     const kind = RunTrees.contextKind(context);
-    if (prompt !== '' || (kind !== 'none' && kind !== 'metadata') || (await session.resumedRunTree()) === null) return turn(session, observer);
+    if (prompt !== '' || (kind !== 'none' && kind !== 'metadata')) return turn(session, observer);
 
-    return this.#holdingTurnLock(session, (live) => turn(live, { ...observer, locked: true }));
+    // One read of the thread (round 18, A10): the turn's snapshot starts
+    // here, so an unlocked resume's turn reuses the read that decided it needs
+    // no lock instead of reading the whole thread again. Taking the session
+    // lock ends the snapshot (Session.lock), so a locked turn reads afresh.
+    return withThreadSnapshots(async () => ((await session.resumedRunTree()) === null
+      ? turn(session, observer)
+      : this.#holdingTurnLock(session, (live) => turn(live, { ...observer, locked: true }))));
   }
 
   /**
@@ -1122,6 +1417,9 @@ export class AgentRuntime {
       let decidedPlan = false;
       const capture = live.planService()?.watch(live.key(), () => { decidedPlan = true; }) ?? (() => {});
       try {
+        // A resume another run on the session is still live for is refused
+        // (run_live) BEFORE its decisions are recorded (G-472 F1).
+        await live.refuseWhileRunLive(this.#clock());
         await writeDecisions(live, decisions, context);
       } finally {
         capture();
@@ -1206,7 +1504,7 @@ export class AgentRuntime {
   async #parkedRun(session: Session): Promise<{ id: string; lastSeq: number } | null> {
     const run = await session.run();
 
-    if (run === null || run.status === 'failed') return null;
+    if (run === null || run.status === 'failed' || run.status === 'cancelled') return null;
 
     const entries = await session.thread().messages();
     // The paused step (G-397), by the one selector.
@@ -1305,9 +1603,18 @@ export class AgentRuntime {
     schema?: Readonly<JsonObject>,
     stepping?: Stepping,
   ): Promise<AgentResponse> {
+    // A session this runtime serves can ask it what is offered (G-493).
+    session.servedBy(this);
     // Refused before a run exists: a bad attachment is a mistake in the call,
     // and it should not cost a run, events or budget.
     const attachments = admitAttachments(prompt, additionalContent);
+    // A cancelled run never resumes (G-285): refused before it begins, with
+    // nothing written and no provider called.
+    if (await session.resumesCancelledRun(prompt)) throw HarnessError.runCancelled();
+    // The run an empty-prompt turn continues, read before this run begins
+    // (G-285): a cancel written for it while this turn waited on the session
+    // lock must stop this turn too. Null for a new prompt.
+    const resumedFrom = prompt === '' ? (await session.run())?.id ?? null : null;
     // G-391.6 A: no turn while the last one waits on a tool, before any run
     // row. Calls whose deadlines have all passed settle as expired first.
     await assertNotAwaitingTool(session, () => this.pendingNow(), this.pendingCancelled(session));
@@ -1396,17 +1703,46 @@ export class AgentRuntime {
 
     steps?.bind(session.key(), runId, run.parentRunId, run.rootRunId, session.agent);
     let unwatchPlan: () => void = () => {};
+    // The run lease (G-414, G-387 round 18 A1/A10), taken before the run
+    // begins: a resume while another run on this session still holds an
+    // unexpired lease is refused here (run_live), having written nothing.
+    // Every row the run writes as its own is fenced by it (fenceRun), and it
+    // is renewed before every model step and every tool call.
+    let lease: string | null = null;
+    let unfence: () => void = () => {};
+    const endLease = async (): Promise<void> => {
+      unfence();
+      this.#leases.delete(runId);
+      this.#leaseConditions.delete(runId);
+      const held = lease;
+      lease = null;
+      if (held !== null) {
+        try {
+          await session.releaseRunLease(runId, held);
+        } catch {
+          // Housekeeping: an entry left behind lapses on its own.
+        }
+      }
+    };
     try {
       // Inside this try (round 13): a start that committed (b) and fails
       // here, before its run began, ends its own view and is undone too.
+      const taken = await session.takeRunLease(runId, holdTtl, this.#clock(), prompt === '' && started === null);
+      lease = taken;
+      unfence = fenceRun(runId, async () => { if (!(await session.holdsRunLease(taken))) throw HarnessError.sessionLockLost(); }, session.runLeaseCondition(taken));
+      this.#leases.set(runId, async () => { await session.renewRunLease(runId, taken, holdTtl, this.#clock()); });
+      this.#leaseConditions.set(runId, session.runLeaseCondition(taken));
       if (steps !== undefined && stepping?.watchPlan === true) unwatchPlan = await this.#watchPlan(session, steps);
       // A runner start wrote the child's mode with its records (b).
       // A runner start's run is provisional until its task row (round 9).
-      await session.beginRun(runId, mode.name, provider, model, membership.tree, membership.depth, started !== null);
+      await session.beginRun(runId, mode.name, provider, model, membership.tree, membership.depth, started !== null,
+        { parentRunId: run.parentRunId, rootRunId: run.rootRunId, turnId: context?.turnId ?? null },
+        this.#setting(session, 'lock_ttl') ?? RESOLUTION_LOCK_SECONDS);
     } catch (error) {
       // The run never began: a runner start is undone (its child records,
       // mode and holds), and it fails as before.
       unwatchPlan();
+      await endLease();
       session.endChildStartView(runId);
       await started?.undo();
       throw error;
@@ -1431,7 +1767,22 @@ export class AgentRuntime {
     // no listener observes a hold of a run that has already ended.
     this.#releases.set(runId, releaseHolds);
     this.#runMetadata.set(runId, { actor: run.actor ?? context?.actor ?? null, turnId: run.turnId ?? context?.turnId ?? null });
+    // G-285: this run watches its durable cancel flag on its tree's ledger,
+    // and the flag of the run it continues, for as long as it runs here.
+    const unwatchCancel = run.ledger.watchCancel(async () => await session.cancelRequestedFor(runId)
+      || (resumedFrom !== null && resumedFrom !== runId && await session.cancelRequestedFor(resumedFrom)));
     try {
+      // A turn continuing a run tree a person cancelled never runs (G-285):
+      // the person stopped the whole tree, this run included. A root
+      // resuming its parked run is in that run's tree too. Settled on the
+      // reference's behaviour (ruling 2026-12-16): the run BEGINS, so the
+      // attempt is on record, makes no provider call and records nothing in
+      // the thread, and the catch below closes it `cancelled` with its own
+      // run.cancelled (the request was announced by the cancelling process).
+      if (typeof membership.tree === 'object' && (membership.route === 'continue' || (membership.route === 'open' && resumedTree !== null))
+        && await RunTrees.treeCancelled(session, membership.tree)) {
+        throw HarnessError.runCancelled();
+      }
       // Inside the run's try (G-387 round 12): whatever this emit throws (a
       // host's own HarnessEvents may throw anything) fails the run, releases
       // its holds and emits the terminal event, like any other failure.
@@ -1457,18 +1808,26 @@ export class AgentRuntime {
       // reconciled as if nothing were pending before it is rendered.
       const plans = session.planService();
       const planContext = plans === null ? '' : await plans.context(session, prompt);
-      const systemPrompt = planContext.trim() === '' ? mode.systemPrompt
-        : (mode.systemPrompt === '' ? planContext : `${mode.systemPrompt}\n\n${planContext}`);
+      // G-391.4: each of the mode's skills, as the reference loads them.
+      const modePrompt = this.#skills === undefined ? mode.systemPrompt : this.#skills.augmentPrompt(mode.systemPrompt, mode.skills);
+      const systemPrompt = planContext.trim() === '' ? modePrompt
+        : (modePrompt === '' ? planContext : `${modePrompt}\n\n${planContext}`);
       // The plan tools, when the host and this mode turned plans on. They gate
       // themselves, so the mode's approval list and the host policy never
       // wrap them; the authorizer still filters them like any other tool.
       const planTools = plans === null ? [] : await plans.tools(session, mode.name);
       let offered: HarnessTool[];
+      // A resume (an empty prompt, not a runner start): a listed tool no source
+      // supplies counts as not supplied (G-472 E2, #resolveForTurn).
+      const resuming = prompt === '' && started === null;
       if (session.agent === null && !this.#narrowRequestedTools) {
-        const resolved = await this.#tools.resolve(toolNames ?? mode.tools, session);
+        const names = toolNames ?? mode.tools;
+        const reader = this.#reader(session.agent, mode, names);
+        const resolved = new Map([...(await this.#resolveForTurn(reader === null ? names : names.filter((name) => name !== 'skill_read'), session, resuming, mode.tools))].map(([name, entry]) => [name, entry.tool]));
+        if (reader !== null) resolved.set(reader.name, reader);
         for (const tool of planTools) resolved.set(tool.name, tool);
         offered = this.#authorizer ? await this.#authorizer.allowed(session, resolved) : [...resolved.values()];
-      } else offered = (await this.#offer(session, mode, toolNames, planTools)).tools;
+      } else offered = (await this.#offer(session, mode, toolNames, planTools, resuming)).tools;
       const stored = (await thread.readerRows());
       const scope = approvalToolScope(stored);
       // A NEW prompt on a parked session under a context that was cancelled
@@ -1496,7 +1855,7 @@ export class AgentRuntime {
       const linked = session.scope.includes('::sub::') || (await session.childBinding()) !== null
         || (await session.childRefs()) !== null || tail?.tree != null;
       const { facts, claimed, readSteps } = started !== null ? { facts: started.facts, claimed: false, readSteps: started.readSteps }
-        : await this.#allowanceFacts(session, runId, mode, contextKind, execution, prompt === '' ? tail : null, stored, linked, holdTtl);
+        : await this.#allowanceFacts(session, runId, mode, contextKind, execution, prompt === '' ? tail : null, stored, linked, holdTtl, prompt === '' && execution == null);
       // A turn with no run context continues the count on its own ledger.
       if (execution == null) run.ledger.recordSteps(facts.used);
       const startSteps = run.ledger.steps;
@@ -1554,11 +1913,33 @@ export class AgentRuntime {
       }
       // A new message supersedes the paused step (below): its approved scope
       // does not narrow the new turn's tools.
-      if (scope !== null && !(started === null && prompt !== '')) {
+      const scoped = scope !== null && !(started === null && prompt !== '');
+      // The reader this run's own pipeline put in the offer (G-391.4): a
+      // session with no agent gets it from its mode's skills, not its tools.
+      const ownReader = session.agent === null && this.#reader(null, mode, []) !== null;
+      if (scoped) {
+        // A2 (round 18): every tool the resumed step's requests name (approved,
+        // denied or unanswered) is gated for this whole run, the resolution
+        // and the continuation alike: PERSON-gated when the step had no
+        // trusted offer (a host's step, or an older worker's), so a denied
+        // tool is never called again without a new person's approval; gated
+        // as the mode gates under a trusted offer, so a person-gated call it
+        // parked (in a step whose offer may leave the tool ungated) is
+        // resolved and continued under a gate.
+        if (started === null && prompt === '') {
+          this.#resumeGates.set(runId, scope.legacy
+            ? { person: new Set(scope.requested), ordinary: new Set() }
+            : { person: new Set(), ordinary: new Set(scope.requested) });
+        }
         if (scope.legacy) console.warn('Pending approval has no valid stored tool scope; offering the requested tools only.');
         offered = offered.filter(tool => scope.names.includes(tool.name)
-          && (mode.tools.includes('*') || mode.tools.includes(tool.name) || planApprovalGate(tool) !== null));
+          && (mode.tools.includes('*') || mode.tools.includes(tool.name) || planApprovalGate(tool) !== null
+            || (ownReader && tool.name === 'skill_read')));
       }
+      // G-391.4: the tools the mode's skills declare are held back from the
+      // resolved offer until a skill_read of the skill succeeds in this run.
+      const toolOffer = new ToolOffer();
+      offered = toolOffer.settle(offered, this.#declared(mode), scoped);
       const called: string[] = [];
 
       // The tools this turn calls run inside it: a subagent tool reads the
@@ -1593,7 +1974,8 @@ export class AgentRuntime {
         // A thread an older harness wrote may hold an earlier step it left
         // superseded and unanswered: answered once, first (0.11.x shape).
         if (started === null) await this.#answerReplacedSteps(session, mode, runId, stepping?.locked === true);
-        if (started === null && prompt === '' && !turn.ledger.cancelled && !outOfTime) offered = await this.#resolveApprovals(session, mode, offered, runId, called, scope?.legacy === true, steps, stepping?.locked === true);
+        const cancelRequested = (): Promise<boolean> => turn.ledger.cancelRequested();
+        if (started === null && prompt === '' && !(await cancelRequested()) && !turn.ledger.cancelled && !outOfTime) offered = await this.#resolveApprovals(session, mode, offered, runId, called, scope?.legacy === true, cancelRequested, steps, stepping?.locked === true, toolNames, toolOffer);
 
         if (prompt !== '') {
           // With attachments, the shape prism-ts's UserMessage.toObject() writes:
@@ -1632,7 +2014,7 @@ export class AgentRuntime {
           }
         }
 
-        return this.#loop(session, mode, turn, runId, provider, model, offered, called, systemPrompt, schema, steps, stored.length, context?.fallback ?? null);
+        return this.#loop(session, mode, turn, runId, provider, model, offered, called, systemPrompt, schema, steps, stored.length, context?.fallback ?? null, toolOffer);
       });
     } catch (error) {
       // THE MODEL'S OWN WORDS DO NOT BELONG IN A RUN ROW OR AN EVENT. A schema
@@ -1662,12 +2044,54 @@ export class AgentRuntime {
           // Housekeeping only; the failure below is the run's.
         }
       }
+      // G-285: a person's cancel ends the run `cancelled`, with run.cancelled
+      // INSTEAD of run.failed, never beside it.
+      // The code read guarded (round 9): a getter that throws is no cancel.
+      // And the code alone is no cancel: host code (a tool, a provider client)
+      // can throw the same refusal. Only a cancel this run really reads, its
+      // durable flag (or its tree's) or its own ledger, ends it cancelled.
+      if (cancelCodeOf(error) && await cancelReallyRequested(session, runId, run)) {
+        // A run whose session lease another worker took (G-414) lands no
+        // cancelled end (the fenced write refuses it) and announces none.
+        // The caller gets the lease loss, as the reference's failRunOn.
+        let leaseLost: unknown = null;
+        try {
+          if (!(await session.runWasCancelled(runId))) await session.cancelRun(runId);
+        } catch (failure) {
+          if (HarnessError.isLeaseLost(failure)) leaseLost = failure;
+          // Otherwise the event is still emitted and the error still reaches the caller.
+        }
+        try {
+          await releaseHolds();
+        } catch {
+          // Each settle reports its own failure; the event is still emitted.
+        }
+        if (leaseLost !== null) throw leaseLost;
+        this.#announceCancelled(session, runId, run, context?.turnId ?? null);
+
+        throw error;
+      }
       const failure = documentCode(error) ?? runFailure(error);
+      // A run that lost its session lease (G-414; or the run reaper ended it,
+      // G-391.5) writes no end and announces none: no ordinary failure
+      // cleanup, as the reference's SessionLockLost::afterRejectedWrite.
+      // By identity, never by code: only the harness's own lease loss skips
+      // the cleanup; a host's error with that code fails the run as any other.
+      const lost = HarnessError.isLeaseLost(error);
 
       try {
-        await session.failRun(runId, failure);
+        if (!lost) await session.failRun(runId, failure);
       } catch {
         // The event is still emitted and the error still reaches the caller.
+      }
+      // A cancel set before the run's end turned it cancelled (G-285): its
+      // end is announced as one, never as run.failed.
+      // Not for a run that lost its lease: it announces nothing at all.
+      let cancelled = false;
+      try {
+        cancelled = !lost && await session.runWasCancelled(runId);
+      } catch {
+        // Unknown: announced as the failure it was.
       }
       // Released BEFORE the event (round 12): settling never throws (it
       // reports by class name), and the finally does not settle again.
@@ -1676,25 +2100,37 @@ export class AgentRuntime {
       } catch {
         // Each settle reports its own failure; the event is still emitted.
       }
-      this.#events?.emit({
-        type: 'run.failed',
-        runId,
-        sessionKey: session.key(),
-        failure,
-        steps: run.ledger.steps,
-        at: new Date().toISOString(),
-        ...tag,
-      });
+      if (cancelled) {
+        this.#announceCancelled(session, runId, run, context?.turnId ?? null);
+
+        throw error;
+      }
+      if (!lost) {
+        this.#events?.emit({
+          type: 'run.failed',
+          runId,
+          sessionKey: session.key(),
+          failure,
+          steps: run.ledger.steps,
+          at: new Date().toISOString(),
+          ...tag,
+        });
+      }
 
       throw error;
     } finally {
+      unwatchCancel();
+      this.#resumeGates.delete(runId);
+      // While the lease is still held (G-472 W2b F2): the sequence is the
+      // run's own state, written only while the run still holds its lease.
+      if (steps !== undefined) await rememberSeq(session, runId, steps);
+      await endLease();
       session.endChildStartView(runId);
       unwatchPlan();
       this.#childRefs.delete(runId);
       this.#releases.delete(runId);
       this.#runMetadata.delete(runId);
       await releaseHolds();
-      if (steps !== undefined) await rememberSeq(session, runId, steps);
     }
   }
 
@@ -1705,21 +2141,32 @@ export class AgentRuntime {
     runId: string,
     provider: string,
     model: string,
-    offered: readonly HarnessTool[],
+    initialOffer: readonly HarnessTool[],
     called: string[],
     systemPrompt: string,
     schema?: Readonly<JsonObject>,
     steps?: RunStepTagger,
     history = Number.POSITIVE_INFINITY,
     runFallback: readonly FallbackBinding[] | null = null,
+    toolOffer?: ToolOffer,
   ): Promise<AgentResponse> {
     const thread = session.thread();
+    // What the next request offers: the run's resolved offer, less the tools
+    // its mode's skills hold back until read (G-391.4).
+    let offered: readonly HarnessTool[] = initialOffer;
+    // Whether this run took its one extra step for late input (G-391.4).
+    let continued = false;
     let text = '';
     let finishReason = 'stop';
     // Its sequential fallback, priced before the first call (G-391.6).
     const plan = this.#fallbackPlan(session, mode, provider, model, runFallback);
 
     for (;;) {
+      // G-285: a person's cancel, from this process or another, is read
+      // before every model step (one step per provider request), and wins
+      // over any budget stop.
+      if (await run.ledger.cancelRequested()) throw HarnessError.runCancelled();
+
       // BEFORE the step, never after. Checking afterwards means the step that
       // broke the limit has already been paid for.
       const exhausted = run.ledger.exhaustion(run.budget);
@@ -1739,21 +2186,46 @@ export class AgentRuntime {
       // This run takes no further model step: it never sends a request whose
       // last step has unanswered calls, and never writes a row after that
       // step, so it never replaces it. What it ran is already recorded.
+      //
+      // Round 18 (Lane C A16/A18): "waits" counts every UNRESOLVED approval
+      // (pending, or decided and not yet started: a person's approval is
+      // never voided as replaced), and any OPEN call of the newest step (a
+      // host step with an ungated call and no request): this run's next step
+      // would replace it.
       const sent = await thread.readerRows();
       const pausedAt = pausedStepIndex(sent);
-      if (pausedAt !== null && pausedAt >= history && isToolStep(sent[pausedAt]) && pendingApprovalIds(sent).length > 0) throw HarnessError.parkedElsewhere();
+      if (pausedAt !== null && pausedAt >= history && isToolStep(sent[pausedAt]) && unresolvedApprovalIds(sent).length > 0) throw HarnessError.parkedElsewhere();
+      let newest = -1;
+      for (let at = sent.length - 1; at >= history; at -= 1) if (isToolStep(sent[at])) { newest = at; break; }
+      if (newest !== -1 && answeredCalls(sent, newest).some((answered) => answered === false)) throw HarnessError.parkedElsewhere();
+
+      // Renewed before every model step (round 18): a run that lost its
+      // lease takes no further step, and delivers nothing.
+      await this.#leases.get(runId)?.();
+      // THE STEP BOUNDARY (G-391.4): after the step's tool results, right
+      // before the request. A skill this run read brings its held-back tools
+      // in; nothing outside the run's resolved offer can.
+      if (toolOffer !== undefined) offered = this.#activate(session, runId, run, toolOffer, offered);
+      // Then a person's injected messages, recorded as theirs before the
+      // request that carries them. Not on a structured turn: its entries
+      // wait for the next text turn.
+      const delivered = schema === undefined && await this.#deliver(session, runId, run);
+      // Proved again after a delivery and before the request: a run that
+      // lost its lease meanwhile sends nothing.
+      if (delivered) await this.#leases.get(runId)?.();
+      const request = delivered ? await thread.readerRows() : sent;
 
       steps?.stepStart();
       // One attempt at a time (G-391.6). A plan with an empty chain changes
       // nothing: one call, its failure thrown as before.
       const attempted: FallbackBinding[] = [];
       const ownBinding = bindingOf(provider, model);
-      let rows = sent;
+      let rows = request;
       let response: LlmResponse;
       for (;;) {
         const binding = plan?.current ?? null;
         if (binding !== null) attempted.push(binding);
-        const replay = replayView(rows);
+        const replay = requestView(rows);
         // Whoever answers this attempt: another binding's own content never
         // travels to it, with or without a chain (F6): a mark names the step's answerer.
         const target = binding ?? ownBinding;
@@ -1812,8 +2284,15 @@ export class AgentRuntime {
       // A client can hand back arguments it could not parse. Such a call is
       // recorded with none, asks nobody and runs nothing: the model is told.
       const unusable = new Set<LlmToolCall>();
-      const toolCalls = (response.toolCalls ?? []).map((call) => {
-        const usable = usableArguments(call.arguments);
+      // A call is refused, too, when the provider item it is read from carries
+      // arguments core refuses (G-494): the stored row says so, so it never runs.
+      const received = responseToolCalls(response.toolCalls);
+      const refusedByItems = sealedCalls(
+        received.map((call) => ({ id: call.id, result_id: call.resultId ?? null, arguments: call.arguments as unknown })),
+        isJsonObject(response.additionalContent) ? response.additionalContent as JsonObject : null,
+      ).refused;
+      const toolCalls = received.map((call, at) => {
+        const usable = refusedByItems.has(at) ? null : usableArguments(call.arguments);
         if (usable !== null) return usable === call.arguments ? call : { ...call, arguments: usable };
         const recorded: LlmToolCall = { ...call, arguments: {} };
         unusable.add(recorded);
@@ -1845,8 +2324,10 @@ export class AgentRuntime {
           if (await own(call.arguments, authorized)) gated.push(call);
           continue;
         }
-        if (!mode.needsApproval(call.name)) continue;
-        if (tool !== undefined && this.#toolPolicy.allows(tool)) {
+        const resumeGate = this.#resumeGates.get(runId);
+        const personGated = resumeGate?.person.has(call.name) === true;
+        if (!personGated && resumeGate?.ordinary.has(call.name) !== true && !mode.needsApproval(call.name)) continue;
+        if (!personGated && tool !== undefined && this.#toolPolicy.allows(tool)) {
           autoAllowed.add(call);
           continue;
         }
@@ -1869,6 +2350,15 @@ export class AgentRuntime {
         : (response.additionalContent as JsonObject | undefined);
 
       const row: JsonObject = assistantRow(response.text, toolCalls, metadata, requests);
+      // A call whose arguments the client could not use is recorded as the
+      // reference records it (round 18, thr-0055): the marker, flagged; the raw
+      // text the model sent is never stored, and the record never runs.
+      if (unusable.size > 0) {
+        row.tool_calls = (row.tool_calls as ToolCallRow[]).map((call, at) => (unusable.has(toolCalls[at]!) ? unusableCallRecord(call) : call));
+      }
+      // Nor in the provider-native items kept for the replay (G-472,
+      // thr-0056; G-494): each call item holds what its call runs with.
+      Object.assign(row, storedAsRun(row));
       if (requests.length > 0) {
         row.harness_tool_names = offered.map(tool => tool.name);
         // The steps this run has used, its children's included, which its
@@ -1905,7 +2395,11 @@ export class AgentRuntime {
           if (refs?.planLedger != null) row.harness_plan_ledger = { ...refs.planLedger };
         }
       }
-      const [recordedStep] = await recordingInRun(runId, () => thread.record([row], runId));
+      // The runtime's OWN step by identity (round 18, Lane C A16): record()
+      // may write a replaced denial BEFORE it (a step another writer
+      // recorded during the model request is superseded by this one), so the
+      // step is the last row appended, the one assistant row of the write.
+      const recordedStep = (await recordingInRun(runId, () => thread.record([row], runId, { offered: offered.map((tool) => tool.name) }))).filter((entry) => entry.message.type === 'assistant').at(-1);
       // Every result row the harness writes for this step names it (round
       // 15): a tool-call step another writer records while a call runs never
       // takes the call's result.
@@ -1921,6 +2415,16 @@ export class AgentRuntime {
             toolResultEntry(call, `Not run: model step failed (${failedFinish}).`))))], runId));
         }
         throw HarnessError.modelStepFailed(failedFinish);
+      }
+
+      // G-391.4 `continue`: a finished turn takes ONE more step for input
+      // that arrived after its last boundary, through every gate.
+      // The cancel is read FIRST (G-285): a cancelled run never takes the continue step.
+      if (toolCalls.length === 0 && schema === undefined && !continued && finishReason === 'stop'
+        && !(await run.ledger.cancelRequested()) && run.ledger.exhaustion(run.budget) === null && await this.#moreInput(session)) {
+        continued = true;
+        steps?.stepFinish(response.text);
+        continue;
       }
 
       if (toolCalls.length === 0) {
@@ -2007,6 +2511,21 @@ export class AgentRuntime {
         }
         // Answered since the step (replaced): its one outcome stands, and it never runs.
         if (!runnable.has(call)) continue;
+        // Checked again before EACH call (round 18, Lane C A19), read under
+        // the thread lock: a row written while an earlier call of the batch
+        // ran may have answered this one, and the first outcome stands. Its
+        // started row is then answered by that row: the call never runs.
+        if (stepIndex !== -1 && stepAnswers(await thread.settledReaderRows(), stepIndex)[at] === 'result') continue;
+        // G-285: read immediately before each call, so a cancel during one
+        // call refuses the next one in the same step. A call already running
+        // is never interrupted. Its started row is written, so its outcome
+        // is this refusal, recorded with the step's results.
+        if (await run.ledger.cancelRequested()) {
+          const entry = toolResultEntry(call, CANCELLED_TOOL_RESULT);
+          steps?.toolResult(call.id, entry.result, REFUSED_CALL);
+          results.push({ entry, at, started: true });
+          continue;
+        }
         if (autoAllowed.has(call)) {
           // Checked again at the moment it would run: a revoke since the step
           // began refuses it rather than letting the old answer stand.
@@ -2021,7 +2540,7 @@ export class AgentRuntime {
           this.#toolDecision('tool_auto_allowed', session, runId, call, tool, 'policy');
         }
         called.push(call.name);
-        const invoked = await this.#invoke(offered, call, inStep);
+        const invoked = await this.#invoke(offered, call, inStep, toolOffer);
         steps?.toolResult(call.id, invoked.entry.result, invoked.outcome);
         // A pending call's result is recorded when it settles, never now.
         if (invoked.pending !== true) results.push({ entry: invoked.entry, at, started: true });
@@ -2068,8 +2587,10 @@ export class AgentRuntime {
         // amended; round-17 review TS F1): a decision recorded meanwhile
         // leaves the step paused, its call waiting for the next resume, so
         // the turn stays awaiting approval (listing what is still undecided).
+        // A newer step "waits" while ANY of its approvals is unresolved
+        // (round 18, Lane C A15: pending, or decided and not yet started).
         if (pausedStepIndex(after) !== stepIndex) {
-          const stopped = pending.length > 0 ? 'parked_elsewhere' : 'replaced';
+          const stopped = unresolvedApprovalIds(after).length > 0 ? 'parked_elsewhere' : 'replaced';
           return await this.#finish(session, runId, called, stopped, text, run, stopped, false);
         }
         const own = new Set(pending);
@@ -2077,6 +2598,11 @@ export class AgentRuntime {
       }
 
       if (requests.length > 0) {
+        // G-285: a run a person cancelled does not park; it ends cancelled.
+        // Parking is noted under the cancel lock, so a cancel racing it
+        // either sees a parked run (and settles it) or is seen here.
+        if (await run.ledger.cancelRequested() || !(await session.parkRun(runId))) throw HarnessError.runCancelled();
+
         // G-360: the run stops here for a person; a plan binds the approvals
         // this turn staged, as it does when a run finishes.
         await session.planService()?.afterTurn(session);
@@ -2097,6 +2623,9 @@ export class AgentRuntime {
           }] : [])),
           stoppedBecause: null,
           awaitingTool: [],
+          injectionsCarried: (await session.pendingInjections()).length,
+          // Still paused (checked above), nothing undecided: decided, waiting for a resume.
+          decidedAwaitingResume: waiting.length === 0,
         };
       }
     }
@@ -2206,6 +2735,8 @@ export class AgentRuntime {
       pendingApprovals: [],
       stoppedBecause: null,
       awaitingTool: awaiting,
+      injectionsCarried: (await session.pendingInjections()).length,
+      decidedAwaitingResume: false,
     };
   }
 
@@ -2256,6 +2787,42 @@ export class AgentRuntime {
     };
   }
 
+  /**
+   * The tools a turn's names resolve to. A tool the MODE lists that no source
+   * supplies counts as not supplied instead of refusing the turn (G-472 E2;
+   * G-493, the reference's offer): it is simply not offered, so a paused call
+   * that names it is answered "not offered" at a resume, a new message
+   * supersedes its step, and a tool registered under that name later never
+   * revives it. On a resume any unsupplied name counts so. A name the caller
+   * adds that the mode does not list still refuses the turn
+   * (tool_not_available), as before.
+   */
+  async #resolveForTurn(names: readonly string[], session: Session, resume: boolean, listed: readonly string[]): Promise<Map<string, ResolvedTool>> {
+    let resolved: Map<string, ResolvedTool>;
+    try {
+      resolved = await this.#tools.resolveDetailed(names, session);
+    } catch (error) {
+      if (!(error instanceof HarnessError) || error.code !== 'tool_not_available') throw error;
+      const supplied = new Map<string, ResolvedTool>();
+      for (const name of names) {
+        try {
+          for (const [key, tool] of await this.#tools.resolveDetailed([name], session)) supplied.set(key, tool);
+        } catch (missing) {
+          if (!(missing instanceof HarnessError) || missing.code !== 'tool_not_available' || !(resume || listed.includes(name))) throw missing;
+        }
+      }
+      return supplied;
+    }
+    // The root registry leaves out a name nothing supplies (an agent
+    // namespace refuses it, above): a name the caller added that the mode
+    // does not list is refused here, as before.
+    if (!resume && !names.includes('*')) {
+      const refused = names.find((name) => !resolved.has(name) && !listed.includes(name));
+      if (refused !== undefined) throw HarnessError.toolNotAvailable(refused, [...new Set([...this.#tools.names(), ...resolved.keys()])].sort());
+    }
+    return resolved;
+  }
+
   async #resolveApprovals(
     session: Session,
     mode: AgentMode,
@@ -2263,8 +2830,11 @@ export class AgentRuntime {
     runId: string,
     called: string[],
     legacyDiagnosticEmitted: boolean,
+    cancelRequested: () => Promise<boolean>,
     steps?: RunStepTagger,
     alreadyLocked = false,
+    requested?: readonly string[],
+    toolOffer?: ToolOffer,
   ): Promise<HarnessTool[]> {
     // A read without the lock first: nearly every send() has nothing to resolve
     // and should not wait on the session lock to find that out.
@@ -2291,6 +2861,9 @@ export class AgentRuntime {
       // come from the same locked snapshot, and bound the continuation too.
       if (work.scope?.legacy && !legacyDiagnosticEmitted) console.warn('Pending approval has no valid stored tool scope; offering the requested tools only.');
       const bounded = offered.filter(tool => work.scope?.names.includes(tool.name) === true);
+      // The run's offer is bounded the same way (G-391.4): no tool a skill
+      // activates later can be one this scope left out.
+      toolOffer?.restrict((name) => work.scope?.names.includes(name) === true);
 
       // WRITE-AHEAD (G-387 round 15, option (i)): each approved call gets its
       // STARTED row, under the private in-run token, before it runs, and
@@ -2321,6 +2894,19 @@ export class AgentRuntime {
           const entry = { ...toolResultEntry(input, REPEATED_CALL_ID_RESULT), [NOT_RUN_KEY]: REPEATED_CALL_ID, ...(approvalId === undefined ? {} : { approval_id: approvalId }) };
           steps?.toolResult(call.id, entry.result, { ok: false, code: 'approval_denied', refused: true });
           resolved.push({ entry, at, started: false });
+        } else if (work.unsupplied.has(at) || (!offered.some((tool) => tool.name === call.name) && (requested === undefined || requested.includes(call.name)))) {
+          // A call whose tool no source supplied when its step parked (G-493)
+          // is answered the same way, whatever was decided or registered since.
+          // NOT OFFERED (G-472 E2, the reference's rule): a tool the mode lists
+          // but no source supplies to this session, or the authorizer does not
+          // offer. Answered once, here, whatever was decided, and never run: a
+          // tool registered under that name later does not revive it. (A tool
+          // the caller left out of THIS turn's names is supplied, only not
+          // requested: an approved call to it is answered as before.)
+          this.#toolDecision('tool_denied', live, runId, input, declared, 'policy');
+          const entry = toolResultEntry(input, NOT_OFFERED_RESULT);
+          steps?.toolResult(call.id, entry.result, { ok: false, code: 'tool_not_available', refused: true });
+          resolved.push({ entry, at, started: false });
         } else if (decision?.approved === true && work.unbound.has(at)) {
           // Approved for ANOTHER call (round 15): its request is bound to a
           // tool and arguments this call does not have. Denied, fail-closed.
@@ -2341,6 +2927,12 @@ export class AgentRuntime {
           this.#toolDecision('tool_approval_expired', live, runId, { ...input, arguments: {} }, declared, 'policy');
           steps?.toolResult(call.id, entry.result, { ok: false, code: 'approval_denied', refused: true });
           resolved.push({ entry, at, started: false });
+        } else if (decision?.approved === true && approvalId !== undefined && await cancelRequested()) {
+          // G-285: an approved call is still a call, and a cancel that landed
+          // since the turn began refuses it before it starts. Not run.
+          const entry = toolResultEntry(input, CANCELLED_TOOL_RESULT);
+          steps?.toolResult(call.id, entry.result, REFUSED_CALL);
+          resolved.push({ entry, at, started: false });
         } else if (decision?.approved === true && approvalId !== undefined) {
           // The started row, written only while the call is still open on its
           // step: a call a superseding write already answered (it was denied
@@ -2360,7 +2952,7 @@ export class AgentRuntime {
           }
           this.#toolDecision('tool_approved', live, runId, input, declared, 'person');
           called.push(call.name);
-          const invoked = await this.#runApproved(bounded, input);
+          const invoked = await this.#runApproved(bounded, input, toolOffer);
           steps?.toolResult(call.id, invoked.entry.result, invoked.outcome);
           resolved.push({ entry: invoked.entry, at, started: true });
         } else {
@@ -2486,6 +3078,8 @@ export class AgentRuntime {
     indices: number[];
     /** Indices (among the step's calls) of calls whose approval is bound to another call (round 15). */
     unbound: Set<number>;
+    /** Indices (among the step's calls) of calls whose tool no source supplied when the step parked (G-493). */
+    unsupplied: Set<number>;
   } | null> {
     // The rows as the readers take them: only the harness's own marks count.
     const rows = await session.thread().readerRows();
@@ -2536,6 +3130,7 @@ export class AgentRuntime {
     // A step that repeats a call id: its gated calls are open until the
     // harness settled the step.
     const settled = pairing.repeated && repeatedStepSettled(rows, stored);
+    const unsupplied = unsuppliedAtPark(rows[stored]);
 
     // A call that has a result is DONE, whatever its decision says. A call that
     // needs nobody is not this method's to run.
@@ -2552,7 +3147,9 @@ export class AgentRuntime {
       && !bindsCall(storedRequests.get(approvalId), storedCalls[index]!)).map(({ index }) => index));
 
     // The row at index i is at thread position i + 1 (Thread assigns them so).
-    return calls.length === 0 ? null : { calls, results, decisions, approvalIds, repeated: pairing.repeated, scope: approvalToolScope(rows), unusable: unusableStoredCalls(rows), ambiguous: ambiguousCalls(assistant), position: stored + 1, indices, unbound };
+    return calls.length === 0 ? null : { calls, results, decisions, approvalIds, repeated: pairing.repeated, scope: approvalToolScope(rows), unusable: unusableStoredCalls(rows), ambiguous: ambiguousCalls(assistant), position: stored + 1, indices, unbound,
+      // By identity, never by position: the view drops a host's copied calls (G-493).
+      unsupplied: new Set(open.filter(({ call, approvalId }) => unsupplied(call.id, approvalId)).map(({ index }) => index)) };
   }
 
   /**
@@ -2564,7 +3161,7 @@ export class AgentRuntime {
    * send(), and the session could never move on. The approval stands, but the
    * call does not run.
    */
-  async #runApproved(offered: readonly HarnessTool[], call: LlmToolCall): Promise<Invoked> {
+  async #runApproved(offered: readonly HarnessTool[], call: LlmToolCall, toolOffer?: ToolOffer): Promise<Invoked> {
     if (!offered.some((tool) => tool.name === call.name)) {
       return {
         entry: toolResultEntry(call, `Not run: ${call.name} is not available to this run.`),
@@ -2573,7 +3170,7 @@ export class AgentRuntime {
     }
 
     try {
-      return await this.#invoke(offered, call);
+      return await this.#invoke(offered, call, null, toolOffer);
     } catch (error) {
       if (error instanceof HarnessError && error.code === 'call_not_authorized') {
         return { entry: toolResultEntry(call, `Not run: this call to ${call.name} is not authorized.`), outcome: REFUSED_CALL };
@@ -2583,7 +3180,7 @@ export class AgentRuntime {
     }
   }
 
-  async #invoke(offered: readonly HarnessTool[], call: LlmToolCall, inStep: InStep | null = null): Promise<Invoked> {
+  async #invoke(offered: readonly HarnessTool[], call: LlmToolCall, inStep: InStep | null = null, toolOffer?: ToolOffer): Promise<Invoked> {
     const tool = offered.find((candidate) => candidate.name === call.name);
 
     if (tool === undefined) {
@@ -2593,10 +3190,17 @@ export class AgentRuntime {
       );
     }
 
+    // Renewed before every tool call (round 18): a run that lost its lease
+    // runs no further tool.
+    const active = activeTurns.getStore();
+    if (active !== undefined) await this.#leases.get(active.runId)?.();
+
     // Each call gets its own refusal cell: a gate inside the tool (a subagent
     // the tree would not run, a refused task completion) says so there, and
     // nothing another call, run or session does can reach it.
-    const settled = await settleWithRefusalScope(async () => await tool.handle(call.arguments));
+    // While it runs, a successful skill_read inside it is this run's (G-391.4).
+    const skillRead = toolOffer === undefined ? null : (skill: string): void => { toolOffer.read(skill); };
+    const settled = await settleWithRefusalScope(async () => await inRunTool(skillRead, async () => await tool.handle(call.arguments)));
 
     if (settled.ok) {
       const result = settled.value;
@@ -2812,6 +3416,10 @@ export class AgentRuntime {
     budgetStop = true,
   ): Promise<AgentResponse> {
     await session.completeRun(runId, finishReason, called);
+    // G-285: a cancel set before the run's end (its last step included)
+    // turned it cancelled, under the cancel lock: the caller's catch
+    // announces run.cancelled instead of run.finished. Its answer is kept.
+    if (await session.runWasCancelled(runId)) throw HarnessError.runCancelled();
     // Released BEFORE the event, as on the failure path (round 13): settling
     // never throws (each settle reports its own failure by class name).
     try {
@@ -2820,6 +3428,9 @@ export class AgentRuntime {
       // The hold stays and only over-charges until it expires.
     }
     const stop = stoppedBecause === null || !budgetStop ? null : run.ledger.stopCode(run.budget);
+    // Injected messages the turn ended before delivering (G-391.4): still in
+    // the inbox, and the next turn opens with them.
+    const carried = (await session.pendingInjections()).length;
     this.#events?.emit({
       type: 'run.finished',
       runId,
@@ -2829,6 +3440,7 @@ export class AgentRuntime {
       steps: run.ledger.steps,
       costUsd: run.ledger.unmeteredRuns > 0 ? null : run.ledger.costUsd,
       at: new Date().toISOString(),
+      injectionsCarried: carried,
       ...(session.agent === null ? {} : { harnessAgent: session.agent }),
     });
 
@@ -2841,6 +3453,8 @@ export class AgentRuntime {
       pendingApprovals: [],
       stoppedBecause,
       awaitingTool: [],
+      injectionsCarried: carried,
+      decidedAwaitingResume: false,
     };
     if (stop !== null) STOPS.set(response, stop);
 
@@ -2997,6 +3611,15 @@ function dueCalls(record: JsonObject, now: number): number {
  */
 async function settleIfDone(session: Session, record: JsonObject, now: () => number, cancelled?: CancelledListener, opened?: () => void): Promise<{ record: JsonObject | null; resume: ResumeTarget | null }> {
   if (!recordCalls(record).every(callSettled) || typeof record.step_position !== 'number') return { record, resume: null };
+  const runtime = session.planRuntime();
+  const runId = typeof record.run_id === 'string' ? record.run_id : null;
+  const settle = () => settleHeldStep(session, record, now, cancelled, opened);
+
+  return runtime === null || runId === null ? settle() : runtime.asHeldRun(session, runId, settle);
+}
+
+/** settleIfDone() once every call has settled, under the held run's lease. */
+async function settleHeldStep(session: Session, record: JsonObject, now: () => number, cancelled?: CancelledListener, opened?: () => void): Promise<{ record: JsonObject | null; resume: ResumeTarget | null }> {
   const resumes = await settleRecord(session, record, now);
   if (record.cancel_requested === true) {
     const runId = typeof record.run_id === 'string' ? record.run_id : null;
@@ -3244,11 +3867,20 @@ function assertPending(rows: readonly JsonObject[], given: readonly ApprovalDeci
 
 /** Writes the decisions and returns them as RECORDED (a repeated-id step's as denials). */
 async function writeDecisionsIn(session: Session, given: readonly ApprovalDecision[], context?: RunContext): Promise<ApprovalDecision[]> {
+  // Taken under the session lock, before anything is read (G-472): the
+  // decision row lands only while no later holder of the lock has taken a
+  // fence of its own, so a holder whose lock lapsed writes nothing.
+  const fence = await session.takeWriteFence();
   // G-391.6 A: no decision while the turn waits on a tool, before anything is written.
   const runtime = session.planRuntime();
   await assertNotAwaitingTool(session, () => runtime?.pendingNow() ?? Math.floor(Date.now() / 1000), runtime?.pendingCancelled(session));
   const rows = (await session.thread().readerRows());
   assertPending(rows, given);
+  // Settled-cancelled, never pending: a cancelled run never resumes (G-285).
+  // Every decision on it, a denial included, is refused with nothing written.
+  for (const decision of given) {
+    if (await session.approvalCancelled(decision.approvalId)) throw HarnessError.approvalCancelled(decision.approvalId);
+  }
   // A step whose call ids repeat runs none of its gated calls (G-392), so
   // every decision on it is RECORDED as a denial with that reason (round
   // 13, as the PHP reference records it): what the thread says was decided
@@ -3273,7 +3905,7 @@ async function writeDecisionsIn(session: Session, given: readonly ApprovalDecisi
     approval_id: decision.approvalId,
     approved: decision.approved,
     reason: decision.reason ?? null,
-  })))], run?.id ?? null, { guard: (now) => assertPending(now, given) });
+  })))], run?.id ?? null, { guard: (now) => assertPending(now, given), fence });
 
   // A plan held on one of these approvals reads the decision from the thread,
   // before the run resumes (G-360).
@@ -3347,6 +3979,8 @@ async function actionability(session: Session, rows: readonly JsonObject[], cont
   const membership = RunTrees.membershipOf(session, 'decision', context, saved ?? { tree: tail?.tree ?? null, planLedger: null }, await session.childDepth());
   if (membership.depth >= MAX_DEPTH) return { reason: 'depth', depth: membership.depth };
   if (execution === undefined) return null;
+  // A person's cancel of a run the context watches is read first (G-285).
+  await execution.ledger.cancelRequested();
   if (execution.ledger.cancelled) return { reason: 'cancelled', depth: membership.depth };
   // Acting on a denial runs nothing, so a batch of denials only is not
   // refused for a spent time limit; a cancelled context still refuses it,
@@ -3495,5 +4129,25 @@ function ungatedAnswers(rows: readonly JsonObject[], mode: AgentMode): JsonObjec
   const open = unansweredUngatedCalls(rows, (name) => mode.needsApproval(name));
   if (open.length === 0) return [];
   const calls = stepCalls(rows[step]);
-  return [answeringStep(toolResultRow(open.map((at) => interruptedEntry(calls[at]!))) as unknown as JsonObject, step + 1)];
+  // A call whose tool no source supplied when its step parked (G-493) is not offered.
+  const unsupplied = unsuppliedAtPark(rows[step]);
+  return [answeringStep(toolResultRow(open.map((at) => (unsupplied(typeof calls[at]!.id === 'string' ? calls[at]!.id as string : '') ? notOfferedEntry(calls[at]!) : interruptedEntry(calls[at]!)))) as unknown as JsonObject, step + 1)];
+}
+
+/** Whether an error is the harness's own run_cancelled, read guarded: a code getter that throws, or an object whose prototype read throws, is not a cancel. */
+function cancelCodeOf(error: unknown): boolean {
+  try {
+    return error instanceof HarnessError && error.code === 'run_cancelled';
+  } catch {
+    return false;
+  }
+}
+
+/** Whether this run reads a real cancel: its durable flag or its tree's, or its own ledger. A failed read is no cancel. */
+async function cancelReallyRequested(session: Session, runId: string, run: RunContext): Promise<boolean> {
+  try {
+    return await session.cancelRequestedFor(runId) || await run.ledger.cancelRequested();
+  } catch {
+    return false;
+  }
 }
