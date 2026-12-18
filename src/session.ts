@@ -433,7 +433,7 @@ export class Session {
     // The runner's address for a child, whatever was or was not saved with
     // it (an earlier release saved less), else its DURABLE child records.
     // Never a run context or a run slot: a host resuming a parked child
-    // supplies none, and is still resuming a child (G-479, the reference's
+    // supplies none, and is still resuming a child (the reference's
     // Session::isLinkedChild()).
     return this.scope.includes('::sub::') || (await this.childBinding()) !== null || (await this.childRefs()) !== null;
   }
@@ -969,7 +969,7 @@ export class Session {
       const kept: JsonObject = {};
       let count = 0;
       // One run that ended failed while resolving approvals the thread is
-      // still parked on is never dropped either (G-500), the NEWEST, ONE per
+      // still parked on is never dropped either, the NEWEST, ONE per
       // parked run however many there are: its failed mark is what keeps
       // those approvals from running on a later resume, and a flood of
       // failed resolvers (forged or not) keeps the record bounded.
@@ -1075,7 +1075,7 @@ export class Session {
     // A runner start's run (G-387 round 9) is provisional until its task
     // row: it keeps the run the session had, which run() reads until then.
     const prior = provisional ? await this.#currentRun() : null;
-    // The run this one continues (G-500): the run the slot held, when that
+    // The run this one continues: the run the slot held, when that
     // run had stopped. Read when an approval's run has no record left. A run
     // parked on approvals stays `running` in this port (send() returns
     // awaiting_approval without closing it), so the thread's paused step
@@ -1561,7 +1561,7 @@ export class Session {
     try {
       await this.#finishRun(id, 'failed', { failure });
     } finally {
-      // Kept DURABLY by run id beside its run tree (G-500): an approval
+      // Kept DURABLY by run id beside its run tree: an approval
       // decided into this run never runs on a later resume, whatever the
       // thread kept of the failed run's own answers.
       await this.#updateRunRecord(id, { ended: 'failed' });
@@ -1572,7 +1572,7 @@ export class Session {
 
   /**
    * Whether the approvals asked in run `askedRunId` were decided into a run
-   * that has since ended failed (G-500): the asking run itself, or a run that
+   * that has since ended failed: the asking run itself, or a run that
    * took up resolving them (rememberResolving()). Read from the durable run
    * record, or from the run slot while it still holds that run.
    *
@@ -1591,7 +1591,7 @@ export class Session {
 
   /**
    * Whether the approvals asked in run `askedRunId` cannot be accounted for
-   * by run `runId`, about to run one (G-500), so it must not: the asking run
+   * by run `runId`, about to run one, so it must not: the asking run
    * has no record left and is not the run `runId` continues, or another run
    * already took them up (and, the step still being open, did not finish
    * them).
@@ -1619,7 +1619,7 @@ export class Session {
   /**
    * Record DURABLY, before it runs any of them, that run `runId` is
    * resolving the approvals asked in run `askedRunId`, and on the asking run
-   * that `runId` took them up (G-500): if it then ends failed, those
+   * that `runId` took them up: if it then ends failed, those
    * approvals end with it, and no other run takes them up.
    *
    * @internal Written by the runtime before an approved call runs.

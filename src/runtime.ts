@@ -323,24 +323,24 @@ interface Stepping {
 interface Invoked {
   entry: ToolResultEntry;
   outcome: ToolCallOutcome;
-  /** A linked child's approved call the policy now refuses (G-479): the run fails with it. */
+  /** A linked child's approved call the policy now refuses: the run fails with it. */
   revoked?: HarnessError;
 }
 
 /**
  * The result of each call of a step after a linked child's refused approved
- * call (G-479): not run, because the child's run ended at that refusal. One
+ * call: not run, because the child's run ended at that refusal. One
  * fixed text in every language.
  */
 const CHILD_RUN_REVOKED_RESULT = 'Not run: an earlier call in this step was refused by the tool authorization policy, and the subagent run ended.';
 
 /**
  * The result of an approved call whose approval was decided into a run that
- * has since ended failed (G-500): never run on it. One fixed text in every
+ * has since ended failed: never run on it. One fixed text in every
  * language.
  */
 const FAILED_RUN_APPROVAL_RESULT = 'Not run: the run this call was approved in ended failed.';
-/** What an approved call reads when the run it was approved in cannot be accounted for (G-500). */
+/** What an approved call reads when the run it was approved in cannot be accounted for. */
 const UNACCOUNTED_APPROVAL_RESULT = 'Not run: the run this call was approved in cannot be accounted for.';
 
 const REFUSED_CALL: ToolCallOutcome = { ok: false, code: 'tool_call_refused', refused: true };
@@ -2371,17 +2371,17 @@ export class AgentRuntime {
       const resolved: { entry: ToolResultEntry; at: number; started: boolean }[] = [];
       // A linked CHILD, by its durable link and never by a run context (a
       // host resuming a parked child supplies none): its tools are a grant
-      // from the parent, and a refusal withdraws it (G-479).
+      // from the parent, and a refusal withdraws it.
       const child = await live.isLinkedChild();
       let revoked: HarnessError | null = null;
-      // The run each approval was decided into (G-500): the run that asked
+      // The run each approval was decided into: the run that asked
       // it (the run that recorded the step), or a run that took up resolving
       // it (rememberResolving, written before its first approved call runs).
       // If either has since ended FAILED, the step's approvals never run,
       // whether or not the failed run's answers were written: read from the
       // durable run record. Only a step the runtime wrote names its run
       // (readerRows marks it, the reference's Thread::stepRunId): a run id a
-      // host wrote is never a trust signal (G-387 round 16), so a host's step
+      // host wrote is never a trust signal, so a host's step
       // or a legacy child's resumes as before.
       const stepRow = (await thread.readerRows())[work.position - 1];
       const stepEntry = stepRow?.harness === true ? (await thread.messages()).find((entry) => entry.position === work.position) : undefined;
@@ -2456,11 +2456,11 @@ export class AgentRuntime {
           steps?.toolResult(call.id, entry.result, { ok: false, code: 'approval_denied', refused: true });
           resolved.push({ entry, at, started: false });
         } else if (decision?.approved === true && approvalId !== undefined && revoked !== null) {
-          // The child's run ends at the refused call (G-479): no later
+          // The child's run ends at the refused call: no later
           // approved call of the step runs, now or on a later resume, and each
           // is answered so none stays open to be resumed. A call the person
-          // denied keeps that denial, and its one event, as the person's
-          // (G-500): only a call that would otherwise run is answered here.
+          // denied keeps that denial, and its one event, as the person's:
+          // only a call that would otherwise run is answered here.
           this.#toolDecision('tool_denied', live, runId, input, declared, 'policy');
           const entry = toolResultEntry(input, CHILD_RUN_REVOKED_RESULT);
           steps?.toolResult(call.id, entry.result, { ok: false, code: 'tool_call_refused', refused: true });
@@ -2473,7 +2473,7 @@ export class AgentRuntime {
           resolved.push({ entry, at, started: false });
         } else if (decision?.approved === true && approvalId !== undefined) {
           // An approval decided into a run that has since ended FAILED never
-          // runs (G-500); nor one whose run cannot be accounted for: its
+          // runs; nor one whose run cannot be accounted for: its
           // record is lost, trimmed or edited and this run does not provably
           // continue the run that asked it, or another run took it up. Each
           // is answered and never run, with no tool_denied (the reference's).
@@ -2558,7 +2558,7 @@ export class AgentRuntime {
           return [own.length === 0 ? row : answeringStep(row, work.position)];
         },
       }));
-      // Thrown only once the step's outcomes are recorded (G-479): the calls
+      // Thrown only once the step's outcomes are recorded: the calls
       // that ran keep their results, and nothing is left open. The run fails
       // here, before any further provider request.
       if (revoked !== null) throw revoked;
@@ -2728,7 +2728,7 @@ export class AgentRuntime {
    * send(), and the session could never move on. The approval stands, but the
    * call does not run.
    *
-   * In a linked CHILD (`child`) a refusal also ends the run (G-479): the
+   * In a linked CHILD (`child`) a refusal also ends the run: the
    * refusal is recorded the same way, and handed back as `revoked` for the
    * caller to throw once the step's outcomes are written. The parent granted
    * the child its tools; the refusal withdraws that grant, and is not a
