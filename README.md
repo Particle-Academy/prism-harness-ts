@@ -487,7 +487,10 @@ argument field its exact type carries as `"]"`: `input` on a `tool_use`
 block, `arguments` on a `function_call` item. Every other key of it is
 dropped, at any depth. A `server_tool_use` or `mcp_tool_use` block naming a
 refused call, or an item naming one whose `name` is not text, is not stored
-at all, and neither is the result paired with it. An object that names the
+at all, and neither is the result paired with it. When that block was the
+refused call's own item, the runtime's record of the call stays refused and
+is marked `harness_provider_tool`; the call and its answer are then never
+sent back to a provider. An object that names the
 call anywhere in `additional_content`, inside a wrapper or under any other
 key, is stored the same way, and a call named beside a refused one in such an
 object is refused with it. Every row is judged in the JSON form it is

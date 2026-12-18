@@ -865,8 +865,16 @@ function requestView$(rows: readonly JsonObject[]): JsonObject[] {
 }
 
 /**
+ * Whether a call on a row is flagged as a provider's own server or MCP tool
+ * use: only on a row the harness wrote, only as its own key, only as true.
+ */
+function isProviderToolCall(row: JsonObject, call: JsonValue): boolean {
+  return row.harness === true && isObject(call) && Object.hasOwn(call, PROVIDER_TOOL_KEY) && call[PROVIDER_TOOL_KEY] === true;
+}
+
+/**
  * The placed rows without any call the harness flagged as a provider's own
- * server or MCP tool use (PROVIDER_TOOL_KEY), nor any result answering one:
+ * server or MCP tool use (isProviderToolCall()), nor any result answering one:
  * such a call is never sent back as a client call, and no answer is sent for
  * it. A result row left with no result is not sent, nor an assistant row left
  * with no call, no text and no provider items.
@@ -876,15 +884,15 @@ function withoutProviderToolCalls(rows: readonly JsonObject[]): JsonObject[] {
   for (const row of rows) {
     if (row.type !== 'assistant' || !Array.isArray(row.tool_calls)) continue;
     for (const call of row.tool_calls) {
-      if (!isObject(call) || call[PROVIDER_TOOL_KEY] !== true) continue;
-      for (const name of [call.id, call.result_id]) if (typeof name === 'string' && name !== '') ids.add(name);
+      if (!isProviderToolCall(row, call)) continue;
+      for (const name of [(call as JsonObject).id, (call as JsonObject).result_id]) if (typeof name === 'string' && name !== '') ids.add(name);
     }
   }
   if (ids.size === 0) return [...rows];
   const out: JsonObject[] = [];
   for (const row of rows) {
     if (row.type === 'assistant' && Array.isArray(row.tool_calls)) {
-      const calls = row.tool_calls.filter((call) => !(isObject(call) && call[PROVIDER_TOOL_KEY] === true));
+      const calls = row.tool_calls.filter((call) => !isProviderToolCall(row, call));
       if (calls.length === row.tool_calls.length) { out.push(row); continue; }
       const additional = isObject(row.additional_content) ? row.additional_content : {};
       const items = ITEM_LISTS.some((list) => Array.isArray(additional[list]) && (additional[list] as JsonValue[]).length > 0);

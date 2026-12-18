@@ -14,12 +14,19 @@
   stored, nor is an item naming one whose `name` is not text. The result
   paired with it (the block whose `tool_use_id` is its id) is left out with
   it, so nothing is stored unpaired.
+- When such a block is a refused call's own item, the call's stored record
+  stays refused and is marked `harness_provider_tool: true`. On a row the
+  harness wrote, that call and every result answering it are left out of
+  every request, so a provider's own tool is never sent back as a client
+  call. The mark is read only as an own key, only when it is exactly `true`,
+  and never on a host's row.
 - This applies to every object in `additional_content` that names the call,
   under any key and inside wrappers, not only the three item lists. A call
   named beside a refused one in such an object is refused with it, so a
   stored row seals to itself.
-- A refused call's row keeps its id, name, result and reasoning ids, `"]"`
-  and its `arguments_malformed` flag; any other key on it is not stored.
+- A refused call's row keeps its id, name, result and reasoning ids, `"]"`,
+  its `arguments_malformed` flag and the harness's `harness_provider_tool`
+  mark; any other key on it is not stored.
 - Every row is judged, sealed and stored as one JSON form, taken once. A
   `toJSON`, a getter, a proxy or a class instance counts as what it
   serialises to. A value that cannot be serialised is refused before
