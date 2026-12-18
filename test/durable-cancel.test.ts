@@ -15,6 +15,7 @@ import {
   RunContext,
   SubagentRunner,
   ToolRegistry,
+  pendingTool,
   recordApproval,
   recordDecisions,
   type HarnessEvent,
@@ -49,7 +50,7 @@ afterEach(async () => {
 });
 
 const REFUSAL = 'Not run: the run was cancelled.';
-const WATCHED = new Set(['run.cancel_requested', 'run.cancelled', 'run.finished', 'run.failed']);
+const WATCHED = new Set(['run.cancel_requested', 'run.cancelled', 'run.finished', 'run.failed', 'run.pending_tool_settled']);
 
 type Call = [string, JsonObject];
 type Path = 'send' | 'streamSteps' | 'sendStructured';
@@ -76,6 +77,12 @@ class Rig {
   events: HarnessEvent[] = [];
   readonly ran = { search: 0, weather: 0 };
   readonly during: { search?: () => Promise<void> } = {};
+  /** The capabilities `write_report` handed out, in order. */
+  readonly capabilities: string[] = [];
+  /** `write_report`'s deadline, in seconds. */
+  reportDeadline = 900;
+  /** Seconds added to the clock pending tools read. */
+  skew = 0;
   /**
    * Called (once, until it returns true) when a store of this rig reads a
    * session's durable cancel flag, before the read: the moment a run checks
@@ -86,16 +93,20 @@ class Rig {
   readonly runtime: AgentRuntime;
   readonly harness: PrismHarness;
   readonly modes: ModeRegistry;
+  /** The worker runtime's event bus. */
+  readonly bus: HarnessEvents;
   #call = 0;
 
   private constructor(readonly directory: string, readonly options: RigOptions) {
     this.modes = Rig.modes(options);
     const tools = Rig.tools(this);
     const events = this.#listener();
+    this.bus = events;
     this.runtime = new AgentRuntime({
       modes: this.modes,
       tools,
       events,
+      now: () => Date.now() / 1000 + this.skew,
       client: async (request) => {
         this.requests.push(request);
         await this.onRequest?.(this.requests.length);
@@ -162,7 +173,16 @@ class Rig {
         },
       })
       // A tool whose own result says exactly what the harness's cancel refusal says.
-      .register({ name: 'mimic', handle: () => REFUSAL });
+      .register({ name: 'mimic', handle: () => REFUSAL })
+      // A tool that outlasts its turn: it hands out a capability and goes pending.
+      .register({
+        name: 'write_report',
+        handle: () => {
+          if (rig === null) throw new Error('The web process never runs a tool.');
+
+          return pendingTool({ start: (capability: string) => { rig.capabilities.push(capability); }, deadlineSeconds: rig.reportDeadline });
+        },
+      });
   }
 
   #listener(): HarnessEvents {
@@ -198,6 +218,7 @@ class Rig {
       modes: Rig.modes(this.options),
       tools: Rig.tools(null),
       events: this.#listener(),
+      now: () => Date.now() / 1000 + this.skew,
       client: async () => { throw new Error('The web process never calls a model.'); },
     }) : undefined;
 
@@ -1308,5 +1329,260 @@ describe('durable cancel under the run lease (G-285 with G-414)', () => {
     const state = await r.web().state();
     expect(typeof (state.run as JsonObject).parked_at).toBe('string');
     expect(state.model).toBe('model-another-worker-chose');
+  });
+});
+
+// A run waiting on a tool that outlasts its turn, cancelled through its RUN
+// TREE, announces run.cancelled exactly once, whichever of its tool's
+// completion, its expiry or a new request settles it, and never again on a
+// later completion, expiry or cancel. A run cancelled directly announces at
+// its cancel, and never a second time. The titles are the PHP reference's.
+describe('a cancelled run waiting on its tools is announced once', () => {
+  /** A root waiting on `write_report`, with a subagent child parked on an approval: one run tree. */
+  async function awaitingRoot(r: Rig): Promise<[string, string]> {
+    r.calls([['run_op', { task: 'Run the billing Op' }]]);
+    r.calls([['weather', { city: 'Detroit' }]]);
+    r.calls([['write_report', { topic: 'billing' }]]);
+    await r.runtime.send(r.worker(), 'go');
+
+    const root = await r.runId();
+    const child = await r.runId('Ada', 'chat::sub::run_op');
+    expect(await r.web().runStatus(root)).toBe('awaiting_tool');
+    expect(child).not.toBe(root);
+    expect(await r.pending(r.worker('Ada', 'chat::sub::run_op'))).toHaveLength(1);
+    expect(r.capabilities).toHaveLength(1);
+    r.events = [];
+
+    return [root, child];
+  }
+
+  async function rig(): Promise<Rig> {
+    return Rig.make({ modes: delegating({ tools: ['write_report', 'run_op'] }, { tools: ['weather'], requires_approval: ['weather'] }) });
+  }
+
+  /** How many events of `type` name this run. */
+  function count(r: Rig, type: string, runId: string): number {
+    return r.events.filter((event) => event.type === type && field(event, 'runId') === runId).length;
+  }
+
+  const cancelled = (r: Rig, runId: string): number => count(r, 'run.cancelled', runId);
+  const settled = (r: Rig, runId: string): number => count(r, 'run.pending_tool_settled', runId);
+  const childWeb = (r: Rig): Session => r.web('Ada', true, 'chat::sub::run_op');
+
+  async function newRequest(r: Rig): Promise<void> {
+    r.text('A new request.');
+    await r.runtime.send(r.worker(), 'Something else').catch(() => undefined);
+  }
+
+  /** Hold Ada's chat cancel lock from a store instance of its own, as another process would. */
+  async function holdCancelLock(r: Rig): Promise<{ release: () => void; done: Promise<void> }> {
+    const store = new FileSessionStore(join(r.directory, 'ephemeral'));
+    let release!: () => void;
+    let held!: () => void;
+    const gate = new Promise<void>((done) => { release = done; });
+    const acquired = new Promise<void>((done) => { held = done; });
+    const done = store.withLock(`${r.web().key()}:cancel-lock`, async () => { held(); await gate; }, 60, 0);
+    await acquired;
+
+    return { release, done };
+  }
+
+  it('announces RunCancelled once for a waiting root whose run tree is cancelled, when its tool completes', async () => {
+    const r = await rig();
+    const [root, child] = await awaitingRoot(r);
+
+    expect(await cancel(childWeb(r), child)).toBe('ok');
+    expect(cancelled(r, child)).toBe(1);
+
+    expect(await r.worker().completeTool(r.capabilities[0]!, 'The report.')).toBe('already_done');
+    expect(await r.web().runStatus(root)).toBe('cancelled');
+    expect(cancelled(r, root)).toBe(1);
+
+    // Never a second: a late completion, an expiry, a re-cancel.
+    r.skew = 3600;
+    expect(await r.worker().completeTool(r.capabilities[0]!, 'Again.')).not.toBe('ok');
+    await r.worker().expirePendingTools();
+    expect(await cancel(r.web(), root)).toBe('not-running');
+    expect(cancelled(r, root)).toBe(1);
+    expect(cancelled(r, child)).toBe(1);
+    expect(r.ran.weather).toBe(0);
+  });
+
+  it('announces RunCancelled once for a waiting root whose run tree is cancelled, when its tool expires', async () => {
+    const r = await rig();
+    r.reportDeadline = 60;
+    const [root, child] = await awaitingRoot(r);
+    expect(await cancel(childWeb(r), child)).toBe('ok');
+
+    r.skew = 120;
+    await r.worker().expirePendingTools();
+    expect(await r.web().runStatus(root)).toBe('cancelled');
+    expect(cancelled(r, root)).toBe(1);
+
+    // The completion that raced the expiry, landing after it: nothing more.
+    await r.worker().completeTool(r.capabilities[0]!, 'Too late.');
+    await r.worker().expirePendingTools();
+    expect(cancelled(r, root)).toBe(1);
+  });
+
+  it('announces RunCancelled once for a waiting root whose run tree is cancelled, when a new request settles it', async () => {
+    const r = await rig();
+    const [root, child] = await awaitingRoot(r);
+    expect(await cancel(childWeb(r), child)).toBe('ok');
+
+    await newRequest(r);
+    expect(cancelled(r, root)).toBe(1);
+
+    await r.worker().completeTool(r.capabilities[0]!, 'Too late.');
+    expect(cancelled(r, root)).toBe(1);
+  });
+
+  it('announces RunCancelled once when a waiting root is re-cancelled after its run tree was cancelled', async () => {
+    const r = await rig();
+    const [root, child] = await awaitingRoot(r);
+    expect(await cancel(childWeb(r), child)).toBe('ok');
+
+    // The tree already holds the cancel: the root's own cancel adds nothing,
+    // and the run still ends announced exactly once when its tool settles.
+    await cancel(r.web(), root);
+    await cancel(r.web(), root);
+    await r.worker().completeTool(r.capabilities[0]!, 'The report.');
+    await cancel(r.web(), root);
+    expect(await r.web().runStatus(root)).toBe('cancelled');
+    expect(cancelled(r, root)).toBe(1);
+  });
+
+  it('announces RunCancelled once for a waiting root cancelled directly, whatever settles it afterwards', async () => {
+    const r = await rig();
+    const [root] = await awaitingRoot(r);
+
+    expect(await cancel(r.web(), root)).toBe('ok');
+    expect(cancelled(r, root)).toBe(1);
+    await r.worker().completeTool(r.capabilities[0]!, 'The report.');
+    r.skew = 3600;
+    await r.worker().expirePendingTools();
+    expect(await cancel(r.web(), root)).toBe('not-running');
+    expect(await r.web().runStatus(root)).toBe('cancelled');
+    expect(cancelled(r, root)).toBe(1);
+  });
+
+  it('announces RunCancelled once for a waiting root cancelled directly while its session is busy', async () => {
+    const r = await rig();
+    const [root] = await awaitingRoot(r);
+
+    const outcome = await r.worker().lock(async () => cancel(r.web(), root), 30, 0);
+    expect(outcome).toBe('ok');
+    expect(cancelled(r, root)).toBe(1);
+    await r.worker().completeTool(r.capabilities[0]!, 'The report.');
+    await r.worker().completeTool(r.capabilities[0]!, 'Again.');
+    expect(await r.web().runStatus(root)).toBe('cancelled');
+    expect(cancelled(r, root)).toBe(1);
+  });
+
+  // The section that ends a waiting run and claims its run.cancelled takes
+  // the cancel lock ONCE and is not re-entrant: another holder of that lock
+  // (a second store instance, another process) makes it wait, and while it
+  // is held past the wait it is refused, ending nothing and announcing nothing.
+  it('makes the waiting root\'s end wait for a cancel lock another instance holds, then announces it once', async () => {
+    const r = await rig();
+    const [root, child] = await awaitingRoot(r);
+    expect(await cancel(childWeb(r), child)).toBe('ok');
+
+    const holder = await holdCancelLock(r);
+    const timer = setTimeout(holder.release, 1000);
+    const started = performance.now();
+    try {
+      await r.worker().completeTool(r.capabilities[0]!, 'The report.');
+    } finally {
+      clearTimeout(timer);
+      holder.release();
+      await holder.done;
+    }
+
+    // An uncontended settle takes a fraction of that second.
+    expect(performance.now() - started).toBeGreaterThan(900);
+    expect(await r.web().runStatus(root)).toBe('cancelled');
+    expect(cancelled(r, root)).toBe(1);
+  });
+
+  it('refuses the waiting root\'s end while another instance holds the cancel lock, ending and announcing nothing', async () => {
+    const r = await rig();
+    const [root, child] = await awaitingRoot(r);
+    expect(await cancel(childWeb(r), child)).toBe('ok');
+
+    const holder = await holdCancelLock(r);
+    let refused: unknown = null;
+    try {
+      await r.worker().completeTool(r.capabilities[0]!, 'The report.');
+    } catch (error) {
+      refused = error;
+    } finally {
+      holder.release();
+      await holder.done;
+    }
+
+    // The calls were settled and recorded: their events fire, the end does not.
+    expect(code(refused)).toBe('session_locked');
+    expect(await r.web().runStatus(root)).toBe('awaiting_tool');
+    expect(settled(r, root)).toBe(1);
+    expect(cancelled(r, root)).toBe(0);
+
+    // Once the lock is free, the next settle ends it, announced once.
+    r.skew = 3600;
+    await r.worker().expirePendingTools();
+    await newRequest(r);
+    expect(cancelled(r, root)).toBe(1);
+    expect(settled(r, root)).toBe(1);
+  }, 30_000);
+
+  it('announces RunCancelled once for a waiting root whose run tree is cancelled, even when what follows its end fails', async () => {
+    const r = await Rig.make({ plans: true, modes: delegating({ tools: ['write_report', 'run_op'] }, { tools: ['weather'], requires_approval: ['weather'] }) });
+    const [root, child] = await awaitingRoot(r);
+    expect(await cancel(childWeb(r), child)).toBe('ok');
+
+    // The plan reconcile after the end fails (as a lost lease makes it).
+    const afterTurn = vi.spyOn(Plans.prototype, 'afterTurn').mockRejectedValue(new Error('The plan reconcile failed.'));
+    let failed: string | null = null;
+    try {
+      await r.worker().completeTool(r.capabilities[0]!, 'The report.');
+    } catch (error) {
+      failed = error instanceof Error ? error.message : String(error);
+    } finally {
+      afterTurn.mockRestore();
+    }
+
+    expect(failed).toBe('The plan reconcile failed.');
+    expect(await r.web().runStatus(root)).toBe('cancelled');
+    expect(cancelled(r, root)).toBe(1);
+
+    // Never a second, and never lost: a later completion, expiry or request.
+    r.skew = 3600;
+    await r.worker().completeTool(r.capabilities[0]!, 'Again.');
+    await r.worker().expirePendingTools();
+    await newRequest(r);
+    expect(cancelled(r, root)).toBe(1);
+  });
+
+  // A listener never breaks what it observes here (HarnessEvents.emit), so
+  // the completion itself succeeds; the order and the end are what is checked.
+  it('announces a run-tree-cancelled waiting root\'s settled calls before its RunCancelled, and RunCancelled whatever their listener throws', async () => {
+    const r = await rig();
+    const [root, child] = await awaitingRoot(r);
+    expect(await cancel(childWeb(r), child)).toBe('ok');
+    const warn = vi.spyOn(process, 'emitWarning').mockImplementation(() => undefined);
+    r.bus.listen((event) => {
+      if (event.type === 'run.pending_tool_settled') throw new Error('A settled listener failed.');
+    });
+
+    try {
+      expect(await r.worker().completeTool(r.capabilities[0]!, 'The report.')).toBe('already_done');
+    } finally {
+      warn.mockRestore();
+    }
+    const order = r.events.filter((event) => (event.type === 'run.pending_tool_settled' || event.type === 'run.cancelled') && field(event, 'runId') === root)
+      .map((event) => event.type);
+
+    expect(order).toEqual(['run.pending_tool_settled', 'run.cancelled']);
+    expect(await r.web().runStatus(root)).toBe('cancelled');
   });
 });
