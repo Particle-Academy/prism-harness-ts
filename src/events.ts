@@ -229,7 +229,7 @@ export interface RunFailed extends HarnessAgentTag {
   at: string;
 }
 
-/** One provider/model binding on the wire (G-391.6): never a credential. */
+/** One provider/model binding on the wire: never a credential. */
 export interface FallbackBindingWire {
   provider: string;
   model: string;
@@ -238,10 +238,10 @@ export interface FallbackBindingWire {
 
 /**
  * A step's call failed on an availability failure and the step is being
- * tried on the next binding the host listed (G-391.6).
+ * tried on the next binding the host listed.
  *
  * `reason` is `rate_limited`, `overloaded`, `server_error`, `connection` or
- * `stalled` (reserved for G-391.5; nothing produces it yet). A switch loses
+ * `stalled` (reserved; nothing produces it yet). A switch loses
  * the provider's prompt cache: `cacheLost` says so. `primaryMayStillBill` is
  * true only for `stalled`, so a ledger counts both calls.
  */
@@ -260,7 +260,7 @@ export interface RunFellBack extends HarnessAgentTag {
 }
 
 /**
- * A listed binding was passed over for a step (G-391.6):
+ * A listed binding was passed over for a step:
  * `non_portable_content` (the conversation carries a provider file id, and
  * nothing is re-uploaded) or `limit_exhausted` (a window read for its account
  * and provider is empty and not yet reset).
@@ -278,7 +278,7 @@ export interface RunFallbackSkipped extends HarnessAgentTag {
 
 /**
  * A run's step started a tool that outlasts the turn, and the run is waiting
- * for it (G-391.6 A). Its run status is `awaiting_tool`; `run.finished` is NOT
+ * for it. Its run status is `awaiting_tool`; `run.finished` is NOT
  * emitted. The ids of the pending calls and the latest deadline (unix
  * seconds); never a capability, never a hash.
  */
@@ -321,7 +321,7 @@ export interface RunPendingToolSettled extends HarnessAgentTag {
 
 /**
  * A run that had ALREADY ENDED (failed or completed) while its step was held
- * had its held tools cancelled (G-391.6 A): their calls are settled and
+ * had its held tools cancelled: their calls are settled and
  * `session.run()` reads `held_cancelled: true` (its own durable key, never
  * the run row). The run's own status and end stand,
  * so this is never `run.cancelled`. Closes `run.cancel_requested`
@@ -358,7 +358,7 @@ export interface RunCancelRequested extends HarnessAgentTag {
   turnId: string | null;
   /**
    * `running`: the run stops at its next check. `parked`: it was waiting on a
-   * person and is now settled. `awaiting_tool` (G-391.6 A): it was waiting on
+   * person and is now settled. `awaiting_tool`: it was waiting on
    * tools that outlast its turn; its pending calls settle as interrupted and
    * `run.cancelled` follows them. `ended_holding`: it had already ended
    * (failed or completed) with its step still held; only its held tools are

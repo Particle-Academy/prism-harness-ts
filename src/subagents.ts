@@ -578,7 +578,7 @@ export class RunContext {
     /** Set for a subagent's child run; see `ModelBinding`. Null resolves like a root run. */
     readonly binding: ModelBinding | null = null,
     /**
-     * This run's narrowing of its mode's fallback list (G-391.6): only the
+     * This run's narrowing of its mode's fallback list: only the
      * mode's bindings this list also names may answer it. Null keeps the
      * mode's list; an empty list turns fallback off. It can never add a
      * binding the mode does not list. Not inherited by a child run.
@@ -640,7 +640,7 @@ export class RunContext {
   }
 
   /**
-   * Narrow this run's fallback to the listed bindings (G-391.6). Each entry
+   * Narrow this run's fallback to the listed bindings. Each entry
    * is `{provider, model, account?}`, read as strictly as a mode's list (a
    * near-miss name is refused, never normalised). Null keeps the mode's list;
    * `[]` turns fallback off. It can only remove bindings, never add one.

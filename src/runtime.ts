@@ -196,8 +196,8 @@ export interface LlmResponse {
    */
   structured?: JsonValue | null;
   /**
-   * The rate-limit windows the provider reported with this response
-   * (G-391.6), read into the runtime's `LimitWindows` for the binding that
+   * The rate-limit windows the provider reported with this response,
+   * read into the runtime's `LimitWindows` for the binding that
    * answered. Optional; a client that cannot read them sends none, and an
    * unread window is unknown, never full.
    */
@@ -219,7 +219,7 @@ export interface AgentResponse {
   stoppedBecause: string | null;
   /**
    * The calls the run waits on when it stopped because a tool outlasts its
-   * turn (`finishReason` `awaiting_tool`, G-391.6 A); empty otherwise. Never a
+   * turn (`finishReason` `awaiting_tool`); empty otherwise. Never a
    * capability, never a hash.
    */
   awaitingTool: readonly AwaitingTool[];
@@ -297,25 +297,25 @@ export interface AgentRuntimeOptions {
    */
   toolPolicy?: ToolPolicy;
   /**
-   * Waits between fallback attempts (G-391.6), `fallback_backoff_ms` each.
+   * Waits between fallback attempts, `fallback_backoff_ms` each.
    * Defaults to a real timer; inject one in tests so nothing sleeps.
    */
   fallbackTimer?: FallbackTimer;
   /**
    * What this runtime has read about each (account, provider)'s rate-limit
-   * windows (G-391.6). One per runtime by default; share one between runtimes
+   * windows. One per runtime by default; share one between runtimes
    * of one process to share what they read.
    */
   limitWindows?: LimitWindows;
   /**
    * The base URL each provider is configured with, when the host's client
-   * knows it (G-391.6 F10): rate-limit windows are kept per account AND per
+   * knows it: rate-limit windows are kept per account AND per
    * endpoint, so two tenants of one provider name never share one. Null or
    * absent: the provider name alone.
    */
   providerBaseUrl?: (provider: string) => string | null;
   /**
-   * The clock pending tools' deadlines and task holds read (G-391.6 A), in
+   * The clock pending tools' deadlines and task holds read, in
    * unix seconds. Defaults to the system clock.
    */
   now?: () => number;
@@ -391,11 +391,11 @@ interface Stepping {
 interface Invoked {
   entry: ToolResultEntry;
   outcome: ToolCallOutcome;
-  /** The call went pending (G-391.6 A): its result is not recorded until it settles. */
+  /** The call went pending: its result is not recorded until it settles. */
   pending?: true;
 }
 
-/** Where an ungated call runs inside a model step: the only place a tool may go pending (G-391.6 A). */
+/** Where an ungated call runs inside a model step: the only place a tool may go pending. */
 interface InStep {
   session: Session;
   runId: string;
@@ -440,8 +440,8 @@ export interface RuntimeConfig {
    */
   spend_ceiling?: number | null;
   /**
-   * One cap per model step for retries and fallbacks together (G-391.6;
-   * G-391.5 shares it): a step makes at most `1 + step_retries` calls.
+   * One cap per model step for retries and fallbacks together: a
+   * step makes at most `1 + step_retries` calls.
    * Whole, non-negative. Default 2.
    */
   step_retries?: number;
@@ -450,7 +450,7 @@ export interface RuntimeConfig {
   /**
    * Trusted, host-supplied prices by provider then model:
    * `{ inputPerMTok, outputPerMTok, cacheWritePerMTok?, cacheReadPerMTok?, multiplier?, tiers?, billing? }`,
-   * the PHP reference's price shape (G-391.6). When a run's fallback chain is
+   * the PHP reference's price shape. When a run's fallback chain is
    * not empty, EVERY binding (the primary too) must have a valid price here
    * before the first call, or the run is refused `budget_unpriced`. Not used
    * for anything else: this runtime charges what the client reports.
@@ -493,7 +493,7 @@ export class AgentRuntime {
   readonly #childRefs = new Map<string, { tree: RunTreeRef | null; planLedger: { session: string; plan: string } | null }>();
   /** Each running run's hold release (#turnIn), so #finish releases BEFORE run.finished (round 13). */
   readonly #releases = new Map<string, () => Promise<void>>();
-  /** The actor and turn id each live run was started with, metadata-only contexts included (stored for its resume, F1). */
+  /** The actor and turn id each live run was started with, metadata-only contexts included (stored for its resume). */
   readonly #runMetadata = new Map<string, { actor: string | null; turnId: string | null }>();
   readonly #client: LlmClient;
 
@@ -569,7 +569,7 @@ export class AgentRuntime {
   }
 
   /**
-   * Complete a pending call (G-391.6 A); see `Session.completeTool()`.
+   * Complete a pending call; see `Session.completeTool()`.
    * Under the session lock. When every call of the held step has settled,
    * its results are written (attributed to the run that went pending), its
    * held tasks return to their workers, the record is removed, and the turn
@@ -601,7 +601,7 @@ export class AgentRuntime {
       // found another call expired: the turn then resumes as nobody.
       let expiredHere = false;
       if (cancelled) {
-        // A cancelled run's calls end cancelled (F3): a late output is never recorded.
+        // A cancelled run's calls end cancelled: a late output is never recorded.
         outcome = 'already_done';
       } else if (deadlineOf(call) <= now) {
         // A completion after the deadline completed nothing: its output is
@@ -683,8 +683,8 @@ export class AgentRuntime {
   }
 
   /**
-   * Cancel the held tools of a run that ENDED while its step was held
-   * (G-391.6 review round 4). Decided under the session lock, then the
+   * Cancel the held tools of a run that ENDED while its step was held.
+   * Decided under the session lock, then the
    * pending-tools lock, in that order, re-reading both: a completion or a
    * new turn that came first wins, and nothing is written and nothing
    * emitted. Otherwise the calls are settled in the same lock; once the step
@@ -736,8 +736,8 @@ export class AgentRuntime {
   }
 
   /**
-   * Run `work` as the held run `runId`'s own writes (G-391.6 A under the
-   * run lease, round 18): the settle of its held step, outside any turn of
+   * Run `work` as the held run `runId`'s own writes (under the
+   * run lease): the settle of its held step, outside any turn of
    * its own, writes its step's results and its end under a run lease taken
    * for it here, fenced as a turn's own writes are, and released after. In
    * the run's own turn, its turn's lease already holds.
@@ -759,7 +759,7 @@ export class AgentRuntime {
 
   /**
    * A completion or an expiry under the session lock with this agent's
-   * `lock_ttl` and NO wait (G-391.6 A): one that meets the run's own step
+   * `lock_ttl` and NO wait: one that meets the run's own step
    * holding the lock gets `session_locked` and is sent again.
    */
   async #pendingLocked<T>(session: Session, callback: (live: Session) => Promise<T>): Promise<T> {
@@ -772,7 +772,7 @@ export class AgentRuntime {
   }
 
   /**
-   * The turn a settled step resumes (F1): an empty-prompt turn with that
+   * The turn a settled step resumes: an empty-prompt turn with that
    * path's own events, under the context the held run had: the same tool
    * offer (narrowing and authorization again on top), the same caps, with
    * what it had already spent counted against them, the same turn id and
@@ -1606,7 +1606,7 @@ export class AgentRuntime {
     // its own records reaches no other turn, nested or not.
     // One read of the thread serves every reader before the turn's first
     // write (BRIEF-R16 item 7, withThreadSnapshots).
-    // The claims this turn's own tools make are its own (F11).
+    // The claims this turn's own tools make are its own.
     return trackingClaims(() => inOwnTurnScope(() => withThreadSnapshots(() => this.#turnIn(session, prompt, toolNames, context, additionalContent, schema, stepping))));
   }
 
@@ -1631,7 +1631,7 @@ export class AgentRuntime {
     // (G-285): a cancel written for it while this turn waited on the session
     // lock must stop this turn too. Null for a new prompt.
     const resumedFrom = prompt === '' ? (await session.run())?.id ?? null : null;
-    // G-391.6 A: no turn while the last one waits on a tool, before any run
+    // No turn while the last one waits on a tool, before any run
     // row. Calls whose deadlines have all passed settle as expired first.
     await assertNotAwaitingTool(session, () => this.pendingNow(), this.pendingCancelled(session));
     // A runner start runs in the mode the runner names; it is written on the
@@ -2174,7 +2174,7 @@ export class AgentRuntime {
     let continued = false;
     let text = '';
     let finishReason = 'stop';
-    // Its sequential fallback, priced before the first call (G-391.6).
+    // Its sequential fallback, priced before the first call.
     const plan = this.#fallbackPlan(session, mode, provider, model, runFallback);
 
     for (;;) {
@@ -2232,7 +2232,7 @@ export class AgentRuntime {
       const request = delivered ? await thread.readerRows() : sent;
 
       steps?.stepStart();
-      // One attempt at a time (G-391.6). A plan with an empty chain changes
+      // One attempt at a time. A plan with an empty chain changes
       // nothing: one call, its failure thrown as before.
       const attempted: FallbackBinding[] = [];
       const ownBinding = bindingOf(provider, model);
@@ -2243,13 +2243,13 @@ export class AgentRuntime {
         if (binding !== null) attempted.push(binding);
         const replay = requestView(rows);
         // Whoever answers this attempt: another binding's own content never
-        // travels to it, with or without a chain (F6): a mark names the step's answerer.
+        // travels to it, with or without a chain: a mark names the step's answerer.
         const target = binding ?? ownBinding;
         try {
           response = await this.#client({
             systemPrompt,
             // The conversation as this binding may receive it: another
-            // binding's own content never travels (G-415).
+            // binding's own content never travels.
             messages: portableRows(replay, target, plan?.primary ?? ownBinding),
             tools: offered,
             provider: binding?.provider ?? provider,
@@ -2489,7 +2489,7 @@ export class AgentRuntime {
       // has run: each call is answered "not run" (best effort), so it never
       // reads as a call with no outcome.
       const ungated = toolCalls.filter((candidate) => !gated.includes(candidate) && !unusable.has(candidate));
-      // The calls of this step that went pending (G-391.6 A).
+      // The calls of this step that went pending.
       const inStep: InStep = { session, runId, parentRunId: run.parentRunId, ledger: run.ledger, opened: [] };
       let runnable = new Set<LlmToolCall>(ungated);
       if (ungated.length > 0 && recordedStep !== undefined) {
@@ -2583,7 +2583,7 @@ export class AgentRuntime {
       for (const request of requests) steps?.approvalRequest(request.approval_id, request.tool_call_id);
       steps?.stepFinish(response.text);
 
-      // G-391.6 A: a call went pending. The run holds its step and takes no
+      // A call went pending. The run holds its step and takes no
       // further model step, unless every such call already settled.
       if (inStep.opened.length > 0) {
         const awaiting = await this.#holdStep(session, runId, run, recordedStep?.position ?? 0, inStep, called, text, offered, schema !== undefined);
@@ -2651,7 +2651,7 @@ export class AgentRuntime {
   }
 
   /**
-   * What a resume needs to run as the held run would have (F1), or null
+   * What a resume needs to run as the held run would have, or null
    * when that cannot be stored faithfully and the resume is the host's: a
    * structured turn (its schema is the caller's), a subagent child or any run
    * below the root (its parent decides), a run under a model binding, a
@@ -2682,7 +2682,7 @@ export class AgentRuntime {
   }
 
   /**
-   * Hold a step whose calls went pending (G-391.6 A): each call is now
+   * Hold a step whose calls went pending: each call is now
    * `pending` with its tool call id; the session's live claims become
    * `held`; the run's status is `awaiting_tool` and `run.awaiting_tool` is
    * emitted (never `run.finished`). Null when every call already settled
@@ -2717,7 +2717,7 @@ export class AgentRuntime {
     }, runId);
     if (awaiting.length === 0) return null;
     const deadlineAt = Math.min(...awaiting.map((call) => call.deadlineAt));
-    // The claims THIS run made on the session's own list wait with it (F11):
+    // The claims THIS run made on the session's own list wait with it:
     // never reclaimed, never lease-expired, until the latest of its pending
     // calls' deadlines. A claim anyone else holds is not this run's to hold.
     await session.tasks({ now: () => this.pendingNow() }).holdClaimed(runId, awaiting[0]!.toolCallId, Math.max(...awaiting.map((call) => call.deadlineAt)), claimsOfThisTurn());
@@ -3263,7 +3263,7 @@ export class AgentRuntime {
   }
 
   /**
-   * The run's sequential fallback (G-391.6), or null when its chain is empty
+   * The run's sequential fallback, or null when its chain is empty
    * (a plan with no chain changes nothing at all). Every binding, the primary
    * too, is priced BEFORE the first call: an unpriced one refuses the run
    * (`budget_unpriced`) at start, never at failover.
@@ -3287,7 +3287,7 @@ export class AgentRuntime {
       chain,
       current: primary,
       retries: this.#setting(session, 'step_retries') ?? 2,
-      // Capped (READY R8): a misconfigured backoff never parks a run for minutes.
+      // Capped: a misconfigured backoff never parks a run for minutes.
       backoffMs: Math.min(this.#setting(session, 'fallback_backoff_ms') ?? 0, MAX_FALLBACK_BACKOFF_MS),
     };
   }
@@ -3342,7 +3342,7 @@ export class AgentRuntime {
   }
 
   /**
-   * A tool returned `pendingTool()` (G-391.6 A). Only an ungated call the
+   * A tool returned `pendingTool()`. Only an ungated call the
    * runtime runs inside a model step may go pending. The call is recorded
    * durably (`starting`, the capability's HASH only) BEFORE `start` runs; a
    * start that throws drops it, and its error is never read (it may carry the
@@ -3352,7 +3352,7 @@ export class AgentRuntime {
   async #goPending(pending: PendingTool, call: LlmToolCall, inStep: InStep | null): Promise<Invoked> {
     const refused = (text: string): Invoked => ({ entry: toolResultEntry(call, text), outcome: REFUSED_CALL });
     if (inStep === null) return refused(NOT_HERE);
-    // Cancelled before this call's tool ran (READY R2): it never starts.
+    // Cancelled before this call's tool ran: it never starts.
     if (inStep.ledger.cancelled) return refused(CANCEL_REFUSED);
     const refusal = pendingRefusal(pending);
     if (refusal !== null) return refused(refusal);
@@ -3373,7 +3373,7 @@ export class AgentRuntime {
     // DURABLE BEFORE THE JOB STARTS, and only while this run holds its
     // lease: a run another worker took over records nothing and starts nothing.
     const opened = await session.changePendingTools<boolean | 'cancelled'>(async (record) => {
-      // A cancelled run's record (hashes only, F3) gives way to a new pending call.
+      // A cancelled run's record (hashes only) gives way to a new pending call.
       const live = record !== null && record.cancelled === true ? null : record;
       if (live !== null && live.run_id !== runId) return { record: undefined, value: false };
       // Cancelled since the handler returned: nothing is written.
@@ -3533,8 +3533,8 @@ function validateRuntimeConfig(config: RuntimeConfig): void {
 }
 
 /**
- * Refuse a turn or a decision while the session's last turn waits on a tool
- * (G-391.6 A5): `awaiting_tool` while any call is unsettled with its deadline
+ * Refuse a turn or a decision while the session's last turn waits on a tool:
+ * `awaiting_tool` while any call is unsettled with its deadline
  * ahead. When every unsettled call's deadline has passed, they settle as
  * expired first (their step's results written, held tasks returned) and the
  * caller proceeds: its own turn is the continuation.
@@ -3566,7 +3566,7 @@ async function assertNotAwaitingTool(session: Session, now: () => number, cancel
   if (refused === 'refused') throw HarnessError.awaitingTool();
 }
 
-/** The longest wait between two fallback attempts (READY R8). */
+/** The longest wait between two fallback attempts. */
 const MAX_FALLBACK_BACKOFF_MS = 5000;
 
 /** Told when an ended run's held calls, its held tools cancelled, are settled. */
@@ -3630,7 +3630,7 @@ interface StoredResume {
 }
 
 /**
- * Settle what is due (F3): every unsettled call of a cancelled run as
+ * Settle what is due: every unsettled call of a cancelled run as
  * cancelled, otherwise every unsettled call past its deadline as expired.
  * The number settled. Each call it settles is stamped with who settled it:
  * `expirer` for an expiry on an explicit expiry call, the host otherwise.
@@ -3887,7 +3887,7 @@ function storedResume(value: JsonValue | undefined): StoredResume | null {
 }
 
 /**
- * Write a settled held step's results (G-391.6 A6): each pending call's
+ * Write a settled held step's results: each pending call's
  * output (or the deadline error), attributed to the run that went pending,
  * as the harness's own row answering its step; only for a call still open
  * on that step. Then the run's held tasks go back to their workers. Call it
@@ -3934,7 +3934,7 @@ async function settleRecord(session: Session, record: JsonObject, now: () => num
   return resume;
 }
 
-/** One run's sequential fallback (G-391.6): sticky on the binding that last answered. */
+/** One run's sequential fallback: sticky on the binding that last answered. */
 interface FallbackPlan {
   readonly primary: FallbackBinding;
   readonly chain: readonly FallbackBinding[];
@@ -4057,7 +4057,7 @@ async function writeDecisionsIn(session: Session, given: readonly ApprovalDecisi
   // decision row lands only while no later holder of the lock has taken a
   // fence of its own, so a holder whose lock lapsed writes nothing.
   const fence = await session.takeWriteFence();
-  // G-391.6 A: no decision while the turn waits on a tool, before anything is written.
+  // No decision while the turn waits on a tool, before anything is written.
   const runtime = session.planRuntime();
   await assertNotAwaitingTool(session, () => runtime?.pendingNow() ?? Math.floor(Date.now() / 1000), runtime?.pendingCancelled(session));
   const rows = (await session.thread().readerRows());

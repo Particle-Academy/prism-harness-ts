@@ -136,7 +136,7 @@ export type HarnessErrorCode =
   /** A named agent reached its `spend_ceiling` in this run tree (G-321 E). */
   | 'agent_spend_ceiling_exceeded'
   /**
-   * The session's last turn waits on a tool that outlasts it (G-391.6 A): no
+   * The session's last turn waits on a tool that outlasts it: no
    * new message, decision or turn until each pending call completes or
    * reaches its deadline. Refused before any run exists.
    */
@@ -262,7 +262,7 @@ export class HarnessError extends Error {
     return new HarnessError('run_not_permitted', reason);
   }
 
-  /** The session's last turn waits on a tool that has not completed (G-391.6 A). */
+  /** The session's last turn waits on a tool that has not completed. */
   static awaitingTool(): HarnessError {
     return new HarnessError('awaiting_tool', 'This session may not start a turn (awaiting_tool): its last turn is waiting on a tool that has not completed.');
   }

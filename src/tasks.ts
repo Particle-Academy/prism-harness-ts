@@ -42,7 +42,7 @@ export const TASK_STATES: readonly TaskState[] = ['todo', 'claimed', 'held', 'do
 export type TaskOutcome = Extract<TaskState, 'done' | 'failed'>;
 
 /*
- * `held` (G-391.6 A, the reference's fifth state): a claim the session's run
+ * `held` (the reference's fifth state): a claim the session's run
  * holds for a tool that outlasts its turn. Never claimed, never
  * lease-expired, never released or extended by a worker. It returns to
  * `claimed` (same worker, a fresh lease) when the tool settles, or reads as
@@ -161,7 +161,7 @@ export interface AgentTaskSource {
 export interface AgentTaskRecord {
   claimed_by: string | null;
   claimed_until: number | null;
-  /** Present only on a `held` record (G-391.6 A): the pending call it waits on. */
+  /** Present only on a `held` record: the pending call it waits on. */
   held_call?: string;
   /** Present only on a `held` record: the run that went pending. */
   held_run?: string;

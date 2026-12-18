@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-### Added: tools that outlast their turn (G-391.6 A)
+### Added: tools that outlast their turn
 
 - A tool may return `pendingTool({ start, deadlineSeconds, handle })`. The run
   goes `awaiting_tool` (`run.awaiting_tool`, `AgentResponse.awaitingTool`) and
@@ -38,7 +38,7 @@
 - `fallback_backoff_ms` is capped at 5000. `thread().clear()` is refused while a
   call is pending.
 
-### Added: sequential provider fallback (G-391.6 B)
+### Added: sequential provider fallback
 
 - A mode's `fallback` list of `{ provider, model, account? }` is tried in order
   when the provider is unavailable (429, 529, 5xx, connection). A 4xx, a

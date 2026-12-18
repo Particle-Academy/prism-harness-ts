@@ -26,7 +26,7 @@ export interface ModeConfig {
   plans?: boolean;
   /**
    * The bindings a run in this mode may fall back to, in order, when its
-   * provider is unavailable (G-391.6): `{provider, model, account?}` each, at
+   * provider is unavailable: `{provider, model, account?}` each, at
    * most 8, no duplicates. Absent or empty: no fallback. Every binding must be
    * priced (`RuntimeConfig.pricing`). Malformed: refused with a TypeError.
    */
@@ -70,7 +70,7 @@ export class AgentMode {
     /** Whether runs in this mode may keep an agent plan (G-360). Off unless set. */
     readonly plans: boolean = false,
     /**
-     * The bindings a run in this mode may fall back to, in order (G-391.6).
+     * The bindings a run in this mode may fall back to, in order.
      * Empty by default: nothing falls back unless the host lists it here.
      */
     readonly fallback: readonly FallbackBinding[] = [],

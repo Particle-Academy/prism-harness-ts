@@ -4,7 +4,7 @@ import { isJsonObject } from './json.js';
 import { INTERRUPTED_RESULT } from './thread-rows.js';
 
 /**
- * G-391.6 A: a tool that outlasts its turn.
+ * A tool that outlasts its turn.
  *
  * A tool returns `pendingTool({ start, deadlineSeconds, handle })` instead of
  * a result. The harness records the call durably (only a HASH of its
@@ -25,16 +25,16 @@ export const PENDING_TEXT = 'Pending: this tool is still running; its result wil
 export const NOT_HERE = 'Not run: this tool can go pending only inside a harness model step.';
 export const BAD_DEADLINE = "Not run: a pending tool's deadline must be between 1 and 86400 seconds.";
 export const BAD_HANDLE = "Not run: a pending tool's handle is malformed.";
-/** A start that threw (F4): it may have dispatched before it threw, so it may have run. */
+/** A start that threw: it may have dispatched before it threw, so it may have run. */
 export const NOT_STARTED = INTERRUPTED_RESULT;
 export const EXPIRED_TEXT = 'Error: the tool did not complete before its deadline.';
 /**
- * A pending call's result when its run was cancelled while it waited (F3):
+ * A pending call's result when its run was cancelled while it waited:
  * the standard interrupted text. Every held call has STARTED, so it may have
  * run; it never reads "Not run".
  */
 export const CANCELLED_TEXT = INTERRUPTED_RESULT;
-/** A call a cancel reached before its tool ran: it never starts (READY R2). */
+/** A call a cancel reached before its tool ran: it never starts. */
 export const CANCEL_REFUSED = 'Not run: the run was cancelled.';
 
 /**
@@ -160,7 +160,7 @@ export function deadlineOf(call: JsonObject): number {
 
 /** The view a host may read. */
 export function pendingView(record: JsonObject | null): PendingToolView[] {
-  // A cancelled run's record (hashes only) lists nothing (READY R2).
+  // A cancelled run's record (hashes only) lists nothing.
   if (record !== null && record.cancelled === true) return [];
 
   return recordCalls(record).map((call) => ({

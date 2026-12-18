@@ -44,7 +44,7 @@ const RUN_HISTORY = 20;
 
 export interface RunState extends JsonObject {
   id: string;
-  /** `awaiting_tool` (G-391.6 A): the run's step started a tool that outlasts the turn. */
+  /** `awaiting_tool`: the run's step started a tool that outlasts the turn. */
   status: 'running' | 'completed' | 'failed' | 'awaiting_tool' | 'cancelled';
   mode?: string;
   provider?: string;
@@ -57,7 +57,7 @@ export interface RunState extends JsonObject {
   /** The last run step `seq` this run emitted, so a resumed stream continues it. */
   last_seq?: number;
   /**
-   * G-391.6 A: the run had already ended (failed or completed) while its
+   * The run had already ended (failed or completed) while its
    * step was held, and its held tools were cancelled. Its status stands.
    */
   held_cancelled?: boolean;
@@ -350,8 +350,8 @@ export class Session {
   #threadOf(): Thread {
     const store = this.#addressIndex ? indexedStore(this.#rawDurable, this.#addressIndex, this.address, 'durable', 'thread') : this.#durable;
     // The thread asks this session's offer which tools a step it parks can be
-    // served by (G-493); a session with no runtime has no offer to ask. The
-    // conversation is not cleared under a turn waiting on a tool (F8): its
+    // served by; a session with no runtime has no offer to ask. The
+    // conversation is not cleared under a turn waiting on a tool: its
     // held step belongs to this thread.
     const runtime = this.#runtime;
     return new Thread(store, `${this.key()}:thread`, (runId) => this.#runLeases.get(runId) ?? null,
@@ -1000,7 +1000,7 @@ export class Session {
     if (run === null) return null;
     const masked = await this.#withCancel(run);
     // The held-tools cancel of a run that ended is its own durable key, never
-    // a write of the run row (G-391.6 review round 4).
+    // a write of the run row.
     if ((masked.status === 'failed' || masked.status === 'completed') && await this.heldCancelledFor(masked.id)) {
       return { ...masked, held_cancelled: true };
     }
@@ -1586,7 +1586,7 @@ export class Session {
   }
 
   /**
-   * The run waits on a tool that outlasts its turn (G-391.6 A): status
+   * The run waits on a tool that outlasts its turn: status
    * `awaiting_tool`. A run that is not the one in flight is left alone, as
    * `completeRun()` does.
    *
@@ -1597,12 +1597,12 @@ export class Session {
   }
 
   /**
-   * The held tools of run `id`, which had already ended, were cancelled
-   * (G-391.6 A): its status is unchanged, and `run()` reads
+   * The held tools of run `id`, which had already ended, were cancelled:
+   * its status is unchanged, and `run()` reads
    * `held_cancelled: true` for it. Recorded in its own durable key, keyed by
    * run id (`<sessionKey>:held-cancel`), under that key's lock: never a write
    * of the session's state or the run row, which another worker may have
-   * moved on (review round 4).
+   * moved on.
    *
    * @internal Written by the runtime.
    */
@@ -1646,7 +1646,7 @@ export class Session {
     return `${this.key()}:held-cancel`;
   }
 
-  // -- tools that outlast their turn (G-391.6 A) -------------------------------
+  // -- tools that outlast their turn -------------------------------
 
   /**
    * Complete a pending call with the capability its tool's `start` was

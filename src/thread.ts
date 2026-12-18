@@ -143,7 +143,7 @@ export class Thread {
     private readonly key: string,
     private readonly leaseOf: (runId: string) => string | null = () => null,
     private readonly offerProbe: ((names: readonly string[]) => Promise<ReadonlySet<string>>) | null = null,
-    /** Asked before `clear()`; throws to refuse (a session's turn waiting on a tool, G-391.6 F8). */
+    /** Asked before `clear()`; throws to refuse (a session's turn waiting on a tool). */
     private readonly beforeClear: (() => Promise<void>) | null = null,
   ) {}
 

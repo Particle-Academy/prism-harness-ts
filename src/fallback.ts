@@ -3,7 +3,7 @@ import type { JsonObject, JsonValue } from './json.js';
 import { isJsonObject } from './json.js';
 
 /**
- * G-391.6 B: sequential provider fallback, explicit lists only.
+ * Sequential provider fallback, explicit lists only.
  *
  * The shape is the PHP reference's (prism-harness `Fallback\*`), byte for
  * byte where it is wire, event or config shape. What differs is structural:
@@ -29,7 +29,7 @@ export type FallbackReason = 'rate_limited' | 'overloaded' | 'server_error' | 'c
 /**
  * One provider/model a run may be answered by. Compared EXACTLY, field by
  * field: a near-miss name is a different binding, and a different binding is
- * one the host did not list (the shape of G-36).
+ * one the host did not list.
  *
  * `account` names the rate-limit window the binding draws on. It never
  * selects credentials, and it is never sent to the client.
@@ -115,7 +115,7 @@ export function narrowedChain(mode: readonly FallbackBinding[], run: readonly Fa
 }
 
 /**
- * An availability failure a host client throws (G-391.6): the one kind of
+ * An availability failure a host client throws: the one kind of
  * failure a run may fall back on. Exported so a client can say so exactly;
  * the classifier ALSO reads a numeric `status` / `statusCode` property (an
  * HTTP client's own error) by the same status rule.
@@ -150,7 +150,7 @@ const CONNECTION_CODES: ReadonlySet<string> = new Set([
   'UND_ERR_SOCKET', 'UND_ERR_CLOSED',
 ]);
 
-/** Codes, names and texts that mean a deadline ran out: never a trigger (G-430 composes). */
+/** Codes, names and texts that mean a deadline ran out: never a trigger. */
 const DEADLINE_CODES: ReadonlySet<string> = new Set(['step_deadline_exceeded', 'stream_deadline_exceeded', 'ETIMEDOUT', 'ESOCKETTIMEDOUT', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT']);
 const DEADLINE_NAMES: ReadonlySet<string> = new Set(['AbortError', 'TimeoutError']);
 const TIMEOUT_TEXT = /\bcURL error 28\b|timed out/i;
@@ -166,7 +166,7 @@ export function statusReason(status: number): FallbackReason | null {
 
 /**
  * Whether a failed client call is an AVAILABILITY failure, and which one;
- * null when it is not (G-391.6 B4). Walks the error and its `cause`s, depth
+ * null when it is not. Walks the error and its `cause`s, depth
  * at most 8.
  *
  * NEVER a trigger, anywhere in the chain: a refusal (`code ===
@@ -374,7 +374,7 @@ export const sleepingTimer: FallbackTimer = {
 
 /**
  * The price a binding must have before a run with a chain makes its first
- * call (G-391.6 B3), as the reference validates it: finite, non-negative
+ * call, as the reference validates it: finite, non-negative
  * `inputPerMTok` and `outputPerMTok`; optional cache rates likewise; an
  * optional positive `multiplier`; optional ascending `tiers`; `billing`
  * `reported-complete` or `reported-or-tokens` (OpenRouter: complete only).
@@ -413,7 +413,7 @@ export function answeredBy(row: JsonObject): FallbackBinding | null {
 }
 
 /**
- * The conversation as `target` may receive it (G-415's own-content rule).
+ * The conversation as `target` may receive it (the own-content rule).
  *
  * An assistant row goes unchanged iff it was answered by `target`, or it
  * names no answerer and `target` is the primary. Otherwise a COPY is sent:

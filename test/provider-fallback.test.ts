@@ -768,7 +768,7 @@ describe('G-391.6 B: sequential provider fallback', () => {
   // G-470: a model client receives descriptors only, so it can dispatch
   // nothing. Skipped until G-470 lands on main (this branch's base still
   // hands the client the tools); then rebased and unskipped.
-  it.skip('F5 contract (awaits G-470): nothing callable is reachable from request.tools', async () => {
+  it.skip('contract (awaits descriptor-only client tools): nothing callable is reachable from request.tools', async () => {
     const r = new Rig(withChain([{ provider: 'openai', model: 'gpt-a' }]));
     const seen: unknown[] = [];
     r.wire.reply('claude-a', (request) => { seen.push(request.tools); return text('ok'); });
