@@ -135,17 +135,28 @@ describe('a resume acts only on the step it judged', () => {
 });
 
 describe('the skills a parking run read', () => {
+  const D1 = 'ff0601ab34e6419ef2e689a3c2135199e908447a7ec8ff7950147a1dadca1fcf';
+  const D2 = '69562b4a03fd8d1918f9edb5001989814ec612de2789f25a69162ff4c31f53d3';
   const step = (extra: JsonObject): JsonObject[] => [
     { type: 'user', content: 'q' },
-    { type: 'assistant', content: '', tool_calls: [{ id: 'c1', name: 'weather', arguments: {} }], tool_approval_requests: [{ approval_id: 'a1', tool_call_id: 'c1' }], harness_skills_read: ['travel'], ...extra },
+    { type: 'assistant', content: '', tool_calls: [{ id: 'c1', name: 'weather', arguments: {} }], tool_approval_requests: [{ approval_id: 'a1', tool_call_id: 'c1' }], harness_skills_read: [{ skill: 'travel', declaration: D1 }], ...extra },
   ];
+  const read = (rows: JsonObject[]) => Object.fromEntries(pausedSkillsRead(rows));
 
-  it('are read from a row the runtime wrote', () => {
-    expect(pausedSkillsRead(step({ harness: true }))).toEqual(['travel']);
+  it('are read from a row the runtime wrote, each skill with its declaration', () => {
+    expect(read(step({ harness: true }))).toEqual({ travel: D1 });
   });
 
   it('are never read from a row the runtime did not write, even when the row still carries the field', () => {
-    expect(pausedSkillsRead(step({}))).toEqual([]);
-    expect(pausedSkillsRead(step({ harness: false }))).toEqual([]);
+    expect(read(step({}))).toEqual({});
+    expect(read(step({ harness: false }))).toEqual({});
+  });
+
+  it('keep only well-formed entries, and drop a skill named twice with different declarations', () => {
+    expect(read(step({ harness: true, harness_skills_read: [
+      'travel', { skill: '', declaration: D1 }, { skill: 'a', declaration: D1.toUpperCase() }, { skill: 'b', declaration: `${D1}0` },
+      { skill: 'c', declaration: 7 }, { skill: 'd', declaration: D1 }, { skill: 'd', declaration: D1 }, { skill: 'e', declaration: D1 }, { skill: 'e', declaration: D2 },
+    ] }))).toEqual({ d: D1 });
+    expect(read(step({ harness: true, harness_skills_read: { skill: 'travel', declaration: D1 } }))).toEqual({});
   });
 });
