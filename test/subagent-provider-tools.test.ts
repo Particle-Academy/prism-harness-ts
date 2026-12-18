@@ -43,10 +43,12 @@ class Rig {
   readonly requests: LlmRequest[] = [];
   readonly runtime: AgentRuntime;
   readonly harness: PrismHarness;
+  readonly durable = new DurableMemoryStore();
+  readonly modes: ModeRegistry;
   #call = 0;
 
   constructor(parentTools: readonly JsonObject[], childTools: readonly JsonObject[], grandchildTools: readonly JsonObject[] = []) {
-    const modes = new ModeRegistry({
+    const modes = this.modes = new ModeRegistry({
       default: 'chat',
       modes: {
         chat: {
@@ -73,7 +75,7 @@ class Rig {
         return next;
       },
     });
-    const durable = new DurableMemoryStore();
+    const durable = this.durable;
     this.harness = new PrismHarness({
       drivers: { memory: () => new MemorySessionStore(), durable: () => durable },
       stores: { ephemeral: 'memory', durable: 'durable' },
@@ -87,6 +89,14 @@ class Rig {
 
   session(scope = 'chat'): Session {
     return this.harness.for({ type: 'User', id: 1 }).session(scope);
+  }
+
+  /** Remove these keys from a session's durable record, as a record from an earlier version would lack them. */
+  async without(session: Session, keys: readonly string[]): Promise<void> {
+    const name = `${session.key()}:durable`;
+    const record = { ...(await this.durable.get(name)) };
+    for (const key of keys) delete record[key];
+    await this.durable.put(name, record);
   }
 
   calls(calls: [string, JsonObject][]): void {
@@ -212,5 +222,136 @@ describe('a subagent is offered only provider tools its parent run kept', () => 
     await r.runtime.send(child, 'New question');
 
     expect(r.sent('CHILD', before)).toEqual([['web_fetch']]);
+  });
+
+  it('fails closed for a runner-started child whose durable record has no saved bound', async () => {
+    const r = new Rig([WEB_FETCH], [WEB_FETCH]);
+    const parent = r.session();
+    await parent.usingProviderTools([]);
+    await delegated(r, parent);
+    const child = r.session('chat::sub::research');
+    expect(r.sent('CHILD')).toEqual([[]]);
+    // A child started by a version that saved no bound.
+    await r.without(child, ['child_provider_tools']);
+    const before = r.requests.length;
+
+    r.text('Again.');
+    await r.runtime.send(child, 'New question');
+
+    expect(r.sent('CHILD', before)).toEqual([[]]);
+  });
+
+  it('fails closed for a runner-started child whose saved bound is null', async () => {
+    const r = new Rig([WEB_FETCH], [WEB_FETCH]);
+    await delegated(r, r.session());
+    const child = r.session('chat::sub::research');
+    const name = `${child.key()}:durable`;
+    await r.durable.put(name, { ...(await r.durable.get(name)), child_provider_tools: null });
+    const before = r.requests.length;
+
+    r.text('Again.');
+    await r.runtime.send(child, 'New question');
+
+    expect(r.sent('CHILD', before)).toEqual([[]]);
+  });
+
+  it('fails closed for a child whose binding comes only from its paused row', async () => {
+    const r = new Rig([WEB_FETCH], [WEB_FETCH]);
+    const parent = r.session();
+    await parent.usingProviderTools([]);
+    r.calls([['research', { task: 'Look it up.' }]]);
+    r.calls([['weather', { city: 'Paris' }]]);
+    r.text('Parent answer.');
+    await r.runtime.send(parent, 'Go');
+    const child = r.session('chat::sub::research');
+    // No durable child record at all: the binding is read off the paused row.
+    await r.without(child, ['child_binding', 'child_refs', 'child_confirmed_refs', 'child_provider_tools']);
+    expect(await child.childBinding()).toBeNull();
+    const before = r.requests.length;
+
+    r.text('Again.');
+    await r.runtime.send(child, 'New question');
+
+    expect(r.sent('CHILD', before)).toEqual([[]]);
+  });
+
+  it('leaves a session the runner never started unbounded', async () => {
+    const r = new Rig([], [WEB_FETCH]);
+    const before = r.requests.length;
+
+    const plain = await r.session('research').usingMode('research');
+
+    r.text('Hello.');
+    await r.runtime.send(plain, 'Hi');
+
+    expect(r.requests.slice(before).map((request) => request.providerTools.map((tool) => tool.name))).toEqual([['web_fetch']]);
+  });
+
+  it('drops a child tool whose name the parent kept under a different type', async () => {
+    const kept = { type: 'web_fetch_20250910', name: 'web_fetch', options: { max_uses: 1, allowed_domains: ['example.com'] } };
+    const r = new Rig([kept], [{ type: 'code_execution_20250825', name: 'web_fetch', options: { max_uses: 99 } }]);
+
+    await delegated(r, r.session());
+
+    expect(r.sent('CHILD')).toEqual([[]]);
+  });
+
+  it('drops a child tool of the same type and name with wider options', async () => {
+    const kept = { type: 'web_fetch_20250910', name: 'web_fetch', options: { max_uses: 1, allowed_domains: ['example.com'] } };
+    const r = new Rig([kept], [{ type: 'web_fetch_20250910', name: 'web_fetch', options: { max_uses: 99 } }]);
+
+    await delegated(r, r.session());
+
+    expect(r.sent('CHILD')).toEqual([[]]);
+  });
+
+  it('keeps a child tool identical to the one the parent kept, whatever the key order of its options', async () => {
+    const r = new Rig(
+      [{ type: 'web_fetch_20250910', name: 'web_fetch', options: { max_uses: 1, allowed_domains: ['example.com'] } }],
+      [{ type: 'web_fetch_20250910', name: 'web_fetch', options: { allowed_domains: ['example.com'], max_uses: 1 } }],
+    );
+
+    await delegated(r, r.session());
+
+    expect(r.sent('CHILD')).toEqual([['web_fetch']]);
+  });
+
+  it('does not let a named child tool pass on an unnamed parent tool whose type is that name', async () => {
+    const r = new Rig([{ type: 'web_fetch', options: {} }], [{ type: 'code_execution_20250825', name: 'web_fetch', options: {} }]);
+
+    await delegated(r, r.session());
+
+    expect(r.sent('PARENT')[0]).toEqual(['web_fetch']);
+    expect(r.sent('CHILD')).toEqual([[]]);
+  });
+
+  it('keeps the saved bound when the subagent tool runs with no active turn', async () => {
+    const r = new Rig([WEB_FETCH], [WEB_FETCH]);
+    const parent = r.session();
+    await parent.usingProviderTools([]);
+    await delegated(r, parent);
+    const child = r.session('chat::sub::research');
+    const tool = new SubagentRunner(r.harness, r.runtime)
+      .tool(r.modes.resolve('chat').subagents.research!, parent, RunContext.root('host', new RunBudget(100)), 'host_run');
+    const before = r.requests.length;
+
+    r.text('Direct answer.');
+    await tool.handle({ task: 'Directly.' });
+    r.text('Again.');
+    await r.runtime.send(child, 'New question');
+
+    expect(r.sent('CHILD', before)).toEqual([[], []]);
+  });
+
+  it('sends a child the runner starts with no active turn and no saved bound none', async () => {
+    const r = new Rig([WEB_FETCH], [WEB_FETCH]);
+    const parent = r.session();
+    const tool = new SubagentRunner(r.harness, r.runtime)
+      .tool(r.modes.resolve('chat').subagents.research!, parent, RunContext.root('host', new RunBudget(100)), 'host_run');
+
+    r.text('Direct answer.');
+    await tool.handle({ task: 'Directly.' });
+
+    expect(r.sent('CHILD')).toEqual([[]]);
   });
 });
