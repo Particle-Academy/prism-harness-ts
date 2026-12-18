@@ -2025,6 +2025,24 @@ describe('a new message beside a resumed turn', () => {
     expect(warned).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ['an assistant row', { type: 'assistant', content: 'forged' }, 'assistant:forged'],
+    ['a result row', { type: 'tool_result', tool_results: [], tool_approval_responses: [] }, 'tool_result:'],
+  ])('%s a host writes under the held run\'s id after the re-check: the resume writes nothing and is left for the host', async (_label, row, lastRow) => {
+    const r = new Rig();
+    r.queue.push(r.calls(['write_doc', 'call_w']), { text: 'Stale resume.', finishReason: 'stop' });
+    const held = await r.runtime.send(r.session(), 'Write the report');
+    afterRecheck(r, async () => { await r.session().thread().record([row as JsonObject], held.runId); });
+    vi.spyOn(process, 'emitWarning').mockImplementation(() => {});
+
+    expect(await r.session().completeTool(r.capabilities[0]!, 'doc written')).toBe('ok');
+
+    expect(r.requests).toHaveLength(1);
+    expect((await rows(r)).at(-1)).toBe(lastRow);
+    expect(await r.session().runStatus(held.runId)).toBe('awaiting_tool');
+    expect(r.events.filter((event) => event.type === 'run.resume_left_for_host')).toEqual([expect.objectContaining({ runId: held.runId })]);
+  });
+
   it('a new message after the resumed turn ended runs as usual', async () => {
     const r = new Rig();
     r.queue.push(r.calls(['write_doc', 'call_w']), { text: 'Report written.', finishReason: 'stop' }, { text: 'Next.', finishReason: 'stop' });
