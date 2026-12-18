@@ -657,8 +657,8 @@ A parked step written by the host can only be denied.
 `decide()`, `recordApproval()`, `recordDecisions()` or `streamDecision()`. An
 approval you write into the thread yourself (`thread().record()` with
 `tool_approval_responses`, or a `tool_approval_response` row) is kept as
-history: on any step, including one an earlier version stored, it reads as a
-denial and its call is answered "Not run: this call's approval was recorded as
+history: on any step, including one an earlier version stored, the thread and
+the replay keep it as recorded, it authorizes nothing, and its call is answered "Not run: this call's approval was recorded as
 history, not decided through the harness." without running. A denial written
 that way stays a denial.
 

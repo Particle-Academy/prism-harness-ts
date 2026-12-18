@@ -10,7 +10,7 @@ import { StoreTaskSource } from './store-task-source.js';
 import type { StoreTaskSourceOptions } from './store-task-source.js';
 import { HarnessError } from './errors.js';
 import { Thread, forgetThreadSnapshot, takeParkedIn } from './thread.js';
-import { endedByStart, pausedApprovalIds, pendingApprovalIds, revocableApprovalIds, standingDecisions, stepRequests, storedBinding, supersededApprovals, unresolvedApprovalIds } from './thread-rows.js';
+import { authorizedDecisions, endedByStart, pausedApprovalIds, pendingApprovalIds, revocableApprovalIds, stepRequests, storedBinding, supersededApprovals, unresolvedApprovalIds } from './thread-rows.js';
 import type { ThreadMessage } from './thread.js';
 import type { HarnessEvent } from './events.js';
 import { RunTrees } from './run-trees.js';
@@ -1390,7 +1390,9 @@ export class Session {
     const runId = approvalRunId(entries, approvalId);
     if (runId === null) return 'unknown';
     const rows = await this.#threadOf().readerRows();
-    const decided = standingDecisions(rows).get(approvalId);
+    // As it authorizes the call: an approval recorded other than through
+    // the decision API reads `denied`.
+    const decided = authorizedDecisions(rows).get(approvalId);
     if (decided !== undefined) {
       if (supersededApprovals(rows).has(approvalId) || endedByStart(rows).has(approvalId)) return 'superseded';
       // Approved, never started, in a run a person then cancelled: it never

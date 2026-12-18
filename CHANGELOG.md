@@ -10,8 +10,9 @@
 ### Changed: only the decision API authorizes a call
 
 - The decision API stores a person's decisions as the harness's own row. An
-  approval on any other row, a host's `thread().record()` included, is read as
-  a denial and its call is answered "Not run: this call's approval was
+  approval on any other row, a host's `thread().record()` included, authorizes
+  nothing: the thread and the replay keep it as recorded, and its call is
+  answered "Not run: this call's approval was
   recorded as history, not decided through the harness." without running. A
   denial written that way stays a denial.
 

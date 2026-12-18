@@ -8,7 +8,7 @@ import type { Clock } from './store-task-source.js';
 import type { Thread, ThreadMessage } from './thread.js';
 import {
   assistantRow,
-  approvalToolScope, approvalRunSteps, pausedRunState, turnDecisions,
+  approvalToolScope, approvalRunSteps, pausedRunState, standingDecisions, turnDecisions,
   threadView,
   replayView,
   requestView,
@@ -2703,7 +2703,10 @@ export class AgentRuntime {
           // A row left with no results and no decisions is not written.
           if (own.length === 0 && decisions.size === 0) return [];
 
-          const row = toolResultRow(own, [...decisions.values()]);
+          // Each decision as it was RECORDED: a host's approval stays an
+          // approval in the row; only its call's outcome says it was history.
+          const recorded = standingDecisions(rows);
+          const row = toolResultRow(own, [...decisions.keys()].map((id) => recorded.get(id) ?? decisions.get(id)!));
           // A row that carries results names the step it answers.
           return [own.length === 0 ? row : answeringStep(row, work.position)];
         },

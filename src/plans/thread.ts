@@ -1,5 +1,5 @@
 import type { JsonObject, JsonValue } from '../json.js';
-import { endedByStart, pairStepApprovals, pausedStepIndex, pendingApprovalIds, repeatedIdDenials, ownRequests, replacedStepApprovals, standingDecisions, stepCalls, stepResultsByPosition, supersededApprovals, turnDecisions, isReplacedStepRow } from '../thread-rows.js';
+import { authorizedDecisions, endedByStart, pairStepApprovals, pausedStepIndex, pendingApprovalIds, repeatedIdDenials, ownRequests, replacedStepApprovals, standingDecisions, stepCalls, stepResultsByPosition, supersededApprovals, turnDecisions, isReplacedStepRow } from '../thread-rows.js';
 import { argsDigest } from '../tool-policy.js';
 import type { PendingCall } from './machine.js';
 
@@ -59,7 +59,9 @@ export function approvalDecisions(rows: readonly JsonObject[]): Map<string, bool
   // Superseded by a later step with the call open (DECISION B): never acted on.
   // So were a 0.11.x replaced-step answer's calls (an older thread, round 15).
   const ended = new Set([...endedByStart(rows), ...repeatedIdDenials(rows), ...supersededApprovals(rows), ...replacedStepApprovals(rows)]);
-  for (const [id, entry] of standingDecisions(rows)) if (!ended.has(id)) decided.set(id, entry.approved);
+  // As each decision authorizes a call: an approval recorded other than
+  // through the decision API is history, never approved work.
+  for (const [id, entry] of authorizedDecisions(rows)) if (!ended.has(id)) decided.set(id, entry.approved);
 
   return decided;
 }

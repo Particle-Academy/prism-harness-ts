@@ -1680,9 +1680,37 @@ function turnDecisions$(rows: readonly JsonObject[]): Map<string, ApprovalDecisi
   // The paused step (G-397): no decision applies to any other.
   const step = pausedStepIndex(rows);
   if (step === null || !isToolStep(rows[step])) return decisions;
-  for (const [id, { entry, at }] of rowIndex(rows).standing) if (at > step) decisions.set(id, entry);
+  for (const [id, { entry, at }] of rowIndex(rows).standing) if (at > step) decisions.set(id, authorized(rows, entry, at));
 
   return decisions;
+}
+
+/**
+ * What a call reads when its approval was written into the thread other than
+ * through the decision API: kept as history, it authorizes nothing. The
+ * reference's text.
+ */
+export const HISTORY_APPROVAL_RESULT = 'Not run: this call\'s approval was recorded as history, not decided through the harness.';
+
+/**
+ * A standing decision as it AUTHORIZES a call: an approval on a row the
+ * harness did not write (anything but the decision API's own row) is history,
+ * read as a denial with HISTORY_APPROVAL_RESULT, on every step. Only the run
+ * decision reads it this way: the rows, and the replay, keep the decision
+ * exactly as it was recorded.
+ */
+function authorized(rows: readonly JsonObject[], entry: ApprovalDecisionEntry, at: number): ApprovalDecisionEntry {
+  return entry.approved && rows[at]?.harness !== true ? { approval_id: entry.approval_id, approved: false, reason: HISTORY_APPROVAL_RESULT } : entry;
+}
+
+/**
+ * The decision that stands for every approval, as it authorizes a call
+ * (authorized()): what a plan, or a status, reads as approved work.
+ *
+ * @internal
+ */
+function authorizedDecisions$(rows: readonly JsonObject[]): Map<string, ApprovalDecisionEntry> {
+  return new Map([...rowIndex(rows).standing].map(([id, { entry, at }]) => [id, authorized(rows, entry, at)]));
 }
 
 /**
@@ -2571,6 +2599,7 @@ export const unansweredUngatedCalls = ((...args: Parameters<typeof unansweredUng
 export const markedOwner = ((...args: Parameters<typeof markedOwner$>) => reading(() => (markedOwner$ as (...a: unknown[]) => unknown)(...args))) as typeof markedOwner$;
 export const stepAnswers = ((...args: Parameters<typeof stepAnswers$>) => reading(() => (stepAnswers$ as (...a: unknown[]) => unknown)(...args))) as typeof stepAnswers$;
 export const pausedStepIndex = ((...args: Parameters<typeof pausedStepIndex$>) => reading(() => (pausedStepIndex$ as (...a: unknown[]) => unknown)(...args))) as typeof pausedStepIndex$;
+export const authorizedDecisions = ((...args: Parameters<typeof authorizedDecisions$>) => reading(() => (authorizedDecisions$ as (...a: unknown[]) => unknown)(...args))) as typeof authorizedDecisions$;
 export const turnDecisions = ((...args: Parameters<typeof turnDecisions$>) => reading(() => (turnDecisions$ as (...a: unknown[]) => unknown)(...args))) as typeof turnDecisions$;
 export const standingDecisions = ((...args: Parameters<typeof standingDecisions$>) => reading(() => (standingDecisions$ as (...a: unknown[]) => unknown)(...args))) as typeof standingDecisions$;
 export const revocableApprovalIds = ((...args: Parameters<typeof revocableApprovalIds$>) => reading(() => (revocableApprovalIds$ as (...a: unknown[]) => unknown)(...args))) as typeof revocableApprovalIds$;

@@ -79,12 +79,7 @@ const ROW_MARKS: readonly string[] = [ANSWERS_STEP_KEY, STARTED_KEY, ENDED_BY_ST
   // never written here, read as absent on any row the runtime did not write.
   'harness_replaced', 'harness_journal'];
 
-/**
- * What a call reads when its approval was written into the thread other than
- * through the decision API: kept as history, it authorizes nothing. The
- * reference's text.
- */
-export const HISTORY_APPROVAL_RESULT = 'Not run: this call\'s approval was recorded as history, not decided through the harness.';
+export { HISTORY_APPROVAL_RESULT } from './thread-rows.js';
 
 /**
  * The rows as every harness reader takes them (G-387 round 15): a row the
@@ -102,17 +97,6 @@ export function readerRows(entries: readonly { message: JsonObject; harness?: bo
 
 function readerRow(message: JsonObject, harness: boolean): JsonObject {
   if (harness) return { ...message, harness: true };
-  // Only a decision the harness recorded through its decision API authorizes
-  // a call: an approval on any other row, on any step (one an earlier
-  // version stored included), is history, read as a denial with its own
-  // fixed text. A denial stays as it is.
-  if (message.type === 'tool_approval_response' && message.approved === true) {
-    return readerRow({ ...message, approved: false, reason: HISTORY_APPROVAL_RESULT }, false);
-  }
-  if (Array.isArray(message.tool_approval_responses) && message.tool_approval_responses.some((entry) => isJsonObject(entry) && entry.approved === true)) {
-    return readerRow({ ...message, tool_approval_responses: message.tool_approval_responses.map((entry) => (isJsonObject(entry) && entry.approved === true
-      ? { ...entry, approved: false, reason: HISTORY_APPROVAL_RESULT } : entry)) }, false);
-  }
   const marked = Object.hasOwn(message, 'harness') || ROW_MARKS.some((key) => Object.hasOwn(message, key))
     || (Array.isArray(message.tool_results) && message.tool_results.some((entry) => isJsonObject(entry) && Object.hasOwn(entry, NOT_RUN_KEY)))
     || (Array.isArray(message.tool_approval_requests) && message.tool_approval_requests.some((entry) => isJsonObject(entry) && Object.hasOwn(entry, CALL_BINDING_KEY)));
