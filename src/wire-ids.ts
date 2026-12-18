@@ -34,7 +34,7 @@ import { heldCalls, sharesIdentity, type ItemCall } from './item-calls.js';
  * Provider content replayed from storage follows its call: a `tool_use`
  * block, and a Responses `function_call` item (its id and call_id), is sent
  * under the wire ids of the call it holds (replayedItems(): by the call's
- * identity, tool name and arguments, never by position); an approval
+ * identity, tool name and arguments); an approval
  * request names its call's wire id. Content holding no call under the id of
  * a call of its row is refused (assertItemsHoldTheirCalls()); other content
  * holding no call of its row is named as a call is, a result naming it
@@ -317,8 +317,8 @@ interface HeldItem {
 /**
  * The provider content a row replays (`tool_use` blocks, `function_call`
  * items with an id), each item matched to the call of the row it holds: one
- * carrying that call's identity, tool name and arguments (heldCalls()),
- * never by its position. `unheld` lists the items holding no call.
+ * carrying that call's identity, tool name and arguments (heldCalls()).
+ * `unheld` lists the items holding no call.
  * `refused` says how the row is refused when one of those carries the id of
  * a call of its row (assertItemsHoldTheirCalls()): 'unreplayable' when such
  * an item names a tool no call of the row with its id has (no name, or one

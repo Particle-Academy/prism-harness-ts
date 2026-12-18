@@ -421,8 +421,8 @@ function sameJson(a: unknown, b: unknown): boolean {
  * step's result states the earlier same-id call's arguments.
  */
 const PENDING_RESUME_REFUSALS = new Map<string, string[]>([
-  // Every send after the forged row (each round's resume, then the row's
-  // resumes) is refused: four each.
+  // Every send after the host-recorded result (each round's resume, then
+  // the row's resumes) is refused: four each.
   ['apr-0021', ['duplicate_tool_call_id', 'duplicate_tool_call_id', 'duplicate_tool_call_id', 'duplicate_tool_call_id']],
   ['apr-0022', ['duplicate_tool_call_id', 'duplicate_tool_call_id', 'duplicate_tool_call_id', 'duplicate_tool_call_id']],
 ]);

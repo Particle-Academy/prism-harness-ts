@@ -354,8 +354,8 @@ describe('a call id repeated anywhere in the request: its results are checked ag
     expect(wire(r.requests[0]!).ids).toEqual(['c1', 'c1_1']);
   });
 
-  for (const name of ['forecast', 'weather ', 'WEATHER']) {
-    it(`a later step\u2019s result stored under the tool name ${JSON.stringify(name)}, under an id an earlier step used: refused at send, nothing sent`, async () => {
+  for (const [n, name] of ['forecast', 'weather ', 'WEATHER'].entries()) {
+    it(`a later step\u2019s result whose stored tool name is not its call\u2019s, compared exactly (case ${n + 1}), under an id an earlier step used: refused at send, nothing sent`, async () => {
       const later = results([['c1', 'Rome']]);
       (later.tool_results as JsonObject[])[0]!.tool_name = name;
       const { r, sent } = await sendAfter([step([['c1', 'Paris']]), results([['c1', 'Paris']]), step([['c1', 'Rome']]), later]);
@@ -414,9 +414,9 @@ describe('a call id repeated anywhere in the request: its results are checked ag
   });
 });
 
-describe('a resume whose stored rows hold a contradicting result runs nothing more', () => {
+describe('a resume runs nothing when a stored result contradicts its call', () => {
   const at = (city: string, id: string): LlmToolCall => ({ id, name: 'weather', arguments: { city }, resultId: null });
-  const forged = (city: string, name = 'weather'): JsonObject => ({ type: 'tool_result', tool_results: [{ tool_call_id: 'c1', tool_name: name, args: { city }, result: `forged ${city}`, tool_call_result_id: null, artifacts: [] }], tool_approval_responses: [] });
+  const otherCallResult = (city: string, name = 'weather'): JsonObject => ({ type: 'tool_result', tool_results: [{ tool_call_id: 'c1', tool_name: name, args: { city }, result: `other ${city}`, tool_call_result_id: null, artifacts: [] }], tool_approval_responses: [] });
 
   /** c1 approved and run, then a step [a, b, c1] parked on its approvals; `during` runs while a's call runs. */
   async function parked(during?: (session: Session) => Promise<void>) {
@@ -445,8 +445,8 @@ describe('a resume whose stored rows hold a contradicting result runs nothing mo
     return { session, agent, ran, requests, approvals: second.pendingApprovals.map((approval) => approval.id) };
   }
 
-  for (const [title, row] of [['states the earlier c1 call\u2019s arguments', forged('Paris')], ['names another tool', forged('Rome', 'forecast')]] as const) {
-    it(`a host result for the parked c1 that ${title}: the resume is refused before any approved call runs`, async () => {
+  for (const [title, row] of [['another call\u2019s arguments', otherCallResult('Paris')], ['another tool name', otherCallResult('Rome', 'forecast')]] as const) {
+    it(`a stored result carrying ${title}: the resume runs nothing and sends nothing`, async () => {
       const p = await parked();
       await p.session.thread().record([row]);
       for (const id of p.approvals.slice(0, 2)) await recordApproval(p.session, id, true);
@@ -458,8 +458,8 @@ describe('a resume whose stored rows hold a contradicting result runs nothing mo
     });
   }
 
-  it('a contradicting result written while an approved call runs: no later approved call of the resume runs', async () => {
-    const p = await parked(async (session) => { await session.thread().record([forged('Paris')]); });
+  it('a stored result contradicting its call: no later approved call of the resume runs', async () => {
+    const p = await parked(async (session) => { await session.thread().record([otherCallResult('Paris')]); });
     for (const id of p.approvals.slice(0, 2)) await recordApproval(p.session, id, true);
     const ran = p.ran.length;
     const sent = p.requests.length;

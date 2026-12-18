@@ -1489,17 +1489,11 @@ async function failure(c: Case): Promise<string | null> {
     await runCase(c);
     return null;
   } catch (error) {
-    // Reorder rule v2: a result a HOST recorded (the
-    // forged insert) sits where the harness would not have written it. Where
-    // its call's id repeats and the stored order cannot be put right by tool
-    // name alone, it is sent in order against a call whose arguments it
-    // contradicts, and the request is refused before anything is sent.
-    // Arguments never place a result, so that refusal is the expected
-    // outcome. The same holds where the id repeats anywhere in the request,
-    // in the other step as well as in its own. Read from the input only: a
-    // host-recorded result whose id two calls of the request share.
-    // The refused turn sent nothing and ran nothing.
-    if (error instanceof HarnessError && error.code === 'duplicate_tool_call_id' && forgedIntoRepeatedId(c)) {
+    // A host-recorded result whose id two calls of the request share, and
+    // which does not state the call it is paired with: the request is
+    // refused and nothing is sent. Read from the input only. The refused
+    // turn sent nothing and ran nothing.
+    if (error instanceof HarnessError && error.code === 'duplicate_tool_call_id' && hostResultUnderRepeatedId(c)) {
       const left = REFUSED_TURN.get(error);
       if (left !== undefined && left.requests === 0 && left.runs === 0) return null;
       return `refused turn left ${JSON.stringify(left ?? 'no record')}: ${error.message}`;
@@ -1509,7 +1503,7 @@ async function failure(c: Case): Promise<string | null> {
 }
 
 /** A host-recorded result whose id two calls of the step it lands in, or of the later step, share. */
-function forgedIntoRepeatedId(c: Case): boolean {
+function hostResultUnderRepeatedId(c: Case): boolean {
   if (c.insert?.kind !== 'tool_result') return false;
   const named = insertCalls(c)[c.insert.call]!;
   const shared = (calls: readonly { id: string }[]): boolean => calls.filter((call) => call.id === named.id).length > 1;

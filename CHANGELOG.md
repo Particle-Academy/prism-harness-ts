@@ -45,9 +45,8 @@
   name and arguments.
 - A replayed `tool_use` block or `function_call` item holds a call of its
   row only when it carries that call's id (a Responses item: its call id),
-  its tool name and its arguments, compared in their stored form; it is
-  never tied to a call by its position. Calls that agree on all three are
-  one record. A block or item that holds no call but carries the id of a
+  its tool name and its arguments, compared in their stored form. Calls
+  that agree on all three are one record. A block or item that holds no call but carries the id of a
   call of its row is refused, before anything is sent, and is neither sent
   nor dropped: with the new code `unreplayable_stored_content` when it
   names another tool than that call, or no tool name, or one that is not
@@ -59,6 +58,10 @@
   the other keeps its arguments.
 - A Responses `function_call` item whose call has no call id of its own is
   sent with the call's wire id as both its id and its call id.
+- A step runs none of its gated calls, and every decision on it is stored
+  as a denial, when two of its calls share the id the model answers them
+  by: a Responses call's call id (also under different item ids), any other
+  call's id.
 - A resume whose stored rows hold such a contradicting result is refused
   with `duplicate_tool_call_id` before an approved call of it runs; the
   rows are read again before each approved call.

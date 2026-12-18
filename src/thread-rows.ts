@@ -224,7 +224,7 @@ type SealCall = { id: string; result_id: string | null; name?: string | null; ar
  * Completions `function` entry) holds a call only when it carries the call's
  * identity (a Responses item its `call_id`, the call's result id or its own
  * id when it has none; any other item its `id`), its tool name and its
- * arguments (heldCalls()); never by its position. Calls that agree on all
+ * arguments (heldCalls()). Calls that agree on all
  * three are one record: each item of a list takes the first no earlier item
  * of that list took, so one call carried in several lists is held in each.
  * Every argument field an item holding a call carries (`arguments`,
@@ -236,7 +236,7 @@ type SealCall = { id: string; result_id: string | null; name?: string | null; ar
  *
  * A call is sealed on its own: an item holding a call is sealed as that
  * call is, whatever other call shares its id. IDENTITY BEATS THE LABEL for an
- * item holding no call (G-503): ANY such item (a call item, or one with a
+ * item holding no call: ANY such item (a call item, or one with a
  * case-varied or unknown label, a custom tool's item, a label that is not
  * text) whose `call_id` or `id` equals a refused call's id or result id
  * (crossed too) has every argument field sealed with the marker. Any other item (a custom tool's free-text `input` naming no refused
@@ -252,7 +252,7 @@ export function sealedCalls<T extends SealCall>(calls: readonly T[], content: Js
   const refused = new Set<number>();
   calls.forEach((call, k) => { if (call.arguments_malformed === true || usableArguments(call.arguments) === null) refused.add(k); });
   if (content === null) return { refused, content };
-  // The calls an item names under EITHER identity (G-503, crossed too: its
+  // The calls an item names under EITHER identity (crossed too: its
   // call_id or id equal to a call's id or result id). Only refusal reads it;
   // a call is held only by an item stating it (heldCalls()).
   const named = (item: JsonObject): number[] => {
@@ -265,7 +265,7 @@ export function sealedCalls<T extends SealCall>(calls: readonly T[], content: Js
     const items = content[list];
     if (!Array.isArray(items)) continue;
     // The call each call item of the list holds: by its identity, tool name
-    // and arguments, never by its position (heldCalls()).
+    // and arguments (heldCalls()).
     const callItems = items.flatMap((item, at) => (isCallItem(item) ? [at] : []));
     const holders = heldCalls(callItems.map((at) => items[at] as JsonObject), calls.map((call) => ({ id: call.id, result_id: call.result_id, name: call.name ?? null, arguments: call.arguments, arguments_malformed: call.arguments_malformed })));
     items.forEach((item, at) => {
@@ -2342,8 +2342,10 @@ const EVERY_CALL = (): boolean => true;
  * `gated`, when given, says which calls needed approval: a request is paired
  * with such a call first.
  *
- * `repeated` is true when a call id repeats among the step's calls (an empty
- * id is an id like any other) or among its requests, or an approval id
+ * `repeated` is true when a call id, or the id the model answers a call by
+ * (its result id when it has one, else its id), repeats among the step's
+ * calls (an empty id is an id like any other), when a call id repeats
+ * among its requests, or an approval id
  * repeats among its requests. Such a step cannot be
  * paired safely, and none of its gated calls may run.
  *
@@ -2378,7 +2380,11 @@ export function pairStepApprovals(
   // one approval id) cannot say which call a decision belongs to either: the
   // step fails closed like one that repeats a call id (G-397, round 13).
   const approvals = requests.map((request) => text(request.approval_id));
-  return { approvalIds, repeated: new Set(ids).size !== ids.length || new Set(asked).size !== asked.length || new Set(approvals).size !== approvals.length };
+  // The id the MODEL answers a call by: its result id (a Responses call's
+  // call_id) when it has one, else its id. Two calls sharing it repeat, even
+  // under different stored ids.
+  const answeredBy = calls.map((call) => (typeof call.result_id === 'string' && call.result_id !== '' ? call.result_id : text(call.id)));
+  return { approvalIds, repeated: new Set(ids).size !== ids.length || new Set(answeredBy).size !== answeredBy.length || new Set(asked).size !== asked.length || new Set(approvals).size !== approvals.length };
 }
 
 /**

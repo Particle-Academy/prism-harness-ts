@@ -361,10 +361,8 @@ describe("G-397: a step's own results are counted through the end of the thread"
     expect(await replacedFor(r.session, 1)).toBe(1);
     expect(await outcomesOf(r.session, 3)).toEqual([]);
     expect(await outcomesOf(r.session, 4)).toEqual([REPEATED]);
-    // The forged result, which the readers give the later step's
-    // first call, carries another call's arguments. Sent in order it would
-    // answer that call with another's result, so the request is refused and
-    // nothing is sent.
+    // A result carrying another call's arguments: the request is refused
+    // and nothing is sent.
     expect(codes).toEqual(['duplicate_tool_call_id', 'duplicate_tool_call_id']);
     expect(r.requests).toBe(sent);
   });

@@ -12,8 +12,8 @@ import {
 
 // A replayed provider item (an Anthropic tool_use block, a Responses
 // function_call item) holds a call only when it carries that call's id (a
-// Responses item: its call_id), its tool name and its arguments. No item is
-// tied to a call by its position. Offline; every store is in memory.
+// Responses item: its call_id), its tool name and its arguments. Offline;
+// every store is in memory.
 
 const network = vi.fn(() => { throw new Error('A test tried to use the network.'); });
 beforeEach(() => { vi.stubGlobal('fetch', network); });
@@ -122,7 +122,7 @@ describe('a Responses call with no call_id of its own, renamed on the wire', () 
   });
 });
 
-describe('an item holds a call only by its id, tool name and arguments, never by position', () => {
+describe('an item holds a call only when it carries that call\u2019s id, tool name and arguments', () => {
   const host = (calls: [string, string, string][], blocks: JsonObject[]): JsonObject => ({
     type: 'assistant', content: '',
     tool_calls: calls.map(([id, name, city]) => ({ id, name, arguments: { city }, result_id: null, reasoning_id: null, reasoning_summary: null })),

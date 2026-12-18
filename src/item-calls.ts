@@ -83,8 +83,8 @@ export function isCallItem(item: JsonValue | undefined): item is JsonObject {
  * The call each item holds, by index into `calls`, or null for an item that
  * holds none. An item holds a call only when it carries the call's identity,
  * its tool name and its arguments (one of its argument fields equal to the
- * call's arguments, compared by argumentsMatchKey()). It is never tied to a
- * call by its position. Calls that agree on all three are the same record:
+ * call's arguments, compared by argumentsMatchKey()). Calls that agree on
+ * all three are the same record:
  * each item takes the first of them no earlier item took, and once all are
  * taken, the first.
  */
