@@ -804,6 +804,25 @@ export class AgentRuntime {
       } catch {
         // A host's warning handler that throws is the host's.
       }
+      await this.#announceResumeLeft(session, target, error);
+    }
+  }
+
+  /**
+   * After a resume that failed: when the run still waits on its tools, as
+   * stored and not cancelled, nothing will resume it but the host, and
+   * `run.resume_left_for_host` says so. Never throws.
+   */
+  async #announceResumeLeft(session: Session, target: ResumeTarget, error: unknown): Promise<void> {
+    try {
+      if (await session.runStatus(target.runId) !== 'awaiting_tool' || await session.cancelRequestedFor(target.runId)) return;
+      this.#events?.emit({
+        type: 'run.resume_left_for_host', sessionKey: session.key(), runId: target.runId, turnId: target.resume.turnId,
+        reason: failureName(error), at: new Date().toISOString(),
+        ...(session.agent === null ? {} : { harnessAgent: session.agent }),
+      });
+    } catch {
+      // Reporting only: the run stays waiting for the host either way.
     }
   }
 

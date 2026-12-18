@@ -3,6 +3,7 @@ import { inspect } from 'node:util';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   AgentRuntime,
+  HarnessError,
   HarnessEvents,
   RUN_INDEX_KEY,
   RunIndex,
@@ -1601,6 +1602,40 @@ describe('a resumed turn and the session lock', () => {
     expect(r.of('run.started')).toHaveLength(started);
     expect((await r.session().run())?.id).toBe(OTHER);
     expect(warned).not.toHaveBeenCalled();
+  });
+
+  it('a resume that cannot take the session lock is announced as left for the host, and the run stays waiting', async () => {
+    const r = new Rig();
+    r.queue.push(r.calls(['write_doc', 'call_w']), { text: 'Report written.', finishReason: 'stop' });
+    const response = await r.runtime.send(r.session(), 'Write the report');
+    const started = r.of('run.started').length;
+    betweenSettleAndResume(r, async () => { throw HarnessError.sessionLocked(r.session().key(), 0); });
+    vi.spyOn(process, 'emitWarning').mockImplementation(() => {});
+
+    expect(await r.session().completeTool(r.capabilities[0]!, 'doc written')).toBe('ok');
+
+    expect(r.requests).toHaveLength(1);
+    expect(r.of('run.started')).toHaveLength(started);
+    expect(await r.session().runStatus(response.runId)).toBe('awaiting_tool');
+    const left = r.events.filter((event) => event.type === 'run.resume_left_for_host');
+    expect(left).toHaveLength(1);
+    expect(left[0]).toMatchObject({ type: 'run.resume_left_for_host', runId: response.runId, sessionKey: r.session().key(), reason: 'HarnessError session_locked' });
+
+    // The host continues it with an empty-prompt send.
+    const continued = await r.runtime.send(r.session(), '');
+    expect(continued.text).toBe('Report written.');
+    expect(r.requests).toHaveLength(2);
+  });
+
+  it('a resume that runs is never announced as left for the host', async () => {
+    const r = new Rig();
+    r.queue.push(r.calls(['write_doc', 'call_w']), { text: 'Report written.', finishReason: 'stop' });
+    await r.runtime.send(r.session(), 'Write the report');
+
+    expect(await r.session().completeTool(r.capabilities[0]!, 'doc written')).toBe('ok');
+
+    expect(r.requests).toHaveLength(2);
+    expect(r.events.filter((event) => event.type === 'run.resume_left_for_host')).toHaveLength(0);
   });
 });
 

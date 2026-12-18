@@ -37,6 +37,7 @@ export type HarnessEvent =
   | RunAwaitingTool
   | RunPendingToolSettled
   | RunHeldToolsCancelled
+  | RunResumeLeftForHost
   | ToolAutoAllowed
   | ToolApprovalAsked
   | ToolApproved
@@ -336,6 +337,22 @@ export interface RunHeldToolsCancelled extends HarnessAgentTag {
   rootRunId: string | null;
   turnId: string | null;
   toolCallIds: readonly string[];
+  at: string;
+}
+
+/**
+ * Every held call of a waiting run settled, but its resume could not run
+ * (most often: the session lock was not free within `lock_wait`). The run's
+ * status stays `awaiting_tool` and nothing resumes it on its own: the host
+ * continues it with an empty-prompt send. `reason` names the failure by its
+ * class (and a harness error's code), never its message.
+ */
+export interface RunResumeLeftForHost extends HarnessAgentTag {
+  type: 'run.resume_left_for_host';
+  sessionKey: string;
+  runId: string;
+  turnId: string | null;
+  reason: string;
   at: string;
 }
 

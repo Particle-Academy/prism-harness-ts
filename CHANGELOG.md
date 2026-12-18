@@ -35,6 +35,10 @@
   `run.pending_tool_settled` names it as `completedBy`, and a turn that
   resumes on its own runs as the actor that settled its last call, never as
   the turn that went pending. `HOST_ACTOR` is exported.
+- A resume that cannot take the session lock within `lock_wait`, or fails
+  before its turn begins, leaves the run `awaiting_tool` and emits
+  `run.resume_left_for_host` (`runId`, `turnId`, `reason`); the host continues
+  it with an empty-prompt send. `RunResumeLeftForHost` is exported.
 - `fallback_backoff_ms` is capped at 5000. `thread().clear()` is refused while a
   call is pending.
 

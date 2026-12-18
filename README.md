@@ -919,6 +919,14 @@ await session.completeTool(capability, reportText, RunContext.metadata(null, wor
   budget) is settled and not resumed: send the empty prompt yourself. Nor is a
   run that is no longer awaiting its tool. A resume that fails is reported by
   class name only and swallowed; the completion stands.
+- **A resume left for you.** The resume takes the session lock with the
+  agent's `lock_ttl` / `lock_wait`. When it cannot (another request holds the
+  session longer than `lock_wait`) or fails before its turn begins, the run
+  stays `awaiting_tool` and `run.resume_left_for_host` (`runId`, `turnId`,
+  `reason`) is emitted. Nothing resumes it on its own: continue it with an
+  empty-prompt send. That turn runs under the context you give it, not the
+  held run's stored offer, caps or settling actor, so pass the context you
+  want it to have.
 - **Who completed it is yours to say.** `completeTool(capability, output,
   context)` and `expirePendingTools(context)` take an optional `RunContext`,
   and the call is attributed to its `actor`: authenticate the caller and pass

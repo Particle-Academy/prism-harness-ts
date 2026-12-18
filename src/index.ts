@@ -73,6 +73,7 @@ export type {
   FallbackBindingWire,
   RunAwaitingTool,
   RunHeldToolsCancelled,
+  RunResumeLeftForHost,
   RunPendingToolSettled,
   RunFallbackSkipped,
   RunFellBack,
