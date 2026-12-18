@@ -194,7 +194,7 @@ describe('with a durable store that has no putIfLease, a run record write is che
   let warn: ReturnType<typeof vi.spyOn>;
   beforeEach(() => { warn = vi.spyOn(console, 'warn').mockImplementation(() => {}); });
   afterEach(() => {
-    expect(warn.mock.calls.some((call) => String(call[0]).includes('putIfLease'))).toBe(true);
+    expect(warn.mock.calls.some((call: unknown[]) => String(call[0]).includes('putIfLease'))).toBe(true);
     warn.mockRestore();
   });
 

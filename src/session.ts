@@ -9,7 +9,7 @@ import type { AppendLogStore, SessionStore } from './stores/session-store.js';
 import { StoreTaskSource } from './store-task-source.js';
 import type { StoreTaskSourceOptions } from './store-task-source.js';
 import { HarnessError } from './errors.js';
-import { Thread, forgetThreadSnapshot, takeParkedIn, warnUnconditioned } from './thread.js';
+import { Thread, forgetThreadSnapshot, takeParkedIn } from './thread.js';
 import { endedByStart, pausedApprovalIds, pendingApprovalIds, revocableApprovalIds, standingDecisions, stepRequests, storedBinding, supersededApprovals, unresolvedApprovalIds } from './thread-rows.js';
 import type { ThreadMessage } from './thread.js';
 import type { HarnessEvent } from './events.js';
@@ -1732,31 +1732,22 @@ export class Session {
   /**
    * Merge `fields` into run `id`'s durable record, under the record's own
    * lock. `asRun`: a write made as that run's own, landing only while the
-   * lease this Session object took for it still holds (as #changeState):
-   * checked by the store's putIfLease in the same step as the write, or just
-   * before it when the store has none. A run that lost its lease writes
-   * nothing and gets session_lock_lost.
+   * lease this Session object took for it (and every lease above it) still
+   * holds, as #changeState: checked by the store's putIfLease in the same
+   * step as the write, or just before it when the store has none. A run that
+   * lost its lease writes nothing and gets session_lock_lost.
    */
   async #updateRunRecord(id: string, fields: JsonObject, asRun?: string): Promise<void> {
     this.#assertWritable();
     const name = this.#runTreesKey();
-    const token = asRun === undefined ? undefined : this.#runLeases.get(asRun);
+    const fence = asRun === undefined ? null : this.runFence(asRun);
     await this.#durable.withLock(name, async () => {
       const stored = (await this.#durable.get(name)) ?? {};
       const runs: JsonObject = isJsonObject(stored.runs) ? { ...stored.runs } : {};
       const seq = typeof stored.seq === 'number' && Number.isSafeInteger(stored.seq) ? stored.seq : 0;
       const entry = runs[id];
       runs[id] = { ...(isJsonObject(entry) ? entry : { tree: 'none', depth: 0, seq }), ...fields };
-      const next = { seq, runs };
-      if (token === undefined) {
-        await this.#durable.put(name, next);
-      } else if (this.#durable.putIfLease !== undefined) {
-        if (!(await this.#durable.putIfLease(name, next, this.#leaseKeyIn(this.#rawDurable), token))) throw HarnessError.sessionLockLost();
-      } else {
-        warnUnconditioned(this.#durable);
-        if (!(await this.holdsRunLease(token))) throw HarnessError.sessionLockLost();
-        await this.#durable.put(name, next);
-      }
+      await writeAsRun(this.#durable, name, { seq, runs }, fence);
     }, 10, 5);
   }
 
