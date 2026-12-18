@@ -3,6 +3,8 @@ import { isJsonObject, type JsonObject } from './json.js';
 import { PlanBudget, type PlanBudgetGrant, type PlanBudgetState, type RunContextKind } from './plans/budget.js';
 import { RunBudgets, type AllowanceFacts, type StepAllowance } from './run-budgets.js';
 import type { ChildRefs, Session } from './session.js';
+import { writeAsRun, type RunWriteFence } from './lease-write.js';
+import { HarnessError } from './errors.js';
 import type { SessionStore } from './stores/session-store.js';
 import { RunBudget, type RunContext, type RunLedger } from './subagents.js';
 
@@ -345,8 +347,12 @@ export const RunTrees = {
    * spending run is no longer live, it is a no-op (G-387 round 8). Isolated:
    * a failed release leaves the hold, which is charged in full once it
    * expires (an over-charge).
+   *
+   * A REFUND, fenced by the lease of the run that spends (`fence`; the run
+   * whose turn made the start, which is the one the hold was taken for): a
+   * stale release writes nothing and is reported quietly, as any failed one.
    */
-  async releaseStart(child: Session, request: TreeRequest, held: { opened: boolean }, startRunId: string): Promise<void> {
+  async releaseStart(child: Session, request: TreeRequest, held: { opened: boolean }, startRunId: string, fence: RunWriteFence | null = null): Promise<void> {
     const entry = runs.get(request.spends);
     if (entry === undefined || !entry.held || entry.heldBy !== startRunId) return;
     entry.held = false;
@@ -358,13 +364,13 @@ export const RunTrees = {
         const state = record(await store.get(name), request.tree);
         if (state === null) return;
         if (held.opened && Object.keys(state.holds).every((id) => id === request.spends) && state.steps === 0 && state.cost_micros === 0) {
-          await store.forget(name);
+          await writeAsRun(store, name, 'forget', fence);
           return;
         }
-        await store.put(name, PlanBudget.settle(state, request.spends, 0, 0) as unknown as JsonObject);
+        await writeAsRun(store, name, PlanBudget.settle(state, request.spends, 0, 0) as unknown as JsonObject, fence);
       }, 10, 5);
     } catch (error) {
-      process.emitWarning(`A run tree budget update failed: ${failureName(error)}.`);
+      if (!HarnessError.isLeaseLost(error)) process.emitWarning(`A run tree budget update failed: ${failureName(error)}.`);
     }
   },
 
@@ -386,8 +392,12 @@ export const RunTrees = {
     return tree !== null && isJsonObject(await session.planStore().get(treeCancelledKey(tree)));
   },
 
-  /** A run is over: its membership is dropped, and a run that holds part of a tree settles what the tree spent under it. */
-  async finished(session: Session, runId: string): Promise<void> {
+  /**
+   * A run is over: its membership is dropped, and a run that holds part of a
+   * tree settles what the tree spent under it. The settle is a REFUND,
+   * fenced by the run's own lease (`fence`): a stale one writes nothing.
+   */
+  async finished(session: Session, runId: string, fence: RunWriteFence | null = null): Promise<void> {
     if (members.get(runId)?.session === session.key()) members.delete(runId);
     const entry = runs.get(runId);
     if (entry === undefined || entry.session !== session.key()) return;
@@ -396,10 +406,11 @@ export const RunTrees = {
     const steps = entry.ledger.steps - entry.steps;
     const cost = entry.ledger.unmeteredRuns > entry.unmetered ? null : PlanBudget.micros(Math.max(0, entry.ledger.costUsd - entry.cost));
     try {
-      await write(session.planStore(), entry.tree, (state) => [state === null ? null : PlanBudget.settle(state, runId, steps, cost), null]);
+      await write(session.planStore(), entry.tree, (state) => [state === null ? null : PlanBudget.settle(state, runId, steps, cost), null], fence);
     } catch (error) {
-      // The hold stays and is charged in full once it expires.
-      process.emitWarning(`A run tree budget update failed: ${failureName(error)}.`);
+      // The hold stays and is charged in full once it expires. A settle the
+      // lease refused is not a failure: a stale refund simply does not land.
+      if (!HarnessError.isLeaseLost(error)) process.emitWarning(`A run tree budget update failed: ${failureName(error)}.`);
     }
   },
 };
@@ -434,13 +445,13 @@ function copyTree(tree: RunTreeRef | 'host' | 'none'): RunTreeRef | 'host' | 'no
   return typeof tree === 'object' ? { session: tree.session, run: tree.run } : tree;
 }
 
-/** One locked change to a tree's record. */
-async function write<T>(store: SessionStore, tree: RunTreeRef, change: (state: PlanBudgetState | null) => [PlanBudgetState | null, T]): Promise<T> {
+/** One locked change to a tree's record; a refund is fenced by the spending run's lease (`fence`), a debit is not. */
+async function write<T>(store: SessionStore, tree: RunTreeRef, change: (state: PlanBudgetState | null) => [PlanBudgetState | null, T], fence: RunWriteFence | null = null): Promise<T> {
   const name = key(tree);
 
   return store.withLock(name, async () => {
     const [next, result] = change(record(await store.get(name), tree));
-    if (next !== null) await store.put(name, next as unknown as JsonObject);
+    if (next !== null) await writeAsRun(store, name, next as unknown as JsonObject, fence);
 
     return result;
   }, 10, 5);

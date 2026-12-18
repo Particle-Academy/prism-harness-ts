@@ -580,8 +580,9 @@ describe('G-391.4 A: a person\'s message is delivered only while the run holds i
     let now = 1_000;
     const w = world({ clock: () => now });
     const live = await w.session();
-    // The tool call outlives every renewal before it.
-    w.during.search = async () => { now += 100_000; };
+    // The tool call takes most of the lease (300 s by default); a call
+    // longer than the lease is refused instead (README, "The run lease").
+    w.during.search = async () => { now += 200; };
     const until: number[] = [];
     w.hooks.onRequest = async (index) => {
       if (index !== 1) return;
@@ -593,7 +594,8 @@ describe('G-391.4 A: a person\'s message is delivered only while the run holds i
 
     await w.turn('send', 'go', undefined, live);
     expect(until).toHaveLength(1);
-    expect(until[0]).toBeGreaterThan(now);
+    // Renewed after the call, at the boundary: a full lease from now.
+    expect(until[0]).toBe(now + 300);
   });
 });
 

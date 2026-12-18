@@ -346,15 +346,21 @@ describe('a child a released version parked (item 3)', () => {
 });
 
 describe('a turn that outlives the lock TTL is charged what it took (item 4)', () => {
-  it('leaves 3 of 4 for the approved resume after a 400 s turn that took 1', async () => {
+  it('refuses a 400 s turn: a single call longer than the lease ttl stores nothing and parks nothing', async () => {
     const r = new Rig({ declared: { a: 4 } });
     r.beforeRequest = async () => { advanceClock(400); };
-    await r.runner('a');                          // one step, 400 s, parks
+    await r.runner('a');                          // one step, 400 s
     vi.restoreAllMocks();
+    // A run's lease is held only while its own entry is unexpired, even when
+    // nobody retook it: the 400 s call outlived its 300 s lease, so its step
+    // is never stored and nothing is parked. (Before: a lapsed lease nobody
+    // retook still held, the step was stored and parked, and the approved
+    // resume took the 3 steps left of 4.)
+    expect(await r.pending(r.child())).toEqual([]);
 
     await r.approveLoop(() => r.child(), none);
 
-    expect(r.requests).toHaveLength(4);
+    expect(r.requests).toHaveLength(1);
   });
 
   it('counts a hold that expired and then settled once', async () => {
