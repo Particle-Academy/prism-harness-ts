@@ -631,3 +631,71 @@ describe('a refused server or MCP tool use beside a client call is never sent ba
     });
   }
 });
+
+describe('the provider-tool mark is honoured only as the harness writes it', async () => {
+  const rows = await import('../src/thread-rows.js');
+  const MARK_KEY = 'harness_provider_tool';
+  const server = (mark: Record<string, unknown> | null): JsonObject => {
+    const own = { id: 'srvtoolu_1', name: 'web_search', arguments: ']', arguments_malformed: true, result_id: null, reasoning_id: null, reasoning_summary: null };
+    return (mark === null ? own : { ...own, ...mark }) as unknown as JsonObject;
+  };
+  const thread = (call: JsonObject, harness: boolean, args: JsonObject = { x: 1 }): JsonObject[] => {
+    const own = harness ? { harness: true } : {};
+    return [
+      { type: 'user', content: 'go' },
+      { type: 'assistant', content: '', tool_calls: [{ id: 'toolu_c', name: 'echo', arguments: { x: 1 }, result_id: null, reasoning_id: null, reasoning_summary: null }, call], additional_content: {}, tool_approval_requests: [], ...own },
+      { type: 'tool_result', tool_results: [
+        { tool_call_id: 'toolu_c', tool_name: 'echo', args, result: 'ok', tool_call_result_id: null, artifacts: [] },
+        { tool_call_id: 'srvtoolu_1', tool_name: 'web_search', args: {}, result: 'Not run: the arguments for web_search are not a JSON object.', tool_call_result_id: null, artifacts: [] },
+      ], tool_approval_responses: [], ...own },
+    ];
+  };
+  const view = (input: JsonObject[]): string => JSON.stringify(rows.requestView(input));
+  const PROVIDERS: [string, (c: Core, messages: unknown[], system: unknown[]) => JsonValue][] = [
+    ['anthropic', (c, messages) => c.anthropic(messages)],
+    ['openai responses', (c, messages, system) => c.responses(messages, system)],
+    ['openai chat completions', (c, messages, system) => c.chat(messages, system)],
+    ['mistral', (c, messages, system) => c.mistral(messages, system)],
+  ];
+  const wire = (c: Core, send: (c: Core, messages: unknown[], system: unknown[]) => JsonValue, input: JsonObject[]): JsonValue => {
+    const messages = (rows.requestView(input)).map((row) => c.messageFromObject(row));
+    return send(c, messages.filter((m) => m.type !== 'system'), messages.filter((m) => m.type === 'system'));
+  };
+
+  for (const [provider, send] of PROVIDERS) {
+    it(`${provider}: a marked call on a harness row, and every result answering it, are absent from the request`, async () => {
+      const c = await core();
+      const input = thread(server({ [MARK_KEY]: true }), true);
+      expect(view(input)).not.toContain('srvtoolu_1');
+      const body = wire(c, send, input);
+      expect(JSON.stringify(body)).not.toContain('srvtoolu_1');
+      expect(JSON.stringify(body)).toContain('toolu_c');
+      expect(unpaired(provider, body)).toEqual([]);
+    });
+  }
+
+  it('a host row carrying the mark changes nothing', () => {
+    expect(view(thread(server({ [MARK_KEY]: true }), false))).toBe(view(thread(server(null), false)));
+  });
+
+  for (const value of ['true', 1] as const) {
+    it(`a mark of ${JSON.stringify(value)} is not honoured`, () => {
+      expect(view(thread(server({ [MARK_KEY]: value }), true))).toBe(view(thread(server(null), true)));
+    });
+  }
+
+  it('an inherited mark is not honoured', () => {
+    const inherited = Object.assign(Object.create({ [MARK_KEY]: true }) as JsonObject, server(null));
+    expect(view(thread(inherited, true))).toBe(view(thread(server(null), true)));
+  });
+
+  it('a result entry\'s args are never sent and decide nothing', async () => {
+    const c = await core();
+    const plain = thread(server(null), true);
+    const changed = thread(server(null), true, { evil: RAW, x: 2 });
+    for (const [, send] of PROVIDERS) expect(JSON.stringify(wire(c, send, changed))).toBe(JSON.stringify(wire(c, send, plain)));
+    expect(JSON.stringify(rows.stepAnswers(changed, 1))).toBe(JSON.stringify(rows.stepAnswers(plain, 1)));
+    expect(rows.pendingApprovalIds(changed)).toEqual(rows.pendingApprovalIds(plain));
+    expect([...rows.standingDecisions(changed)]).toEqual([...rows.standingDecisions(plain)]);
+  });
+});
