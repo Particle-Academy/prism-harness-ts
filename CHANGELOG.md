@@ -2,6 +2,39 @@
 
 ## Unreleased
 
+### Changed: a refused call's provider items are sealed in full
+
+- A refused call's stored provider item keeps only its identity and sealed
+  arguments: its identity keys (`type`, `id`, `call_id`, `name`, `status`,
+  `tool_use_id`) as written when their value is text, and the argument field
+  its exact type carries as the string `"]"` (`input` on a `tool_use` block,
+  `arguments` on a `function_call` item). Every other key is dropped at every
+  depth.
+- A `server_tool_use` or `mcp_tool_use` block naming a refused call is not
+  stored, nor is an item naming one whose `name` is not text. The result
+  paired with it (the block whose `tool_use_id` is its id) is left out with
+  it, so nothing is stored unpaired.
+- When such a block is a refused call's own item, the call's stored record
+  stays refused and is marked `harness_provider_tool: true`. On a row the
+  harness wrote, that call and every result answering it are left out of
+  every request, so a provider's own tool is never sent back as a client
+  call. The mark is read only as an own key, only when it is exactly `true`,
+  and never on a host's row.
+- This applies to every object in `additional_content` that names the call,
+  under any key and inside wrappers, not only the three item lists. A call
+  named beside a refused one in such an object is refused with it, so a
+  stored row seals to itself.
+- A refused call's row keeps its id, name, result and reasoning ids, `"]"`,
+  its `arguments_malformed` flag and the harness's `harness_provider_tool`
+  mark; any other key on it is not stored.
+- Every row is judged, sealed and stored as one JSON form, taken once. A
+  `toJSON`, a getter, a proxy or a class instance counts as what it
+  serialises to. A value that cannot be serialised is refused before
+  anything is stored.
+- An `additionalContent` that is not an object, returned by a client or
+  written on a host's assistant row, is not stored.
+- A row stored this way is accepted by prism-ts when it is sent again.
+
 ### Changed: a run's own durable writes are fenced by its lease
 
 - Every durable write a run makes for itself lands only while it still holds

@@ -480,15 +480,30 @@ A step's provider items (`output_items`, `content_blocks` and `tool_calls` in
 `additional_content`) are stored sealed the same way. Every argument field of
 an item that belongs to a refused call holds `"]"`, matched by the call's
 identity (its id or its result id), whatever the item's type, so two items
-with one label never share a fate. A usable call's string arguments are stored
+with one label never share a fate. Such an item keeps only its identity keys
+(`type`, `id`, `call_id`, `name`, `status`, `tool_use_id`) as written when
+their value is text, and the
+argument field its exact type carries as `"]"`: `input` on a `tool_use`
+block, `arguments` on a `function_call` item. Every other key of it is
+dropped, at any depth. A `server_tool_use` or `mcp_tool_use` block naming a
+refused call, or an item naming one whose `name` is not text, is not stored
+at all, and neither is the result paired with it. When that block was the
+refused call's own item, the runtime's record of the call stays refused and
+is marked `harness_provider_tool`; the call and its answer are then never
+sent back to a provider. An object that names the
+call anywhere in `additional_content`, inside a wrapper or under any other
+key, is stored the same way, and a call named beside a refused one in such an
+object is refused with it. Every row is judged in the JSON form it is
+stored in, taken once: a `toJSON`, a getter or a class instance counts as what
+it serialises to, and a value that cannot be serialised is refused before
+anything is stored. A usable call's string arguments are stored
 as the PHP reference writes them with `json_encode`: `\/` for a slash,
 non-ASCII as lowercase `\uXXXX`, whole floats without `.0`. An integer up to
 the 64-bit range keeps every digit when it arrives as text; a number the
 JavaScript side already holds as a value is exact only up to 2^53.
 
-**`additional_content` beyond `output_items`, `content_blocks` and `tool_calls`
-is persisted exactly as supplied. Do not put raw provider responses there;
-they can carry the unvalidated text of refused tool calls.**
+**Anything else in `additional_content` is persisted exactly as supplied,
+free text included. Do not put raw provider responses there.**
 
 Consecutive tool result rows reach the client as one, so each call's result is
 sent to the provider once. Return a call's provider ids as `resultId`,

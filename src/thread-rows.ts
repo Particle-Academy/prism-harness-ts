@@ -2,6 +2,7 @@ import type { JsonObject, JsonValue } from './json.js';
 import { createHash } from 'node:crypto';
 import { UNUSABLE_ARGUMENTS_RECORD, phpArgumentsJson, usableArguments } from './tool-arguments.js';
 import { canonicalJson } from './tool-policy.js';
+import { HarnessError } from './errors.js';
 
 /**
  * The rows a run writes to a thread, in the shape the PHP reference stores.
@@ -182,13 +183,31 @@ export function assistantRow(
 }
 
 /**
+ * Set (true) by the harness on a refused call's row when the call was a
+ * provider's own server or MCP tool use, whose item is not stored: the row
+ * keeps the call refused, and it is never sent back to a provider, as a call
+ * or as an answer (requestView).
+ */
+export const PROVIDER_TOOL_KEY = 'harness_provider_tool';
+
+/** The keys a refused call's row keeps besides its id, name, arguments and flag: the row's own shape, and the harness's own flag. */
+const CALL_ROW_KEYS = ['result_id', 'reasoning_id', 'reasoning_summary', PROVIDER_TOOL_KEY] as const;
+
+/**
  * A call whose arguments are unusable, as it is recorded and viewed (round 18,
  * thr-0055): UNUSABLE_ARGUMENTS_RECORD in place of its arguments, flagged
- * `arguments_malformed: true`, its other keys in place. @internal
+ * `arguments_malformed: true`, with its result and reasoning ids in place.
+ * Any other key on it is not kept. @internal
  */
 export function unusableCallRecord(call: ToolCallRow): ToolCallRow {
-  const { id, name, arguments: _arguments, arguments_malformed: _flag, ...rest } = call;
-  return { id, name, arguments: UNUSABLE_ARGUMENTS_RECORD, arguments_malformed: true, ...rest } as unknown as ToolCallRow;
+  const out: Record<string, unknown> = { id: call.id, name: call.name, arguments: UNUSABLE_ARGUMENTS_RECORD, arguments_malformed: true };
+  for (const key of Object.keys(call)) {
+    if (!(CALL_ROW_KEYS as readonly string[]).includes(key)) continue;
+    const value = (call as Record<string, unknown>)[key];
+    // The harness's own flag is kept only as it writes it.
+    if (key !== PROVIDER_TOOL_KEY || value === true) out[key] = value;
+  }
+  return out as unknown as ToolCallRow;
 }
 
 /**
@@ -215,8 +234,10 @@ type SealCall = { id: string; result_id: string | null; arguments: unknown; argu
  * An assistant row's calls and provider-native content as STORED (G-472,
  * thr-0056; G-494, G-503), the reference's UnusableArguments::sealed()
  * spelled the same: what ran, never the model's text, and never decided by
- * matching values. Only the three item lists are read (`output_items`,
- * `content_blocks`, `tool_calls`).
+ * matching values. Call items are read from the three item lists
+ * (`output_items`, `content_blocks`, `tool_calls`); an object naming a
+ * refused call is sealed under any key of the content (sealedInFull()), and
+ * every call it names is refused with it (closeRefused()).
  *
  * A CALL ITEM (a Responses `function_call`, an Anthropic `tool_use`, a Chat
  * Completions `function` entry) is tied to its call the way its provider ties
@@ -244,10 +265,11 @@ type SealCall = { id: string; result_id: string | null; arguments: unknown; argu
  * a `function` entry). `refused` lists those calls by index.
  * @internal
  */
-export function sealedCalls<T extends SealCall>(calls: readonly T[], content: JsonObject | null): { refused: Set<number>; content: JsonObject | null } {
+export function sealedCalls<T extends SealCall>(calls: readonly T[], content: JsonObject | null): { refused: Set<number>; content: JsonObject | null; providerTools: Set<number> } {
+  const providerTools = new Set<number>();
   const refused = new Set<number>();
   calls.forEach((call, k) => { if (call.arguments_malformed === true || usableArguments(call.arguments) === null) refused.add(k); });
-  if (content === null) return { refused, content };
+  if (content === null) return { refused, content, providerTools };
   // The calls an item names under EITHER identity (G-503, crossed too: its
   // call_id or id equal to a call's id or result id). Only refusal reads it;
   // a usable call is owned only uncrossed (itemOwner).
@@ -286,6 +308,8 @@ export function sealedCalls<T extends SealCall>(calls: readonly T[], content: Js
       }
     });
   }
+  // Every call named beside a refused one, anywhere in the content, is refused with it.
+  closeRefused(calls, content, refused);
   // Identity beats the label for a refused call (G-503).
   for (const { list, at, item } of others) {
     const names = named(item);
@@ -297,7 +321,7 @@ export function sealedCalls<T extends SealCall>(calls: readonly T[], content: Js
       slots.push({ list, at, path: ['function', 'arguments'], owner: null, value: item.function.arguments!, usable: null, names });
     }
   }
-  if (slots.length === 0) return { refused, content };
+  if (slots.length === 0) return { refused, content: sealedInFull(content, calls, refused, providerTools), providerTools };
 
   const out: JsonObject = { ...content };
   for (const list of ITEM_LISTS) if (Array.isArray(content[list])) out[list] = [...(content[list] as JsonValue[])];
@@ -313,7 +337,276 @@ export function sealedCalls<T extends SealCall>(calls: readonly T[], content: Js
     const item = items[at] as JsonObject;
     items[at] = path.length === 1 ? { ...item, [path[0]!]: form } : { ...item, function: { ...(item.function as JsonObject), arguments: form } };
   }
-  return { refused, content: out };
+  return { refused, content: sealedInFull(out, calls, refused, providerTools), providerTools };
+}
+
+/**
+ * Every field an item can carry arguments in, at any depth, as the shared
+ * thread-rows contract reads a refused call's items.
+ */
+const SEALED_FIELDS: ReadonlySet<string> = new Set(['arguments', 'input', 'partial_json', 'args', 'parameters']);
+
+/**
+ * The keys an item naming a refused call keeps as given: the keys core reads
+ * to replay a stored entry or pair it with its call or result. Every other key
+ * of such an item is dropped.
+ */
+const IDENTITY_KEYS: ReadonlySet<string> = new Set(['type', 'id', 'call_id', 'name', 'status', 'tool_use_id']);
+
+/** The keys an object's own identity is read from when judging whether it is an item of its own. */
+const OWN_ID_KEYS = ['id', 'toolUseId'] as const;
+
+/**
+ * The deepest nesting walked when sealing, the same ceiling as the PHP
+ * reference's JSON encoder. A value nested deeper inside content that holds a
+ * refused call is sealed whole rather than walked.
+ */
+const SEAL_DEPTH = 512;
+
+/** An object with an id of its own and an argument field: an item, judged by itself. */
+function isOwnItem(value: JsonObject): boolean {
+  if (!OWN_ID_KEYS.some((key) => Object.hasOwn(value, key))) return false;
+  for (const key of SEALED_FIELDS) if (Object.hasOwn(value, key)) return true;
+  return isObject(value.function) && [...SEALED_FIELDS].some((key) => Object.hasOwn(value.function as JsonObject, key));
+}
+
+/**
+ * Every text an object could name a call by: any string in it outside its
+ * argument fields (and a nested function's arguments), at any depth, not
+ * looking into a nested item of its own. `deep` when the walk reached the
+ * depth ceiling, so what lies past it is unknown.
+ */
+function linksOf(value: JsonObject, depth: number): { texts: string[]; deep: boolean } {
+  const texts: string[] = [];
+  let deep = false;
+  const walk = (inner: JsonValue | undefined, at: number): void => {
+    if (typeof inner === 'string') { texts.push(inner); return; }
+    if (!Array.isArray(inner) && !isObject(inner)) return;
+    if (at >= SEAL_DEPTH) { deep = true; return; }
+    if (Array.isArray(inner)) { for (const entry of inner) walk(entry, at + 1); return; }
+    if (!isOwnItem(inner)) for (const entry of Object.values(inner)) walk(entry, at + 1);
+  };
+  for (const [key, inner] of Object.entries(value)) {
+    if (SEALED_FIELDS.has(key)) continue;
+    if (key === 'function' && isObject(inner)) {
+      for (const [name, entry] of Object.entries(inner)) if (name !== 'arguments') walk(entry, depth + 2);
+      continue;
+    }
+    walk(inner, depth + 1);
+  }
+  return { texts, deep };
+}
+
+/** Every object in a value, at any depth below the ceiling, nested items included, with its depth. */
+function objectsIn(value: JsonValue, depth: number): { object: JsonObject; depth: number }[] {
+  const out: { object: JsonObject; depth: number }[] = [];
+  const stack: [JsonValue, number][] = [[value, depth]];
+  while (stack.length > 0) {
+    const [current, at] = stack.pop()!;
+    if (at >= SEAL_DEPTH) continue;
+    if (Array.isArray(current)) for (const entry of current) stack.push([entry, at + 1]);
+    else if (isObject(current)) {
+      out.push({ object: current, depth: at });
+      for (const entry of Object.values(current)) stack.push([entry!, at + 1]);
+    }
+  }
+  return out;
+}
+
+/**
+ * The one argument field kept on a refused call's item, as the marker, by
+ * the item's type matched exactly: `input` on an Anthropic tool_use block,
+ * `arguments` on a Responses function_call item. An item of any other type
+ * keeps no argument field.
+ */
+const SEALED_FIELD_OF: ReadonlyMap<string, string> = new Map([
+  ['tool_use', 'input'],
+  ['function_call', 'arguments'],
+]);
+
+/**
+ * The item types, matched exactly, that are not stored at all when they name
+ * a refused call: a server or MCP tool use, which the provider replays only
+ * beside its result. Their paired result is left out with them.
+ */
+const DROPPED_TYPES: ReadonlySet<string> = new Set(['server_tool_use', 'mcp_tool_use']);
+
+/** What sealValue() returns for a value that is not stored at all. */
+const DROP: unique symbol = Symbol('not stored');
+
+/**
+ * Whether an object naming a refused call is left out whole rather than
+ * stored sealed: a server or MCP tool use, or an item whose `name` is not
+ * text (it could not be paired with its call by name).
+ */
+function leftOut(value: JsonObject): boolean {
+  if (typeof value.type === 'string' && DROPPED_TYPES.has(value.type)) return true;
+  return Object.hasOwn(value, 'name') && typeof value.name !== 'string';
+}
+
+/**
+ * An object naming a refused call as it is stored: its identity keys
+ * (IDENTITY_KEYS) as given when their value is text (an object, array or any
+ * other value under one is dropped, with everything in it), the argument field its exact type carries
+ * (SEALED_FIELD_OF) as UNUSABLE_ARGUMENTS_RECORD, and nothing else, at any
+ * depth. Keys keep their written order.
+ */
+function sealedForm(value: JsonObject): JsonObject {
+  const sealedField = typeof value.type === 'string' ? SEALED_FIELD_OF.get(value.type) : undefined;
+  const out: JsonObject = {};
+  for (const [key, inner] of Object.entries(value)) {
+    if (IDENTITY_KEYS.has(key)) { if (typeof inner === 'string') out[key] = inner; }
+    else if (key === sealedField) out[key] = UNUSABLE_ARGUMENTS_RECORD;
+  }
+  return out;
+}
+
+/** Whether a sealed form is the object it was made from, key for key. */
+function sameForm(form: JsonObject, value: JsonObject): boolean {
+  const keys = Object.keys(value);
+  return Object.keys(form).length === keys.length && keys.every((key) => form[key] === value[key]);
+}
+
+/**
+ * A value with every object in it, at any depth, that names a refused call
+ * stored in its sealed form (sealedForm()), or left out (DROP) when it is a
+ * server or MCP tool use or its name is not text; the ids of what is left
+ * out are added to `dropped`. An object naming none is walked for one that
+ * does (a call item inside a wrapper) and otherwise kept. A value past the
+ * depth ceiling is sealed whole. Unchanged values keep their identity.
+ */
+function sealValue(value: JsonValue, identities: ReadonlySet<string>, depth: number, dropped: Set<string>, server: Set<string>): JsonValue | typeof DROP {
+  if (Array.isArray(value)) {
+    if (depth >= SEAL_DEPTH) return UNUSABLE_ARGUMENTS_RECORD;
+    let changed = false;
+    const out: JsonValue[] = [];
+    for (const entry of value) {
+      const next = sealValue(entry, identities, depth + 1, dropped, server);
+      if (next !== entry) changed = true;
+      if (next !== DROP) out.push(next);
+    }
+    return changed ? out : value;
+  }
+  if (!isObject(value)) return value;
+  if (depth >= SEAL_DEPTH) return UNUSABLE_ARGUMENTS_RECORD;
+  const { texts, deep } = linksOf(value, depth);
+  if (deep || texts.some((name) => identities.has(name))) {
+    if (leftOut(value)) {
+      if (typeof value.id === 'string' && value.id !== '') {
+        dropped.add(value.id);
+        if (typeof value.type === 'string' && DROPPED_TYPES.has(value.type)) server.add(value.id);
+      }
+      return DROP;
+    }
+    const form = sealedForm(value);
+    return sameForm(form, value) ? value : form;
+  }
+  let changed = false;
+  const out: JsonObject = {};
+  for (const [key, inner] of Object.entries(value)) {
+    const next = sealValue(inner!, identities, depth + 1, dropped, server);
+    if (next !== inner) changed = true;
+    if (next !== DROP) out[key] = next;
+  }
+  return changed ? out : value;
+}
+
+/**
+ * A value with every object whose `tool_use_id` is one of `ids` left out
+ * (DROP), at any depth below the ceiling: the results paired with a block
+ * that is not stored.
+ */
+function withoutPaired(value: JsonValue, ids: ReadonlySet<string>, depth: number): JsonValue | typeof DROP {
+  if (depth >= SEAL_DEPTH) return value;
+  if (Array.isArray(value)) {
+    let changed = false;
+    const out: JsonValue[] = [];
+    for (const entry of value) {
+      const next = withoutPaired(entry, ids, depth + 1);
+      if (next !== entry) changed = true;
+      if (next !== DROP) out.push(next);
+    }
+    return changed ? out : value;
+  }
+  if (!isObject(value)) return value;
+  if (typeof value.tool_use_id === 'string' && ids.has(value.tool_use_id)) return DROP;
+  let changed = false;
+  const out: JsonObject = {};
+  for (const [key, inner] of Object.entries(value)) {
+    const next = withoutPaired(inner!, ids, depth + 1);
+    if (next !== inner) changed = true;
+    if (next !== DROP) out[key] = next;
+  }
+  return changed ? out : value;
+}
+
+/** The ids and result ids of the refused calls. */
+function refusedIdentities(calls: readonly SealCall[], refused: ReadonlySet<number>): Set<string> {
+  const identities = new Set<string>();
+  refused.forEach((k) => {
+    for (const name of [calls[k]?.id, calls[k]?.result_id]) if (typeof name === 'string' && name !== '') identities.add(name);
+  });
+  return identities;
+}
+
+/**
+ * The refused calls closed over every object of the content, at any depth and
+ * under any key (fail closed): an object that names a refused call is stored
+ * sealed whole, so every call it names is refused with it, until nothing
+ * changes. An object whose walk reaches the depth ceiling is sealed whenever
+ * any call is refused, so it refuses every call it names then. So sealing a
+ * sealed row changes nothing, whatever the order of items or calls.
+ */
+function closeRefused(calls: readonly SealCall[], content: JsonObject, refused: Set<number>): void {
+  if (refused.size === 0) return;
+  const naming = Object.values(content).flatMap((value) => objectsIn(value!, 1)).map(({ object, depth }) => {
+    const { texts, deep } = linksOf(object, depth);
+    const names = new Set(texts);
+    const named = calls.flatMap((call, k) => ((names.has(call.id) && call.id !== '') || (call.result_id !== null && call.result_id !== '' && names.has(call.result_id)) ? [k] : []));
+    return { named, deep };
+  }).filter(({ named }) => named.length > 0);
+  let grown = true;
+  while (grown) {
+    grown = false;
+    for (const { named, deep } of naming) {
+      if ((deep || named.some((k) => refused.has(k))) && named.some((k) => !refused.has(k))) {
+        for (const k of named) refused.add(k);
+        grown = true;
+      }
+    }
+  }
+}
+
+/**
+ * The content with every object in it, under any key and at any depth, that
+ * names a refused call (by its id or result id) stored in its sealed form,
+ * or left out together with the results paired with it. A key whose whole
+ * value is left out is not stored.
+ */
+function sealedInFull(content: JsonObject, calls: readonly SealCall[], refused: ReadonlySet<number>, providerTools: Set<number>): JsonObject {
+  const identities = refusedIdentities(calls, refused);
+  if (identities.size === 0) return content;
+  const dropped = new Set<string>();
+  const server = new Set<string>();
+  let changed = false;
+  let out: JsonObject = {};
+  for (const [key, value] of Object.entries(content)) {
+    const next = sealValue(value!, identities, 1, dropped, server);
+    if (next !== value) changed = true;
+    if (next !== DROP) out[key] = next;
+  }
+  // The refused calls whose server or MCP tool use was left out.
+  refused.forEach((k) => { if ([calls[k]?.id, calls[k]?.result_id].some((name) => typeof name === 'string' && server.has(name))) providerTools.add(k); });
+  if (dropped.size > 0) {
+    const paired: JsonObject = {};
+    for (const [key, value] of Object.entries(out)) {
+      const next = withoutPaired(value!, dropped, 1);
+      if (next !== value) changed = true;
+      if (next !== DROP) paired[key] = next;
+    }
+    out = paired;
+  }
+  return changed ? out : content;
 }
 
 /**
@@ -341,6 +634,31 @@ function itemOwner(item: JsonObject, type: string, calls: readonly SealCall[], c
 }
 
 /**
+ * Provider state as the JSON form it is stored in, taken once: the same
+ * round trip a store makes, so what is judged is exactly what is stored. A
+ * value that cannot be serialised throws here, before anything is stored.
+ * @internal
+ */
+export function jsonForm(value: unknown): JsonValue | undefined {
+  if (value === undefined) return undefined;
+  const text = JSON.stringify({ value });
+  return (JSON.parse(text) as { value?: JsonValue }).value;
+}
+
+/**
+ * A row as the JSON form it is stored in, taken once (a toJSON, a getter, a
+ * proxy or a class instance anywhere in it is what it serialises to, never
+ * re-read). An assistant row's additional_content that is not an object is
+ * not stored.
+ */
+function storedForm(given: JsonObject): JsonObject {
+  const form = jsonForm(given);
+  if (!isObject(form)) throw HarnessError.unmappableContent('a message to store does not serialise to a JSON object');
+  if (form.type === 'assistant' && Object.hasOwn(form, 'additional_content') && !isObject(form.additional_content)) delete form.additional_content;
+  return form;
+}
+
+/**
  * A row as it is STORED (G-472, thr-0056: store what ran), whoever writes it:
  * each call's arguments as what it runs with, its decoded object ("", null,
  * [], {} and "0" as {}), or UNUSABLE_ARGUMENTS_RECORD flagged
@@ -349,7 +667,9 @@ function itemOwner(item: JsonObject, type: string, calls: readonly SealCall[], c
  * is persisted.
  * @internal
  */
-export function storedAsRun(message: JsonObject): JsonObject {
+export function storedAsRun(given: JsonObject): JsonObject {
+  // Judged, sealed and stored as one JSON form, read once.
+  const message = storedForm(given);
   if (message.type === 'assistant') {
     const rows = Array.isArray(message.tool_calls) ? message.tool_calls : [];
     const content = isObject(message.additional_content) ? message.additional_content : null;
@@ -362,7 +682,10 @@ export function storedAsRun(message: JsonObject): JsonObject {
     if (Array.isArray(message.tool_calls)) {
       next.tool_calls = rows.map((call, k) => {
         if (!isObject(call)) return call;
-        if (sealed.refused.has(k)) return unusableCallRecord(call as unknown as ToolCallRow) as unknown as JsonObject;
+        if (sealed.refused.has(k)) {
+          const record = unusableCallRecord(call as unknown as ToolCallRow) as unknown as JsonObject;
+          return sealed.providerTools.has(k) ? { ...record, [PROVIDER_TOOL_KEY]: true } : record;
+        }
         return { ...call, arguments: usableArguments(call.arguments)! };
       });
     }
@@ -538,7 +861,55 @@ export function turnSteps(rows: readonly JsonObject[]): number {
  * @internal
  */
 function requestView$(rows: readonly JsonObject[]): JsonObject[] {
-  return threadView(withoutRepeatedItemIds(placedRows(rows).filter((row) => !isNoRow(row)).map((row) => (row.harness === true || row.type !== 'assistant' ? row : withoutHostToolItems(row)))));
+  return threadView(withoutRepeatedItemIds(withoutProviderToolCalls(placedRows(rows)).filter((row) => !isNoRow(row)).map((row) => (row.harness === true || row.type !== 'assistant' ? row : withoutHostToolItems(row)))));
+}
+
+/**
+ * Whether a call on a row is flagged as a provider's own server or MCP tool
+ * use: only on a row the harness wrote, only as its own key, only as true.
+ */
+function isProviderToolCall(row: JsonObject, call: JsonValue): boolean {
+  return row.harness === true && isObject(call) && Object.hasOwn(call, PROVIDER_TOOL_KEY) && call[PROVIDER_TOOL_KEY] === true;
+}
+
+/**
+ * The placed rows without any call the harness flagged as a provider's own
+ * server or MCP tool use (isProviderToolCall()), nor any result answering one:
+ * such a call is never sent back as a client call, and no answer is sent for
+ * it. A result row left with no result is not sent, nor an assistant row left
+ * with no call, no text and no provider items.
+ */
+function withoutProviderToolCalls(rows: readonly JsonObject[]): JsonObject[] {
+  const ids = new Set<string>();
+  for (const row of rows) {
+    if (row.type !== 'assistant' || !Array.isArray(row.tool_calls)) continue;
+    for (const call of row.tool_calls) {
+      if (!isProviderToolCall(row, call)) continue;
+      for (const name of [(call as JsonObject).id, (call as JsonObject).result_id]) if (typeof name === 'string' && name !== '') ids.add(name);
+    }
+  }
+  if (ids.size === 0) return [...rows];
+  const out: JsonObject[] = [];
+  for (const row of rows) {
+    if (row.type === 'assistant' && Array.isArray(row.tool_calls)) {
+      const calls = row.tool_calls.filter((call) => !isProviderToolCall(row, call));
+      if (calls.length === row.tool_calls.length) { out.push(row); continue; }
+      const additional = isObject(row.additional_content) ? row.additional_content : {};
+      const items = ITEM_LISTS.some((list) => Array.isArray(additional[list]) && (additional[list] as JsonValue[]).length > 0);
+      if (calls.length === 0 && (typeof row.content !== 'string' || row.content === '') && !items) continue;
+      out.push({ ...row, tool_calls: calls });
+      continue;
+    }
+    if (row.type === 'tool_result' && Array.isArray(row.tool_results)) {
+      const results = row.tool_results.filter((entry) => !(isObject(entry) && ((typeof entry.tool_call_id === 'string' && ids.has(entry.tool_call_id)) || (typeof entry.tool_call_result_id === 'string' && ids.has(entry.tool_call_result_id)))));
+      if (results.length === row.tool_results.length) { out.push(row); continue; }
+      if (results.length === 0) continue;
+      out.push({ ...row, tool_results: results });
+      continue;
+    }
+    out.push(row);
+  }
+  return out;
 }
 
 /**

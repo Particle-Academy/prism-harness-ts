@@ -195,7 +195,7 @@ describe('provider items are sealed by item type and identity, never by value (G
         expect(r.ran).toEqual([['echo', { city: 'Paris' }]]);
         expect((stored.additional_content as JsonObject).tool_calls).toEqual([
           { id: 'm1', type: 'function', function: { name: 'echo', arguments: '{"city":"Paris"}' } },
-          { id: 'm2', type: 'function', function: { name: 'echo', arguments: ']' } },
+          { id: 'm2', type: 'function' },
         ]);
         expect(stored.tool_calls).toMatchObject([{ id: 'm1', arguments: { city: 'Paris' } }, { id: 'm2', arguments: ']', arguments_malformed: true }]);
         expect(callFieldsValid(sentStep(r.requests))).toBe(true);
