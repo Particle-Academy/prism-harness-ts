@@ -1,3 +1,4 @@
+import { createSecretKey } from 'node:crypto';
 import { runInNewContext } from 'node:vm';
 import { describe, expect, it } from 'vitest';
 import {
@@ -158,6 +159,16 @@ describe('a result whose JSON form drops or nulls part of it', () => {
     ['a Map from another realm with its Symbol.toStringTag overridden', () => ({ m: runInNewContext("Object.defineProperty(new Map([['k', 1]]), Symbol.toStringTag, { value: 'Object' })") })],
     ['a Uint8Array from another realm with its Symbol.toStringTag overridden', () => ({ u: runInNewContext("Object.defineProperty(Uint8Array.from([1, 2]), Symbol.toStringTag, { value: 'Object' })") })],
     ['an Error from another realm with its Symbol.toStringTag overridden', () => ({ e: runInNewContext("Object.defineProperty(new Error('boom'), Symbol.toStringTag, { value: 'Object' })") })],
+    // Each found by its internal slot alone: from another realm, with the tag overridden.
+    ['a Map iterator from another realm with its Symbol.toStringTag overridden', () => ({ i: runInNewContext("Object.defineProperty(new Map([['k', 1]]).entries(), Symbol.toStringTag, { value: 'Object' })") })],
+    ['a Set iterator from another realm with its Symbol.toStringTag overridden', () => ({ i: runInNewContext("Object.defineProperty(new Set([1]).values(), Symbol.toStringTag, { value: 'Object' })") })],
+    ['a generator object from another realm with its Symbol.toStringTag overridden', () => ({ g: runInNewContext("Object.defineProperty((function* gen() { yield 1; })(), Symbol.toStringTag, { value: 'Object' })") })],
+    ['an arguments object from another realm with its Symbol.toStringTag overridden', () => ({ a: runInNewContext("Object.defineProperty((function args() { return arguments; })(1, 2), Symbol.toStringTag, { value: 'Object' })") })],
+    ['a BigInt object from another realm with its Symbol.toStringTag overridden', () => ({ b: runInNewContext("Object.defineProperty(Object(1n), Symbol.toStringTag, { value: 'Object' })") })],
+    ['a Symbol object from another realm with its Symbol.toStringTag overridden', () => ({ s: runInNewContext("Object.defineProperty(Object(Symbol('s')), Symbol.toStringTag, { value: 'Object' })") })],
+    ['a Date from another realm with its Symbol.toStringTag and toJSON overridden', () => ({ d: runInNewContext("Object.defineProperties(new Date(0), { [Symbol.toStringTag]: { value: 'Object' }, toJSON: { value: undefined } })") })],
+    ['a DataView from another realm with its Symbol.toStringTag overridden', () => ({ v: runInNewContext("Object.defineProperty(new DataView(new ArrayBuffer(2)), Symbol.toStringTag, { value: 'Object' })") })],
+    ['a KeyObject with its Symbol.toStringTag overridden', () => ({ k: Object.defineProperty(createSecretKey(Buffer.from('ab')), Symbol.toStringTag, { value: 'Object' }) })],
     ['an object inheriting from Number.prototype', () => ({ n: Object.create(Number.prototype) as object })],
     // An array is written by its indices alone: a named property is left out.
     ['an array with a named property', () => ({ a: Object.assign([1, 2], { extra: 3 }) })],
@@ -271,4 +282,20 @@ describe('a step with one good call and one result that cannot be serialised', (
       }
     });
   }
+});
+
+describe('a large result', () => {
+  // The check is a few constant-time look-ups per value, not an exception
+  // thrown and caught per object: a large result must not stall the run.
+  it('50,000 rows are recorded as their JSON text well within two seconds', async () => {
+    const rows = Array.from({ length: 50_000 }, (_, i) => ({ i, s: `row ${i}`, a: [i], n: null }));
+    const r = rig([], { B: () => rows }, calls('B'));
+    const started = performance.now();
+    const { steps } = await stepsOf(r.runtime.streamSteps(r.session, 'go'));
+    const elapsed = performance.now() - started;
+
+    expect(steps.filter((step) => step.type === 'tool_result')[0]).toMatchObject({ ok: true });
+    expect(await storedResults(r.session)).toEqual([{ id: 'b1', result: JSON.stringify(rows) }]);
+    expect(elapsed).toBeLessThan(2000);
+  });
 });
