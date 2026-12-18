@@ -1862,3 +1862,61 @@ describe('a run held on a tool that outlasts its turn reports awaiting_tool', ()
     expect(RunOutcome.ofRun('awaiting_tool', false)).toEqual({ outcome: 'awaiting_tool', stopReason: 'end_turn', isError: false });
   });
 });
+
+describe('a new message between the settle and the resume', () => {
+  /** Run `act` once, between the completion's settle and the resume's session lock. */
+  const between = (r: Rig, act: () => Promise<void>): void => {
+    const key = r.session().key();
+    let done = false;
+    const hook = async (lockKey: string): Promise<void> => {
+      if (done || lockKey !== key || (await r.durable.get(`${key}:pending-tools`)) !== null) return;
+      done = true;
+      await act();
+    };
+    r.durable.beforeLock = hook;
+    r.ephemeral.beforeLock = hook;
+  };
+  const rows = async (r: Rig): Promise<string[]> => (await r.session().thread().messages())
+    .map((entry) => `${String(entry.message.type)}:${typeof entry.message.content === 'string' ? entry.message.content : ''}`);
+
+  it('the stale resume writes nothing on top of the new turn', async () => {
+    const r = new Rig();
+    r.queue.push(r.calls(['write_doc', 'call_w']), { text: 'New answer.', finishReason: 'stop' }, { text: 'Stale resume.', finishReason: 'stop' });
+    const held = await r.runtime.send(r.session(), 'Write the report');
+    let fresh: string | null = null;
+    between(r, async () => { fresh = (await r.runtime.send(r.session(), 'new message')).runId; });
+    const warned = vi.spyOn(process, 'emitWarning').mockImplementation(() => {});
+
+    expect(await r.session().completeTool(r.capabilities[0]!, 'doc written')).toBe('ok');
+
+    expect(fresh).not.toBeNull();
+    expect(r.requests).toHaveLength(2);
+    const thread = await rows(r);
+    expect(thread).not.toContain('assistant:Stale resume.');
+    expect(thread.at(-1)).toBe('assistant:New answer.');
+    expect((await r.session().run())?.id).toBe(fresh);
+    expect(await r.storedResults('call_w')).toEqual(['doc written']);
+    expect(held.runId).not.toBe(fresh);
+    expect(warned).not.toHaveBeenCalled();
+  });
+
+  it('the stale resume never answers the new turn\'s pending approval', async () => {
+    const r = new Rig({ requires_approval: ['tick'] });
+    r.queue.push(r.calls(['write_doc', 'call_w']), r.calls(['tick', 'call_t2']), { text: 'Stale resume.', finishReason: 'stop' });
+    await r.runtime.send(r.session(), 'Write the report');
+    let parked: string[] = [];
+    between(r, async () => {
+      await r.runtime.send(r.session(), 'new message');
+      parked = pendingApprovalIds(await r.session().thread().readerRows());
+    });
+    vi.spyOn(process, 'emitWarning').mockImplementation(() => {});
+
+    expect(await r.session().completeTool(r.capabilities[0]!, 'doc written')).toBe('ok');
+
+    expect(parked).toHaveLength(1);
+    expect(pendingApprovalIds(await r.session().thread().readerRows())).toEqual(parked);
+    expect(await r.storedResults('call_t2')).toEqual([]);
+    expect(r.requests).toHaveLength(2);
+    expect(await rows(r)).not.toContain('assistant:Stale resume.');
+  });
+});
