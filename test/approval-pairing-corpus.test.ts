@@ -146,10 +146,12 @@ async function record(row: PairingCase): Promise<unknown> {
   const runtime = new AgentRuntime({ client, modes, tools });
 
   if (inWindow) {
-    // The host's own write of the decision row, as the reference records it
-    // at RunFinished (its decision writer is that same thread write). The
-    // decision path here takes the session lock, which the parking turn holds
-    // for its whole turn, so a decision through it lands only after the turn.
+    // The host's own write of the decision row at the moment the reference's
+    // host records it (RunFinished). The reference's decision writer appends
+    // that row through the thread without the session lock (after its pending
+    // check, which these decisions pass). The decision path here takes the
+    // session lock, which the parking turn holds for its whole turn, so a
+    // decision through it lands only after the turn (support/host-decision).
     durable.decide = async (ids) => { await session.thread().record([toolResultRow([], ids.map((approvalId) => ({ approval_id: approvalId, approved: row.supersede === 'approved_in_window', reason: null })))]); };
   }
   const parked = await runtime.send(session, 'go');

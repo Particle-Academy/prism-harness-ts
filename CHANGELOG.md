@@ -2,22 +2,33 @@
 
 ## Unreleased
 
-### Changed: a message waits for the turn that holds its session
+### Changed (breaking): a message waits for the turn that holds its session
 
 - A turn that brings a new message (`send()`, `sendStructured()`, as
   `streamSteps()` already did) holds the session lock for its whole turn. A
   message sent while another turn or resume holds the session waits for it up
   to the agent's `lock_wait`, then is refused `session_locked`, having called
   no model and recorded nothing; a resume waits for a new message the same
-  way. A child turn the subagent runner starts is admitted by its start gate,
-  as before.
-- A new message is refused `run_live`, writing nothing, while another run on
-  the session still holds a live run lease (a run whose session lock lapsed
-  while it kept renewing, or a resume that runs without the lock), as a resume
-  already was. It no longer joins that lease.
-- A tool that calls `send()` on its own session from inside its turn is
-  refused `session_locked` after `lock_wait`, as recording a decision there
-  already was.
+  way.
+- No turn runs beside another run on the same session. A new message, a
+  resume and a subagent start are each refused `run_live`, writing nothing,
+  while another run's lease on that session is live.
+- When releasing a finished run's lease fails (the store refused the write),
+  that run's entry stays live until the lease's ttl (the agent's `lock_ttl`)
+  runs out, and every new message on the session is refused `run_live` until
+  then.
+- Breaking: a tool that calls `send()` on its own session from inside a turn
+  that brings a new message now waits `lock_wait`, then is refused
+  `session_locked`. It used to run as a nested turn.
+- Breaking: a decision recorded through `recordApproval()`,
+  `recordDecisions()` or `decide()` from inside a turn that brings a new
+  message (a tool, an event listener the turn calls) now waits on that
+  turn's session lock: `lock_wait`, then `session_locked`, with nothing
+  recorded. It used to be recorded at once. A decision from outside the turn
+  waits up to its own lock wait for the turn to end, and is then recorded, or
+  refused if the turn ended the approval.
+- The in-memory store's lock stays held by its holder when a caller gives up
+  waiting for it: a later caller still waits for the holder.
 
 ### Changed: a run's own durable writes are fenced by its lease
 

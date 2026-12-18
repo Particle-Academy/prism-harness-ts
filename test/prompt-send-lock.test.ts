@@ -379,3 +379,64 @@ describe('a new message waits for the turn that holds its session', () => {
     expect(r.log).toEqual(['go:model', 'resume:model', 'resume:answered', 'new:model']);
   });
 });
+
+describe('from inside a turn that brings a new message, on its own session', () => {
+  function inside(during: (session: () => Session, runtime: AgentRuntime) => Promise<string>) {
+    const ephemeral = new MemorySessionStore();
+    const durable = new DurableMemory();
+    const seen: { outcome: string | null; waitedMs: number } = { outcome: null, waitedMs: -1 };
+    let step = 0;
+    const holder: { runtime: AgentRuntime | null } = { runtime: null };
+    const runtime = new AgentRuntime({
+      config: { lock_ttl: 60, lock_wait: 1 },
+      modes: new ModeRegistry({ default: 'm', modes: { m: { system_prompt: 'S.', tools: ['gated', 'probe'], max_steps: 6, requires_approval: ['gated'] } } }),
+      tools: new ToolRegistry()
+        .register({ name: 'gated', handle: () => 'gated ran' })
+        .register({ name: 'probe', handle: async () => {
+          const started = Date.now();
+          seen.outcome = await during(session, holder.runtime!);
+          seen.waitedMs = Date.now() - started;
+          return 'probed';
+        } }),
+      client: async (request: LlmRequest): Promise<LlmResponse> => {
+        step += 1;
+        const user = lastUser(request);
+        const last = request.messages[request.messages.length - 1];
+        if (user === 'go' && last?.type === 'user') return { text: '', finishReason: 'tool_calls', toolCalls: [{ id: 'c1', name: 'gated', arguments: {} }] };
+        if (user === 'NEW' && last?.type === 'user') return { text: '', finishReason: 'tool_calls', toolCalls: [{ id: `p${step}`, name: 'probe', arguments: {} }] };
+        return { text: 'done', finishReason: 'stop' };
+      },
+    });
+    holder.runtime = runtime;
+    const harness = new PrismHarness({ drivers: { e: () => ephemeral, d: () => durable }, stores: { ephemeral: 'e', durable: 'd' }, runtime });
+    const session = (): Session => harness.for({ type: 'User', id: 1 }).session('inside');
+    return { runtime, session, seen };
+  }
+
+  it('a tool\'s send() on its own session waits lock_wait, then is refused session_locked, and writes nothing', async () => {
+    const r = inside(async (session, runtime) => runtime.send(session(), 'from the tool').then(() => 'ran', (error: unknown) => codeOf(error) ?? 'threw'));
+    const response = await r.runtime.send(r.session(), 'NEW');
+
+    expect(response.text).toBe('done');
+    expect(r.seen.outcome).toBe('session_locked');
+    expect(r.seen.waitedMs).toBeGreaterThanOrEqual(900);
+    expect(r.seen.waitedMs).toBeLessThan(5000);
+    const rows = (await r.session().thread().messages()).map((entry) => entry.message);
+    expect(rows.some((row) => row.type === 'user' && row.content === 'from the tool')).toBe(false);
+  });
+
+  it('a decision a tool records on its own session waits lock_wait, then is refused session_locked, and records nothing', async () => {
+    let approvalId = '';
+    const r = inside(async (session) => recordApproval(session(), approvalId, true).then(() => 'recorded', (error: unknown) => codeOf(error) ?? 'threw'));
+    const parked = await r.runtime.send(r.session(), 'go');
+    approvalId = parked.pendingApprovals[0]!.id;
+    const before = (await r.session().thread().messages()).length;
+
+    await r.runtime.send(r.session(), 'NEW');
+
+    expect(r.seen.outcome).toBe('session_locked');
+    expect(r.seen.waitedMs).toBeGreaterThanOrEqual(900);
+    const rows = (await r.session().thread().messages()).map((entry) => entry.message).slice(before);
+    expect(rows.flatMap((row) => (row.tool_approval_responses ?? []) as JsonObject[]).filter((entry) => entry.approval_id === approvalId && entry.approved === true)).toEqual([]);
+  });
+});
