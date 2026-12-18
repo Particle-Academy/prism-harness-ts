@@ -478,6 +478,7 @@ export class RunReaper {
     let ended: 'failed' | 'cancelled' | 'gone' = 'gone';
     let finished: JsonObject | null = null;
     let stale = false;
+    let live = false;
     // Read before the locks: the lease is bumped below only while it is still
     // this one, so a reaper that stalls past its lock never takes (and then
     // ends the run of) a lease another holder took meanwhile.
@@ -510,7 +511,17 @@ export class RunReaper {
         // The fence first: the lease's token, and every copy of it a
         // conditioned write checks, change only while the token read here
         // still holds. Taken over meanwhile: nothing is written.
-        const fence = await this.#bumpLease(sessionKey, prior);
+        // The lease end is judged again under the lease's own lock, where a
+        // renewal extends it: a renewal that landed since the run was judged
+        // dead keeps it live, and nothing is written.
+        const fence = await this.#bumpLease(sessionKey, prior, async () => {
+          const now = (await ephemeral.get(`${sessionKey}:ephemeral`)) ?? {};
+          const held = isJsonObject(now.run) ? now.run : null;
+          const holder = runOwnerFrom(held?.owner);
+          return held !== null && held.id === runId && held.status === 'running' && holder !== null && holder.lease_id === owner.lease_id
+            && this.#o.now() > holder.lease_until + Math.max(0, this.#o.skewMargin);
+        });
+        if (fence === 'live') { live = true; return; }
         if (fence === null) { stale = true; return; }
         // The end, conditioned on the new token: a holder that took the lease
         // since keeps its run.
@@ -535,6 +546,8 @@ export class RunReaper {
       if (error instanceof HarnessError && error.code === 'session_locked') return { sessionKey, runId, verdict: 'held', reason };
       throw error;
     }
+    // Renewed since it was judged: the run is live.
+    if (live) return { sessionKey, runId, verdict: 'live', reason: null };
     // Another holder took the lease while this reap ran: it is that holder's run.
     if (stale) return { sessionKey, runId, verdict: 'held', reason };
     await RunIndex.remove(durable, sessionKey, runId);
@@ -552,8 +565,11 @@ export class RunReaper {
    * took the lease meanwhile (or its record is not one this can read). A
    * session with no lease record gets one with the new token, written only
    * while there is still none, so a holder that takes it after is not ended.
+   * `stillDead` is asked under the lease record's lock, where a renewal
+   * extends the run's lease end, before anything is changed: 'live' when it
+   * says the run is not dead after all, and nothing is written.
    */
-  async #bumpLease(sessionKey: string, prior: unknown): Promise<Map<SessionStore, { key: string; token: string }> | null> {
+  async #bumpLease(sessionKey: string, prior: unknown, stillDead: () => Promise<boolean>): Promise<Map<SessionStore, { key: string; token: string }> | 'live' | null> {
     const { ephemeral, durable } = this.#o;
     const leaseKey = `${sessionKey}:lease`;
     const mirrorKey = `${sessionKey}:lease-mirror`;
@@ -575,14 +591,22 @@ export class RunReaper {
     }
     if (typeof record.token !== 'string') return null;
     const from = record.token;
-    for (const store of new Set([durable, ephemeral])) {
-      if (store === lock || (await store.get(mirrorKey)) === null) continue;
-      if (!(await swapToken(store, mirrorKey, from, token))) return null;
-      fenced.set(store, { key: mirrorKey, token });
-    }
-    if (!(await swapToken(lock, leaseKey, from, token))) return null;
-    fenced.set(lock, { key: leaseKey, token });
-    return fenced;
+    // Under the lease record's lock, which every write of the record and
+    // every renewal takes: no renewal lands between the judgement and the
+    // new token.
+    return await lock.withLock(`${leaseKey}-lock`, async () => {
+      const current = await lock.get(leaseKey);
+      if (current === null || current.token !== from) return null;
+      if (!(await stillDead())) return 'live' as const;
+      for (const store of new Set([durable, ephemeral])) {
+        if (store === lock || (await store.get(mirrorKey)) === null) continue;
+        if (!(await swapToken(store, mirrorKey, from, token))) return null;
+        fenced.set(store, { key: mirrorKey, token });
+      }
+      await lock.put(leaseKey, { token });
+      fenced.set(lock, { key: leaseKey, token });
+      return fenced;
+    }, 10, 5);
   }
 
   /** The store the session's run lease record is kept in: the one holding it, else the ephemeral store. */
