@@ -64,7 +64,7 @@ import { usableArguments } from './tool-arguments.js';
 import { admitAttachments } from './attachments.js';
 import { HarnessError } from './errors.js';
 import { errorCode, failureName, runFailure } from './failures.js';
-import type { HarnessEvent, HarnessEvents, ToolDecisionEvent } from './events.js';
+import type { HarnessEvent, HarnessEvents, ProviderDroppedMark, ToolDecisionEvent } from './events.js';
 import { ToolPolicy, argsDigest } from './tool-policy.js';
 import type { AgentMode, ModeRegistry } from './modes.js';
 import { inOwnTurnScope, type ChildRefs, type Session } from './session.js';
@@ -78,7 +78,7 @@ import type { HarnessTool, ResolvedTool, ToolAuthorizer, ToolRegistry } from './
 import { settleWithRefusalScope } from './refusals.js';
 import { RunStepTagger, StepChannel, type RunStep, type ToolCallOutcome } from './steps.js';
 import { planApprovalGate } from './plans/tools.js';
-import { buildPromptLayout, contextIndex, hostMarksFromOptions, refuseSensitiveMarks, type PromptLayoutShape } from './prompt-cache.js';
+import { buildPromptLayout, contextIndex, hostMarksFromOptions, providerDroppedMarks, refuseSensitiveMarks, type PromptLayoutShape } from './prompt-cache.js';
 
 /**
  * What the runtime needs from a model, and NOTHING MORE.
@@ -131,6 +131,21 @@ export interface LlmRequest {
    * before the caller sees it.
    */
   schema?: Readonly<JsonObject>;
+  /**
+   * Where the client passes on what its provider library dropped from this
+   * request before sending it (for prism-ts, hand this to
+   * `withOnCacheMarksDropped()`). The harness emits it as a
+   * `provider.cache_marks_dropped` event, once per call with marks and never
+   * for an empty list, with each mark's codes only. It never throws, so it
+   * never stops the request; a client that does not call it is unchanged.
+   * It reports only while the client's call is open: called after the call
+   * has settled, it does nothing.
+   *
+   * Optional on the type so a request built by hand (a client's own test)
+   * still compiles; the harness always sets it. Call it as
+   * `request.onCacheMarksDropped?.(dropped)`.
+   */
+  onCacheMarksDropped?: (dropped: readonly ProviderDroppedMark[]) => void;
 }
 
 export interface LlmToolCall {
@@ -451,6 +466,37 @@ export class AgentRuntime {
       at: new Date().toISOString(),
       ...(session.agent === null ? {} : { harnessAgent: session.agent }),
     });
+  }
+
+  /**
+   * Pass on to the host what core dropped from one request of this run
+   * (`provider.cache_marks_dropped`): core's report, once per report, never
+   * for an empty one. Core calls this before the request is sent, and a hook
+   * that throws would stop the send, so nothing here throws: the marks are
+   * read defensively, and a listener's failure is reported by `emit()`.
+   */
+  #reportProviderDrops(session: Session, runId: string, provider: string, model: string, dropped: unknown): void {
+    try {
+      const marks = providerDroppedMarks(dropped);
+      if (marks.length === 0) return;
+      this.#events?.emit({
+        type: 'provider.cache_marks_dropped',
+        sessionKey: session.key(),
+        runId,
+        provider,
+        model,
+        step: marks.reduce((lowest, mark) => Math.min(lowest, mark.step), marks[0]!.step),
+        marks,
+        ...(session.agent === null ? {} : { harnessAgent: session.agent }),
+      });
+    } catch (error) {
+      // Observation only: the request it reports on is still sent.
+      try {
+        process.emitWarning(`prism-harness could not report the cache marks core dropped: ${failureName(error)}.`);
+      } catch {
+        // A host's warning handler that throws is the host's; the request goes on.
+      }
+    }
   }
 
   /** The host tool policy in force. */
@@ -1707,21 +1753,31 @@ export class AgentRuntime {
       await this.#leases.get(runId)?.();
       steps?.stepStart();
       const messages = requestView(sent);
-      // Each request its own copy: a client that edits the layout it was
-      // handed never changes a later step of the same run.
-      const response = await this.#client({
-        systemPrompt,
-        // G-415: a host row is sent without provider content not its own.
-        messages,
-        layout: structuredClone(layout),
-        contextIndex: contextIndex(layout, messages),
-        tools: offered,
-        provider,
-        model,
-        providerOptions: mode.providerOptions,
-        ...(run.budget.maxOutputTokensPerCall === null ? {} : { maxOutputTokens: run.budget.maxOutputTokensPerCall }),
-        ...(schema === undefined ? {} : { schema }),
-      });
+      // The cache-mark hook reports only while this call is open: once the
+      // call settles (answered or failed), a client that kept the hook can no
+      // longer put an event on a run that has moved on.
+      let hookOpen = true;
+      let response: LlmResponse;
+      try {
+        // Each request its own copy: a client that edits the layout it was
+        // handed never changes a later step of the same run.
+        response = await this.#client({
+          systemPrompt,
+          // G-415: a host row is sent without provider content not its own.
+          messages,
+          layout: structuredClone(layout),
+          contextIndex: contextIndex(layout, messages),
+          tools: offered,
+          provider,
+          model,
+          providerOptions: mode.providerOptions,
+          ...(run.budget.maxOutputTokensPerCall === null ? {} : { maxOutputTokens: run.budget.maxOutputTokensPerCall }),
+          ...(schema === undefined ? {} : { schema }),
+          onCacheMarksDropped: (dropped) => { if (hookOpen) this.#reportProviderDrops(session, runId, provider, model, dropped); },
+        });
+      } finally {
+        hookOpen = false;
+      }
 
       run.ledger.recordSteps(1);
       run.ledger.recordCost(response.costUsd ?? null, session.agent);
