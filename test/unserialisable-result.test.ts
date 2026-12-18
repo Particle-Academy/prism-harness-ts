@@ -141,6 +141,24 @@ describe('a result whose JSON form drops or nulls part of it', () => {
     // A boxed primitive is written through the same conversion JSON uses.
     ['a Number object whose Symbol.toPrimitive gives NaN', () => ({ n: new (class extends Number { [Symbol.toPrimitive]() { return Number.NaN; } })(1) })],
     ['a String object whose Symbol.toPrimitive gives a lone surrogate', () => ({ s: new (class extends String { [Symbol.toPrimitive]() { return '\ud800'; } })('ok') })],
+    ['a Number object whose Symbol.toPrimitive gives a BigInt', () => ({ n: new (class extends Number { [Symbol.toPrimitive]() { return 12345678901234567000n; } })(1) })],
+    ['a String object whose Symbol.toPrimitive gives a Symbol', () => ({ s: new (class extends String { [Symbol.toPrimitive]() { return Symbol('s'); } })('ok') })],
+    // Only a plain object or an array is serialised as itself: any other kind
+    // of object is written as `{}` or an index map, which is not the value.
+    ['a Proxy of a Uint8Array', () => ({ u: new Proxy(Uint8Array.from([1, 2]), {}) })],
+    ['a Proxy of a Map', () => ({ m: new Proxy(new Map([['k', 1]]), {}) })],
+    ['a Proxy of a Number object', () => ({ n: new Proxy(new Number(3), {}) })], // eslint-disable-line no-new-wrappers
+    ['a Headers', () => ({ h: new Headers({ a: '1' }) })],
+    ['a URLSearchParams', () => ({ q: new URLSearchParams('a=1') })],
+    ['a Response', () => ({ r: new Response('body') })],
+    ['a generator object', () => ({ g: (function* gen() { yield 1; })() })],
+    ['an arguments object', () => ({ a: (function args(..._: unknown[]) { return arguments; })(1, 2) })], // eslint-disable-line prefer-rest-params
+    ['a Map from another realm with its Symbol.toStringTag overridden', () => ({ m: runInNewContext("Object.defineProperty(new Map([['k', 1]]), Symbol.toStringTag, { value: 'Object' })") })],
+    ['a Uint8Array from another realm with its Symbol.toStringTag overridden', () => ({ u: runInNewContext("Object.defineProperty(Uint8Array.from([1, 2]), Symbol.toStringTag, { value: 'Object' })") })],
+    ['an Error from another realm with its Symbol.toStringTag overridden', () => ({ e: runInNewContext("Object.defineProperty(new Error('boom'), Symbol.toStringTag, { value: 'Object' })") })],
+    ['an object inheriting from Number.prototype', () => ({ n: Object.create(Number.prototype) as object })],
+    // An array is written by its indices alone: a named property is left out.
+    ['an array with a named property', () => ({ a: Object.assign([1, 2], { extra: 3 }) })],
   ] as [string, () => unknown][]) {
     it(`${label}: the tool failing with the fixed text, stored and sent alike; the run continues`, async () => {
       const r = rig([], { B: make }, calls('B'));
@@ -184,6 +202,11 @@ describe('results with a faithful JSON form are unchanged', () => {
     // A surrogate PAIR is well-formed text (an emoji), kept as it is.
     ['a string with a surrogate pair', () => 'ok \ud83d\ude00', 'ok \ud83d\ude00'],
     ['a surrogate pair nested, and in a key', () => ({ ['\ud83d\ude00']: ['\ud83d\ude00'] }), '{"\ud83d\ude00":["\ud83d\ude00"]}'],
+    ['an object with no prototype', () => Object.assign(Object.create(null) as object, { a: 1 }), '{"a":1}'],
+    ['an Array subclass instance', () => ({ a: (class List extends Array<number> {}).from([1, 2]) }), '{"a":[1,2]}'],
+    ['a Proxy of an array', () => ({ a: new Proxy([1, 2], {}) }), '{"a":[1,2]}'],
+    ['a Proxy of a plain object', () => new Proxy({ a: 1 }, {}), '{"a":1}'],
+    ['a plain object from another realm', () => runInNewContext('({ a: [1, { b: 2 }] })'), '{"a":[1,{"b":2}]}'],
   ] as [string, () => unknown, string][]) {
     it(`${label}: recorded as its JSON text, ok`, async () => {
       const r = rig([], { B: make }, calls('B'));
