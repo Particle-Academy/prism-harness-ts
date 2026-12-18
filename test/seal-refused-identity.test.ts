@@ -299,3 +299,125 @@ describe('a sealed row is sent again through core under its own id', () => {
     });
   }
 });
+
+// A store that keeps every payload it is handed as the very object, read
+// only at the end: what a store that holds live values would persist.
+class LiveStore extends MemorySessionStore {
+  readonly payloads: JsonObject[] = [];
+  override durability(): Durability { return 'durable'; }
+  override async put(key: string, payload: JsonObject, ttl?: number | null): Promise<void> {
+    this.payloads.push(payload);
+    return super.put(key, payload, ttl);
+  }
+}
+
+async function runOnce(toolCalls: LlmResponse['toolCalls'], additionalContent: JsonObject): Promise<{ step: JsonObject; requests: JsonObject[][]; persisted: () => string; ran: JsonObject[] }> {
+  const live = new LiveStore();
+  const ephemeral = new LiveStore();
+  const h = new PrismHarness({ drivers: { e: () => ephemeral, d: () => live }, stores: { ephemeral: 'e', durable: 'd' } });
+  const session = (): Session => h.for({ type: 'User', id: 1 }).session('live') as unknown as Session;
+  const queue: LlmResponse[] = [{ text: '', finishReason: 'tool_calls', toolCalls, additionalContent }, { text: 'Done.', finishReason: 'stop' }];
+  const requests: JsonObject[][] = [];
+  const ran: JsonObject[] = [];
+  const runtime = new AgentRuntime({
+    modes: new ModeRegistry({ default: 'm', modes: { m: { system_prompt: 'S.', tools: ['echo'], max_steps: 4, requires_approval: [] } } }),
+    tools: new ToolRegistry().register({ name: 'echo', handle: async (args: JsonObject) => { ran.push(args); return 'ok'; } }, 'seal-test'),
+    client: async (request: { messages: readonly JsonObject[] }) => {
+      requests.push(JSON.parse(JSON.stringify(request.messages)) as JsonObject[]);
+      return queue.shift() ?? { text: 'Done.', finishReason: 'stop' };
+    },
+  } as ConstructorParameters<typeof AgentRuntime>[0]);
+  await runtime.send(session(), 'go');
+  const step = (await session().thread().messages()).map(({ message }) => message).find((message) => message.type === 'assistant' && Array.isArray(message.tool_calls) && message.tool_calls.length > 0)!;
+  return { step, requests, ran, persisted: () => JSON.stringify([...live.payloads, ...ephemeral.payloads]) };
+}
+
+describe('an identity key is kept only as text', () => {
+  it('an object or array under an identity key is dropped, with everything nested in it (stored bytes)', async () => {
+    let deep: JsonValue = { raw: RAW };
+    for (let k = 0; k < 600; k++) deep = { n: deep };
+    const { row, held } = await recorded([call('toolu_1', null, RAW), call('fc_1', 'call_1', RAW)], {
+      content_blocks: [
+        { type: 'tool_use', id: 'toolu_1', name: 'echo', status: { raw: RAW, input: RAW }, input: RAW },
+        { type: { inner: RAW }, id: 'toolu_1' },
+        { type: 'tool_use', id: ['toolu_1', RAW], input: RAW },
+      ],
+      output_items: [
+        { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: { inner: RAW }, arguments: RAW },
+        { type: 'note', id: 'zz', status: deep },
+      ],
+    });
+    expect(JSON.stringify(row.additional_content)).toBe('{"content_blocks":[{"type":"tool_use","id":"toolu_1","name":"echo","input":"]"},{"id":"toolu_1"},{"type":"tool_use","input":"]"}],"output_items":[{"type":"function_call","id":"fc_1","call_id":"call_1","arguments":"]"},{"type":"note","id":"zz"}]}');
+    expect(withMark(held)).toEqual([]);
+  });
+
+  it('anthropic: an object under status on a refused server tool use never reaches the wire', async () => {
+    const c = await core();
+    const { step, requests, persisted, ran } = await runOnce(
+      [{ id: 'toolu_1', name: 'echo', arguments: RAW as unknown as JsonObject }],
+      { content_blocks: [
+        { type: 'server_tool_use', id: 'toolu_1', name: 'echo', status: { raw: RAW }, input: RAW },
+        { type: 'web_search_tool_result', tool_use_id: 'toolu_1' },
+      ] },
+    );
+    expect(ran).toEqual([]);
+    expect((step.additional_content as JsonObject).content_blocks).toEqual([
+      { type: 'server_tool_use', id: 'toolu_1', name: 'echo', input: ']' },
+      { type: 'web_search_tool_result', tool_use_id: 'toolu_1' },
+    ]);
+    expect(persisted()).not.toContain(MARK);
+    const sent = requests[1]!;
+    expect(JSON.stringify(sent)).not.toContain(MARK);
+    const messages = sent.map((row) => c.messageFromObject(row));
+    let body = '';
+    try { body = JSON.stringify(c.anthropic(messages.filter((m) => m.type !== 'system'))); } catch { body = ''; }
+    expect(body).not.toContain(MARK);
+  });
+});
+
+describe('the seal judges the JSON form that is stored, read once', () => {
+  it('a toJSON under another key that names the refused call is sealed as what it serialises to', async () => {
+    const { step, persisted } = await runOnce(
+      [{ id: 'fc_1', resultId: 'call_1', name: 'echo', arguments: RAW as unknown as JsonObject }],
+      {
+        output_items: [{ type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'echo', arguments: RAW }],
+        extra: { note: 'x', toJSON: () => ({ type: 'function_call', call_id: 'call_1', arguments: RAW }) } as unknown as JsonObject,
+      },
+    );
+    expect((step.additional_content as JsonObject).extra).toEqual({ type: 'function_call', call_id: 'call_1', arguments: ']' });
+    expect(persisted()).not.toContain(MARK);
+  });
+
+  it('a class instance with only private fields and a toJSON is sealed as what it serialises to', async () => {
+    class Hidden {
+      readonly #text: string;
+      constructor(text: string) { this.#text = text; }
+      toJSON(): JsonObject { return { type: 'message', ref: 'call_1', text: this.#text }; }
+    }
+    const { step, persisted } = await runOnce(
+      [{ id: 'fc_1', resultId: 'call_1', name: 'echo', arguments: RAW as unknown as JsonObject }],
+      { output_items: [{ type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'echo', arguments: RAW }], extra: new Hidden(RAW) as unknown as JsonObject },
+    );
+    expect((step.additional_content as JsonObject).extra).toEqual({ type: 'message' });
+    expect(persisted()).not.toContain(MARK);
+  });
+
+  it('a getter is read once: what it said then is what is judged and what is stored', async () => {
+    let reads = 0;
+    const extra = { type: 'message', text: RAW } as JsonObject;
+    Object.defineProperty(extra, 'ref', { enumerable: true, get: () => (reads++ === 0 ? 'nothing' : 'call_1') });
+    const { step, persisted } = await runOnce(
+      [{ id: 'fc_1', resultId: 'call_1', name: 'echo', arguments: RAW as unknown as JsonObject }],
+      { output_items: [{ type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'echo', arguments: RAW }], extra },
+    );
+    expect(reads).toBe(1);
+    expect(JSON.stringify((step.additional_content as JsonObject).extra)).toBe(JSON.stringify({ type: 'message', text: RAW, ref: 'nothing' }));
+    expect(persisted()).not.toContain('"ref":"call_1"');
+  });
+
+  it('a value that cannot be serialised is refused before anything is stored', async () => {
+    const cyclic: JsonObject = { type: 'message' };
+    (cyclic as Record<string, unknown>).self = cyclic;
+    await expect(runOnce([{ id: 'fc_1', resultId: 'call_1', name: 'echo', arguments: {} }], { extra: cyclic })).rejects.toThrow();
+  });
+});
