@@ -108,6 +108,7 @@
 - A later call of a refused child step that the person denied keeps the person's denial and its one `person` event.
 - The runtime's own park writes a random mark (`harness_park_mark`) into the step row and into the parking run's durable record, with a digest of the offer the park stored. A step stored with the park stamp (`harness_unsupplied`) resumes only when the asking run's record carries the same mark; otherwise its approved calls are answered "Not run: the run this call was approved in cannot be accounted for.". A stored step whose mark has no stamp, or whose stored offer differs from the one its park recorded, is refused with `offer_probe_required`. A host-written step carries no mark.
 - `beginRun()` refuses, with the new code `run_id_taken`, a run id that a step the runtime wrote already names, except the parked run continued under its own id.
+- These run-record marks (the run that took up a step's approvals, the park mark, and a failed end) are written only while the run still holds its run lease. A worker whose session another worker has taken over writes none of them, so it neither takes up nor ends the approvals that worker is now to resolve.
 
 ### Fixed: a run that lost its session stores nothing more, and a host's copy of a call is no call (G-387 round 18)
 

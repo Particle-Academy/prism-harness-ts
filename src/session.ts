@@ -1563,8 +1563,10 @@ export class Session {
     } finally {
       // Kept DURABLY by run id beside its run tree: an approval
       // decided into this run never runs on a later resume, whatever the
-      // thread kept of the failed run's own answers.
-      await this.#updateRunRecord(id, { ended: 'failed' });
+      // thread kept of the failed run's own answers. Written only while the
+      // run still holds its lease, as its end is: a run another worker took
+      // over ends nothing of what that worker now owns.
+      await this.#updateRunRecord(id, { ended: 'failed' }, id);
     }
 
     return this;
@@ -1625,8 +1627,11 @@ export class Session {
    * @internal Written by the runtime before an approved call runs.
    */
   async rememberResolving(runId: string, askedRunId: string): Promise<void> {
-    await this.#updateRunRecord(runId, { resolves: askedRunId });
-    await this.#updateRunRecord(askedRunId, { resolved_by: runId });
+    // Both written only while `runId` still holds its lease: a run another
+    // worker took over takes up nothing, and the approvals stay for that
+    // worker to resolve.
+    await this.#updateRunRecord(runId, { resolves: askedRunId }, runId);
+    await this.#updateRunRecord(askedRunId, { resolved_by: runId }, runId);
   }
 
   /** Whether a row the runtime wrote names run `id`: a run of this thread that has been. */
@@ -1675,7 +1680,7 @@ export class Session {
     if (!isJsonObject(slot) || slot.id !== runId || slot.status !== 'running') return;
     const entry = (await this.#runRecords())[runId];
     if (!isJsonObject(entry) || (entry.park_mark === parked.mark && entry.park_offer === parked.offer)) return;
-    await this.#updateRunRecord(runId, { park_mark: parked.mark, park_offer: parked.offer });
+    await this.#updateRunRecord(runId, { park_mark: parked.mark, park_offer: parked.offer }, runId);
   }
 
   /**
@@ -1701,17 +1706,34 @@ export class Session {
     return isJsonObject(runs) ? runs : {};
   }
 
-  /** Merge `fields` into run `id`'s durable record, under the record's own lock. */
-  async #updateRunRecord(id: string, fields: JsonObject): Promise<void> {
+  /**
+   * Merge `fields` into run `id`'s durable record, under the record's own
+   * lock. `asRun`: a write made as that run's own, landing only while the
+   * lease this Session object took for it still holds (as #changeState):
+   * checked by the store's putIfLease in the same step as the write, or just
+   * before it when the store has none. A run that lost its lease writes
+   * nothing and gets session_lock_lost.
+   */
+  async #updateRunRecord(id: string, fields: JsonObject, asRun?: string): Promise<void> {
     this.#assertWritable();
     const name = this.#runTreesKey();
+    const token = asRun === undefined ? undefined : this.#runLeases.get(asRun);
     await this.#durable.withLock(name, async () => {
       const stored = (await this.#durable.get(name)) ?? {};
       const runs: JsonObject = isJsonObject(stored.runs) ? { ...stored.runs } : {};
       const seq = typeof stored.seq === 'number' && Number.isSafeInteger(stored.seq) ? stored.seq : 0;
       const entry = runs[id];
       runs[id] = { ...(isJsonObject(entry) ? entry : { tree: 'none', depth: 0, seq }), ...fields };
-      await this.#durable.put(name, { seq, runs });
+      const next = { seq, runs };
+      if (token === undefined) {
+        await this.#durable.put(name, next);
+      } else if (this.#durable.putIfLease !== undefined) {
+        if (!(await this.#durable.putIfLease(name, next, this.#leaseKeyIn(this.#rawDurable), token))) throw HarnessError.sessionLockLost();
+      } else {
+        warnUnconditioned(this.#durable);
+        if (!(await this.holdsRunLease(token))) throw HarnessError.sessionLockLost();
+        await this.#durable.put(name, next);
+      }
     }, 10, 5);
   }
 
