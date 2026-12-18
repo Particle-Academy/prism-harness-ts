@@ -1,6 +1,7 @@
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { assistantRow, threadView, toolResultRow, type JsonObject } from '../src/index.js';
+import { AgentRuntime, HarnessError, MemorySessionStore, ModeRegistry, PrismHarness, ToolRegistry, assistantRow, threadView, toolResultRow, type JsonObject, type LlmResponse } from '../src/index.js';
 import { answeringStep, endedByStart, endedByStartRow, newResults, pairStepApprovals, pendingApprovalIds, requestView, standingDecisions, startedRow, stepAnswers, storedAsRun, unusableCallRecord, withBoundRequests } from '../src/thread-rows.js';
 import { usableArguments } from '../src/tool-arguments.js';
 import { readerRows } from '../src/thread.js';
@@ -25,11 +26,22 @@ interface RowsCase {
   /** call_outcomes (0.6.0): the thread position of the step read. */
   step?: number;
   approvals?: string[];
+  /**
+   * An IN-RUN case (0.10.0): a run whose model takes `model_steps` (each a
+   * step of tool calls, then a stop); each call's result is
+   * `tool_results[city]`. `request` records the messages of that 1-based
+   * model request; `observe: stored_ids` records the stored call ids and
+   * approval request call ids instead. `approval_required` gates tools.
+   */
+  in_run?: { prompt: string; model_steps: { tool_calls: JsonObject[] }[]; tool_results: Record<string, string>; request?: number; approval_required?: string[]; observe?: 'request' | 'stored_ids' };
   rows: { php: string; ts: string; py: string | null };
   agrees: boolean;
 }
 
-const corpus = JSON.parse(readFileSync(new URL('./fixtures/harness-thread-rows.json', import.meta.url), 'utf8')) as {
+const CORPUS_TEXT = readFileSync(new URL('./fixtures/harness-thread-rows.json', import.meta.url), 'utf8');
+// prism-parity fbbc168 (suites/harness-thread-rows/cases.json), line endings as LF.
+const CORPUS_SHA256 = '47c14566f4a6026da6954042e1ed17fcef8b7adac1d5e2d5d6a49a1c0dd9e92b';
+const corpus = JSON.parse(CORPUS_TEXT) as {
   cases: RowsCase[];
 };
 
@@ -165,31 +177,101 @@ function rowsFor(testCase: RowsCase): JsonObject[] | boolean[] {
   ];
 }
 
+class DurableMemory extends MemorySessionStore {
+  override durability(): 'durable' { return 'durable'; }
+}
+
+let runs = 0;
+
+/** An in-run case, run through the public runtime: its output is a model request or the ids as stored. */
+async function inRun(spec: NonNullable<RowsCase['in_run']>): Promise<unknown> {
+  const harness = new PrismHarness({ drivers: { m: () => new MemorySessionStore(), d: () => new DurableMemory() }, stores: { ephemeral: 'm', durable: 'd' } });
+  runs += 1;
+  const session = harness.for({ type: 'User', id: 1 }).session(`in-run-${runs}`);
+  const names = [...new Set(spec.model_steps.flatMap((step) => step.tool_calls.map((call) => call.name as string)))];
+  const tools = new ToolRegistry();
+  for (const name of names) tools.register({ name, handle: (args: JsonObject) => spec.tool_results[String(args.city)] ?? '' });
+  const requests: JsonObject[][] = [];
+  const steps = [...spec.model_steps];
+  const runtime = new AgentRuntime({
+    modes: new ModeRegistry({ default: 'm', modes: { m: { system_prompt: 'Corpus.', tools: names, max_steps: steps.length + 2, requires_approval: spec.approval_required ?? [] } } }),
+    tools,
+    client: async (request): Promise<LlmResponse> => {
+      requests.push(JSON.parse(JSON.stringify(request.messages)) as JsonObject[]);
+      const step = steps.shift();
+      if (step === undefined) return { text: 'Done.', finishReason: 'stop' };
+      return {
+        text: '',
+        finishReason: 'tool_calls',
+        toolCalls: step.tool_calls.map((call) => ({ id: call.id as string, name: call.name as string, arguments: call.arguments as JsonObject, resultId: (call.result_id as string | null | undefined) ?? null })),
+      };
+    },
+  });
+  await runtime.send(session, spec.prompt);
+  if (spec.observe === 'stored_ids') {
+    const stored = (await session.thread().messages()).map((entry) => entry.message).filter((row) => row.type === 'assistant');
+    return {
+      call_ids: stored.flatMap((row) => (Array.isArray(row.tool_calls) ? (row.tool_calls as JsonObject[]).map((call) => call.id) : [])),
+      approval_tool_call_ids: stored.flatMap((row) => (Array.isArray(row.tool_approval_requests) ? (row.tool_approval_requests as JsonObject[]).map((request) => request.tool_call_id) : [])),
+    };
+  }
+  return requests[(spec.request ?? 1) - 1];
+}
+
+/** What this port produces for a case: an in-run case runs; every other case is read from rows. */
+async function outputFor(testCase: RowsCase): Promise<unknown> {
+  // A refused value is recorded as {"refused":"<code>"} (the harness's own
+  // refusal code, never its message): no row value is ever a JSON object.
+  try {
+    return await (testCase.in_run !== undefined ? inRun(testCase.in_run) : rowsFor(testCase));
+  } catch (error) {
+    if (error instanceof HarnessError) return { refused: error.code };
+    throw error;
+  }
+}
+
 /** Set to an absolute path to write what this port produces for every row (for the parity recorder). */
 const RECORD = process.env.HARNESS_THREAD_ROWS_RECORD;
+
+/** Rows the Python port has not recorded yet (in_run); TypeScript and PHP must still agree on them. */
+const PENDING_PY = ['thr-0078', 'thr-0079'];
 
 describe('harness-thread-rows corpus', () => {
   if (RECORD !== undefined && RECORD !== '') {
     it("records this port's rows", async () => {
       const { writeFileSync } = await import('node:fs');
-      writeFileSync(RECORD, JSON.stringify(Object.fromEntries(corpus.cases.map((testCase) => [testCase.id, JSON.stringify(rowsFor(testCase))])), null, 2));
+      const recorded: [string, string][] = [];
+      for (const testCase of corpus.cases) recorded.push([testCase.id, JSON.stringify(await outputFor(testCase))]);
+      writeFileSync(RECORD, JSON.stringify(Object.fromEntries(recorded), null, 2));
     });
   }
+
+  it('is the vendored file, byte for byte', () => {
+    expect(createHash('sha256').update(CORPUS_TEXT.replace(/\r\n/g, '\n'), 'utf8').digest('hex')).toBe(CORPUS_SHA256);
+  });
 
   it('is the whole suite, not a subset someone trimmed to green', () => {
     // 0.8.0 (round 18): thr-0042..thr-0053 added, thr-0020 changed (G-418); 5th edition: thr-0054..thr-0056;
     // 0.9.0: thr-0057..thr-0065 (G-472, a model call stored as what ran); thr-0066..thr-0069 (G-503).
-    expect(corpus.cases).toHaveLength(69);
+    // 0.10.0: thr-0070..thr-0080 (wire ids), thr-0018/0024/0049/0050/0052/0054/0055 changed (wire ids).
+    expect(corpus.cases).toHaveLength(80);
   });
 
-  it.each(corpus.cases.map((testCase) => [testCase.id, testCase] as const))('%s stores and replays the rows the corpus records for this port', (_id, testCase) => {
-    expect(JSON.stringify(rowsFor(testCase))).toBe(testCase.rows.ts);
+  it.each(corpus.cases.map((testCase) => [testCase.id, testCase] as const))('%s stores and replays the rows the corpus records for this port', async (_id, testCase) => {
+    expect(JSON.stringify(await outputFor(testCase))).toBe(testCase.rows.ts);
   });
 
   it('agrees with the reference and the Python port on every row', () => {
-    // Every row is recorded in all three languages (0.9.0 included): none may be missing.
-    expect(corpus.cases.filter((testCase) => testCase.rows.py === null || testCase.rows.ts === null).map((testCase) => testCase.id)).toEqual([]);
+    // Every row is recorded in all three languages (0.9.0 included): none may
+    // be missing but the rows the Python port has not recorded yet, which
+    // must leave PENDING_PY once it does.
+    expect(corpus.cases.filter((testCase) => testCase.rows.ts === null).map((testCase) => testCase.id)).toEqual([]);
+    expect(corpus.cases.filter((testCase) => testCase.rows.py === null).map((testCase) => testCase.id)).toEqual(PENDING_PY);
     for (const testCase of corpus.cases) {
+      if (PENDING_PY.includes(testCase.id)) {
+        expect(testCase.rows.ts, testCase.id).toBe(testCase.rows.php);
+        continue;
+      }
       expect([testCase.rows.ts, testCase.rows.py], testCase.id).toEqual([testCase.rows.php, testCase.rows.php]);
       expect(testCase.agrees, testCase.id).toBe(true);
     }

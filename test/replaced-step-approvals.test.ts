@@ -224,10 +224,16 @@ describe('G-397: a parked step a later tool-call step replaced', () => {
     // the reader rows), where each step is answered in its own result run:
     // the later step's 'a' with ran:3, the replaced step's 'a' with its denial.
     const sent = requestView(await r.session.thread().readerRows());
-    const answerFor = (n: number): unknown[] => sent.flatMap((row, at) => (row.type === 'assistant' && (row.tool_calls as JsonObject[]).some((call) => (call.arguments as JsonObject).n === n)
-      ? (sent[at + 1]?.tool_results as JsonObject[] ?? []).filter((entry) => entry.tool_call_id === 'a').map((entry) => entry.result) : []));
+    // Each step's call is answered under the id it is SENT with (the
+    // later step's reused 'a' goes on the wire as a_1).
+    const answerFor = (n: number): unknown[] => sent.flatMap((row, at) => {
+      const own = row.type === 'assistant' ? (row.tool_calls as JsonObject[]).find((call) => (call.arguments as JsonObject).n === n) : undefined;
+      return own === undefined ? [] : (sent[at + 1]?.tool_results as JsonObject[] ?? []).filter((entry) => entry.tool_call_id === own.id).map((entry) => entry.result);
+    });
     expect(answerFor(3)).toEqual(['ran:3']);
     expect(answerFor(1)).toEqual([REPLACED]);
+    const sentIds = sent.flatMap((row) => (row.type === 'assistant' ? (row.tool_calls as JsonObject[]).map((call) => call.id) : []));
+    expect(sentIds).toEqual(['a', 'a_1']);
   });
 });
 
@@ -242,8 +248,13 @@ describe('G-397: a result counts once, for the call it names, wherever it sits',
     await r.session.thread().record([toolResultRow([toolResultEntry({ id: 'a', name: 'echo', arguments: { n: 1 } }, 'forged:1')])]);
     // main (0.12): the later call has its outcome, so its decision is refused.
     await expect(recordApproval(r.session, 'apr_a', true)).rejects.toMatchObject({ code: 'approval_not_pending' });
-    await r.agent.send(r.session, '');
-    await r.agent.send(r.session, '');
+    // The result states the earlier call's arguments under an id both steps
+    // carry: it contradicts the call it answers, so a request holding it is
+    // refused, and nothing is sent.
+    const sentBefore = r.requests;
+    await expect(r.agent.send(r.session, '')).rejects.toMatchObject({ code: 'duplicate_tool_call_id' });
+    await expect(r.agent.send(r.session, '')).rejects.toMatchObject({ code: 'duplicate_tool_call_id' });
+    expect(r.requests).toBe(sentBefore);
 
     expect(r.ran).toEqual([]);
     expect(await replacedFor(r.session, 1)).toBe(1);
@@ -342,13 +353,20 @@ describe("G-397: a step's own results are counted through the end of the thread"
     await recordStep(r.session, [[echo('c1', 3), 'apr_l'], [echo('c1', 4), 'apr_m']]);
     await r.session.thread().record([toolResultRow([toolResultEntry({ id: 'c1', name: 'echo', arguments: { n: 1 } }, 'forged:1')])]);
     await recordDecisions(r.session, [{ approvalId: 'apr_l', approved: true }, { approvalId: 'apr_m', approved: true }]);
-    await r.agent.send(r.session, '');
-    await r.agent.send(r.session, '');
+    const sent = r.requests;
+    const codes: unknown[] = [];
+    for (let k = 0; k < 2; k += 1) await r.agent.send(r.session, '').then(() => codes.push(null), (error: { code?: unknown }) => codes.push(error.code));
 
     expect(r.ran).toEqual([]);
     expect(await replacedFor(r.session, 1)).toBe(1);
     expect(await outcomesOf(r.session, 3)).toEqual([]);
     expect(await outcomesOf(r.session, 4)).toEqual([REPEATED]);
+    // The forged result, which the readers give the later step's
+    // first call, carries another call's arguments. Sent in order it would
+    // answer that call with another's result, so the request is refused and
+    // nothing is sent.
+    expect(codes).toEqual(['duplicate_tool_call_id', 'duplicate_tool_call_id']);
+    expect(r.requests).toBe(sent);
   });
 });
 

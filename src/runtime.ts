@@ -12,6 +12,7 @@ import {
   threadView,
   replayView,
   requestView,
+  assertSendable,
   turnSteps,
   toolResultEntry,
   toolResultRow,
@@ -2457,6 +2458,11 @@ export class AgentRuntime {
           steps?.toolResult(call.id, entry.result, REFUSED_CALL);
           resolved.push({ entry, at, started: false });
         } else if (decision?.approved === true && approvalId !== undefined) {
+          // Rows no request could carry (a result that contradicts its call
+          // where the call's id repeats in the request) refuse the turn
+          // before any call of it runs: read again before each approved
+          // call, since a call that ran may have written such a row.
+          assertSendable(await thread.readerRows());
           // The started row, written only while the call is still open on its
           // step: a call a superseding write already answered (it was denied
           // as replaced while an earlier call ran) never runs.

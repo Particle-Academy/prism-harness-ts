@@ -2,6 +2,61 @@
 
 ## Unreleased
 
+### Changed: each tool call is sent to the provider under an id no earlier row of the request used
+
+- The request a model is sent names every tool call by a wire id that no
+  earlier row of the same request used: the first use of an id is sent as
+  stored, and a later call with that id is sent as `<id>_<n>`, or, when the
+  id has characters outside `[A-Za-z0-9_-]` or would pass 64 characters, as
+  a prefix of it and a 16-character hash. A Responses item id and call id
+  are renamed the same way (the item id keeps its `fc_` prefix); a call
+  whose item id equals its call id keeps the two equal.
+- Each result is sent with its own call's wire ids; results that share an id
+  answer that id's calls in order. Provider content replayed with a step
+  (`tool_use` blocks, `function_call` items) and the step's approval
+  requests name the same wire ids.
+- When a step's call ids repeat, its results are sent in the order of its
+  calls if each result has a place: the only call with its id, or, where
+  the id repeats, the next of the calls with that id and the tool name the
+  result was stored with, taken in stored order. A result with no tool
+  name under a repeated id, one whose id no call of the step has, or one
+  more than its calls with that id and name leaves the whole step in its
+  stored order. Arguments never decide the order. A step whose call ids
+  are all distinct keeps its stored order. A step's results are placed
+  together across all of its tool-result rows (every one up to the next
+  assistant row with calls), then given back to those rows in the places
+  they held, each row keeping its number of results.
+- A request whose results cannot be paired with exactly one call each is
+  refused with the new code `duplicate_tool_call_id`, before anything is
+  sent: fewer or more results than calls with an id, a result for an
+  earlier step's call, or a result whose tool name or arguments are not
+  those of the call it answers in order. A result stored without arguments,
+  or with empty ones, is not compared by them.
+- That comparison covers the whole request: wherever a call's id (or its
+  Responses call id, which is the call's own id when it has none) is
+  carried by more than one call of the request, in another step as well as
+  in its own, a result whose tool name or arguments contradict the call it
+  answers is refused with `duplicate_tool_call_id`. Only a call whose ids
+  appear once in the request leaves its result uncompared. A result is
+  compared by the tool name it was stored with; an empty name makes no
+  claim. Replayed provider content (a `tool_use` block or `function_call`
+  item) that holds no call of its row counts by its id and call id, is
+  named as a call is, and a result it takes is compared with its stored
+  name and arguments; content that holds a call is compared with that call.
+- A resume whose stored rows hold such a contradicting result is refused
+  with `duplicate_tool_call_id` before an approved call of it runs; the
+  rows are read again before each approved call.
+- Only the request changes: the rows as stored keep the original ids, and an
+  approval stays bound to the stored call. A wire id depends only on earlier
+  rows, so each request is sent again unchanged at the start of the next.
+- A user row stored without additional content or attributes (a turn with
+  no attachments) is sent with both, empty, as the reference sends it:
+  `{"type":"user","content":"…","additional_content":[],"additional_attributes":[]}`.
+  A running turn's request and the replay of the same rows send the same
+  row. The stored row is unchanged.
+- Shared corpus: harness-thread-rows 0.10.0 and the harness wire-id vectors
+  (prism-parity).
+
 ### Changed: a run's own durable writes are fenced by its lease
 
 - Every durable write a run makes for itself lands only while it still holds

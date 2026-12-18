@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   AgentRuntime,
+  HarnessError,
   MemorySessionStore,
   ModeRegistry,
   PrismHarness,
@@ -775,7 +776,45 @@ function rig(c: Case): Rig {
     runtime: agent,
   });
   const session = harness.for({ type: 'User', id: 1 }).session(`property-${c.seed}`);
+  refusing(agent, () => requests.length, () => ran.length + freeRan.length);
   return { session, agent, ran, freeRan, requests };
+}
+
+/** What a refused turn left behind: how many requests it sent and calls it ran. */
+const REFUSED_TURN = new WeakMap<object, { requests: number; runs: number }>();
+
+/**
+ * Wraps each entry point of the runtime so a duplicate_tool_call_id refusal
+ * carries what that one turn did before it was refused: the requests it sent
+ * and the calls it ran, counted from outside, at the tools and the client.
+ */
+function refusing(agent: AgentRuntime, requests: () => number, runs: () => number): void {
+  const mark = (error: unknown, at: { requests: number; runs: number }): void => {
+    if (error instanceof HarnessError && error.code === 'duplicate_tool_call_id') REFUSED_TURN.set(error, { requests: requests() - at.requests, runs: runs() - at.runs });
+  };
+  const target = agent as unknown as Record<string, (...args: unknown[]) => unknown>;
+  for (const name of ['send', 'sendStructured'] as const) {
+    const original = target[name]!.bind(agent);
+    target[name] = async (...args: unknown[]) => {
+      const at = { requests: requests(), runs: runs() };
+      try { return await original(...args); } catch (error) { mark(error, at); throw error; }
+    };
+  }
+  for (const name of ['streamSteps', 'streamDecision'] as const) {
+    const original = target[name]!.bind(agent) as (...args: unknown[]) => AsyncGenerator<unknown, unknown, unknown>;
+    target[name] = (...args: unknown[]) => {
+      const at = { requests: requests(), runs: runs() };
+      const stream = original(...args);
+      const wrapped: AsyncGenerator<unknown, unknown, unknown> = {
+        next: async (...value: [] | [unknown]) => { try { return await stream.next(...value); } catch (error) { mark(error, at); throw error; } },
+        return: async (value: unknown) => await stream.return(value),
+        throw: async (error: unknown) => await stream.throw(error),
+        [Symbol.asyncIterator]() { return wrapped; },
+        [Symbol.asyncDispose]: async () => { await stream.return(undefined); },
+      };
+      return wrapped;
+    };
+  }
 }
 
 async function drain(stream: AsyncGenerator<RunStep, AgentResponse, undefined>): Promise<{ steps: RunStep[]; response: AgentResponse }> {
@@ -992,7 +1031,11 @@ async function runCase(c: Case): Promise<void> {
   const resumed = async (resume: () => Promise<Turn>): Promise<Turn | null> => {
     if (!c.failOnce) return await resume();
     let threw = false;
-    try { await resume(); } catch { threw = true; }
+    try { await resume(); } catch (error) {
+      // A refusal is not the scripted failure: the case reads it (failure()).
+      if (error instanceof HarnessError && error.code === 'duplicate_tool_call_id') throw error;
+      threw = true;
+    }
     check(threw, 'the scripted model failure reaches the caller');
     return null;
   };
@@ -1446,8 +1489,33 @@ async function failure(c: Case): Promise<string | null> {
     await runCase(c);
     return null;
   } catch (error) {
+    // Reorder rule v2: a result a HOST recorded (the
+    // forged insert) sits where the harness would not have written it. Where
+    // its call's id repeats and the stored order cannot be put right by tool
+    // name alone, it is sent in order against a call whose arguments it
+    // contradicts, and the request is refused before anything is sent.
+    // Arguments never place a result, so that refusal is the expected
+    // outcome. The same holds where the id repeats anywhere in the request,
+    // in the other step as well as in its own. Read from the input only: a
+    // host-recorded result whose id two calls of the request share.
+    // The refused turn sent nothing and ran nothing.
+    if (error instanceof HarnessError && error.code === 'duplicate_tool_call_id' && forgedIntoRepeatedId(c)) {
+      const left = REFUSED_TURN.get(error);
+      if (left !== undefined && left.requests === 0 && left.runs === 0) return null;
+      return `refused turn left ${JSON.stringify(left ?? 'no record')}: ${error.message}`;
+    }
     return error instanceof Error ? `${error.constructor.name}: ${error.message}` : String(error);
   }
+}
+
+/** A host-recorded result whose id two calls of the step it lands in, or of the later step, share. */
+function forgedIntoRepeatedId(c: Case): boolean {
+  if (c.insert?.kind !== 'tool_result') return false;
+  const named = insertCalls(c)[c.insert.call]!;
+  const shared = (calls: readonly { id: string }[]): boolean => calls.filter((call) => call.id === named.id).length > 1;
+  // The whole request: an id the earlier and the later step both carry
+  // repeats as much as one a single step carries twice.
+  return shared(c.calls) || (c.later !== null && shared([...c.calls, ...c.later.calls]));
 }
 
 /** The invariant a failure names: its text up to the detail. */
@@ -1511,7 +1579,8 @@ describe('G-392 property: approval pairing invariants over generated steps', () 
   // (a) a gated call got no outcome, (b) a call got an extra repeated-id
   // denial, (c) a request paired with an ungated call.
   // 2483776628: the round-13 TS review's replay seed (G-403: a result dropped from the replay).
-  it.each([2034523272, 232174035, 2060958372, 2483776628])('regression seed %i', async (seed) => {
+  // 2502205312, 3684876195, 20341875: reorder rule v2 (a step the harness writes, sent; host-recorded results out of order, refused).
+  it.each([2034523272, 232174035, 2060958372, 2483776628, 2502205312, 3684876195, 20341875])('regression seed %i', async (seed) => {
     const why = await failure(generate(seed));
     expect(why).toBeNull();
   });

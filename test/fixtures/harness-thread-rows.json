@@ -1,9 +1,9 @@
 {
   "suite": "harness-thread-rows",
   "schema_version": 1,
-  "corpus_version": "0.9.0",
+  "corpus_version": "0.10.0",
   "generated_by": "prism-parity:tools/generate-thread-rows.php for php; tools/record-thread-rows.mjs for ts and tools/record_thread_rows.py for py. Every output is execution output, encoded as compact JSON with keys in the order each language wrote them.",
-  "pins_note": "The rows a harness stores for a run, and what a stored run is replayed as. A PHP app and a TypeScript or Python agent can share one session. If they store tool calls, approvals or decisions in different shapes, one language resumes the other’s approval against the wrong call or never, or replays a conversation a provider refuses.",
+  "pins_note": "The rows a harness stores for a run, and what a stored run is replayed as. A PHP app and a TypeScript or Python agent can share one session. A value a language refuses to produce is recorded as the compact JSON text {\"refused\":\"<code>\"}, the harness’s own refusal code; a stored row is always a JSON array, so the two cannot be confused. If they store tool calls, approvals or decisions in different shapes, one language resumes the other’s approval against the wrong call or never, or replays a conversation a provider refuses.",
   "cases": [
     {
       "id": "thr-0001",
@@ -1125,12 +1125,12 @@
         }
       ],
       "rows": {
-        "php": "[{\"type\":\"user\",\"content\":\"Weather in Paris?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_paris\",\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[{\"approval_id\":\"apr_1\",\"tool_call_id\":\"call_paris\"}]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"call_paris\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Paris\"},\"result\":\"Sunny in Paris\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[{\"approval_id\":\"apr_1\",\"approved\":true,\"reason\":null}]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_paris\",\"name\":\"weather\",\"arguments\":{\"city\":\"Rome\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[{\"approval_id\":\"apr_2\",\"tool_call_id\":\"call_paris\"}]}]",
-        "ts": "[{\"type\":\"user\",\"content\":\"Weather in Paris?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_paris\",\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[{\"approval_id\":\"apr_1\",\"tool_call_id\":\"call_paris\"}]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"call_paris\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Paris\"},\"result\":\"Sunny in Paris\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[{\"approval_id\":\"apr_1\",\"approved\":true,\"reason\":null}]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_paris\",\"name\":\"weather\",\"arguments\":{\"city\":\"Rome\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[{\"approval_id\":\"apr_2\",\"tool_call_id\":\"call_paris\"}]}]",
-        "py": "[{\"type\":\"user\",\"content\":\"Weather in Paris?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_paris\",\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[{\"approval_id\":\"apr_1\",\"tool_call_id\":\"call_paris\"}]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"call_paris\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Paris\"},\"result\":\"Sunny in Paris\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[{\"approval_id\":\"apr_1\",\"approved\":true,\"reason\":null}]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_paris\",\"name\":\"weather\",\"arguments\":{\"city\":\"Rome\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[{\"approval_id\":\"apr_2\",\"tool_call_id\":\"call_paris\"}]}]"
+        "php": "[{\"type\":\"user\",\"content\":\"Weather in Paris?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_paris\",\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[{\"approval_id\":\"apr_1\",\"tool_call_id\":\"call_paris\"}]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"call_paris\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Paris\"},\"result\":\"Sunny in Paris\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[{\"approval_id\":\"apr_1\",\"approved\":true,\"reason\":null}]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_paris_1\",\"name\":\"weather\",\"arguments\":{\"city\":\"Rome\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[{\"approval_id\":\"apr_2\",\"tool_call_id\":\"call_paris_1\"}]}]",
+        "ts": "[{\"type\":\"user\",\"content\":\"Weather in Paris?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_paris\",\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[{\"approval_id\":\"apr_1\",\"tool_call_id\":\"call_paris\"}]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"call_paris\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Paris\"},\"result\":\"Sunny in Paris\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[{\"approval_id\":\"apr_1\",\"approved\":true,\"reason\":null}]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_paris_1\",\"name\":\"weather\",\"arguments\":{\"city\":\"Rome\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[{\"approval_id\":\"apr_2\",\"tool_call_id\":\"call_paris_1\"}]}]",
+        "py": "[{\"type\":\"user\",\"content\":\"Weather in Paris?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_paris\",\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[{\"approval_id\":\"apr_1\",\"tool_call_id\":\"call_paris\"}]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"call_paris\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Paris\"},\"result\":\"Sunny in Paris\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[{\"approval_id\":\"apr_1\",\"approved\":true,\"reason\":null}]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_paris_1\",\"name\":\"weather\",\"arguments\":{\"city\":\"Rome\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[{\"approval_id\":\"apr_2\",\"tool_call_id\":\"call_paris_1\"}]}]"
       },
       "agrees": true,
-      "notes": "G-387 round 15. A host records a later step reusing the running call's id and tool (other arguments) while the approved call runs; the call has its started row, so the step write denies nothing. The run's result row lands after the host's step and carries the harness mark naming the step it answers (position 2): the replay places it with that step, never with the later one, and the started row is never sent."
+      "notes": "A host records a later step reusing the running call's id and tool (other arguments) while the approved call runs; the call has its started row, so the step write denies nothing. The run's result row lands after the host's step and carries the harness mark naming the step it answers (position 2): the replay places it with that step, never with the later one, and the started row is never sent. 0.10.0: the replay sends each call under a wire id no earlier row of the request used: a repeated id becomes <id>_<n>, its results follow it, and the rows as stored are unchanged. Where each value was recorded is in suites/harness-thread-rows/provenance.json."
     },
     {
       "id": "thr-0019",
@@ -1307,7 +1307,7 @@
         "py": "[{\"type\":\"user\",\"content\":\"Weather in Paris?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_paris\",\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[{\"approval_id\":\"apr_1\",\"tool_call_id\":\"call_paris\"}]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"call_paris\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Paris\"},\"result\":\"forged\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[{\"approval_id\":\"apr_1\",\"approved\":true,\"reason\":null}]}]"
       },
       "agrees": true,
-      "notes": "G-387 round 15, as narrowed in round 18 (G-418). A HOST row (no `harness: true`) carrying `harness_answers_step` naming the earlier step, and a host row carrying `harness_started` for its call, are read exactly as if the keys were absent. The host step re-carries the earlier call exactly (same id, tool and arguments) while that call has no result, so it is a COPY and no step: it replaces nothing and is not sent. The host result row therefore sits in the earlier step's segment and answers that call, the one outcome."
+      "notes": "A HOST row (no `harness: true`) carrying `harness_answers_step` naming the earlier step, and a host row carrying `harness_started` for its call, are read exactly as if the keys were absent. The host step re-carries the earlier call exactly (same id, tool and arguments) while that call has no result, so it is a COPY and no step: it replaces nothing and is not sent. The host result row therefore sits in the earlier step's segment and answers that call, the one outcome."
     },
     {
       "id": "thr-0021",
@@ -1452,7 +1452,7 @@
     },
     {
       "id": "thr-0024",
-      "title": "a denial stands over an approval, and a later copy's request for the same approval asks for nothing",
+      "title": "a denial stands over an approval, and a later step's own request for the same call id is sent under its wire id",
       "since": "0.5.1",
       "place": [
         {
@@ -1531,12 +1531,12 @@
         }
       ],
       "rows": {
-        "php": "[{\"type\":\"user\",\"content\":\"Weather in Paris?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_paris\",\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[{\"approval_id\":\"apr_1\",\"tool_call_id\":\"call_paris\"}]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"call_paris\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Paris\"},\"result\":\"Tool call was not run because a later step replaced it\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[{\"approval_id\":\"apr_1\",\"approved\":false,\"reason\":\"No.\"}]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_paris\",\"name\":\"weather\",\"arguments\":{\"city\":\"Rome\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[{\"approval_id\":\"apr_2\",\"tool_call_id\":\"call_paris\"}]}]",
-        "ts": "[{\"type\":\"user\",\"content\":\"Weather in Paris?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_paris\",\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[{\"approval_id\":\"apr_1\",\"tool_call_id\":\"call_paris\"}]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"call_paris\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Paris\"},\"result\":\"Tool call was not run because a later step replaced it\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[{\"approval_id\":\"apr_1\",\"approved\":false,\"reason\":\"No.\"}]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_paris\",\"name\":\"weather\",\"arguments\":{\"city\":\"Rome\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[{\"approval_id\":\"apr_2\",\"tool_call_id\":\"call_paris\"}]}]",
-        "py": "[{\"type\":\"user\",\"content\":\"Weather in Paris?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_paris\",\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[{\"approval_id\":\"apr_1\",\"tool_call_id\":\"call_paris\"}]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"call_paris\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Paris\"},\"result\":\"Tool call was not run because a later step replaced it\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[{\"approval_id\":\"apr_1\",\"approved\":false,\"reason\":\"No.\"}]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_paris\",\"name\":\"weather\",\"arguments\":{\"city\":\"Rome\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[{\"approval_id\":\"apr_2\",\"tool_call_id\":\"call_paris\"}]}]"
+        "php": "[{\"type\":\"user\",\"content\":\"Weather in Paris?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_paris\",\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[{\"approval_id\":\"apr_1\",\"tool_call_id\":\"call_paris\"}]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"call_paris\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Paris\"},\"result\":\"Tool call was not run because a later step replaced it\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[{\"approval_id\":\"apr_1\",\"approved\":false,\"reason\":\"No.\"}]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_paris_1\",\"name\":\"weather\",\"arguments\":{\"city\":\"Rome\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[{\"approval_id\":\"apr_2\",\"tool_call_id\":\"call_paris_1\"}]}]",
+        "ts": "[{\"type\":\"user\",\"content\":\"Weather in Paris?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_paris\",\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[{\"approval_id\":\"apr_1\",\"tool_call_id\":\"call_paris\"}]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"call_paris\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Paris\"},\"result\":\"Tool call was not run because a later step replaced it\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[{\"approval_id\":\"apr_1\",\"approved\":false,\"reason\":\"No.\"}]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_paris_1\",\"name\":\"weather\",\"arguments\":{\"city\":\"Rome\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[{\"approval_id\":\"apr_2\",\"tool_call_id\":\"call_paris_1\"}]}]",
+        "py": "[{\"type\":\"user\",\"content\":\"Weather in Paris?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_paris\",\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[{\"approval_id\":\"apr_1\",\"tool_call_id\":\"call_paris\"}]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"call_paris\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Paris\"},\"result\":\"Tool call was not run because a later step replaced it\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[{\"approval_id\":\"apr_1\",\"approved\":false,\"reason\":\"No.\"}]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_paris_1\",\"name\":\"weather\",\"arguments\":{\"city\":\"Rome\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[{\"approval_id\":\"apr_2\",\"tool_call_id\":\"call_paris_1\"}]}]"
       },
       "agrees": true,
-      "notes": "G-401 (recommended option) and G-408 (G-387 round 15). An approval and then a denial for apr_1: the replay sends the DENIAL wherever a decision for apr_1 appears. A later step that repeats apr_1's request asks for nothing (an approval belongs to the step that first asked for it): it is replayed with no requests. The first step reads replaced."
+      "notes": "An approval and then a denial for apr_1: the replay sends the DENIAL wherever a decision for apr_1 appears. A later step that reuses call_paris for a new call asks for its own approval, apr_2, which is sent naming that step's wire id; the first step reads replaced. 0.10.0: the replay sends each call under a wire id no earlier row of the request used: a repeated id becomes <id>_<n>, its results follow it, and the rows as stored are unchanged. Where each value was recorded is in suites/harness-thread-rows/provenance.json."
     },
     {
       "id": "thr-0025",
@@ -3360,7 +3360,7 @@
         "py": "[{\"type\":\"user\",\"content\":\"Weather in Paris?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"fc_p\",\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"},\"result_id\":\"call_p\",\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{\"reasoningSummaries\":[],\"output_items\":[{\"id\":\"rs_p\",\"type\":\"reasoning\",\"summary\":[]},{\"id\":\"fc_p\",\"type\":\"function_call\",\"status\":\"completed\",\"arguments\":\"{\\\"city\\\":\\\"Paris\\\"}\",\"call_id\":\"call_p\",\"name\":\"weather\"}]},\"tool_approval_requests\":[{\"approval_id\":\"apr_1\",\"tool_call_id\":\"fc_p\"}]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"fc_p\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Paris\"},\"result\":\"Sunny in Paris\",\"tool_call_result_id\":\"call_p\",\"artifacts\":[]}],\"tool_approval_responses\":[{\"approval_id\":\"apr_1\",\"approved\":true,\"reason\":null}]},{\"type\":\"assistant\",\"content\":\"Done.\",\"tool_calls\":[],\"additional_content\":{\"reasoningSummaries\":[],\"output_items\":[{\"id\":\"msg_2\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"annotations\":[],\"text\":\"Done.\",\"refusal\":null}]}]},\"tool_approval_requests\":[]}]"
       },
       "agrees": true,
-      "notes": "G-387 round 18, G-418. The host row re-records the runtime step exactly as stored (id, tool name and canonical arguments of every call, its provider items and its request). A host call that is an exact copy of a call a runtime row (or an earlier host row) carries is no call, for every reader and the replay; with it go the row's requests for it and its output_items / content_blocks. The row is left with no call and no text, so it is not sent. Before: OpenAI refused the request (rs_p, fc_p and call_p twice)."
+      "notes": "The host row re-records the runtime step exactly as stored (id, tool name and canonical arguments of every call, its provider items and its request). A host call that is an exact copy of a call a runtime row (or an earlier host row) carries is no call, for every reader and the replay; with it go the row's requests for it and its output_items / content_blocks. The row is left with no call and no text, so it is not sent."
     },
     {
       "id": "thr-0043",
@@ -3535,7 +3535,7 @@
         "py": "[{\"type\":\"user\",\"content\":\"Weather in Paris?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"fc_p\",\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"},\"result_id\":\"call_p\",\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{\"reasoningSummaries\":[],\"output_items\":[{\"id\":\"rs_p\",\"type\":\"reasoning\",\"summary\":[]},{\"id\":\"fc_p\",\"type\":\"function_call\",\"status\":\"completed\",\"arguments\":\"{\\\"city\\\":\\\"Paris\\\"}\",\"call_id\":\"call_p\",\"name\":\"weather\"}]},\"tool_approval_requests\":[{\"approval_id\":\"apr_1\",\"tool_call_id\":\"fc_p\"}]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"fc_p\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Paris\"},\"result\":\"Sunny in Paris\",\"tool_call_result_id\":\"call_p\",\"artifacts\":[]}],\"tool_approval_responses\":[{\"approval_id\":\"apr_1\",\"approved\":true,\"reason\":null}]},{\"type\":\"assistant\",\"content\":\"Done.\",\"tool_calls\":[],\"additional_content\":{\"reasoningSummaries\":[],\"output_items\":[{\"id\":\"msg_2\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"annotations\":[],\"text\":\"Done.\",\"refusal\":null}]}]},\"tool_approval_requests\":[]}]"
       },
       "agrees": true,
-      "notes": "G-387 round 18, G-418. The exact copy is read as no step, so it does not replace the parked step: the decision applies to the runtime step, whose result is placed directly after it. The copy is not sent."
+      "notes": "The exact copy is read as no step, so it does not replace the parked step: the decision applies to the runtime step, whose result is placed directly after it. The copy is not sent."
     },
     {
       "id": "thr-0044",
@@ -3607,7 +3607,7 @@
         "py": "[{\"type\":\"user\",\"content\":\"Hi\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"Hello.\",\"tool_calls\":[],\"additional_content\":{\"reasoningSummaries\":[],\"output_items\":[{\"id\":\"msg_1\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"annotations\":[],\"text\":\"Hello.\",\"refusal\":null}]}]},\"tool_approval_requests\":[]},{\"type\":\"assistant\",\"content\":\"Hello.\",\"tool_calls\":[],\"additional_content\":{\"reasoningSummaries\":[]},\"tool_approval_requests\":[]}]"
       },
       "agrees": true,
-      "notes": "G-387 round 18, G-418. A host row whose provider content carries an item id already sent (output_items[*].id, a *_call item's call_id, content_blocks[*].id) by a runtime row or an earlier host row loses output_items and content_blocks; its text is still sent."
+      "notes": "A host row whose provider content carries an item id already sent (output_items[*].id, a *_call item's call_id, content_blocks[*].id) by a runtime row or an earlier host row loses output_items and content_blocks; its text is still sent."
     },
     {
       "id": "thr-0045",
@@ -3678,7 +3678,7 @@
         "py": "[{\"type\":\"user\",\"content\":\"Weather in Rome?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"fc_h\",\"name\":\"weather\",\"arguments\":{\"city\":\"Rome\"},\"result_id\":\"call_h\",\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"fc_h\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Rome\"},\"result\":\"Rainy in Rome\",\"tool_call_result_id\":\"call_h\",\"artifacts\":[]}],\"tool_approval_responses\":[]}]"
       },
       "agrees": true,
-      "notes": "G-387 round 18, G-415 on the main. Reasoning a host recorded cannot be checked against the provider, so a host row carrying any (thinking keys, a reasoning item, thinking / redacted_thinking blocks, a call's reasoning_id) loses output_items, content_blocks and the thinking keys, and every call is sent with reasoning_id and reasoning_summary null."
+      "notes": "Reasoning a host recorded cannot be checked against the provider, so a host row carrying any (thinking keys, a reasoning item, thinking / redacted_thinking blocks, a call's reasoning_id) loses output_items, content_blocks and the thinking keys, and every call is sent with reasoning_id and reasoning_summary null."
     },
     {
       "id": "thr-0046",
@@ -3752,7 +3752,7 @@
         "py": "[{\"type\":\"user\",\"content\":\"Weather in Rome?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"fc_h\",\"name\":\"weather\",\"arguments\":{\"city\":\"Rome\"},\"result_id\":\"call_h\",\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"fc_h\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Rome\"},\"result\":\"Rainy in Rome\",\"tool_call_result_id\":\"call_h\",\"artifacts\":[]}],\"tool_approval_responses\":[]}]"
       },
       "agrees": true,
-      "notes": "G-387 round 18, G-415 (coordinator ruling 2). Every item whose type ends with _call counts toward the (id, name) multiset that must equal the row's calls; an item whose type ends with _output fails at once. Here mcp_call has no call of the row, so output_items are dropped (fail closed)."
+      "notes": "Every item whose type ends with _call counts toward the (id, name) multiset that must equal the row's calls; an item whose type ends with _output fails at once. Here mcp_call has no call of the row, so output_items are dropped (fail closed)."
     },
     {
       "id": "thr-0047",
@@ -3818,7 +3818,7 @@
         "py": "[{\"type\":\"user\",\"content\":\"Weather in Rome?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"fc_h\",\"name\":\"weather\",\"arguments\":{\"city\":\"Rome\"},\"result_id\":\"call_h\",\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{\"output_items\":[{\"id\":\"fc_h\",\"type\":\"function_call\",\"status\":\"completed\",\"arguments\":\"{\\\"city\\\":\\\"Rome\\\"}\",\"call_id\":\"call_h\",\"name\":\"weather\"}]},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"fc_h\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Rome\"},\"result\":\"Rainy in Rome\",\"tool_call_result_id\":\"call_h\",\"artifacts\":[]}],\"tool_approval_responses\":[]}]"
       },
       "agrees": true,
-      "notes": "G-387 round 18, G-415. The positive control: one function_call item per call (id and name match), no _output item, no text: the row's own, kept as stored."
+      "notes": "The positive control: one function_call item per call (id and name match), no _output item, no text: the row's own, kept as stored."
     },
     {
       "id": "thr-0048",
@@ -3889,11 +3889,11 @@
         "py": "[{\"type\":\"user\",\"content\":\"Weather in Rome?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"toolu_h\",\"name\":\"weather\",\"arguments\":{\"city\":\"Rome\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"toolu_h\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Rome\"},\"result\":\"Rainy in Rome\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[]}]"
       },
       "agrees": true,
-      "notes": "G-387 round 18, G-415. A block whose type ends with tool_result is never a model's own output: content_blocks are dropped and the call is sent from tool_calls."
+      "notes": "A block whose type ends with tool_result is never a model's own output: content_blocks are dropped and the call is sent from tool_calls."
     },
     {
       "id": "thr-0049",
-      "title": "the model is sent only the result the readers assign each call: a repeated result of one call is never sent as another's",
+      "title": "two calls sharing an id whose results contradict their order: the request is refused and nothing is sent",
       "since": "0.8.0",
       "place": [
         {
@@ -3972,12 +3972,12 @@
         }
       ],
       "rows": {
-        "php": "[{\"type\":\"user\",\"content\":\"Two echoes.\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"x\",\"name\":\"echo\",\"arguments\":{\"text\":\"one\"},\"result_id\":\"x\",\"reasoning_id\":null,\"reasoning_summary\":null},{\"id\":\"x\",\"name\":\"echo\",\"arguments\":{\"text\":\"two\"},\"result_id\":\"x\",\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"x\",\"tool_name\":\"echo\",\"args\":{\"text\":\"nine\"},\"result\":\"r9\",\"tool_call_result_id\":\"x\",\"artifacts\":[]},{\"tool_call_id\":\"x\",\"tool_name\":\"echo\",\"args\":{\"text\":\"two\"},\"result\":\"Tool call was interrupted, it may have run\",\"tool_call_result_id\":\"x\",\"artifacts\":[]}],\"tool_approval_responses\":[]},{\"type\":\"user\",\"content\":\"Next?\",\"additional_content\":[],\"additional_attributes\":[]}]",
-        "ts": "[{\"type\":\"user\",\"content\":\"Two echoes.\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"x\",\"name\":\"echo\",\"arguments\":{\"text\":\"one\"},\"result_id\":\"x\",\"reasoning_id\":null,\"reasoning_summary\":null},{\"id\":\"x\",\"name\":\"echo\",\"arguments\":{\"text\":\"two\"},\"result_id\":\"x\",\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"x\",\"tool_name\":\"echo\",\"args\":{\"text\":\"nine\"},\"result\":\"r9\",\"tool_call_result_id\":\"x\",\"artifacts\":[]},{\"tool_call_id\":\"x\",\"tool_name\":\"echo\",\"args\":{\"text\":\"two\"},\"result\":\"Tool call was interrupted, it may have run\",\"tool_call_result_id\":\"x\",\"artifacts\":[]}],\"tool_approval_responses\":[]},{\"type\":\"user\",\"content\":\"Next?\",\"additional_content\":[],\"additional_attributes\":[]}]",
-        "py": "[{\"type\":\"user\",\"content\":\"Two echoes.\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"x\",\"name\":\"echo\",\"arguments\":{\"text\":\"one\"},\"result_id\":\"x\",\"reasoning_id\":null,\"reasoning_summary\":null},{\"id\":\"x\",\"name\":\"echo\",\"arguments\":{\"text\":\"two\"},\"result_id\":\"x\",\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"x\",\"tool_name\":\"echo\",\"args\":{\"text\":\"nine\"},\"result\":\"r9\",\"tool_call_result_id\":\"x\",\"artifacts\":[]},{\"tool_call_id\":\"x\",\"tool_name\":\"echo\",\"args\":{\"text\":\"two\"},\"result\":\"Tool call was interrupted, it may have run\",\"tool_call_result_id\":\"x\",\"artifacts\":[]}],\"tool_approval_responses\":[]},{\"type\":\"user\",\"content\":\"Next?\",\"additional_content\":[],\"additional_attributes\":[]}]"
+        "php": "{\"refused\":\"duplicate_tool_call_id\"}",
+        "ts": "{\"refused\":\"duplicate_tool_call_id\"}",
+        "py": "{\"refused\":\"duplicate_tool_call_id\"}"
       },
       "agrees": true,
-      "notes": "G-387 round 18, A3. One assignment for the readers and for what is sent, row by row: row 1's result (other arguments) answers the first open call by id and tool, A; row 2's result carries A's own arguments, so it is A's again (a repeated result) and is not sent. B has no outcome and the host user row replaced it. Before: row 2's result was sent as B's."
+      "notes": "Two calls in one step share the id x and the name echo. Where a step's call ids repeat, its results fill the calls of their (id, stored name) group in row order, arguments never placing a result, and are then paired with the calls strictly in order; a contradiction refuses the request. Here the results go in row order: r9 to the first call and r1 to the second. r1 carries the first call's own arguments, which contradicts the second call, so the request is refused with duplicate_tool_call_id in every language and nothing is sent, recorded as {\"refused\":\"duplicate_tool_call_id\"}. Where each value was recorded is in suites/harness-thread-rows/provenance.json."
     },
     {
       "id": "thr-0050",
@@ -4066,12 +4066,12 @@
         }
       ],
       "rows": {
-        "php": "[{\"type\":\"user\",\"content\":\"Echo a.\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"h1\",\"name\":\"echo\",\"arguments\":{\"text\":\"a\"},\"result_id\":\"h1\",\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"h1\",\"tool_name\":\"echo\",\"args\":{\"text\":\"a\"},\"result\":\"Tool call was interrupted, it may have run\",\"tool_call_result_id\":\"h1\",\"artifacts\":[]}],\"tool_approval_responses\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"h1\",\"name\":\"echo\",\"arguments\":{\"text\":\"b\"},\"result_id\":\"h1\",\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"h1\",\"tool_name\":\"echo\",\"args\":{\"text\":\"b\"},\"result\":\"r2\",\"tool_call_result_id\":\"h1\",\"artifacts\":[]}],\"tool_approval_responses\":[]}]",
-        "ts": "[{\"type\":\"user\",\"content\":\"Echo a.\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"h1\",\"name\":\"echo\",\"arguments\":{\"text\":\"a\"},\"result_id\":\"h1\",\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"h1\",\"tool_name\":\"echo\",\"args\":{\"text\":\"a\"},\"result\":\"Tool call was interrupted, it may have run\",\"tool_call_result_id\":\"h1\",\"artifacts\":[]}],\"tool_approval_responses\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"h1\",\"name\":\"echo\",\"arguments\":{\"text\":\"b\"},\"result_id\":\"h1\",\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"h1\",\"tool_name\":\"echo\",\"args\":{\"text\":\"b\"},\"result\":\"r2\",\"tool_call_result_id\":\"h1\",\"artifacts\":[]}],\"tool_approval_responses\":[]}]",
-        "py": "[{\"type\":\"user\",\"content\":\"Echo a.\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"h1\",\"name\":\"echo\",\"arguments\":{\"text\":\"a\"},\"result_id\":\"h1\",\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"h1\",\"tool_name\":\"echo\",\"args\":{\"text\":\"a\"},\"result\":\"Tool call was interrupted, it may have run\",\"tool_call_result_id\":\"h1\",\"artifacts\":[]}],\"tool_approval_responses\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"h1\",\"name\":\"echo\",\"arguments\":{\"text\":\"b\"},\"result_id\":\"h1\",\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"h1\",\"tool_name\":\"echo\",\"args\":{\"text\":\"b\"},\"result\":\"r2\",\"tool_call_result_id\":\"h1\",\"artifacts\":[]}],\"tool_approval_responses\":[]}]"
+        "php": "[{\"type\":\"user\",\"content\":\"Echo a.\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"h1\",\"name\":\"echo\",\"arguments\":{\"text\":\"a\"},\"result_id\":\"h1\",\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"h1\",\"tool_name\":\"echo\",\"args\":{\"text\":\"a\"},\"result\":\"Tool call was interrupted, it may have run\",\"tool_call_result_id\":\"h1\",\"artifacts\":[]}],\"tool_approval_responses\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"h1_1\",\"name\":\"echo\",\"arguments\":{\"text\":\"b\"},\"result_id\":\"h1_1\",\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"h1_1\",\"tool_name\":\"echo\",\"args\":{\"text\":\"b\"},\"result\":\"r2\",\"tool_call_result_id\":\"h1_1\",\"artifacts\":[]}],\"tool_approval_responses\":[]}]",
+        "ts": "[{\"type\":\"user\",\"content\":\"Echo a.\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"h1\",\"name\":\"echo\",\"arguments\":{\"text\":\"a\"},\"result_id\":\"h1\",\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"h1\",\"tool_name\":\"echo\",\"args\":{\"text\":\"a\"},\"result\":\"Tool call was interrupted, it may have run\",\"tool_call_result_id\":\"h1\",\"artifacts\":[]}],\"tool_approval_responses\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"h1_1\",\"name\":\"echo\",\"arguments\":{\"text\":\"b\"},\"result_id\":\"h1_1\",\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"h1_1\",\"tool_name\":\"echo\",\"args\":{\"text\":\"b\"},\"result\":\"r2\",\"tool_call_result_id\":\"h1_1\",\"artifacts\":[]}],\"tool_approval_responses\":[]}]",
+        "py": "[{\"type\":\"user\",\"content\":\"Echo a.\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"h1\",\"name\":\"echo\",\"arguments\":{\"text\":\"a\"},\"result_id\":\"h1\",\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"h1\",\"tool_name\":\"echo\",\"args\":{\"text\":\"a\"},\"result\":\"Tool call was interrupted, it may have run\",\"tool_call_result_id\":\"h1\",\"artifacts\":[]}],\"tool_approval_responses\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"h1_1\",\"name\":\"echo\",\"arguments\":{\"text\":\"b\"},\"result_id\":\"h1_1\",\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"h1_1\",\"tool_name\":\"echo\",\"args\":{\"text\":\"b\"},\"result\":\"r2\",\"tool_call_result_id\":\"h1_1\",\"artifacts\":[]}],\"tool_approval_responses\":[]}]"
       },
       "agrees": true,
-      "notes": "G-387 round 18, coordinator ruling 6. The host step's first call is an exact copy of the runtime call, which is still OPEN (no result), so it is a copy and no call (G-418); the second (other arguments) is kept. Within a row, every result carrying its call's arguments is assigned first, then id and tool, then id: r2 answers the kept call, and r1 (computed for the dropped copy) answers no call and is not sent."
+      "notes": "The host step's first call is an exact copy of the runtime call, which is still OPEN (no result), so it is a copy and no call ; the second (other arguments) is kept. Within a row, every result carrying its call's arguments is assigned first, then id and tool, then id: r2 answers the kept call, and r1 (computed for the dropped copy) answers no call and is not sent. 0.10.0: the replay sends each call under a wire id no earlier row of the request used: a repeated id becomes <id>_<n>, its results follow it, and the rows as stored are unchanged. Where each value was recorded is in suites/harness-thread-rows/provenance.json."
     },
     {
       "id": "thr-0051",
@@ -4127,7 +4127,7 @@
         "py": "[{\"type\":\"user\",\"content\":\"Weather in Paris?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"},\"result_id\":\"r_c1\",\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"c1\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Paris\"},\"result\":\"Sunny\",\"tool_call_result_id\":\"r_c1\",\"artifacts\":[]}],\"tool_approval_responses\":[]}]"
       },
       "agrees": true,
-      "notes": "G-387 round 18, A11. The id-only last resort is KEPT (the readers count it as the call's outcome), and what is sent carries the call's id, result id and tool name, so a provider that pairs by name pairs it right."
+      "notes": "The id-only last resort is KEPT (the readers count it as the call's outcome), and what is sent carries the call's id, result id and tool name, so a provider that pairs by name pairs it right."
     },
     {
       "id": "thr-0052",
@@ -4243,12 +4243,12 @@
         }
       ],
       "rows": {
-        "php": "[{\"type\":\"user\",\"content\":\"Weather in Paris?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_paris\",\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[{\"approval_id\":\"apr_1\",\"tool_call_id\":\"call_paris\"}]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"call_paris\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Paris\"},\"result\":\"Sunny in Paris\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[{\"approval_id\":\"apr_1\",\"approved\":true,\"reason\":null}]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_paris\",\"name\":\"weather\",\"arguments\":{\"city\":\"Rome\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[{\"approval_id\":\"apr_2\",\"tool_call_id\":\"call_paris\"}]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"call_paris\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Rome\"},\"result\":\"Rainy in Rome\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[]}]",
-        "ts": "[{\"type\":\"user\",\"content\":\"Weather in Paris?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_paris\",\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[{\"approval_id\":\"apr_1\",\"tool_call_id\":\"call_paris\"}]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"call_paris\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Paris\"},\"result\":\"Sunny in Paris\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[{\"approval_id\":\"apr_1\",\"approved\":true,\"reason\":null}]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_paris\",\"name\":\"weather\",\"arguments\":{\"city\":\"Rome\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[{\"approval_id\":\"apr_2\",\"tool_call_id\":\"call_paris\"}]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"call_paris\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Rome\"},\"result\":\"Rainy in Rome\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[]}]",
-        "py": "[{\"type\":\"user\",\"content\":\"Weather in Paris?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_paris\",\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[{\"approval_id\":\"apr_1\",\"tool_call_id\":\"call_paris\"}]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"call_paris\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Paris\"},\"result\":\"Sunny in Paris\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[{\"approval_id\":\"apr_1\",\"approved\":true,\"reason\":null}]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_paris\",\"name\":\"weather\",\"arguments\":{\"city\":\"Rome\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[{\"approval_id\":\"apr_2\",\"tool_call_id\":\"call_paris\"}]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"call_paris\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Rome\"},\"result\":\"Rainy in Rome\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[]}]"
+        "php": "[{\"type\":\"user\",\"content\":\"Weather in Paris?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_paris\",\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[{\"approval_id\":\"apr_1\",\"tool_call_id\":\"call_paris\"}]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"call_paris\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Paris\"},\"result\":\"Sunny in Paris\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[{\"approval_id\":\"apr_1\",\"approved\":true,\"reason\":null}]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_paris_1\",\"name\":\"weather\",\"arguments\":{\"city\":\"Rome\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[{\"approval_id\":\"apr_2\",\"tool_call_id\":\"call_paris_1\"}]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"call_paris_1\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Rome\"},\"result\":\"Rainy in Rome\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[]}]",
+        "ts": "[{\"type\":\"user\",\"content\":\"Weather in Paris?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_paris\",\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[{\"approval_id\":\"apr_1\",\"tool_call_id\":\"call_paris\"}]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"call_paris\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Paris\"},\"result\":\"Sunny in Paris\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[{\"approval_id\":\"apr_1\",\"approved\":true,\"reason\":null}]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_paris_1\",\"name\":\"weather\",\"arguments\":{\"city\":\"Rome\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[{\"approval_id\":\"apr_2\",\"tool_call_id\":\"call_paris_1\"}]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"call_paris_1\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Rome\"},\"result\":\"Rainy in Rome\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[]}]",
+        "py": "[{\"type\":\"user\",\"content\":\"Weather in Paris?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_paris\",\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[{\"approval_id\":\"apr_1\",\"tool_call_id\":\"call_paris\"}]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"call_paris\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Paris\"},\"result\":\"Sunny in Paris\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[{\"approval_id\":\"apr_1\",\"approved\":true,\"reason\":null}]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_paris_1\",\"name\":\"weather\",\"arguments\":{\"city\":\"Rome\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[{\"approval_id\":\"apr_2\",\"tool_call_id\":\"call_paris_1\"}]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"call_paris_1\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Rome\"},\"result\":\"Rainy in Rome\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[]}]"
       },
       "agrees": true,
-      "notes": "G-387 round 18, G-418 (coordinator ruling 1). Only an EXACT copy is no call: a provider may reuse an id for another call (Gemini names a call by its function), so a host step reusing a runtime call's id with other arguments stays a step with its own request and result (G-392)."
+      "notes": "Only an EXACT copy is no call: a provider may reuse an id for another call (Gemini names a call by its function), so a host step reusing a runtime call's id with other arguments stays a step with its own request and result . 0.10.0: the replay sends each call under a wire id no earlier row of the request used: a repeated id becomes <id>_<n>, its results follow it, and the rows as stored are unchanged. Where each value was recorded is in suites/harness-thread-rows/provenance.json."
     },
     {
       "id": "thr-0053",
@@ -4365,7 +4365,7 @@
         "py": "[{\"type\":\"user\",\"content\":\"Weather in Paris?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"weather\",\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[{\"approval_id\":\"apr_1\",\"tool_call_id\":\"weather\"}]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"weather\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Paris\"},\"result\":\"Sunny in Paris\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[{\"approval_id\":\"apr_1\",\"approved\":true,\"reason\":null}]},{\"type\":\"assistant\",\"content\":\"Sunny.\",\"tool_calls\":[],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"user\",\"content\":\"And now?\",\"additional_content\":[],\"additional_attributes\":[]}]"
       },
       "agrees": true,
-      "notes": "G-387 round 18, G-472 F2 (coordinator ruling before merge; supersedes the round-18 narrowing). A host call with an earlier call's id, tool and arguments is a COPY whether the earlier call is open or answered: sent again, the id would appear twice and a provider that requires unique ids refuses every later request of the session. Here the earlier call was answered and the row brings its own request apr_2: the call goes, its request with it, and the row (no call, no text) is no row. The user row before it stays. A call that reuses an id for another tool or other arguments is still ANOTHER call (G-392)."
+      "notes": "A host call with an earlier call's id, tool and arguments is a COPY whether the earlier call is open or answered: sent again, the id would appear twice and a provider that requires unique ids refuses every later request of the session. Here the earlier call was answered and the row brings its own request apr_2: the call goes, its request with it, and the row (no call, no text) is no row. The user row before it stays. A call that reuses an id for another tool or other arguments is still ANOTHER call ."
     },
     {
       "id": "thr-0054",
@@ -4430,12 +4430,12 @@
         }
       ],
       "rows": {
-        "php": "[{\"type\":\"user\",\"content\":\"Weather in Paris?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"c1\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Paris\"},\"result\":\"Tool call was interrupted, it may have run\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"name\":\"weather\",\"arguments\":{\"city\":\"Rome\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"c1\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Rome\"},\"result\":\"Rainy in Rome\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[]}]",
-        "ts": "[{\"type\":\"user\",\"content\":\"Weather in Paris?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"c1\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Paris\"},\"result\":\"Tool call was interrupted, it may have run\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"name\":\"weather\",\"arguments\":{\"city\":\"Rome\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"c1\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Rome\"},\"result\":\"Rainy in Rome\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[]}]",
-        "py": "[{\"type\":\"user\",\"content\":\"Weather in Paris?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"c1\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Paris\"},\"result\":\"Tool call was interrupted, it may have run\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"name\":\"weather\",\"arguments\":{\"city\":\"Rome\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"c1\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Rome\"},\"result\":\"Rainy in Rome\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[]}]"
+        "php": "[{\"type\":\"user\",\"content\":\"Weather in Paris?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"c1\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Paris\"},\"result\":\"Tool call was interrupted, it may have run\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1_1\",\"name\":\"weather\",\"arguments\":{\"city\":\"Rome\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"c1_1\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Rome\"},\"result\":\"Rainy in Rome\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[]}]",
+        "ts": "[{\"type\":\"user\",\"content\":\"Weather in Paris?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"c1\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Paris\"},\"result\":\"Tool call was interrupted, it may have run\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1_1\",\"name\":\"weather\",\"arguments\":{\"city\":\"Rome\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"c1_1\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Rome\"},\"result\":\"Rainy in Rome\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[]}]",
+        "py": "[{\"type\":\"user\",\"content\":\"Weather in Paris?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"c1\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Paris\"},\"result\":\"Tool call was interrupted, it may have run\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1_1\",\"name\":\"weather\",\"arguments\":{\"city\":\"Rome\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"c1_1\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Rome\"},\"result\":\"Rainy in Rome\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[]}]"
       },
       "agrees": true,
-      "notes": "G-387 round 18, coordinator ruling on string arguments. A stored arguments string that decodes to a JSON object or list IS that value, for the call key (G-418 copies, the exact-args pass) and for what is sent. Here the runtime call (Paris, still open) and the host call (Rome, same id) are two calls: the host step is kept and replaces the open runtime call. Before: both keyed as {} and the Rome call was dropped as a copy."
+      "notes": "A stored arguments string that decodes to a JSON object or list IS that value, for the call key (copies, the exact-args pass) and for what is sent. Here the runtime call (Paris, still open) and the host call (Rome, same id) are two calls: the host step is kept and replaces the open runtime call. 0.10.0: the replay sends each call under a wire id no earlier row of the request used: a repeated id becomes <id>_<n>, its results follow it, and the rows as stored are unchanged. Where each value was recorded is in suites/harness-thread-rows/provenance.json."
     },
     {
       "id": "thr-0055",
@@ -4492,12 +4492,12 @@
         }
       ],
       "rows": {
-        "php": "[{\"type\":\"user\",\"content\":\"Weather?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"name\":\"weather\",\"arguments\":\"]\",\"arguments_malformed\":true,\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"c1\",\"tool_name\":\"weather\",\"args\":{},\"result\":\"Tool call was interrupted, it may have run\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"name\":\"weather\",\"arguments\":\"]\",\"arguments_malformed\":true,\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]}]",
-        "ts": "[{\"type\":\"user\",\"content\":\"Weather?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"name\":\"weather\",\"arguments\":\"]\",\"arguments_malformed\":true,\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"c1\",\"tool_name\":\"weather\",\"args\":{},\"result\":\"Tool call was interrupted, it may have run\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"name\":\"weather\",\"arguments\":\"]\",\"arguments_malformed\":true,\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]}]",
-        "py": "[{\"type\":\"user\",\"content\":\"Weather?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"name\":\"weather\",\"arguments\":\"]\",\"arguments_malformed\":true,\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"c1\",\"tool_name\":\"weather\",\"args\":{},\"result\":\"Tool call was interrupted, it may have run\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"name\":\"weather\",\"arguments\":\"]\",\"arguments_malformed\":true,\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]}]"
+        "php": "[{\"type\":\"user\",\"content\":\"Weather?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"name\":\"weather\",\"arguments\":\"]\",\"arguments_malformed\":true,\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"c1\",\"tool_name\":\"weather\",\"args\":{},\"result\":\"Tool call was interrupted, it may have run\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1_1\",\"name\":\"weather\",\"arguments\":\"]\",\"arguments_malformed\":true,\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]}]",
+        "ts": "[{\"type\":\"user\",\"content\":\"Weather?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"name\":\"weather\",\"arguments\":\"]\",\"arguments_malformed\":true,\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"c1\",\"tool_name\":\"weather\",\"args\":{},\"result\":\"Tool call was interrupted, it may have run\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1_1\",\"name\":\"weather\",\"arguments\":\"]\",\"arguments_malformed\":true,\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]}]",
+        "py": "[{\"type\":\"user\",\"content\":\"Weather?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"name\":\"weather\",\"arguments\":\"]\",\"arguments_malformed\":true,\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"c1\",\"tool_name\":\"weather\",\"args\":{},\"result\":\"Tool call was interrupted, it may have run\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1_1\",\"name\":\"weather\",\"arguments\":\"]\",\"arguments_malformed\":true,\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]}]"
       },
       "agrees": true,
-      "notes": "G-387 round 18, coordinator ruling on string arguments. A string that does not decode, or any other scalar, is keyed as {\"$raw\": value}, never {}: the host's first call (the same raw value, the runtime call still open) is a copy and is dropped; its second (another raw value) is a call."
+      "notes": "A string that does not decode, or any other scalar, is keyed as {\"$raw\": value}, never {}: the host's first call (the same raw value, the runtime call still open) is a copy and is dropped; its second (another raw value) is a call. 0.10.0: the replay sends each call under a wire id no earlier row of the request used: a repeated id becomes <id>_<n>, its results follow it, and the rows as stored are unchanged. Where each value was recorded is in suites/harness-thread-rows/provenance.json."
     },
     {
       "id": "thr-0056",
@@ -4568,7 +4568,7 @@
         "py": "[{\"type\":\"user\",\"content\":\"What time is it?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"name\":\"clock\",\"arguments\":{},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"c1\",\"tool_name\":\"clock\",\"args\":{},\"result\":\"Tool call was interrupted, it may have run\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c2\",\"name\":\"clock\",\"arguments\":{},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]}]"
       },
       "agrees": true,
-      "notes": "G-387 round 18, coordinator ruling on string arguments, item 3. An empty arguments string counts as {} for the call key and for what is sent. The runtime call c1 (stored as {}, still open) and the host call c1 (stored as \"\") are one key, so the host step is a copy and is no row; the runtime call c2 stored as \"\" is sent with arguments {}."
+      "notes": "An empty arguments string counts as {} for the call key and for what is sent. The runtime call c1 (stored as {}, still open) and the host call c1 (stored as \"\") are one key, so the host step is a copy and is no row; the runtime call c2 stored as \"\" is sent with arguments {}."
     },
     {
       "id": "thr-0057",
@@ -4587,7 +4587,7 @@
         "py": "[{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"fc_1\",\"name\":\"clock\",\"arguments\":{},\"result_id\":\"call_1\",\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{\"output_items\":[{\"id\":\"fc_1\",\"type\":\"function_call\",\"status\":\"completed\",\"arguments\":\"{}\",\"call_id\":\"call_1\",\"name\":\"clock\"}]},\"tool_approval_requests\":[]},{\"runs\":true,\"runs_with\":{}}]"
       },
       "agrees": true,
-      "notes": "G-472, coordinator ruling: the stored record agrees with what ran. A call core ACCEPTS is stored as the object it runs with (its decoded object, container types kept; no arguments is {}), and its provider item carries that object encoded; a call core REFUSES is stored as \"]\" with arguments_malformed: true, its provider item carrying the marker, and it never runs. The second row is core's own decision: `runs`, and `runs_with`, the object the handler gets (null when it does not run). The input names the call and its OpenAI function_call item, both carrying the raw text as the provider sent it. Which texts run with {} is core's rule and is the same in every language (\"0\" runs today; refusing it is G-491)."
+      "notes": "The stored record agrees with what ran. A call core ACCEPTS is stored as the object it runs with (its decoded object, container types kept; no arguments is {}), and its provider item carries that object encoded; a call core REFUSES is stored as \"]\" with arguments_malformed: true, its provider item carrying the marker, and it never runs. The second row is core's own decision: `runs`, and `runs_with`, the object the handler gets (null when it does not run). The input names the call and its OpenAI function_call item, both carrying the raw text as the provider sent it. Which texts run with {} is core's rule and is the same in every language (\"0\" runs today; refusing it is)."
     },
     {
       "id": "thr-0058",
@@ -4606,7 +4606,7 @@
         "py": "[{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"fc_1\",\"name\":\"clock\",\"arguments\":\"]\",\"arguments_malformed\":true,\"result_id\":\"call_1\",\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{\"output_items\":[{\"id\":\"fc_1\",\"type\":\"function_call\",\"status\":\"completed\",\"arguments\":\"]\",\"call_id\":\"call_1\",\"name\":\"clock\"}]},\"tool_approval_requests\":[]},{\"runs\":false,\"runs_with\":null}]"
       },
       "agrees": true,
-      "notes": "G-472, coordinator ruling: the stored record agrees with what ran. A call core ACCEPTS is stored as the object it runs with (its decoded object, container types kept; no arguments is {}), and its provider item carries that object encoded; a call core REFUSES is stored as \"]\" with arguments_malformed: true, its provider item carrying the marker, and it never runs. The second row is core's own decision: `runs`, and `runs_with`, the object the handler gets (null when it does not run). The input names the call and its OpenAI function_call item, both carrying the raw text as the provider sent it. Which texts run with {} is core's rule and is the same in every language (\"0\" runs today; refusing it is G-491)."
+      "notes": "The stored record agrees with what ran. A call core ACCEPTS is stored as the object it runs with (its decoded object, container types kept; no arguments is {}), and its provider item carries that object encoded; a call core REFUSES is stored as \"]\" with arguments_malformed: true, its provider item carrying the marker, and it never runs. The second row is core's own decision: `runs`, and `runs_with`, the object the handler gets (null when it does not run). The input names the call and its OpenAI function_call item, both carrying the raw text as the provider sent it. Which texts run with {} is core's rule and is the same in every language (\"0\" runs today; refusing it is)."
     },
     {
       "id": "thr-0059",
@@ -4625,7 +4625,7 @@
         "py": "[{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"fc_1\",\"name\":\"clock\",\"arguments\":{},\"result_id\":\"call_1\",\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{\"output_items\":[{\"id\":\"fc_1\",\"type\":\"function_call\",\"status\":\"completed\",\"arguments\":\"{}\",\"call_id\":\"call_1\",\"name\":\"clock\"}]},\"tool_approval_requests\":[]},{\"runs\":true,\"runs_with\":{}}]"
       },
       "agrees": true,
-      "notes": "G-472, coordinator ruling: the stored record agrees with what ran. A call core ACCEPTS is stored as the object it runs with (its decoded object, container types kept; no arguments is {}), and its provider item carries that object encoded; a call core REFUSES is stored as \"]\" with arguments_malformed: true, its provider item carrying the marker, and it never runs. The second row is core's own decision: `runs`, and `runs_with`, the object the handler gets (null when it does not run). The input names the call and its OpenAI function_call item, both carrying the raw text as the provider sent it. Which texts run with {} is core's rule and is the same in every language (\"0\" runs today; refusing it is G-491)."
+      "notes": "The stored record agrees with what ran. A call core ACCEPTS is stored as the object it runs with (its decoded object, container types kept; no arguments is {}), and its provider item carries that object encoded; a call core REFUSES is stored as \"]\" with arguments_malformed: true, its provider item carrying the marker, and it never runs. The second row is core's own decision: `runs`, and `runs_with`, the object the handler gets (null when it does not run). The input names the call and its OpenAI function_call item, both carrying the raw text as the provider sent it. Which texts run with {} is core's rule and is the same in every language (\"0\" runs today; refusing it is)."
     },
     {
       "id": "thr-0060",
@@ -4644,7 +4644,7 @@
         "py": "[{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"fc_1\",\"name\":\"clock\",\"arguments\":{},\"result_id\":\"call_1\",\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{\"output_items\":[{\"id\":\"fc_1\",\"type\":\"function_call\",\"status\":\"completed\",\"arguments\":\"{}\",\"call_id\":\"call_1\",\"name\":\"clock\"}]},\"tool_approval_requests\":[]},{\"runs\":true,\"runs_with\":{}}]"
       },
       "agrees": true,
-      "notes": "G-472, coordinator ruling: the stored record agrees with what ran. A call core ACCEPTS is stored as the object it runs with (its decoded object, container types kept; no arguments is {}), and its provider item carries that object encoded; a call core REFUSES is stored as \"]\" with arguments_malformed: true, its provider item carrying the marker, and it never runs. The second row is core's own decision: `runs`, and `runs_with`, the object the handler gets (null when it does not run). The input names the call and its OpenAI function_call item, both carrying the raw text as the provider sent it. Which texts run with {} is core's rule and is the same in every language (\"0\" runs today; refusing it is G-491)."
+      "notes": "The stored record agrees with what ran. A call core ACCEPTS is stored as the object it runs with (its decoded object, container types kept; no arguments is {}), and its provider item carries that object encoded; a call core REFUSES is stored as \"]\" with arguments_malformed: true, its provider item carrying the marker, and it never runs. The second row is core's own decision: `runs`, and `runs_with`, the object the handler gets (null when it does not run). The input names the call and its OpenAI function_call item, both carrying the raw text as the provider sent it. Which texts run with {} is core's rule and is the same in every language (\"0\" runs today; refusing it is)."
     },
     {
       "id": "thr-0061",
@@ -4663,7 +4663,7 @@
         "py": "[{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"fc_1\",\"name\":\"clock\",\"arguments\":{},\"result_id\":\"call_1\",\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{\"output_items\":[{\"id\":\"fc_1\",\"type\":\"function_call\",\"status\":\"completed\",\"arguments\":\"{}\",\"call_id\":\"call_1\",\"name\":\"clock\"}]},\"tool_approval_requests\":[]},{\"runs\":true,\"runs_with\":{}}]"
       },
       "agrees": true,
-      "notes": "G-472, coordinator ruling: the stored record agrees with what ran. A call core ACCEPTS is stored as the object it runs with (its decoded object, container types kept; no arguments is {}), and its provider item carries that object encoded; a call core REFUSES is stored as \"]\" with arguments_malformed: true, its provider item carrying the marker, and it never runs. The second row is core's own decision: `runs`, and `runs_with`, the object the handler gets (null when it does not run). The input names the call and its OpenAI function_call item, both carrying the raw text as the provider sent it. Which texts run with {} is core's rule and is the same in every language (\"0\" runs today; refusing it is G-491)."
+      "notes": "The stored record agrees with what ran. A call core ACCEPTS is stored as the object it runs with (its decoded object, container types kept; no arguments is {}), and its provider item carries that object encoded; a call core REFUSES is stored as \"]\" with arguments_malformed: true, its provider item carrying the marker, and it never runs. The second row is core's own decision: `runs`, and `runs_with`, the object the handler gets (null when it does not run). The input names the call and its OpenAI function_call item, both carrying the raw text as the provider sent it. Which texts run with {} is core's rule and is the same in every language (\"0\" runs today; refusing it is)."
     },
     {
       "id": "thr-0062",
@@ -4682,7 +4682,7 @@
         "py": "[{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"fc_1\",\"name\":\"clock\",\"arguments\":{},\"result_id\":\"call_1\",\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{\"output_items\":[{\"id\":\"fc_1\",\"type\":\"function_call\",\"status\":\"completed\",\"arguments\":\"{}\",\"call_id\":\"call_1\",\"name\":\"clock\"}]},\"tool_approval_requests\":[]},{\"runs\":true,\"runs_with\":{}}]"
       },
       "agrees": true,
-      "notes": "G-472, coordinator ruling: the stored record agrees with what ran. A call core ACCEPTS is stored as the object it runs with (its decoded object, container types kept; no arguments is {}), and its provider item carries that object encoded; a call core REFUSES is stored as \"]\" with arguments_malformed: true, its provider item carrying the marker, and it never runs. The second row is core's own decision: `runs`, and `runs_with`, the object the handler gets (null when it does not run). The input names the call and its OpenAI function_call item, both carrying the raw text as the provider sent it. Which texts run with {} is core's rule and is the same in every language (\"0\" runs today; refusing it is G-491)."
+      "notes": "The stored record agrees with what ran. A call core ACCEPTS is stored as the object it runs with (its decoded object, container types kept; no arguments is {}), and its provider item carries that object encoded; a call core REFUSES is stored as \"]\" with arguments_malformed: true, its provider item carrying the marker, and it never runs. The second row is core's own decision: `runs`, and `runs_with`, the object the handler gets (null when it does not run). The input names the call and its OpenAI function_call item, both carrying the raw text as the provider sent it. Which texts run with {} is core's rule and is the same in every language (\"0\" runs today; refusing it is)."
     },
     {
       "id": "thr-0063",
@@ -4701,7 +4701,7 @@
         "py": "[{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"fc_1\",\"name\":\"clock\",\"arguments\":\"]\",\"arguments_malformed\":true,\"result_id\":\"call_1\",\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{\"output_items\":[{\"id\":\"fc_1\",\"type\":\"function_call\",\"status\":\"completed\",\"arguments\":\"]\",\"call_id\":\"call_1\",\"name\":\"clock\"}]},\"tool_approval_requests\":[]},{\"runs\":false,\"runs_with\":null}]"
       },
       "agrees": true,
-      "notes": "G-472, coordinator ruling: the stored record agrees with what ran. A call core ACCEPTS is stored as the object it runs with (its decoded object, container types kept; no arguments is {}), and its provider item carries that object encoded; a call core REFUSES is stored as \"]\" with arguments_malformed: true, its provider item carrying the marker, and it never runs. The second row is core's own decision: `runs`, and `runs_with`, the object the handler gets (null when it does not run). The input names the call and its OpenAI function_call item, both carrying the raw text as the provider sent it. Which texts run with {} is core's rule and is the same in every language (\"0\" runs today; refusing it is G-491)."
+      "notes": "The stored record agrees with what ran. A call core ACCEPTS is stored as the object it runs with (its decoded object, container types kept; no arguments is {}), and its provider item carries that object encoded; a call core REFUSES is stored as \"]\" with arguments_malformed: true, its provider item carrying the marker, and it never runs. The second row is core's own decision: `runs`, and `runs_with`, the object the handler gets (null when it does not run). The input names the call and its OpenAI function_call item, both carrying the raw text as the provider sent it. Which texts run with {} is core's rule and is the same in every language (\"0\" runs today; refusing it is)."
     },
     {
       "id": "thr-0064",
@@ -4720,11 +4720,11 @@
         "py": "[{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"fc_1\",\"name\":\"clock\",\"arguments\":\"]\",\"arguments_malformed\":true,\"result_id\":\"call_1\",\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{\"output_items\":[{\"id\":\"fc_1\",\"type\":\"function_call\",\"status\":\"completed\",\"arguments\":\"]\",\"call_id\":\"call_1\",\"name\":\"clock\"}]},\"tool_approval_requests\":[]},{\"runs\":false,\"runs_with\":null}]"
       },
       "agrees": true,
-      "notes": "G-472, coordinator ruling: the stored record agrees with what ran. A call core ACCEPTS is stored as the object it runs with (its decoded object, container types kept; no arguments is {}), and its provider item carries that object encoded; a call core REFUSES is stored as \"]\" with arguments_malformed: true, its provider item carrying the marker, and it never runs. The second row is core's own decision: `runs`, and `runs_with`, the object the handler gets (null when it does not run). The input names the call and its OpenAI function_call item, both carrying the raw text as the provider sent it. Which texts run with {} is core's rule and is the same in every language (\"0\" runs today; refusing it is G-491)."
+      "notes": "The stored record agrees with what ran. A call core ACCEPTS is stored as the object it runs with (its decoded object, container types kept; no arguments is {}), and its provider item carries that object encoded; a call core REFUSES is stored as \"]\" with arguments_malformed: true, its provider item carrying the marker, and it never runs. The second row is core's own decision: `runs`, and `runs_with`, the object the handler gets (null when it does not run). The input names the call and its OpenAI function_call item, both carrying the raw text as the provider sent it. Which texts run with {} is core's rule and is the same in every language (\"0\" runs today; refusing it is)."
     },
     {
       "id": "thr-0065",
-      "title": "a host copy stored as {} of a call an earlier build stored with its raw \"0\" or \"null\" text is a copy: the id is sent once",
+      "title": "a host copy stored as {} of a call stored with its raw \"0\" or \"null\" text is a copy: the id is sent once",
       "since": "0.9.0",
       "place": [
         {
@@ -4813,7 +4813,7 @@
         "py": "[{\"type\":\"user\",\"content\":\"What time is it?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"name\":\"clock\",\"arguments\":{},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null},{\"id\":\"c2\",\"name\":\"clock\",\"arguments\":{},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"c1\",\"tool_name\":\"clock\",\"args\":{},\"result\":\"noon\",\"tool_call_result_id\":null,\"artifacts\":[]},{\"tool_call_id\":\"c2\",\"tool_name\":\"clock\",\"args\":{},\"result\":\"noon\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[]}]"
       },
       "agrees": true,
-      "notes": "G-472, coordinator ruling (keying). Rows an earlier build stored keep the raw text the model sent (\"0\", \"null\"), which core runs with no arguments. A stored call is keyed as what core runs it with, so both are the key {} and the host step that re-carries them as {} is a copy: no row, and each id is sent once. Text core refuses stays keyed by its raw value (thr-0055)."
+      "notes": "Rows stored with the raw text the model sent (\"0\", \"null\") hold calls core runs with no arguments. A stored call is keyed as what core runs it with, so both are the key {} and the host step that re-carries them as {} is a copy: no row, and each id is sent once. Text core refuses stays keyed by its raw value (thr-0055)."
     },
     {
       "id": "thr-0066",
@@ -4858,7 +4858,7 @@
         "py": "[{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"fc_1\",\"name\":\"clock\",\"arguments\":\"]\",\"arguments_malformed\":true,\"result_id\":\"call_1\",\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{\"output_items\":[{\"id\":\"fc_1\",\"type\":\"Function_Call\",\"status\":\"completed\",\"call_id\":\"call_1\",\"name\":\"clock\",\"arguments\":\"]\",\"input\":\"]\"},{\"id\":\"ctc_other\",\"type\":\"custom_tool_call\",\"call_id\":\"call_other\",\"name\":\"grammar\",\"input\":\"free text kept { [ as written\"}]},\"tool_approval_requests\":[]}]"
       },
       "agrees": true,
-      "notes": "G-503 (coordinator ruling: for a MALFORMED call, identity beats the type label). A host writes an assistant row whose call core refuses, beside provider items as the host passed them. Any item whose id or call_id names the refused call holds its arguments, whatever its type says, and every field that can carry arguments (arguments, input, partial_json, function.arguments) is stored as the marker \"]\"; a call item carries its call's stored form in every such field, not only the one its type implies; an item that names no call (here a separate custom tool item, `ctc_other`) is the provider's own record and is stored exactly as written. No row stores the raw text."
+      "notes": "For a malformed call, identity beats the type label. A host writes an assistant row whose call core refuses, beside provider items as the host passed them. Any item whose id or call_id names the refused call holds its arguments, whatever its type says, and every field that can carry arguments (arguments, input, partial_json, function.arguments) is stored as the marker \"]\"; a call item carries its call's stored form in every such field, not only the one its type implies; an item that names no call (here a separate custom tool item, `ctc_other`) is the provider's own record and is stored exactly as written. No row stores the raw text."
     },
     {
       "id": "thr-0067",
@@ -4898,7 +4898,7 @@
         "py": "[{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"toolu_1\",\"name\":\"clock\",\"arguments\":\"]\",\"arguments_malformed\":true,\"result_id\":\"toolu_1\",\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{\"content_blocks\":[{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"clock\",\"input\":\"]\",\"arguments\":\"]\",\"function\":{\"name\":\"clock\",\"arguments\":\"]\"}}]},\"tool_approval_requests\":[]}]"
       },
       "agrees": true,
-      "notes": "G-503 (coordinator ruling: for a MALFORMED call, identity beats the type label). A host writes an assistant row whose call core refuses, beside provider items as the host passed them. Any item whose id or call_id names the refused call holds its arguments, whatever its type says, and every field that can carry arguments (arguments, input, partial_json, function.arguments) is stored as the marker \"]\"; a call item carries its call's stored form in every such field, not only the one its type implies; an item that names no call (here a separate custom tool item, `ctc_other`) is the provider's own record and is stored exactly as written. No row stores the raw text."
+      "notes": "For a malformed call, identity beats the type label. A host writes an assistant row whose call core refuses, beside provider items as the host passed them. Any item whose id or call_id names the refused call holds its arguments, whatever its type says, and every field that can carry arguments (arguments, input, partial_json, function.arguments) is stored as the marker \"]\"; a call item carries its call's stored form in every such field, not only the one its type implies; an item that names no call (here a separate custom tool item, `ctc_other`) is the provider's own record and is stored exactly as written. No row stores the raw text."
     },
     {
       "id": "thr-0068",
@@ -4950,7 +4950,7 @@
         "py": "[{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"fc_1\",\"name\":\"clock\",\"arguments\":\"]\",\"arguments_malformed\":true,\"result_id\":\"call_1\",\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{\"output_items\":[{\"id\":\"fc_1\",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"call_1\",\"name\":\"clock\",\"arguments\":\"]\"},{\"id\":\"ctc_1\",\"type\":\"custom_tool_call\",\"status\":\"completed\",\"call_id\":\"call_1\",\"name\":\"clock\",\"input\":\"]\"},{\"id\":\"ctc_other\",\"type\":\"custom_tool_call\",\"call_id\":\"call_other\",\"name\":\"grammar\",\"input\":\"free text kept { [ as written\"}]},\"tool_approval_requests\":[]}]"
       },
       "agrees": true,
-      "notes": "G-503 (coordinator ruling: for a MALFORMED call, identity beats the type label). A host writes an assistant row whose call core refuses, beside provider items as the host passed them. Any item whose id or call_id names the refused call holds its arguments, whatever its type says, and every field that can carry arguments (arguments, input, partial_json, function.arguments) is stored as the marker \"]\"; a call item carries its call's stored form in every such field, not only the one its type implies; an item that names no call (here a separate custom tool item, `ctc_other`) is the provider's own record and is stored exactly as written. No row stores the raw text."
+      "notes": "For a malformed call, identity beats the type label. A host writes an assistant row whose call core refuses, beside provider items as the host passed them. Any item whose id or call_id names the refused call holds its arguments, whatever its type says, and every field that can carry arguments (arguments, input, partial_json, function.arguments) is stored as the marker \"]\"; a call item carries its call's stored form in every such field, not only the one its type implies; an item that names no call (here a separate custom tool item, `ctc_other`) is the provider's own record and is stored exactly as written. No row stores the raw text."
     },
     {
       "id": "thr-0069",
@@ -4987,7 +4987,964 @@
         "py": "[{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"name\":\"clock\",\"arguments\":\"]\",\"arguments_malformed\":true,\"result_id\":\"r1\",\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{\"content_blocks\":[{\"type\":\"tool_use\",\"id\":\"r1\",\"name\":\"clock\",\"input\":\"]\"}]},\"tool_approval_requests\":[]}]"
       },
       "agrees": true,
-      "notes": "G-503 (crossed identity). ANY item whose id or call_id equals a call core refuses by that call's id OR result id is sealed in every argument field, whatever its type, a call type included: here a tool_use block whose id is the refused call's RESULT id, which is not how a block is tied to its call, so it would otherwise be read as a call item of its own and keep its input. Ownership for a usable call is not crossed. No row stores the raw text."
+      "notes": "Crossed identity. ANY item whose id or call_id equals a call core refuses by that call's id OR result id is sealed in every argument field, whatever its type, a call type included: here a tool_use block whose id is the refused call's RESULT id, which is not how a block is tied to its call, so it would otherwise be read as a call item of its own and keep its input. Ownership for a usable call is not crossed. No row stores the raw text."
+    },
+    {
+      "id": "thr-0070",
+      "title": "two calls the model emits in one step with one id are sent with two wire ids, each with its own result",
+      "since": "0.10.0",
+      "place": [
+        {
+          "type": "user",
+          "content": "Paris and Rome?",
+          "additional_content": [],
+          "additional_attributes": [],
+          "harness": true
+        },
+        {
+          "type": "assistant",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "c1",
+              "name": "weather",
+              "arguments": {
+                "city": "Paris"
+              },
+              "result_id": null,
+              "reasoning_id": null,
+              "reasoning_summary": null
+            },
+            {
+              "id": "c1",
+              "name": "weather",
+              "arguments": {
+                "city": "Rome"
+              },
+              "result_id": null,
+              "reasoning_id": null,
+              "reasoning_summary": null
+            }
+          ],
+          "additional_content": {},
+          "tool_approval_requests": [],
+          "harness": true
+        },
+        {
+          "type": "tool_result",
+          "tool_results": [
+            {
+              "tool_call_id": "c1",
+              "tool_name": "weather",
+              "args": {
+                "city": "Paris"
+              },
+              "result": "Sunny in Paris",
+              "tool_call_result_id": null,
+              "artifacts": []
+            },
+            {
+              "tool_call_id": "c1",
+              "tool_name": "weather",
+              "args": {
+                "city": "Rome"
+              },
+              "result": "Rainy in Rome",
+              "tool_call_result_id": null,
+              "artifacts": []
+            }
+          ],
+          "tool_approval_responses": []
+        },
+        {
+          "type": "user",
+          "content": "Thanks.",
+          "additional_content": [],
+          "additional_attributes": [],
+          "harness": true
+        }
+      ],
+      "rows": {
+        "php": "[{\"type\":\"user\",\"content\":\"Paris and Rome?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null},{\"id\":\"c1_1\",\"name\":\"weather\",\"arguments\":{\"city\":\"Rome\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"c1\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Paris\"},\"result\":\"Sunny in Paris\",\"tool_call_result_id\":null,\"artifacts\":[]},{\"tool_call_id\":\"c1_1\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Rome\"},\"result\":\"Rainy in Rome\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[]},{\"type\":\"user\",\"content\":\"Thanks.\",\"additional_content\":[],\"additional_attributes\":[]}]",
+        "ts": "[{\"type\":\"user\",\"content\":\"Paris and Rome?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null},{\"id\":\"c1_1\",\"name\":\"weather\",\"arguments\":{\"city\":\"Rome\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"c1\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Paris\"},\"result\":\"Sunny in Paris\",\"tool_call_result_id\":null,\"artifacts\":[]},{\"tool_call_id\":\"c1_1\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Rome\"},\"result\":\"Rainy in Rome\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[]},{\"type\":\"user\",\"content\":\"Thanks.\",\"additional_content\":[],\"additional_attributes\":[]}]",
+        "py": "[{\"type\":\"user\",\"content\":\"Paris and Rome?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null},{\"id\":\"c1_1\",\"name\":\"weather\",\"arguments\":{\"city\":\"Rome\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"c1\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Paris\"},\"result\":\"Sunny in Paris\",\"tool_call_result_id\":null,\"artifacts\":[]},{\"tool_call_id\":\"c1_1\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Rome\"},\"result\":\"Rainy in Rome\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[]},{\"type\":\"user\",\"content\":\"Thanks.\",\"additional_content\":[],\"additional_attributes\":[]}]"
+      },
+      "agrees": true,
+      "notes": "Two calls of one step share an id. The first keeps it; the second is sent as c1_1, with its own result. Where each value was recorded is in suites/harness-thread-rows/provenance.json."
+    },
+    {
+      "id": "thr-0071",
+      "title": "an original id that looks like a renamed one is kept, and the repeated id moves past it",
+      "since": "0.10.0",
+      "place": [
+        {
+          "type": "user",
+          "content": "Oslo, Paris and Rome?",
+          "additional_content": [],
+          "additional_attributes": [],
+          "harness": true
+        },
+        {
+          "type": "assistant",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "c1_1",
+              "name": "weather",
+              "arguments": {
+                "city": "Oslo"
+              },
+              "result_id": null,
+              "reasoning_id": null,
+              "reasoning_summary": null
+            },
+            {
+              "id": "c1",
+              "name": "weather",
+              "arguments": {
+                "city": "Paris"
+              },
+              "result_id": null,
+              "reasoning_id": null,
+              "reasoning_summary": null
+            },
+            {
+              "id": "c1",
+              "name": "weather",
+              "arguments": {
+                "city": "Rome"
+              },
+              "result_id": null,
+              "reasoning_id": null,
+              "reasoning_summary": null
+            }
+          ],
+          "additional_content": {},
+          "tool_approval_requests": [],
+          "harness": true
+        },
+        {
+          "type": "tool_result",
+          "tool_results": [
+            {
+              "tool_call_id": "c1_1",
+              "tool_name": "weather",
+              "args": {
+                "city": "Oslo"
+              },
+              "result": "Snow in Oslo",
+              "tool_call_result_id": null,
+              "artifacts": []
+            },
+            {
+              "tool_call_id": "c1",
+              "tool_name": "weather",
+              "args": {
+                "city": "Paris"
+              },
+              "result": "Sunny in Paris",
+              "tool_call_result_id": null,
+              "artifacts": []
+            },
+            {
+              "tool_call_id": "c1",
+              "tool_name": "weather",
+              "args": {
+                "city": "Rome"
+              },
+              "result": "Rainy in Rome",
+              "tool_call_result_id": null,
+              "artifacts": []
+            }
+          ],
+          "tool_approval_responses": []
+        },
+        {
+          "type": "user",
+          "content": "Thanks.",
+          "additional_content": [],
+          "additional_attributes": [],
+          "harness": true
+        }
+      ],
+      "rows": {
+        "php": "[{\"type\":\"user\",\"content\":\"Oslo, Paris and Rome?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1_1\",\"name\":\"weather\",\"arguments\":{\"city\":\"Oslo\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null},{\"id\":\"c1\",\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null},{\"id\":\"c1_2\",\"name\":\"weather\",\"arguments\":{\"city\":\"Rome\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"c1_1\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Oslo\"},\"result\":\"Snow in Oslo\",\"tool_call_result_id\":null,\"artifacts\":[]},{\"tool_call_id\":\"c1\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Paris\"},\"result\":\"Sunny in Paris\",\"tool_call_result_id\":null,\"artifacts\":[]},{\"tool_call_id\":\"c1_2\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Rome\"},\"result\":\"Rainy in Rome\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[]},{\"type\":\"user\",\"content\":\"Thanks.\",\"additional_content\":[],\"additional_attributes\":[]}]",
+        "ts": "[{\"type\":\"user\",\"content\":\"Oslo, Paris and Rome?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1_1\",\"name\":\"weather\",\"arguments\":{\"city\":\"Oslo\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null},{\"id\":\"c1\",\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null},{\"id\":\"c1_2\",\"name\":\"weather\",\"arguments\":{\"city\":\"Rome\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"c1_1\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Oslo\"},\"result\":\"Snow in Oslo\",\"tool_call_result_id\":null,\"artifacts\":[]},{\"tool_call_id\":\"c1\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Paris\"},\"result\":\"Sunny in Paris\",\"tool_call_result_id\":null,\"artifacts\":[]},{\"tool_call_id\":\"c1_2\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Rome\"},\"result\":\"Rainy in Rome\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[]},{\"type\":\"user\",\"content\":\"Thanks.\",\"additional_content\":[],\"additional_attributes\":[]}]",
+        "py": "[{\"type\":\"user\",\"content\":\"Oslo, Paris and Rome?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1_1\",\"name\":\"weather\",\"arguments\":{\"city\":\"Oslo\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null},{\"id\":\"c1\",\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null},{\"id\":\"c1_2\",\"name\":\"weather\",\"arguments\":{\"city\":\"Rome\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"c1_1\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Oslo\"},\"result\":\"Snow in Oslo\",\"tool_call_result_id\":null,\"artifacts\":[]},{\"tool_call_id\":\"c1\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Paris\"},\"result\":\"Sunny in Paris\",\"tool_call_result_id\":null,\"artifacts\":[]},{\"tool_call_id\":\"c1_2\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Rome\"},\"result\":\"Rainy in Rome\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[]},{\"type\":\"user\",\"content\":\"Thanks.\",\"additional_content\":[],\"additional_attributes\":[]}]"
+      },
+      "agrees": true,
+      "notes": "An original c1_1 keeps its id; of the two c1 calls the first keeps c1 and the second moves past every used id to c1_2. Where each value was recorded is in suites/harness-thread-rows/provenance.json."
+    },
+    {
+      "id": "thr-0072",
+      "title": "a 64-character id used by a later step is sent under a hashed wire id of at most 64 characters",
+      "since": "0.10.0",
+      "place": [
+        {
+          "type": "user",
+          "content": "Paris, then Rome?",
+          "additional_content": [],
+          "additional_attributes": [],
+          "harness": true
+        },
+        {
+          "type": "assistant",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "call_a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e",
+              "name": "weather",
+              "arguments": {
+                "city": "Paris"
+              },
+              "result_id": null,
+              "reasoning_id": null,
+              "reasoning_summary": null
+            }
+          ],
+          "additional_content": {},
+          "tool_approval_requests": [],
+          "harness": true
+        },
+        {
+          "type": "tool_result",
+          "tool_results": [
+            {
+              "tool_call_id": "call_a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e",
+              "tool_name": "weather",
+              "args": {
+                "city": "Paris"
+              },
+              "result": "Sunny in Paris",
+              "tool_call_result_id": null,
+              "artifacts": []
+            }
+          ],
+          "tool_approval_responses": []
+        },
+        {
+          "type": "assistant",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "call_a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e",
+              "name": "weather",
+              "arguments": {
+                "city": "Rome"
+              },
+              "result_id": null,
+              "reasoning_id": null,
+              "reasoning_summary": null
+            }
+          ],
+          "additional_content": {},
+          "tool_approval_requests": [],
+          "harness": true
+        },
+        {
+          "type": "tool_result",
+          "tool_results": [
+            {
+              "tool_call_id": "call_a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e",
+              "tool_name": "weather",
+              "args": {
+                "city": "Rome"
+              },
+              "result": "Rainy in Rome",
+              "tool_call_result_id": null,
+              "artifacts": []
+            }
+          ],
+          "tool_approval_responses": []
+        },
+        {
+          "type": "user",
+          "content": "Thanks.",
+          "additional_content": [],
+          "additional_attributes": [],
+          "harness": true
+        }
+      ],
+      "rows": {
+        "php": "[{\"type\":\"user\",\"content\":\"Paris, then Rome?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e\",\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"call_a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Paris\"},\"result\":\"Sunny in Paris\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1_355dc03a8f39ec78\",\"name\":\"weather\",\"arguments\":{\"city\":\"Rome\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"call_a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1_355dc03a8f39ec78\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Rome\"},\"result\":\"Rainy in Rome\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[]},{\"type\":\"user\",\"content\":\"Thanks.\",\"additional_content\":[],\"additional_attributes\":[]}]",
+        "ts": "[{\"type\":\"user\",\"content\":\"Paris, then Rome?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e\",\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"call_a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Paris\"},\"result\":\"Sunny in Paris\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1_355dc03a8f39ec78\",\"name\":\"weather\",\"arguments\":{\"city\":\"Rome\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"call_a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1_355dc03a8f39ec78\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Rome\"},\"result\":\"Rainy in Rome\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[]},{\"type\":\"user\",\"content\":\"Thanks.\",\"additional_content\":[],\"additional_attributes\":[]}]",
+        "py": "[{\"type\":\"user\",\"content\":\"Paris, then Rome?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e\",\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"call_a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Paris\"},\"result\":\"Sunny in Paris\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1_355dc03a8f39ec78\",\"name\":\"weather\",\"arguments\":{\"city\":\"Rome\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"call_a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1_355dc03a8f39ec78\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Rome\"},\"result\":\"Rainy in Rome\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[]},{\"type\":\"user\",\"content\":\"Thanks.\",\"additional_content\":[],\"additional_attributes\":[]}]"
+      },
+      "agrees": true,
+      "notes": "A 64-character id is repeated by a later step. <id>_1 would pass 64 characters, so the repeat is sent in the hash form: the id's first 47 characters, an underscore and 16 hex characters of SHA-256. Where each value was recorded is in suites/harness-thread-rows/provenance.json."
+    },
+    {
+      "id": "thr-0073",
+      "title": "a repeated id with a character outside the wire alphabet is sent under a hashed wire id in that alphabet",
+      "since": "0.10.0",
+      "place": [
+        {
+          "type": "user",
+          "content": "Paris, then Rome?",
+          "additional_content": [],
+          "additional_attributes": [],
+          "harness": true
+        },
+        {
+          "type": "assistant",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "call.x",
+              "name": "weather",
+              "arguments": {
+                "city": "Paris"
+              },
+              "result_id": null,
+              "reasoning_id": null,
+              "reasoning_summary": null
+            }
+          ],
+          "additional_content": {},
+          "tool_approval_requests": [],
+          "harness": true
+        },
+        {
+          "type": "tool_result",
+          "tool_results": [
+            {
+              "tool_call_id": "call.x",
+              "tool_name": "weather",
+              "args": {
+                "city": "Paris"
+              },
+              "result": "Sunny in Paris",
+              "tool_call_result_id": null,
+              "artifacts": []
+            }
+          ],
+          "tool_approval_responses": []
+        },
+        {
+          "type": "assistant",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "call.x",
+              "name": "weather",
+              "arguments": {
+                "city": "Rome"
+              },
+              "result_id": null,
+              "reasoning_id": null,
+              "reasoning_summary": null
+            }
+          ],
+          "additional_content": {},
+          "tool_approval_requests": [],
+          "harness": true
+        },
+        {
+          "type": "tool_result",
+          "tool_results": [
+            {
+              "tool_call_id": "call.x",
+              "tool_name": "weather",
+              "args": {
+                "city": "Rome"
+              },
+              "result": "Rainy in Rome",
+              "tool_call_result_id": null,
+              "artifacts": []
+            }
+          ],
+          "tool_approval_responses": []
+        },
+        {
+          "type": "user",
+          "content": "Thanks.",
+          "additional_content": [],
+          "additional_attributes": [],
+          "harness": true
+        }
+      ],
+      "rows": {
+        "php": "[{\"type\":\"user\",\"content\":\"Paris, then Rome?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call.x\",\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"call.x\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Paris\"},\"result\":\"Sunny in Paris\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"callx_83b2efcd8daa9c1a\",\"name\":\"weather\",\"arguments\":{\"city\":\"Rome\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"callx_83b2efcd8daa9c1a\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Rome\"},\"result\":\"Rainy in Rome\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[]},{\"type\":\"user\",\"content\":\"Thanks.\",\"additional_content\":[],\"additional_attributes\":[]}]",
+        "ts": "[{\"type\":\"user\",\"content\":\"Paris, then Rome?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call.x\",\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"call.x\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Paris\"},\"result\":\"Sunny in Paris\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"callx_83b2efcd8daa9c1a\",\"name\":\"weather\",\"arguments\":{\"city\":\"Rome\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"callx_83b2efcd8daa9c1a\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Rome\"},\"result\":\"Rainy in Rome\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[]},{\"type\":\"user\",\"content\":\"Thanks.\",\"additional_content\":[],\"additional_attributes\":[]}]",
+        "py": "[{\"type\":\"user\",\"content\":\"Paris, then Rome?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call.x\",\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"call.x\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Paris\"},\"result\":\"Sunny in Paris\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"callx_83b2efcd8daa9c1a\",\"name\":\"weather\",\"arguments\":{\"city\":\"Rome\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"callx_83b2efcd8daa9c1a\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Rome\"},\"result\":\"Rainy in Rome\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[]},{\"type\":\"user\",\"content\":\"Thanks.\",\"additional_content\":[],\"additional_attributes\":[]}]"
+      },
+      "agrees": true,
+      "notes": "call.x is outside the wire alphabet [A-Za-z0-9_-]: its first use is sent as stored, its repeat in the hash form (callx_ and 16 hex characters). Where each value was recorded is in suites/harness-thread-rows/provenance.json."
+    },
+    {
+      "id": "thr-0074",
+      "title": "a Responses call repeated by a later step gets a new item id that keeps its fc_ prefix, and a new call id",
+      "since": "0.10.0",
+      "place": [
+        {
+          "type": "user",
+          "content": "Paris, then Rome?",
+          "additional_content": [],
+          "additional_attributes": [],
+          "harness": true
+        },
+        {
+          "type": "assistant",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "fc_1",
+              "name": "weather",
+              "arguments": {
+                "city": "Paris"
+              },
+              "result_id": "call_1",
+              "reasoning_id": null,
+              "reasoning_summary": null
+            }
+          ],
+          "additional_content": {},
+          "tool_approval_requests": [],
+          "harness": true
+        },
+        {
+          "type": "tool_result",
+          "tool_results": [
+            {
+              "tool_call_id": "fc_1",
+              "tool_name": "weather",
+              "args": {
+                "city": "Paris"
+              },
+              "result": "Sunny in Paris",
+              "tool_call_result_id": "call_1",
+              "artifacts": []
+            }
+          ],
+          "tool_approval_responses": []
+        },
+        {
+          "type": "assistant",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "fc_1",
+              "name": "weather",
+              "arguments": {
+                "city": "Rome"
+              },
+              "result_id": "call_1",
+              "reasoning_id": null,
+              "reasoning_summary": null
+            }
+          ],
+          "additional_content": {},
+          "tool_approval_requests": [],
+          "harness": true
+        },
+        {
+          "type": "tool_result",
+          "tool_results": [
+            {
+              "tool_call_id": "fc_1",
+              "tool_name": "weather",
+              "args": {
+                "city": "Rome"
+              },
+              "result": "Rainy in Rome",
+              "tool_call_result_id": "call_1",
+              "artifacts": []
+            }
+          ],
+          "tool_approval_responses": []
+        },
+        {
+          "type": "user",
+          "content": "Thanks.",
+          "additional_content": [],
+          "additional_attributes": [],
+          "harness": true
+        }
+      ],
+      "rows": {
+        "php": "[{\"type\":\"user\",\"content\":\"Paris, then Rome?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"fc_1\",\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"},\"result_id\":\"call_1\",\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"fc_1\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Paris\"},\"result\":\"Sunny in Paris\",\"tool_call_result_id\":\"call_1\",\"artifacts\":[]}],\"tool_approval_responses\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"fc_1_1\",\"name\":\"weather\",\"arguments\":{\"city\":\"Rome\"},\"result_id\":\"call_1_1\",\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"fc_1_1\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Rome\"},\"result\":\"Rainy in Rome\",\"tool_call_result_id\":\"call_1_1\",\"artifacts\":[]}],\"tool_approval_responses\":[]},{\"type\":\"user\",\"content\":\"Thanks.\",\"additional_content\":[],\"additional_attributes\":[]}]",
+        "ts": "[{\"type\":\"user\",\"content\":\"Paris, then Rome?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"fc_1\",\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"},\"result_id\":\"call_1\",\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"fc_1\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Paris\"},\"result\":\"Sunny in Paris\",\"tool_call_result_id\":\"call_1\",\"artifacts\":[]}],\"tool_approval_responses\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"fc_1_1\",\"name\":\"weather\",\"arguments\":{\"city\":\"Rome\"},\"result_id\":\"call_1_1\",\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"fc_1_1\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Rome\"},\"result\":\"Rainy in Rome\",\"tool_call_result_id\":\"call_1_1\",\"artifacts\":[]}],\"tool_approval_responses\":[]},{\"type\":\"user\",\"content\":\"Thanks.\",\"additional_content\":[],\"additional_attributes\":[]}]",
+        "py": "[{\"type\":\"user\",\"content\":\"Paris, then Rome?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"fc_1\",\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"},\"result_id\":\"call_1\",\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"fc_1\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Paris\"},\"result\":\"Sunny in Paris\",\"tool_call_result_id\":\"call_1\",\"artifacts\":[]}],\"tool_approval_responses\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"fc_1_1\",\"name\":\"weather\",\"arguments\":{\"city\":\"Rome\"},\"result_id\":\"call_1_1\",\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"fc_1_1\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Rome\"},\"result\":\"Rainy in Rome\",\"tool_call_result_id\":\"call_1_1\",\"artifacts\":[]}],\"tool_approval_responses\":[]},{\"type\":\"user\",\"content\":\"Thanks.\",\"additional_content\":[],\"additional_attributes\":[]}]"
+      },
+      "agrees": true,
+      "notes": "A Responses call keeps its item id (fc_1) and call id (call_1) the first time; a later step's repeat is sent as fc_1_1 and call_1_1, and its output names call_1_1. Where each value was recorded is in suites/harness-thread-rows/provenance.json."
+    },
+    {
+      "id": "thr-0075",
+      "title": "two long ids that share their first 47 characters, each repeated, are sent under four distinct wire ids",
+      "since": "0.10.0",
+      "place": [
+        {
+          "type": "user",
+          "content": "Paris and Oslo, then Rome and Oslo?",
+          "additional_content": [],
+          "additional_attributes": [],
+          "harness": true
+        },
+        {
+          "type": "assistant",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "toolu_x9y8z7w6v5x9y8z7w6v5x9y8z7w6v5x9y8z7w6v5x_first_tail_abcd",
+              "name": "weather",
+              "arguments": {
+                "city": "Paris"
+              },
+              "result_id": null,
+              "reasoning_id": null,
+              "reasoning_summary": null
+            },
+            {
+              "id": "toolu_x9y8z7w6v5x9y8z7w6v5x9y8z7w6v5x9y8z7w6v5x_other_tail_hijk",
+              "name": "weather",
+              "arguments": {
+                "city": "Oslo"
+              },
+              "result_id": null,
+              "reasoning_id": null,
+              "reasoning_summary": null
+            }
+          ],
+          "additional_content": {},
+          "tool_approval_requests": [],
+          "harness": true
+        },
+        {
+          "type": "tool_result",
+          "tool_results": [
+            {
+              "tool_call_id": "toolu_x9y8z7w6v5x9y8z7w6v5x9y8z7w6v5x9y8z7w6v5x_first_tail_abcd",
+              "tool_name": "weather",
+              "args": {
+                "city": "Paris"
+              },
+              "result": "Sunny in Paris",
+              "tool_call_result_id": null,
+              "artifacts": []
+            },
+            {
+              "tool_call_id": "toolu_x9y8z7w6v5x9y8z7w6v5x9y8z7w6v5x9y8z7w6v5x_other_tail_hijk",
+              "tool_name": "weather",
+              "args": {
+                "city": "Oslo"
+              },
+              "result": "Snow in Oslo",
+              "tool_call_result_id": null,
+              "artifacts": []
+            }
+          ],
+          "tool_approval_responses": []
+        },
+        {
+          "type": "assistant",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "toolu_x9y8z7w6v5x9y8z7w6v5x9y8z7w6v5x9y8z7w6v5x_first_tail_abcd",
+              "name": "weather",
+              "arguments": {
+                "city": "Rome"
+              },
+              "result_id": null,
+              "reasoning_id": null,
+              "reasoning_summary": null
+            },
+            {
+              "id": "toolu_x9y8z7w6v5x9y8z7w6v5x9y8z7w6v5x9y8z7w6v5x_other_tail_hijk",
+              "name": "weather",
+              "arguments": {
+                "city": "Oslo again"
+              },
+              "result_id": null,
+              "reasoning_id": null,
+              "reasoning_summary": null
+            }
+          ],
+          "additional_content": {},
+          "tool_approval_requests": [],
+          "harness": true
+        },
+        {
+          "type": "tool_result",
+          "tool_results": [
+            {
+              "tool_call_id": "toolu_x9y8z7w6v5x9y8z7w6v5x9y8z7w6v5x9y8z7w6v5x_first_tail_abcd",
+              "tool_name": "weather",
+              "args": {
+                "city": "Rome"
+              },
+              "result": "Rainy in Rome",
+              "tool_call_result_id": null,
+              "artifacts": []
+            },
+            {
+              "tool_call_id": "toolu_x9y8z7w6v5x9y8z7w6v5x9y8z7w6v5x9y8z7w6v5x_other_tail_hijk",
+              "tool_name": "weather",
+              "args": {
+                "city": "Oslo again"
+              },
+              "result": "Snow in Oslo",
+              "tool_call_result_id": null,
+              "artifacts": []
+            }
+          ],
+          "tool_approval_responses": []
+        },
+        {
+          "type": "user",
+          "content": "Thanks.",
+          "additional_content": [],
+          "additional_attributes": [],
+          "harness": true
+        }
+      ],
+      "rows": {
+        "php": "[{\"type\":\"user\",\"content\":\"Paris and Oslo, then Rome and Oslo?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"toolu_x9y8z7w6v5x9y8z7w6v5x9y8z7w6v5x9y8z7w6v5x_first_tail_abcd\",\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null},{\"id\":\"toolu_x9y8z7w6v5x9y8z7w6v5x9y8z7w6v5x9y8z7w6v5x_other_tail_hijk\",\"name\":\"weather\",\"arguments\":{\"city\":\"Oslo\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"toolu_x9y8z7w6v5x9y8z7w6v5x9y8z7w6v5x9y8z7w6v5x_first_tail_abcd\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Paris\"},\"result\":\"Sunny in Paris\",\"tool_call_result_id\":null,\"artifacts\":[]},{\"tool_call_id\":\"toolu_x9y8z7w6v5x9y8z7w6v5x9y8z7w6v5x9y8z7w6v5x_other_tail_hijk\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Oslo\"},\"result\":\"Snow in Oslo\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"toolu_x9y8z7w6v5x9y8z7w6v5x9y8z7w6v5x9y8z7w6v5x_08b4c23d80307b37\",\"name\":\"weather\",\"arguments\":{\"city\":\"Rome\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null},{\"id\":\"toolu_x9y8z7w6v5x9y8z7w6v5x9y8z7w6v5x9y8z7w6v5x_527e4466260df0a5\",\"name\":\"weather\",\"arguments\":{\"city\":\"Oslo again\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"toolu_x9y8z7w6v5x9y8z7w6v5x9y8z7w6v5x9y8z7w6v5x_08b4c23d80307b37\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Rome\"},\"result\":\"Rainy in Rome\",\"tool_call_result_id\":null,\"artifacts\":[]},{\"tool_call_id\":\"toolu_x9y8z7w6v5x9y8z7w6v5x9y8z7w6v5x9y8z7w6v5x_527e4466260df0a5\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Oslo again\"},\"result\":\"Snow in Oslo\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[]},{\"type\":\"user\",\"content\":\"Thanks.\",\"additional_content\":[],\"additional_attributes\":[]}]",
+        "ts": "[{\"type\":\"user\",\"content\":\"Paris and Oslo, then Rome and Oslo?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"toolu_x9y8z7w6v5x9y8z7w6v5x9y8z7w6v5x9y8z7w6v5x_first_tail_abcd\",\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null},{\"id\":\"toolu_x9y8z7w6v5x9y8z7w6v5x9y8z7w6v5x9y8z7w6v5x_other_tail_hijk\",\"name\":\"weather\",\"arguments\":{\"city\":\"Oslo\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"toolu_x9y8z7w6v5x9y8z7w6v5x9y8z7w6v5x9y8z7w6v5x_first_tail_abcd\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Paris\"},\"result\":\"Sunny in Paris\",\"tool_call_result_id\":null,\"artifacts\":[]},{\"tool_call_id\":\"toolu_x9y8z7w6v5x9y8z7w6v5x9y8z7w6v5x9y8z7w6v5x_other_tail_hijk\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Oslo\"},\"result\":\"Snow in Oslo\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"toolu_x9y8z7w6v5x9y8z7w6v5x9y8z7w6v5x9y8z7w6v5x_08b4c23d80307b37\",\"name\":\"weather\",\"arguments\":{\"city\":\"Rome\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null},{\"id\":\"toolu_x9y8z7w6v5x9y8z7w6v5x9y8z7w6v5x9y8z7w6v5x_527e4466260df0a5\",\"name\":\"weather\",\"arguments\":{\"city\":\"Oslo again\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"toolu_x9y8z7w6v5x9y8z7w6v5x9y8z7w6v5x9y8z7w6v5x_08b4c23d80307b37\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Rome\"},\"result\":\"Rainy in Rome\",\"tool_call_result_id\":null,\"artifacts\":[]},{\"tool_call_id\":\"toolu_x9y8z7w6v5x9y8z7w6v5x9y8z7w6v5x9y8z7w6v5x_527e4466260df0a5\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Oslo again\"},\"result\":\"Snow in Oslo\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[]},{\"type\":\"user\",\"content\":\"Thanks.\",\"additional_content\":[],\"additional_attributes\":[]}]",
+        "py": "[{\"type\":\"user\",\"content\":\"Paris and Oslo, then Rome and Oslo?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"toolu_x9y8z7w6v5x9y8z7w6v5x9y8z7w6v5x9y8z7w6v5x_first_tail_abcd\",\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null},{\"id\":\"toolu_x9y8z7w6v5x9y8z7w6v5x9y8z7w6v5x9y8z7w6v5x_other_tail_hijk\",\"name\":\"weather\",\"arguments\":{\"city\":\"Oslo\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"toolu_x9y8z7w6v5x9y8z7w6v5x9y8z7w6v5x9y8z7w6v5x_first_tail_abcd\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Paris\"},\"result\":\"Sunny in Paris\",\"tool_call_result_id\":null,\"artifacts\":[]},{\"tool_call_id\":\"toolu_x9y8z7w6v5x9y8z7w6v5x9y8z7w6v5x9y8z7w6v5x_other_tail_hijk\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Oslo\"},\"result\":\"Snow in Oslo\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"toolu_x9y8z7w6v5x9y8z7w6v5x9y8z7w6v5x9y8z7w6v5x_08b4c23d80307b37\",\"name\":\"weather\",\"arguments\":{\"city\":\"Rome\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null},{\"id\":\"toolu_x9y8z7w6v5x9y8z7w6v5x9y8z7w6v5x9y8z7w6v5x_527e4466260df0a5\",\"name\":\"weather\",\"arguments\":{\"city\":\"Oslo again\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"toolu_x9y8z7w6v5x9y8z7w6v5x9y8z7w6v5x9y8z7w6v5x_08b4c23d80307b37\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Rome\"},\"result\":\"Rainy in Rome\",\"tool_call_result_id\":null,\"artifacts\":[]},{\"tool_call_id\":\"toolu_x9y8z7w6v5x9y8z7w6v5x9y8z7w6v5x9y8z7w6v5x_527e4466260df0a5\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Oslo again\"},\"result\":\"Snow in Oslo\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[]},{\"type\":\"user\",\"content\":\"Thanks.\",\"additional_content\":[],\"additional_attributes\":[]}]"
+      },
+      "agrees": true,
+      "notes": "Two different 63-character ids share their first 47 characters and are each repeated. Both repeats take the hash form, and the four wire ids are distinct. Where each value was recorded is in suites/harness-thread-rows/provenance.json."
+    },
+    {
+      "id": "thr-0076",
+      "title": "request k of a session whose next step repeats a call id (thr-0077 is request k+1)",
+      "since": "0.10.0",
+      "place": [
+        {
+          "type": "user",
+          "content": "Weather in Paris?",
+          "additional_content": [],
+          "additional_attributes": [],
+          "harness": true
+        },
+        {
+          "type": "assistant",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "c1",
+              "name": "weather",
+              "arguments": {
+                "city": "Paris"
+              },
+              "result_id": null,
+              "reasoning_id": null,
+              "reasoning_summary": null
+            }
+          ],
+          "additional_content": {},
+          "tool_approval_requests": [],
+          "harness": true
+        },
+        {
+          "type": "tool_result",
+          "tool_results": [
+            {
+              "tool_call_id": "c1",
+              "tool_name": "weather",
+              "args": {
+                "city": "Paris"
+              },
+              "result": "Sunny in Paris",
+              "tool_call_result_id": null,
+              "artifacts": []
+            }
+          ],
+          "tool_approval_responses": []
+        },
+        {
+          "type": "user",
+          "content": "And Rome?",
+          "additional_content": [],
+          "additional_attributes": [],
+          "harness": true
+        }
+      ],
+      "rows": {
+        "php": "[{\"type\":\"user\",\"content\":\"Weather in Paris?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"c1\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Paris\"},\"result\":\"Sunny in Paris\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[]},{\"type\":\"user\",\"content\":\"And Rome?\",\"additional_content\":[],\"additional_attributes\":[]}]",
+        "ts": "[{\"type\":\"user\",\"content\":\"Weather in Paris?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"c1\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Paris\"},\"result\":\"Sunny in Paris\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[]},{\"type\":\"user\",\"content\":\"And Rome?\",\"additional_content\":[],\"additional_attributes\":[]}]",
+        "py": "[{\"type\":\"user\",\"content\":\"Weather in Paris?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"c1\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Paris\"},\"result\":\"Sunny in Paris\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[]},{\"type\":\"user\",\"content\":\"And Rome?\",\"additional_content\":[],\"additional_attributes\":[]}]"
+      },
+      "agrees": true,
+      "notes": "Prefix stability: request k. Its replay is the first rows of thr-0077's, byte for byte. Where each value was recorded is in suites/harness-thread-rows/provenance.json."
+    },
+    {
+      "id": "thr-0077",
+      "title": "request k+1: the rows thr-0076 sends are sent again unchanged, and only the new step is renamed",
+      "since": "0.10.0",
+      "place": [
+        {
+          "type": "user",
+          "content": "Weather in Paris?",
+          "additional_content": [],
+          "additional_attributes": [],
+          "harness": true
+        },
+        {
+          "type": "assistant",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "c1",
+              "name": "weather",
+              "arguments": {
+                "city": "Paris"
+              },
+              "result_id": null,
+              "reasoning_id": null,
+              "reasoning_summary": null
+            }
+          ],
+          "additional_content": {},
+          "tool_approval_requests": [],
+          "harness": true
+        },
+        {
+          "type": "tool_result",
+          "tool_results": [
+            {
+              "tool_call_id": "c1",
+              "tool_name": "weather",
+              "args": {
+                "city": "Paris"
+              },
+              "result": "Sunny in Paris",
+              "tool_call_result_id": null,
+              "artifacts": []
+            }
+          ],
+          "tool_approval_responses": []
+        },
+        {
+          "type": "user",
+          "content": "And Rome?",
+          "additional_content": [],
+          "additional_attributes": [],
+          "harness": true
+        },
+        {
+          "type": "assistant",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "c1",
+              "name": "weather",
+              "arguments": {
+                "city": "Rome"
+              },
+              "result_id": null,
+              "reasoning_id": null,
+              "reasoning_summary": null
+            }
+          ],
+          "additional_content": {},
+          "tool_approval_requests": [],
+          "harness": true
+        },
+        {
+          "type": "tool_result",
+          "tool_results": [
+            {
+              "tool_call_id": "c1",
+              "tool_name": "weather",
+              "args": {
+                "city": "Rome"
+              },
+              "result": "Rainy in Rome",
+              "tool_call_result_id": null,
+              "artifacts": []
+            }
+          ],
+          "tool_approval_responses": []
+        },
+        {
+          "type": "user",
+          "content": "Thanks.",
+          "additional_content": [],
+          "additional_attributes": [],
+          "harness": true
+        }
+      ],
+      "rows": {
+        "php": "[{\"type\":\"user\",\"content\":\"Weather in Paris?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"c1\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Paris\"},\"result\":\"Sunny in Paris\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[]},{\"type\":\"user\",\"content\":\"And Rome?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1_1\",\"name\":\"weather\",\"arguments\":{\"city\":\"Rome\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"c1_1\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Rome\"},\"result\":\"Rainy in Rome\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[]},{\"type\":\"user\",\"content\":\"Thanks.\",\"additional_content\":[],\"additional_attributes\":[]}]",
+        "ts": "[{\"type\":\"user\",\"content\":\"Weather in Paris?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"c1\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Paris\"},\"result\":\"Sunny in Paris\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[]},{\"type\":\"user\",\"content\":\"And Rome?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1_1\",\"name\":\"weather\",\"arguments\":{\"city\":\"Rome\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"c1_1\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Rome\"},\"result\":\"Rainy in Rome\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[]},{\"type\":\"user\",\"content\":\"Thanks.\",\"additional_content\":[],\"additional_attributes\":[]}]",
+        "py": "[{\"type\":\"user\",\"content\":\"Weather in Paris?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"c1\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Paris\"},\"result\":\"Sunny in Paris\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[]},{\"type\":\"user\",\"content\":\"And Rome?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1_1\",\"name\":\"weather\",\"arguments\":{\"city\":\"Rome\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"c1_1\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Rome\"},\"result\":\"Rainy in Rome\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[]},{\"type\":\"user\",\"content\":\"Thanks.\",\"additional_content\":[],\"additional_attributes\":[]}]"
+      },
+      "agrees": true,
+      "notes": "Prefix stability: request k+1. The rows thr-0076 sends are sent unchanged; only the new step's repeated id is renamed (c1_1). Where each value was recorded is in suites/harness-thread-rows/provenance.json."
+    },
+    {
+      "id": "thr-0078",
+      "title": "the next request of the same run carries two same-id calls the model emitted in one step under the wire ids the history replay gives them",
+      "since": "0.10.0",
+      "in_run": {
+        "prompt": "Paris and Rome?",
+        "model_steps": [
+          {
+            "tool_calls": [
+              {
+                "id": "c1",
+                "name": "weather",
+                "arguments": {
+                  "city": "Paris"
+                },
+                "result_id": null
+              },
+              {
+                "id": "c1",
+                "name": "weather",
+                "arguments": {
+                  "city": "Rome"
+                },
+                "result_id": null
+              }
+            ]
+          }
+        ],
+        "tool_results": {
+          "Paris": "Sunny in Paris",
+          "Rome": "Rainy in Rome"
+        },
+        "request": 2
+      },
+      "rows": {
+        "php": "[{\"type\":\"user\",\"content\":\"Paris and Rome?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null},{\"id\":\"c1_1\",\"name\":\"weather\",\"arguments\":{\"city\":\"Rome\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"c1\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Paris\"},\"result\":\"Sunny in Paris\",\"tool_call_result_id\":null,\"artifacts\":[]},{\"tool_call_id\":\"c1_1\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Rome\"},\"result\":\"Rainy in Rome\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[]}]",
+        "ts": "[{\"type\":\"user\",\"content\":\"Paris and Rome?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null},{\"id\":\"c1_1\",\"name\":\"weather\",\"arguments\":{\"city\":\"Rome\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"c1\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Paris\"},\"result\":\"Sunny in Paris\",\"tool_call_result_id\":null,\"artifacts\":[]},{\"tool_call_id\":\"c1_1\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Rome\"},\"result\":\"Rainy in Rome\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[]}]",
+        "py": null
+      },
+      "agrees": false,
+      "notes": "A run whose model emits two calls with id c1 in one step (Paris, then Rome) runs both, and its next model request is built from the run's own messages, not from the stored history. That request, written as rows, must equal the history replay of the same rows (thr-0070 without its trailing user row): the second call is sent as c1_1 and each call is answered with its own result. A wire id is one function of the request's rows, whichever path built them. in_run.tool_results gives each call's result by its city argument; request is the 1-based model request whose messages are recorded. Where each value was recorded is in suites/harness-thread-rows/provenance.json; a language not yet recorded is null, and agrees is false until every language records it. A prompt-only user row is sent with additional_content and additional_attributes, as the replay sends it."
+    },
+    {
+      "id": "thr-0079",
+      "title": "a later step reuses an id on a tool that needs approval: the stored call and its approval request keep the original id",
+      "since": "0.10.0",
+      "in_run": {
+        "prompt": "Weather in Paris, then book Rome?",
+        "model_steps": [
+          {
+            "tool_calls": [
+              {
+                "id": "w1",
+                "name": "weather",
+                "arguments": {
+                  "city": "Paris"
+                },
+                "result_id": null
+              }
+            ]
+          },
+          {
+            "tool_calls": [
+              {
+                "id": "w1",
+                "name": "book",
+                "arguments": {
+                  "city": "Rome"
+                },
+                "result_id": null
+              }
+            ]
+          }
+        ],
+        "tool_results": {
+          "Paris": "Sunny in Paris"
+        },
+        "approval_required": [
+          "book"
+        ],
+        "observe": "stored_ids"
+      },
+      "rows": {
+        "php": "{\"call_ids\":[\"w1\",\"w1\"],\"approval_tool_call_ids\":[\"w1\"]}",
+        "ts": "{\"call_ids\":[\"w1\",\"w1\"],\"approval_tool_call_ids\":[\"w1\"]}",
+        "py": null
+      },
+      "agrees": false,
+      "notes": "A run whose model calls weather as w1 (it runs), then book as w1 (it needs approval, so the run stops at the request). Output: the call ids of the stored assistant rows and the tool_call_id of each stored approval request, in stored order. Both name w1: the wire id is a property of a request, never of storage, and the decision stays bound to the stored call. Approval ids are generated, so they are not part of the output. in_run.approval_required names the tools that need approval; observe stored_ids records the ids as stored instead of a model request. thr-0080 is the view of the same rows. Where each value was recorded is in suites/harness-thread-rows/provenance.json; a language not yet recorded is null, and agrees is false until every language records it."
+    },
+    {
+      "id": "thr-0080",
+      "title": "the view of thr-0079's stored rows: the reused call and its approval request both name the call's wire id",
+      "since": "0.10.0",
+      "place": [
+        {
+          "type": "user",
+          "content": "Weather in Paris, then book Rome?",
+          "additional_content": [],
+          "additional_attributes": [],
+          "harness": true
+        },
+        {
+          "type": "assistant",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "w1",
+              "name": "weather",
+              "arguments": {
+                "city": "Paris"
+              },
+              "result_id": null,
+              "reasoning_id": null,
+              "reasoning_summary": null
+            }
+          ],
+          "additional_content": {},
+          "tool_approval_requests": [],
+          "harness": true
+        },
+        {
+          "type": "tool_result",
+          "tool_results": [
+            {
+              "tool_call_id": "w1",
+              "tool_name": "weather",
+              "args": {
+                "city": "Paris"
+              },
+              "result": "Sunny in Paris",
+              "tool_call_result_id": null,
+              "artifacts": []
+            }
+          ],
+          "tool_approval_responses": [],
+          "harness": true
+        },
+        {
+          "type": "assistant",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "w1",
+              "name": "book",
+              "arguments": {
+                "city": "Rome"
+              },
+              "result_id": null,
+              "reasoning_id": null,
+              "reasoning_summary": null
+            }
+          ],
+          "additional_content": {},
+          "tool_approval_requests": [
+            {
+              "approval_id": "apr_1",
+              "tool_call_id": "w1"
+            }
+          ],
+          "harness": true
+        }
+      ],
+      "rows": {
+        "php": "[{\"type\":\"user\",\"content\":\"Weather in Paris, then book Rome?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"w1\",\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"w1\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Paris\"},\"result\":\"Sunny in Paris\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"w1_1\",\"name\":\"book\",\"arguments\":{\"city\":\"Rome\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[{\"approval_id\":\"apr_1\",\"tool_call_id\":\"w1_1\"}]}]",
+        "ts": "[{\"type\":\"user\",\"content\":\"Weather in Paris, then book Rome?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"w1\",\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"w1\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Paris\"},\"result\":\"Sunny in Paris\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"w1_1\",\"name\":\"book\",\"arguments\":{\"city\":\"Rome\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[{\"approval_id\":\"apr_1\",\"tool_call_id\":\"w1_1\"}]}]",
+        "py": "[{\"type\":\"user\",\"content\":\"Weather in Paris, then book Rome?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"w1\",\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"w1\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Paris\"},\"result\":\"Sunny in Paris\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"w1_1\",\"name\":\"book\",\"arguments\":{\"city\":\"Rome\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[{\"approval_id\":\"apr_1\",\"tool_call_id\":\"w1_1\"}]}]"
+      },
+      "agrees": true,
+      "notes": "The rows thr-0079 stores (its generated approval id written as apr_1). In the view the second w1 is sent as w1_1 and the approval request names w1_1 with it, so the view is self-consistent with the calls it sends; the stored rows (thr-0079) keep w1. Where each value was recorded is in suites/harness-thread-rows/provenance.json."
     }
   ],
   "divergence_note": "thr-0001..thr-0013 agree across PHP, TypeScript and Python. thr-0016 and thr-0017 (0.5.0) pin the replay fold for same-id calls and for a step whose result rows are not consecutive; the ports agree once they fold by id, tool name and arguments, once per segment. thr-0015 (0.4.0) pins how the ended mark is READ on a step whose call ids repeat; it agrees once each port reads every result row of the step, not only the first that carries the call id. thr-0014 (0.3.0) pins the ended mark, which the three languages wrote in three different shapes before it; it agrees once each port records the PHP reference's row. Seven did not on the first run: the reference stored an empty provider state as an empty list, [], where the ports store an empty map, {}, and the reference moved. Agreement here means a run stored by one language has the same rows, and replays as the same messages, in the others. It does not mean the decisions in those rows were authorised. User rows are out of scope here by decision; a draft of thr-0013 that carried them found PHP writing additional_content and additional_attributes as empty LISTS where both ports write neither key, recorded under G-58 rather than pinned in a suite that says it does not cover them."

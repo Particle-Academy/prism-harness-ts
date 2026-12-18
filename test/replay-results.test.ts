@@ -56,8 +56,17 @@ describe('G-403: the replay keeps a result for each call that shares an id', () 
 
       const sent = requests.at(-1)!.messages as JsonObject[];
       const results = sent.filter((row) => row.type === 'tool_result').flatMap((row) => row.tool_results as JsonObject[]);
+      // Sent under wire ids: a repeated id goes on the wire as <id>_<n>,
+      // and each result names the wire id of its own call.
+      const seen = new Map<string, number>();
+      const wire = calls.map((call) => {
+        const count = seen.get(call.id as string) ?? 0;
+        seen.set(call.id as string, count + 1);
+        return count === 0 ? call.id : `${String(call.id)}_${count}`;
+      });
       expect(results.map((entry) => [entry.tool_call_id, entry.tool_name, (entry.args as JsonObject).n]).sort())
-        .toEqual(calls.map((call) => [call.id, call.name, (call.arguments as JsonObject).n]).sort());
+        .toEqual(calls.map((call, at) => [wire[at], call.name, (call.arguments as JsonObject).n]).sort());
+      expect(new Set(results.map((entry) => entry.tool_call_id)).size).toBe(results.length);
       // Every ungated call's real output is still shown.
       for (const call of calls.filter((candidate) => candidate.name === 'free')) {
         expect(results.some((entry) => entry.result === `free:${String((call.arguments as JsonObject).n)}`)).toBe(true);

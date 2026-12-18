@@ -1,3 +1,4 @@
+import { assertNoContradiction, withWireIds } from './wire-ids.js';
 import type { JsonObject, JsonValue } from './json.js';
 import { createHash } from 'node:crypto';
 import { UNUSABLE_ARGUMENTS_RECORD, phpArgumentsJson, usableArguments } from './tool-arguments.js';
@@ -448,13 +449,26 @@ export function threadView(rows: readonly JsonObject[]): JsonObject[] {
   // Each decision as it STANDS (round 16, item 10; the reference's fold): a
   // decision recorded after its call's outcome is never shown.
   const standing = standingDecisions(rows);
+  // Where the current step's result rows stand in the view: its results are
+  // placed together across all of them (placeAcross()) once the step ends.
+  let held: number[] = [];
   const flush = (): void => {
     if (run.length === 0) return;
     const merged = step === null
       ? unreplayed(run.reduce((earlier, later) => fold(earlier, later)), replayed, decided)
       : answeringRows(run, step, answered, sent, decided);
-    if (merged !== null) view.push(merged);
+    if (merged !== null) {
+      if (step !== null) held.push(view.length);
+      view.push(merged);
+    }
     run = [];
+  };
+  const settle = (): void => {
+    if (step !== null && held.length > 0) {
+      const placed = placeAcross(held.map((at) => view[at] as unknown as ToolResultRow), step);
+      held.forEach((at, k) => { view[at] = placed[k] as unknown as JsonObject; });
+    }
+    held = [];
   };
 
   for (const row of rows) {
@@ -475,6 +489,7 @@ export function threadView(rows: readonly JsonObject[]): JsonObject[] {
     flush();
     if (normalised.type === 'assistant' && list(normalised.tool_calls).length > 0) {
       // A new step: a new segment.
+      settle();
       replayed = new Map();
       decided = new Set();
       step = normalised as AssistantRow;
@@ -484,8 +499,97 @@ export function threadView(rows: readonly JsonObject[]): JsonObject[] {
     view.push(normalised);
   }
   flush();
+  settle();
 
   return view;
+}
+
+/** By answering row, each result's tool name as stored, in row order. */
+const STORED_RESULT_NAMES = new WeakMap<ToolResultRow, readonly string[]>();
+
+/**
+ * A step's results in the order of its calls (reorder rule v2), when
+ * its call ids repeat and every result can be placed; the same rule in every
+ * language. A step's results are placed together across all of its
+ * tool-result rows (every one up to the next assistant row with calls), then
+ * given back to those rows in the places they held, each row keeping its
+ * number of results.
+ *
+ * A result whose id has one call in the step goes to that call. Where the id
+ * repeats, the results with that id and the tool name they were STORED with
+ * fill the step's calls with that id and name in row order (the readers'
+ * fold gives each result its assigned call's name, and that assignment may
+ * use arguments; arguments never decide the order). A result is unplaceable
+ * when its id repeats and it has no name, when no call has its id, or when
+ * its (id, name) group has more results than calls; then the whole step
+ * keeps its row order. A step whose call ids are all distinct is never
+ * reordered. The sort is stable. The wire pairing then pairs in order and
+ * refuses any contradiction (wire-ids.ts).
+ */
+function placeAcross(rows: readonly ToolResultRow[], step: AssistantRow, stored: readonly (readonly string[] | undefined)[] = rows.map((row) => STORED_RESULT_NAMES.get(row))): ToolResultRow[] {
+  const calls = step.tool_calls;
+  if (new Set(calls.map((call) => call.id)).size === calls.length) return [...rows];
+  if (stored.some((names) => names === undefined)) return [...rows];
+  const entries = rows.flatMap((row) => row.tool_results);
+  const names = stored.flatMap((list) => list!);
+  // By (id, name) group, how many of its calls earlier results filled.
+  const filled = new Map<string, number>();
+  const places: number[] = [];
+  for (const [k, entry] of entries.entries()) {
+    const withId = calls.flatMap((call, at) => (call.id === entry.tool_call_id ? [at] : []));
+    const name = names[k] ?? '';
+    if (withId.length === 0 || (withId.length > 1 && name === '')) return [...rows];
+    const group = withId.length === 1 ? withId : withId.filter((at) => calls[at]!.name === name);
+    const key = JSON.stringify([entry.tool_call_id, withId.length === 1 ? null : name]);
+    const next = filled.get(key) ?? 0;
+    if (next >= group.length) return [...rows];
+    filled.set(key, next + 1);
+    places.push(group[next]!);
+  }
+  const order = places.map((place, k) => [place, k] as const).sort((a, b) => a[0] - b[0] || a[1] - b[1]).map(([, k]) => k);
+  // Given back to the rows in the places they held, each row keeping its
+  // number of results.
+  let taken = 0;
+  return rows.map((row) => {
+    const mine = order.slice(taken, taken + row.tool_results.length);
+    const from = taken;
+    taken += row.tool_results.length;
+    if (mine.every((k, at) => k === from + at)) return row;
+    const placed: ToolResultRow = { ...row, tool_results: mine.map((k) => entries[k]!) };
+    STORED_RESULT_NAMES.set(placed, mine.map((k) => names[k]!));
+    return placed;
+  });
+}
+
+/**
+ * The reorder alone (placeAcross()) over rows as given, each step's
+ * tool-result rows together against it, by the names the rows carry:
+ * what the shared wire-id vectors pin, before the wire ids.
+ *
+ * @internal
+ */
+export function resultsInCallOrder(rows: readonly JsonObject[]): JsonObject[] {
+  const out = [...rows];
+  let step: AssistantRow | null = null;
+  let held: number[] = [];
+  const settle = (): void => {
+    if (step !== null && held.length > 0) {
+      const answering = held.map((at) => out[at] as unknown as ToolResultRow);
+      const names = answering.map((row) => row.tool_results.map((entry) => (typeof entry.tool_name === 'string' ? entry.tool_name : '')));
+      const placed = placeAcross(answering, step, names);
+      held.forEach((at, k) => { out[at] = placed[k] as unknown as JsonObject; });
+    }
+    held = [];
+  };
+  rows.forEach((row, at) => {
+    if (row.type === 'assistant' && Array.isArray(row.tool_calls) && row.tool_calls.length > 0) {
+      settle();
+      step = row as unknown as AssistantRow;
+    }
+    if (row.type === 'tool_result' && step !== null && Array.isArray(row.tool_results)) held.push(at);
+  });
+  settle();
+  return out;
 }
 
 /**
@@ -538,7 +642,42 @@ export function turnSteps(rows: readonly JsonObject[]): number {
  * @internal
  */
 function requestView$(rows: readonly JsonObject[]): JsonObject[] {
+  // Last, on the rows as sent: every call under a wire id no earlier
+  // row of the request used (wire-ids.ts). The rows as stored are unchanged.
+  return withWireIds(sentRows(rows), { storedNames }).map(userRowAsSent);
+}
+
+/** A sent result row's results' tool names as stored (threadView() names each by its call). */
+const storedNames = (row: JsonObject): readonly string[] | undefined => STORED_RESULT_NAMES.get(row as unknown as ToolResultRow);
+
+/** The rows requestView() gives wire ids to. */
+function sentRows(rows: readonly JsonObject[]): JsonObject[] {
   return threadView(withoutRepeatedItemIds(placedRows(rows).filter((row) => !isNoRow(row)).map((row) => (row.harness === true || row.type !== 'assistant' ? row : withoutHostToolItems(row)))));
+}
+
+/**
+ * Refuses (`duplicate_tool_call_id`) stored rows whose request holds a result
+ * that contradicts the call it answers where the call's id repeats in the
+ * request (assertNoContradiction()): no request holding them can be sent. A
+ * resume checks this before it runs anything.
+ *
+ * @internal
+ */
+function assertSendable$(rows: readonly JsonObject[]): void {
+  assertNoContradiction(sentRows(rows), { storedNames });
+}
+
+/**
+ * A user row is sent in the reference's form (thr-0078): with its additional
+ * content and attributes, empty (`[]`, as the reference writes an empty
+ * list) when the row was stored without them, as a turn with no attachments
+ * is. The same in a running turn's request and in the replay of the same
+ * rows, since both are built here. A row that carries them is sent as
+ * stored; the stored row never changes.
+ */
+function userRowAsSent(row: JsonObject): JsonObject {
+  if (row.type !== 'user' || (Object.hasOwn(row, 'additional_content') && Object.hasOwn(row, 'additional_attributes'))) return row;
+  return { type: row.type, content: row.content ?? '', additional_content: [], additional_attributes: [], ...row };
 }
 
 /**
@@ -948,6 +1087,8 @@ function answeringRows(run: readonly ToolResultRow[], step: AssistantRow, answer
   // arguments as {}: one canonicaliser for the readers and what is sent.
   const args = STORED_ARGUMENT_KEYS.get(step) ?? step.tool_calls.map((call) => argumentsKey(call.arguments as JsonValue));
   const results: ToolResultEntry[] = [];
+  // Each sent result's tool name as stored (placeAcross()).
+  const storedNames: string[] = [];
   const decisions = new Map<string, ApprovalDecisionEntry>();
   let held = false;
   for (const row of run) {
@@ -963,6 +1104,7 @@ function answeringRows(run: readonly ToolResultRow[], step: AssistantRow, answer
       // Sent with the call's ids AND its tool name (round 18, A11): a result
       // the id-only last resort paired is that call's, for the readers and
       // for a provider that pairs by name.
+      storedNames.push(entry.tool_name);
       results.push(entry.tool_call_id === call.id && entry.tool_call_result_id === call.result_id && entry.tool_name === call.name ? entry
         : { ...entry, tool_call_id: call.id, tool_name: call.name, tool_call_result_id: call.result_id });
     });
@@ -974,7 +1116,9 @@ function answeringRows(run: readonly ToolResultRow[], step: AssistantRow, answer
   for (const id of decisions.keys()) decided.add(id);
   if (held && results.length === 0 && decisions.size === 0) return null;
 
-  return toolResultRow(results, [...decisions.values()]);
+  const answering = toolResultRow(results, [...decisions.values()]);
+  STORED_RESULT_NAMES.set(answering, storedNames);
+  return answering;
 }
 
 /**
@@ -2504,6 +2648,7 @@ function nullableText(value: JsonValue | undefined): string | null {
 // Every exported reader runs as one reader call (reading(), round 17).
 export const replayView = ((...args: Parameters<typeof replayView$>) => reading(() => (replayView$ as (...a: unknown[]) => unknown)(...args))) as typeof replayView$;
 export const requestView = ((...args: Parameters<typeof requestView$>) => reading(() => (requestView$ as (...a: unknown[]) => unknown)(...args))) as typeof requestView$;
+export const assertSendable = ((...args: Parameters<typeof assertSendable$>) => reading(() => (assertSendable$ as (...a: unknown[]) => unknown)(...args))) as typeof assertSendable$;
 export const placedRows = ((...args: Parameters<typeof placedRows$>) => reading(() => (placedRows$ as (...a: unknown[]) => unknown)(...args))) as typeof placedRows$;
 export const askedBefore = ((...args: Parameters<typeof askedBefore$>) => reading(() => (askedBefore$ as (...a: unknown[]) => unknown)(...args))) as typeof askedBefore$;
 export const ownRequests = ((...args: Parameters<typeof ownRequests$>) => reading(() => (ownRequests$ as (...a: unknown[]) => unknown)(...args))) as typeof ownRequests$;
