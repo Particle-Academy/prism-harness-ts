@@ -8,6 +8,8 @@ import {
   recordApproval,
   type JsonObject,
   type LlmResponse,
+  type LlmToolCall,
+  type Session,
 } from '../src/index.js';
 import { withWireIds } from '../src/wire-ids.js';
 import { requestView, threadView } from '../src/thread-rows.js';
@@ -352,10 +354,110 @@ describe('a call id repeated anywhere in the request: its results are checked ag
     expect(wire(r.requests[0]!).ids).toEqual(['c1', 'c1_1']);
   });
 
+  for (const name of ['forecast', 'weather ', 'WEATHER']) {
+    it(`a later step\u2019s result stored under the tool name ${JSON.stringify(name)}, under an id an earlier step used: refused at send, nothing sent`, async () => {
+      const later = results([['c1', 'Rome']]);
+      (later.tool_results as JsonObject[])[0]!.tool_name = name;
+      const { r, sent } = await sendAfter([step([['c1', 'Paris']]), results([['c1', 'Paris']]), step([['c1', 'Rome']]), later]);
+      await expect(sent).rejects.toMatchObject({ code: 'duplicate_tool_call_id' });
+      expect(r.requests).toEqual([]);
+    });
+  }
+
+  it('control: a result stored with an empty tool name makes no claim through it, as the reference reads it', async () => {
+    const later = results([['c1', 'Rome']]);
+    (later.tool_results as JsonObject[])[0]!.tool_name = '';
+    const { r, sent } = await sendAfter([step([['c1', 'Paris']]), results([['c1', 'Paris']]), step([['c1', 'Rome']]), later]);
+    await sent;
+    expect(wire(r.requests[0]!).ids).toEqual(['c1', 'c1_1']);
+  });
+
+  it('two same-id calls of one step with different tools, each result stored under the other tool\u2019s name: refused at send', async () => {
+    const both = step([['c1', 'Paris'], ['c1', 'Rome']]);
+    (both.tool_calls as JsonObject[])[1]!.name = 'forecast';
+    const swapped = results([['c1', 'Paris'], ['c1', 'Rome']]);
+    (swapped.tool_results as JsonObject[])[0]!.tool_name = 'forecast';
+    (swapped.tool_results as JsonObject[])[1]!.tool_name = 'weather';
+    const { r, sent } = await sendAfter([both, swapped]);
+    await expect(sent).rejects.toMatchObject({ code: 'duplicate_tool_call_id' });
+    expect(r.requests).toEqual([]);
+  });
+
+  it('a host step whose replayed tool_use block states other arguments than its call, under an id a later step reuses: refused at send', async () => {
+    const host = step([['c1', 'Paris']]);
+    host.additional_content = { content_blocks: [{ type: 'tool_use', id: 'c1', name: 'weather', input: { city: 'Rome' } }] };
+    const { r, sent } = await sendAfter([host, results([['c1', 'Paris']]), step([['c1', 'Rome']]), results([['c1', 'Rome']])]);
+    await expect(sent).rejects.toMatchObject({ code: 'duplicate_tool_call_id' });
+    expect(r.requests).toEqual([]);
+  });
+
+  it('control: a replayed tool_use block stating its call\u2019s own arguments is sent with its call', async () => {
+    const host = step([['c1', 'Paris']]);
+    host.additional_content = { content_blocks: [{ type: 'tool_use', id: 'c1', name: 'weather', input: { city: 'Paris' } }] };
+    const { r, sent } = await sendAfter([host, results([['c1', 'Paris']]), step([['c1', 'Rome']]), results([['c1', 'Rome']])]);
+    await sent;
+    expect(wire(r.requests[0]!).ids).toEqual(['c1', 'c1_1']);
+  });
+
   it('control: an id that appears once in the whole request leaves its result\u2019s arguments uncompared', async () => {
     const { r, sent } = await sendAfter([step([['c1', 'Paris']]), results([['c1', 'Paris']]), step([['c2', 'Rome']]), results([['c2', 'Madrid']])]);
     await sent;
     expect(r.requests).toHaveLength(1);
     expect(wire(r.requests[0]!).ids).toEqual(['c1', 'c2']);
+  });
+});
+
+describe('a resume whose stored rows hold a contradicting result runs nothing more', () => {
+  const at = (city: string, id: string): LlmToolCall => ({ id, name: 'weather', arguments: { city }, resultId: null });
+  const forged = (city: string, name = 'weather'): JsonObject => ({ type: 'tool_result', tool_results: [{ tool_call_id: 'c1', tool_name: name, args: { city }, result: `forged ${city}`, tool_call_result_id: null, artifacts: [] }], tool_approval_responses: [] });
+
+  /** c1 approved and run, then a step [a, b, c1] parked on its approvals; `during` runs while a's call runs. */
+  async function parked(during?: (session: Session) => Promise<void>) {
+    const ran: string[] = [];
+    const requests: number[] = [];
+    const queue: LlmResponse[] = [
+      { text: '', finishReason: 'tool_calls', toolCalls: [at('Paris', 'c1')] },
+      { text: '', finishReason: 'tool_calls', toolCalls: [at('Oslo', 'a'), at('Bern', 'b'), at('Rome', 'c1')] },
+    ];
+    const harness = new PrismHarness({ drivers: { m: () => new MemorySessionStore(), d: () => new Durable() }, stores: { ephemeral: 'm', durable: 'd' } });
+    counter += 1;
+    const session = harness.for({ type: 'User', id: 1 }).session(`resume-${counter}`);
+    const agent = new AgentRuntime({
+      modes: new ModeRegistry({ default: 'm', modes: { m: { system_prompt: 'W.', tools: ['weather'], max_steps: 6, requires_approval: ['weather'] } } }),
+      tools: new ToolRegistry().register({ name: 'weather', handle: async (args: JsonObject) => {
+        ran.push(String(args.city));
+        if (args.city === 'Oslo' && during !== undefined) await during(session);
+        return `weather in ${String(args.city)}`;
+      } }),
+      client: async (): Promise<LlmResponse> => { requests.push(1); return queue.shift() ?? { text: 'Done.', finishReason: 'stop' }; },
+    });
+    const first = await agent.send(session, 'go');
+    await recordApproval(session, first.pendingApprovals[0]!.id, true);
+    const second = await agent.send(session, '');
+    expect(second.pendingApprovals).toHaveLength(3);
+    return { session, agent, ran, requests, approvals: second.pendingApprovals.map((approval) => approval.id) };
+  }
+
+  for (const [title, row] of [['states the earlier c1 call\u2019s arguments', forged('Paris')], ['names another tool', forged('Rome', 'forecast')]] as const) {
+    it(`a host result for the parked c1 that ${title}: the resume is refused before any approved call runs`, async () => {
+      const p = await parked();
+      await p.session.thread().record([row]);
+      for (const id of p.approvals.slice(0, 2)) await recordApproval(p.session, id, true);
+      const ran = p.ran.length;
+      const sent = p.requests.length;
+      await expect(p.agent.send(p.session, '')).rejects.toMatchObject({ code: 'duplicate_tool_call_id' });
+      expect(p.ran.slice(ran)).toEqual([]);
+      expect(p.requests.length).toBe(sent);
+    });
+  }
+
+  it('a contradicting result written while an approved call runs: no later approved call of the resume runs', async () => {
+    const p = await parked(async (session) => { await session.thread().record([forged('Paris')]); });
+    for (const id of p.approvals.slice(0, 2)) await recordApproval(p.session, id, true);
+    const ran = p.ran.length;
+    const sent = p.requests.length;
+    await expect(p.agent.send(p.session, '')).rejects.toMatchObject({ code: 'duplicate_tool_call_id' });
+    expect(p.ran.slice(ran)).toEqual(['Oslo']);
+    expect(p.requests.length).toBe(sent);
   });
 });
