@@ -1231,6 +1231,66 @@ function unansweredUngatedCalls$(rows: readonly JsonObject[], needsApproval: (na
 export const UNSUPPLIED_AT_PARK_KEY = 'harness_unsupplied';
 
 /**
+ * A park the runtime wrote carries a fresh random mark under this key, and
+ * the parking run's durable record carries the same one (the reference's
+ * Thread::PARK_MARK). A step stored with UNSUPPLIED_AT_PARK_KEY but no mark
+ * was written by this build or later and lost it: it is never read as
+ * legacy. Written only by Thread.record(), into the runtime's own park row;
+ * a host's row never carries it. @internal
+ */
+export const PARK_MARK_KEY = 'harness_park_mark';
+
+/**
+ * The digest of a step's offer record: its UNSUPPLIED_AT_PARK_KEY and
+ * harness_tool_names values, each null when absent, as the JSON array
+ * `[unsupplied, tool_names]` with every object's keys sorted by byte order,
+ * no whitespace, slashes and non-ASCII unescaped; SHA-256, lowercase hex. The
+ * same in every port (the reference's Thread::offerDigest). Kept in the
+ * parking run's record beside the mark, so a stored step whose offer was
+ * edited after it parked is refused. @internal
+ */
+export function offerDigest(message: JsonObject): string {
+  const unsupplied = Object.hasOwn(message, UNSUPPLIED_AT_PARK_KEY) ? message[UNSUPPLIED_AT_PARK_KEY]! : null;
+  const names = Object.hasOwn(message, 'harness_tool_names') ? message.harness_tool_names! : null;
+  const json = offerJson([unsupplied, names]);
+  // A record that cannot be encoded matches no recorded digest (the
+  // reference's json_encode failure).
+  return json === null ? '' : createHash('sha256').update(json).digest('hex');
+}
+
+/**
+ * JSON as the reference encodes it for the offer digest: every object's keys
+ * sorted by UTF-8 byte order, list order kept, an empty object as `[]` (a
+ * decoded PHP array), slashes and non-ASCII unescaped but U+2028 and U+2029
+ * escaped; null when a string is not valid Unicode (a lone surrogate).
+ */
+const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+
+function offerJson(value: JsonValue): string | null {
+  if (Array.isArray(value)) {
+    const items = value.map(offerJson);
+    return items.includes(null) ? null : `[${items.join(',')}]`;
+  }
+  if (value !== null && typeof value === 'object') {
+    const keys = Object.keys(value).sort((a, b) => Buffer.compare(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8')));
+    if (keys.length === 0) return '[]';
+    const parts: string[] = [];
+    for (const key of keys) {
+      const name = offerJson(key);
+      const item = offerJson(value[key]!);
+      if (name === null || item === null) return null;
+      parts.push(`${name}:${item}`);
+    }
+    return `{${parts.join(',')}}`;
+  }
+  if (typeof value === 'string') {
+    if (LONE_SURROGATE.test(value)) return null;
+    return JSON.stringify(value).replaceAll('\u2028', '\\u2028').replaceAll('\u2029', '\\u2029');
+  }
+  return JSON.stringify(value);
+}
+
+/**
  * Whether a call of `row` (its id, and the approval it is paired with when it
  * has one) had no tool supplied when the step parked (G-493): never for a
  * row stored without the flag; named by the flag (by call id, and by approval

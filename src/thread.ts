@@ -1,7 +1,8 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { randomBytes } from 'node:crypto';
 import type { JsonObject, JsonValue } from './json.js';
 import { isJsonObject } from './json.js';
-import { ANSWERS_STEP_KEY, CALL_BINDING_KEY, ENDED_BY_START_KEY, NOT_RUN_KEY, REPLACED_STEP_KEY, STARTED_KEY, SUPERSEDED_KEY, markedOwners, onlyACopy, storedAsRun, UNSUPPLIED_AT_PARK_KEY, unsuppliedNames, pausedStepIndex, supersededRow, supersedes, withBoundRequests, withoutCopiedCalls } from './thread-rows.js';
+import { ANSWERS_STEP_KEY, CALL_BINDING_KEY, ENDED_BY_START_KEY, NOT_RUN_KEY, REPLACED_STEP_KEY, STARTED_KEY, SUPERSEDED_KEY, markedOwners, onlyACopy, storedAsRun, UNSUPPLIED_AT_PARK_KEY, PARK_MARK_KEY, offerDigest, unsuppliedNames, pausedStepIndex, supersededRow, supersedes, withBoundRequests, withoutCopiedCalls } from './thread-rows.js';
 import { HarnessError } from './errors.js';
 
 /**
@@ -281,7 +282,7 @@ export class Thread {
     // a parking write has no runtime to ask (offer_probe_required).
     const offered = inRun !== null ? options.offered : undefined;
     const own = async (): Promise<readonly JsonObject[]> => {
-      const prepared = this.#withUnsupplied(messages, offered);
+      const prepared = this.#withUnsupplied(messages, offered, inRun !== null);
       return prepared instanceof Promise ? await prepared : prepared;
     };
     const guard = options.guard;
@@ -309,6 +310,7 @@ export class Thread {
           const conditioned = store.appendLogIfLease === undefined ? undefined
             : (leaseKey: string, token: string) => store.appendLogIfLease!(this.key, appended, leaseKey, token);
           await owned(conditioned, () => store.appendLog(this.key, appended));
+          if (inRun !== null) noteParked(inRun, appended);
         }
         // With nothing open before, an open step can only be one just appended.
         const covered = kept === false ? appended : [...full, ...appended];
@@ -337,6 +339,7 @@ export class Thread {
       const conditioned = store.putIfLease === undefined ? undefined
         : (leaseKey: string, token: string) => store.putIfLease!(this.key, payload, leaseKey, token);
       await owned(conditioned, () => store.put(this.key, payload));
+      if (inRun !== null) noteParked(inRun, appended);
 
       return appended.map((entry) => this.#toMessage(entry));
     });
@@ -456,13 +459,16 @@ export class Thread {
    * (offer_probe_required) and nothing is written. The harness's own
    * reading, never the writer's: a flag on any other row is dropped.
    */
-  #withUnsupplied(messages: readonly JsonObject[], offered: readonly string[] | undefined): JsonObject[] | Promise<JsonObject[]> {
+  #withUnsupplied(messages: readonly JsonObject[], offered: readonly string[] | undefined, own: boolean): JsonObject[] | Promise<JsonObject[]> {
     const parks = (message: JsonObject): boolean => message.type === 'assistant' && Array.isArray(message.tool_approval_requests) && message.tool_approval_requests.length > 0;
     const flagged = (served: ReadonlySet<string>): JsonObject[] => messages.map((message) => {
-      if (parks(message)) return { ...message, [UNSUPPLIED_AT_PARK_KEY]: unsuppliedNames(message, served) };
-      if (!Object.hasOwn(message, UNSUPPLIED_AT_PARK_KEY)) return message;
-      const { [UNSUPPLIED_AT_PARK_KEY]: _claimed, ...rest } = message;
-      return rest;
+      // The park mark is the harness's own as well: the runtime's own park
+      // gets a fresh one, and a mark any writer passed is dropped.
+      const { [UNSUPPLIED_AT_PARK_KEY]: _claimed, [PARK_MARK_KEY]: _mark, ...rest } = message;
+      if (parks(message)) {
+        return { ...rest, [UNSUPPLIED_AT_PARK_KEY]: unsuppliedNames(message, served), ...(own ? { [PARK_MARK_KEY]: randomBytes(16).toString('hex') } : {}) };
+      }
+      return Object.hasOwn(message, UNSUPPLIED_AT_PARK_KEY) || Object.hasOwn(message, PARK_MARK_KEY) ? rest : message;
     });
     if (!messages.some(parks)) return flagged(new Set());
     if (offered !== undefined) return flagged(new Set(offered));
@@ -556,6 +562,30 @@ interface RunFence {
 }
 
 const runFences = new Map<string, RunFence>();
+
+/**
+ * The park mark and offer digest the last write the runtime made in each run
+ * parked with, as that write made them: filled only by the in-run write that
+ * stored the park row, taken (and removed) by Session.rememberParkMark(). No
+ * caller supplies either value (the reference's Thread::takeParkedIn).
+ */
+const parkedIn = new Map<string, { mark: string; offer: string }>();
+
+function noteParked(runId: string, appended: readonly JsonObject[]): void {
+  for (const entry of appended) {
+    const message = entry.message;
+    if (isJsonObject(message) && typeof message[PARK_MARK_KEY] === 'string') {
+      parkedIn.set(runId, { mark: message[PARK_MARK_KEY], offer: offerDigest(message) });
+    }
+  }
+}
+
+/** The park the last write in run `runId` made, removed as it is read; null when none. @internal */
+export function takeParkedIn(runId: string): { mark: string; offer: string } | null {
+  const parked = parkedIn.get(runId) ?? null;
+  parkedIn.delete(runId);
+  return parked;
+}
 
 /**
  * Fence every row `runId` writes as its own (recordingInRun) with `check`,

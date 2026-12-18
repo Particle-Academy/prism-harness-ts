@@ -55,10 +55,16 @@ import {
   stepResultsByPosition as answeredCalls,
   stepAnswers,
   startedRow,
+  isStartedRow,
+  ANSWERS_STEP_KEY,
+  STARTED_KEY,
   UNSTARTED_RESULT,
   START_DENIED_RESULT,
   unansweredUngatedCalls,
   interruptedEntry,
+  PARK_MARK_KEY,
+  UNSUPPLIED_AT_PARK_KEY,
+  offerDigest,
 } from './thread-rows.js';
 import { usableArguments } from './tool-arguments.js';
 import { admitAttachments } from './attachments.js';
@@ -349,7 +355,25 @@ interface Stepping {
 interface Invoked {
   entry: ToolResultEntry;
   outcome: ToolCallOutcome;
+  /** A linked child's approved call the policy now refuses: the run fails with it. */
+  revoked?: HarnessError;
 }
+
+/**
+ * The result of each call of a step after a linked child's refused approved
+ * call: not run, because the child's run ended at that refusal. One
+ * fixed text in every language.
+ */
+const CHILD_RUN_REVOKED_RESULT = 'Not run: an earlier call in this step was refused by the tool authorization policy, and the subagent run ended.';
+
+/**
+ * The result of an approved call whose approval was decided into a run that
+ * has since ended failed: never run on it. One fixed text in every
+ * language.
+ */
+const FAILED_RUN_APPROVAL_RESULT = 'Not run: the run this call was approved in ended failed.';
+/** What an approved call reads when the run it was approved in cannot be accounted for. */
+const UNACCOUNTED_APPROVAL_RESULT = 'Not run: the run this call was approved in cannot be accounted for.';
 
 const REFUSED_CALL: ToolCallOutcome = { ok: false, code: 'tool_call_refused', refused: true };
 
@@ -2083,6 +2107,12 @@ export class AgentRuntime {
       // recorded during the model request is superseded by this one), so the
       // step is the last row appended, the one assistant row of the write.
       const recordedStep = (await recordingInRun(runId, () => thread.record([row], runId, { offered: offered.map((tool) => tool.name) }))).filter((entry) => entry.message.type === 'assistant').at(-1);
+      // A park this write made carries a fresh mark: the run's durable record
+      // carries the same one, and the digest of the offer it stored, so a
+      // record recreated or rewritten without them never resumes that step's
+      // approvals. Taken from the write itself, never read back from the
+      // thread, and never from a caller.
+      await session.rememberParkMark(runId);
       // Every result row the harness writes for this step names it (round
       // 15): a tool-call step another writer records while a call runs never
       // takes the call's result.
@@ -2493,6 +2523,41 @@ export class AgentRuntime {
       // interrupted and never runs again. No claim, no ttl.
       const thread = live.thread();
       const resolved: { entry: ToolResultEntry; at: number; started: boolean }[] = [];
+      // A linked CHILD, by its durable link and never by a run context (a
+      // host resuming a parked child supplies none): its tools are a grant
+      // from the parent, and a refusal withdraws it.
+      const child = await live.isLinkedChild();
+      let revoked: HarnessError | null = null;
+      // The run each approval was decided into: the run that asked
+      // it (the run that recorded the step), or a run that took up resolving
+      // it (rememberResolving, written before its first approved call runs).
+      // If either has since ended FAILED, the step's approvals never run,
+      // whether or not the failed run's answers were written: read from the
+      // durable run record. Only a step the runtime wrote names its run
+      // (readerRows marks it, the reference's Thread::stepRunId): a run id a
+      // host wrote is never a trust signal, so a host's step
+      // or a legacy child's resumes as before.
+      const stepRow = (await thread.readerRows())[work.position - 1];
+      const stepEntry = stepRow?.harness === true ? (await thread.messages()).find((entry) => entry.position === work.position) : undefined;
+      const asked = stepEntry?.runId ?? null;
+      // The step's park mark, read only from a row the runtime wrote. A step
+      // stamped by this build (UNSUPPLIED_AT_PARK_KEY or a mark) is never
+      // legacy: its mark must match the asking run's record. A mark with no
+      // stamp, or a stamp that is not the one the parking write stored, is a
+      // tampered step: refused (offer_probe_required), never read as legacy.
+      const stored = stepEntry?.message;
+      const stepMark = stored === undefined ? null : {
+        mark: typeof stored[PARK_MARK_KEY] === 'string' && stored[PARK_MARK_KEY] !== '' ? stored[PARK_MARK_KEY] as string : null,
+        stamped: Object.hasOwn(stored, UNSUPPLIED_AT_PARK_KEY) || Object.hasOwn(stored, PARK_MARK_KEY),
+      };
+      if (stored !== undefined && Object.hasOwn(stored, PARK_MARK_KEY) && !Object.hasOwn(stored, UNSUPPLIED_AT_PARK_KEY)) {
+        throw HarnessError.offerUnverifiable();
+      }
+      if (stored !== undefined && asked !== null && stepMark?.mark != null) {
+        const parked = await live.parkRecord(asked);
+        if (parked !== null && parked.mark === stepMark.mark && parked.offer !== offerDigest(stored)) throw HarnessError.offerUnverifiable();
+      }
+      let resolving = false;
 
       for (const [index, call] of work.calls.entries()) {
         const input = { id: call.id, name: call.name, arguments: call.arguments, resultId: call.result_id };
@@ -2544,6 +2609,16 @@ export class AgentRuntime {
           this.#toolDecision('tool_approval_expired', live, runId, { ...input, arguments: {} }, declared, 'policy');
           steps?.toolResult(call.id, entry.result, { ok: false, code: 'approval_denied', refused: true });
           resolved.push({ entry, at, started: false });
+        } else if (decision?.approved === true && approvalId !== undefined && revoked !== null) {
+          // The child's run ends at the refused call: no later
+          // approved call of the step runs, now or on a later resume, and each
+          // is answered so none stays open to be resumed. A call the person
+          // denied keeps that denial, and its one event, as the person's:
+          // only a call that would otherwise run is answered here.
+          this.#toolDecision('tool_denied', live, runId, input, declared, 'policy');
+          const entry = toolResultEntry(input, CHILD_RUN_REVOKED_RESULT);
+          steps?.toolResult(call.id, entry.result, { ok: false, code: 'tool_call_refused', refused: true });
+          resolved.push({ entry, at, started: false });
         } else if (decision?.approved === true && approvalId !== undefined && await cancelRequested()) {
           // G-285: an approved call is still a call, and a cancel that landed
           // since the turn began refuses it before it starts. Not run.
@@ -2551,6 +2626,30 @@ export class AgentRuntime {
           steps?.toolResult(call.id, entry.result, REFUSED_CALL);
           resolved.push({ entry, at, started: false });
         } else if (decision?.approved === true && approvalId !== undefined) {
+          // An approval decided into a run that has since ended FAILED never
+          // runs; nor one whose run cannot be accounted for: its
+          // record is lost, trimmed or edited and this run does not provably
+          // continue the run that asked it, or another run took it up. Each
+          // is answered and never run, with no tool_denied (the reference's).
+          let unusable: string | null = null;
+          if (asked !== null && await live.approvalsEndedFailed(asked)) {
+            unusable = FAILED_RUN_APPROVAL_RESULT;
+          } else if (asked !== null && asked !== runId && !resolving) {
+            // This run takes the step's approvals up, durably, before it
+            // runs one of them: if it then ends failed, they end with it.
+            if (await live.approvalsUnaccounted(asked, runId, stepMark)) {
+              unusable = UNACCOUNTED_APPROVAL_RESULT;
+            } else {
+              await live.rememberResolving(runId, asked);
+              resolving = true;
+            }
+          }
+          if (unusable !== null) {
+            const entry = toolResultEntry(input, unusable);
+            steps?.toolResult(call.id, entry.result, { ok: false, code: 'approval_denied', refused: true });
+            resolved.push({ entry, at, started: false });
+            continue;
+          }
           // The started row, written only while the call is still open on its
           // step: a call a superseding write already answered (it was denied
           // as replaced while an earlier call ran) never runs.
@@ -2571,9 +2670,10 @@ export class AgentRuntime {
           }
           this.#toolDecision('tool_approved', live, runId, input, declared, 'person');
           called.push(call.name);
-          const invoked = await this.#runApproved(bounded, input, toolOffer);
+          const invoked = await this.#runApproved(bounded, input, child, toolOffer);
           steps?.toolResult(call.id, invoked.entry.result, invoked.outcome);
           resolved.push({ entry: invoked.entry, at, started: true });
+          if (invoked.revoked !== undefined) revoked = invoked.revoked;
         } else {
           // Denied, or never answered: either way not approved, and refused.
           this.#toolDecision('tool_denied', live, runId, input, declared, 'person');
@@ -2614,6 +2714,10 @@ export class AgentRuntime {
           return [own.length === 0 ? row : answeringStep(row, work.position)];
         },
       }));
+      // Thrown only once the step's outcomes are recorded: the calls
+      // that ran keep their results, and nothing is left open. The run fails
+      // here, before any further provider request.
+      if (revoked !== null) throw revoked;
       return bounded;
     };
 
@@ -2779,8 +2883,15 @@ export class AgentRuntime {
    * run or the authorizer now refuses it, would throw again on every later
    * send(), and the session could never move on. The approval stands, but the
    * call does not run.
+   *
+   * In a linked CHILD (`child`) a refusal also ends the run: the
+   * refusal is recorded the same way, and handed back as `revoked` for the
+   * caller to throw once the step's outcomes are written. The parent granted
+   * the child its tools; the refusal withdraws that grant, and is not a
+   * per-call decision the child's model may route around. A top-level run is
+   * unchanged.
    */
-  async #runApproved(offered: readonly HarnessTool[], call: LlmToolCall, toolOffer?: ToolOffer): Promise<Invoked> {
+  async #runApproved(offered: readonly HarnessTool[], call: LlmToolCall, child: boolean, toolOffer?: ToolOffer): Promise<Invoked> {
     if (!offered.some((tool) => tool.name === call.name)) {
       return {
         entry: toolResultEntry(call, `Not run: ${call.name} is not available to this run.`),
@@ -2792,7 +2903,8 @@ export class AgentRuntime {
       return await this.#invoke(offered, call, toolOffer);
     } catch (error) {
       if (error instanceof HarnessError && error.code === 'call_not_authorized') {
-        return { entry: toolResultEntry(call, `Not run: this call to ${call.name} is not authorized.`), outcome: REFUSED_CALL };
+        const entry = toolResultEntry(call, `Not run: this call to ${call.name} is not authorized.`);
+        return child ? { entry, outcome: REFUSED_CALL, revoked: error } : { entry, outcome: REFUSED_CALL };
       }
 
       throw error;

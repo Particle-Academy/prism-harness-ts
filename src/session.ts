@@ -10,7 +10,7 @@ import type { AppendLogStore, SessionStore } from './stores/session-store.js';
 import { StoreTaskSource } from './store-task-source.js';
 import type { StoreTaskSourceOptions } from './store-task-source.js';
 import { HarnessError } from './errors.js';
-import { Thread, forgetThreadSnapshot, warnUnconditioned } from './thread.js';
+import { Thread, forgetThreadSnapshot, takeParkedIn } from './thread.js';
 import { endedByStart, pausedApprovalIds, pendingApprovalIds, revocableApprovalIds, standingDecisions, stepRequests, storedBinding, supersededApprovals, unresolvedApprovalIds } from './thread-rows.js';
 import type { ThreadMessage } from './thread.js';
 import type { HarnessEvent } from './events.js';
@@ -452,6 +452,20 @@ export class Session {
     this.#assertWritable();
 
     return this.#lockStore.withLock(`${this.key()}:plan-advance`, callback, ttlSeconds, 0);
+  }
+
+  /**
+   * Whether this session is a subagent CHILD, linked beneath a parent.
+   *
+   * @internal Read by the runtime.
+   */
+  async isLinkedChild(): Promise<boolean> {
+    // The runner's address for a child, whatever was or was not saved with
+    // it (an earlier release saved less), else its DURABLE child records.
+    // Never a run context or a run slot: a host resuming a parked child
+    // supplies none, and is still resuming a child (the reference's
+    // Session::isLinkedChild()).
+    return this.scope.includes('::sub::') || (await this.childBinding()) !== null || (await this.childRefs()) !== null;
   }
 
   /**
@@ -955,7 +969,7 @@ export class Session {
    * order, and a run whose approvals the thread is still parked on is never
    * dropped: a resume that keeps failing must not forget the tree it resumes.
    */
-  async #rememberRunTree(id: string, tree: { session: string; run: string } | 'host' | 'none', depth: number, provisional = false): Promise<void> {
+  async #rememberRunTree(id: string, tree: { session: string; run: string } | 'host' | 'none', depth: number, provisional = false, continues: string | null = null): Promise<void> {
     this.#assertWritable();
     // Read before the lock: stale, it can only keep an extra entry or miss
     // pinning a run that parked a moment ago, which has the newest seq.
@@ -967,7 +981,22 @@ export class Session {
       const stored = (await this.#durable.get(name)) ?? {};
       const runs: JsonObject = isJsonObject(stored.runs) ? { ...stored.runs } : {};
       const seq = typeof stored.seq === 'number' && Number.isSafeInteger(stored.seq) ? stored.seq + 1 : 1;
-      runs[id] = provisional ? { tree, depth, seq, provisional: true } : { tree, depth, seq };
+      // MERGED into a record the run id already has: a run continued under
+      // its own id never drops its marks (`ended`, `resolves`,
+      // `resolved_by`, `continues`, `park_mark`, `park_offer`); a new
+      // `continues` replaces one, and only a provisional begin is provisional.
+      const known = runs[id];
+      const marks: JsonObject = {};
+      if (isJsonObject(known)) {
+        for (const [mark, value] of Object.entries(known)) {
+          if (!['tree', 'depth', 'seq', 'provisional'].includes(mark)) marks[mark] = value;
+        }
+      }
+      runs[id] = {
+        ...marks,
+        ...(provisional ? { tree, depth, seq, provisional: true } : { tree, depth, seq }),
+        ...(continues !== null ? { continues } : {}),
+      };
       const order = Object.keys(runs).map((runId) => {
         const entry = runs[runId];
 
@@ -975,8 +1004,23 @@ export class Session {
       }).sort((a, b) => b.at - a.at);
       const kept: JsonObject = {};
       let count = 0;
+      // One run that ended failed while resolving approvals the thread is
+      // still parked on is never dropped either, the NEWEST, ONE per
+      // parked run however many there are: its failed mark is what keeps
+      // those approvals from running on a later resume, and a flood of
+      // failed resolvers (forged or not) keeps the record bounded.
+      const pinned = new Set<string>();
+      const pinnedFor = new Set<string>();
       for (const { runId } of order) {
-        if (count < RUN_HISTORY || parked.has(runId)) {
+        const entry = runs[runId];
+        const resolves = isJsonObject(entry) && entry.ended === 'failed' && typeof entry.resolves === 'string' ? entry.resolves : null;
+        if (resolves !== null && parked.has(resolves) && !pinnedFor.has(resolves)) {
+          pinned.add(runId);
+          pinnedFor.add(resolves);
+        }
+      }
+      for (const { runId } of order) {
+        if (count < RUN_HISTORY || parked.has(runId) || pinned.has(runId)) {
           kept[runId] = runs[runId]!;
           count += 1;
         }
@@ -1060,10 +1104,25 @@ export class Session {
    * @param depth the depth it runs at, from the same decision
    */
   async beginRun(id: string, mode: string, provider: string, model: string, tree?: { session: string; run: string } | 'host' | 'none', depth?: number, provisional = false, tags: RunTags = {}, leaseSeconds = 300): Promise<this> {
+    // A run id a step the runtime wrote already names is never begun again,
+    // so its record never comes back without the marks that keep that
+    // step's approvals from running twice. The one exception is the parked
+    // run continued under its own id: the run the slot holds, stopped, and
+    // not failed.
+    if (await this.#namesRun(id) && !(await this.#continuesOwnParkedRun(id))) throw HarnessError.runIdTaken();
     // A runner start's run (G-387 round 9) is provisional until its task
     // row: it keeps the run the session had, which run() reads until then.
     const prior = provisional ? await this.#currentRun() : null;
-    if (tree !== undefined) await this.#rememberRunTree(id, typeof tree === 'object' ? { session: tree.session, run: tree.run } : tree, depth ?? 0, provisional);
+    // The run this one continues: the run the slot held, when that
+    // run had stopped. Read when an approval's run has no record left. A run
+    // parked on approvals stays `running` in this port (send() returns
+    // awaiting_approval without closing it), so the thread's paused step
+    // says it stopped.
+    const slot = (await this.state()).run;
+    const stopped = isJsonObject(slot) && typeof slot.id === 'string' && slot.id !== id
+      && (slot.status !== 'running' || (await this.#parkedRunIds()).includes(slot.id));
+    const continues = stopped && typeof slot.id === 'string' ? slot.id : null;
+    if (tree !== undefined) await this.#rememberRunTree(id, typeof tree === 'object' ? { session: tree.session, run: tree.run } : tree, depth ?? 0, provisional, continues);
     // The run ids this session issued (G-285), newest last, so cancel() can
     // tell one of its own earlier runs (`not-running`) from an id it never
     // issued (`refused`). Read from the stored state under its lock (G-472
@@ -1547,7 +1606,174 @@ export class Session {
   }
 
   async failRun(id: string, failure: string): Promise<this> {
-    return this.#finishRun(id, 'failed', { failure });
+    try {
+      await this.#finishRun(id, 'failed', { failure });
+    } finally {
+      // Kept DURABLY by run id beside its run tree: an approval
+      // decided into this run never runs on a later resume, whatever the
+      // thread kept of the failed run's own answers. Written only while the
+      // run still holds its lease, as its end is: a run another worker took
+      // over ends nothing of what that worker now owns.
+      await this.#updateRunRecord(id, { ended: 'failed' }, id);
+    }
+
+    return this;
+  }
+
+  /**
+   * Whether the approvals asked in run `askedRunId` were decided into a run
+   * that has since ended failed: the asking run itself, or a run that
+   * took up resolving them (rememberResolving()). Read from the durable run
+   * record, or from the run slot while it still holds that run.
+   *
+   * @internal Read by the runtime before an approved call runs.
+   */
+  async approvalsEndedFailed(askedRunId: string): Promise<boolean> {
+    const slot = (await this.state()).run;
+    if (isJsonObject(slot) && slot.id === askedRunId && slot.status === 'failed') return true;
+    for (const [runId, entry] of Object.entries(await this.#runRecords())) {
+      if (!isJsonObject(entry) || entry.ended !== 'failed') continue;
+      if (runId === askedRunId || entry.resolves === askedRunId) return true;
+    }
+
+    return false;
+  }
+
+  /**
+   * Whether the approvals asked in run `askedRunId` cannot be accounted for
+   * by run `runId`, about to run one, so it must not: the asking run
+   * has no record left and is not the run `runId` continues, or another run
+   * already took them up (and, the step still being open, did not finish
+   * them).
+   *
+   * @internal Read by the runtime before an approved call runs.
+   */
+  async approvalsUnaccounted(askedRunId: string, runId: string, step: { mark: string | null; stamped: boolean } | null = null): Promise<boolean> {
+    const runs = await this.#runRecords();
+    const asked = Object.hasOwn(runs, askedRunId) ? runs[askedRunId] : undefined;
+    // A step this build parked carries a mark the asking run's record must
+    // carry too; one it stamped but left unmarked is never legacy.
+    if (step !== null && step.stamped) {
+      if (step.mark === null || !isJsonObject(asked) || asked.park_mark !== step.mark) return true;
+    }
+    if (!isJsonObject(asked)) {
+      const current = Object.hasOwn(runs, runId) ? runs[runId] : undefined;
+
+      return !isJsonObject(current) || current.continues !== askedRunId;
+    }
+    const by = asked.resolved_by;
+
+    return typeof by === 'string' && by !== runId;
+  }
+
+  /**
+   * Record DURABLY, before it runs any of them, that run `runId` is
+   * resolving the approvals asked in run `askedRunId`, and on the asking run
+   * that `runId` took them up: if it then ends failed, those
+   * approvals end with it, and no other run takes them up.
+   *
+   * @internal Written by the runtime before an approved call runs.
+   */
+  async rememberResolving(runId: string, askedRunId: string): Promise<void> {
+    // Both written only while `runId` still holds its lease: a run another
+    // worker took over takes up nothing, and the approvals stay for that
+    // worker to resolve.
+    await this.#updateRunRecord(runId, { resolves: askedRunId }, runId);
+    await this.#updateRunRecord(askedRunId, { resolved_by: runId }, runId);
+  }
+
+  /** Whether a row the runtime wrote names run `id`: a run of this thread that has been. */
+  async #namesRun(id: string): Promise<boolean> {
+    // Read as part of a begin, a write: through the write-guarded accessor.
+    const thread = this.thread();
+    const entries = await thread.messages();
+    if (!entries.some((entry) => entry.runId === id)) return false;
+    const rows = await thread.readerRows();
+
+    return entries.some((entry, at) => entry.runId === id && rows[at]?.harness === true);
+  }
+
+  /**
+   * Whether beginning run `id` continues the parked run under its own id:
+   * the run the slot holds, stopped without failing (a run parked on
+   * approvals stays `running` in this port, so the thread's parked run counts
+   * as stopped), and not marked failed in its durable record.
+   */
+  async #continuesOwnParkedRun(id: string): Promise<boolean> {
+    const slot = (await this.state()).run;
+    if (!isJsonObject(slot) || slot.id !== id || slot.status === 'failed') return false;
+    if (slot.status === 'running' && !(await this.#parkedRunIds()).includes(id)) return false;
+    const entry = (await this.#runRecords())[id];
+
+    return !(isJsonObject(entry) && entry.ended === 'failed');
+  }
+
+  /**
+   * Record DURABLY the mark of the step run `runId` parked on, the same mark
+   * the step row carries, and the digest of the offer the parking write
+   * stored (offerDigest).
+   *
+   * Written only while `runId` is the run in the slot, still running, into
+   * the record its begin wrote: never a record that is gone, so a lost
+   * record is never recreated with a step's mark.
+   *
+   * @internal Written by the runtime when its own write parks.
+   */
+  async rememberParkMark(runId: string): Promise<void> {
+    // Taken from the write that parked, never from a caller: no public call
+    // sets or replaces either value.
+    const parked = takeParkedIn(runId);
+    if (parked === null) return;
+    const slot = (await this.state()).run;
+    if (!isJsonObject(slot) || slot.id !== runId || slot.status !== 'running') return;
+    const entry = (await this.#runRecords())[runId];
+    if (!isJsonObject(entry) || (entry.park_mark === parked.mark && entry.park_offer === parked.offer)) return;
+    await this.#updateRunRecord(runId, { park_mark: parked.mark, park_offer: parked.offer }, runId);
+  }
+
+  /**
+   * The park mark and offer digest run `askedRunId`'s durable record keeps,
+   * or null when the record does not hold that run.
+   *
+   * @internal Read by the runtime before an approved call runs.
+   */
+  async parkRecord(askedRunId: string): Promise<{ mark: string | null; offer: string | null } | null> {
+    const runs = await this.#runRecords();
+    const entry = Object.hasOwn(runs, askedRunId) ? runs[askedRunId] : undefined;
+    if (!isJsonObject(entry)) return null;
+
+    return {
+      mark: typeof entry.park_mark === 'string' ? entry.park_mark : null,
+      offer: typeof entry.park_offer === 'string' ? entry.park_offer : null,
+    };
+  }
+
+  async #runRecords(): Promise<JsonObject> {
+    const runs = ((await this.#durable.get(this.#runTreesKey())) ?? {}).runs;
+
+    return isJsonObject(runs) ? runs : {};
+  }
+
+  /**
+   * Merge `fields` into run `id`'s durable record, under the record's own
+   * lock. `asRun`: a write made as that run's own, landing only while the
+   * lease this Session object took for it (and every lease above it) still
+   * holds, as #changeState: checked by the store's putIfLease in the same
+   * step as the write, or just before it when the store has none. A run that
+   * lost its lease writes nothing and gets session_lock_lost.
+   */
+  async #updateRunRecord(id: string, fields: JsonObject, asRun?: string): Promise<void> {
+    this.#assertWritable();
+    const name = this.#runTreesKey();
+    const fence = asRun === undefined ? null : this.runFence(asRun);
+    await this.#durable.withLock(name, async () => {
+      const stored = (await this.#durable.get(name)) ?? {};
+      const runs: JsonObject = isJsonObject(stored.runs) ? { ...stored.runs } : {};
+      const seq = typeof stored.seq === 'number' && Number.isSafeInteger(stored.seq) ? stored.seq : 0;
+      const entry = runs[id];
+      runs[id] = { ...(isJsonObject(entry) ? entry : { tree: 'none', depth: 0, seq }), ...fields };
+      await writeAsRun(this.#durable, name, { seq, runs }, fence);
+    }, 10, 5);
   }
 
   /**
