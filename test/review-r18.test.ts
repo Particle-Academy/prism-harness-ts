@@ -96,7 +96,7 @@ describe('A3: ONE assignment of results to calls, for the readers and for what i
     await r.session.thread().record([result('x', 'echo', { d: 1 }, 'second')]);
     // The readers: row 1 answers A; row 2 is A's again (its own arguments); B is open.
     expect(stepAnswers(await r.session.thread().readerRows(), 1)).toEqual(['result', null]);
-    // G-540 (thr-0049): the readers give A the result computed for {d:9},
+    // thr-0049: the readers give A the result computed for {d:9},
     // which contradicts A's own arguments. Sent in order it would answer A
     // with another call's result, so the request is refused and nothing is
     // sent; nothing runs.

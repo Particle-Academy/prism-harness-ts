@@ -1489,7 +1489,7 @@ async function failure(c: Case): Promise<string | null> {
     await runCase(c);
     return null;
   } catch (error) {
-    // G-540 (ruling (i), reorder rule v2): a result a HOST recorded (the
+    // Reorder rule v2: a result a HOST recorded (the
     // forged insert) sits where the harness would not have written it. Where
     // its call's id repeats and the stored order cannot be put right by tool
     // name alone, it is sent in order against a call whose arguments it
@@ -1579,7 +1579,7 @@ describe('G-392 property: approval pairing invariants over generated steps', () 
   // (a) a gated call got no outcome, (b) a call got an extra repeated-id
   // denial, (c) a request paired with an ungated call.
   // 2483776628: the round-13 TS review's replay seed (G-403: a result dropped from the replay).
-  // 2502205312, 3684876195, 20341875: G-540 reorder rule v2 (a step the harness writes, sent; host-recorded results out of order, refused).
+  // 2502205312, 3684876195, 20341875: reorder rule v2 (a step the harness writes, sent; host-recorded results out of order, refused).
   it.each([2034523272, 232174035, 2060958372, 2483776628, 2502205312, 3684876195, 20341875])('regression seed %i', async (seed) => {
     const why = await failure(generate(seed));
     expect(why).toBeNull();

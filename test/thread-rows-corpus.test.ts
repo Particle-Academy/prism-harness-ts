@@ -253,7 +253,7 @@ describe('harness-thread-rows corpus', () => {
   it('is the whole suite, not a subset someone trimmed to green', () => {
     // 0.8.0 (round 18): thr-0042..thr-0053 added, thr-0020 changed (G-418); 5th edition: thr-0054..thr-0056;
     // 0.9.0: thr-0057..thr-0065 (G-472, a model call stored as what ran); thr-0066..thr-0069 (G-503).
-    // 0.10.0: thr-0070..thr-0080 (wire ids), thr-0018/0024/0049/0050/0052/0054/0055 changed (G-540).
+    // 0.10.0: thr-0070..thr-0080 (wire ids), thr-0018/0024/0049/0050/0052/0054/0055 changed (wire ids).
     expect(corpus.cases).toHaveLength(80);
   });
 

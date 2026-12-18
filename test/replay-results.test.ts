@@ -56,7 +56,7 @@ describe('G-403: the replay keeps a result for each call that shares an id', () 
 
       const sent = requests.at(-1)!.messages as JsonObject[];
       const results = sent.filter((row) => row.type === 'tool_result').flatMap((row) => row.tool_results as JsonObject[]);
-      // Sent under wire ids (G-540): a repeated id goes on the wire as <id>_<n>,
+      // Sent under wire ids: a repeated id goes on the wire as <id>_<n>,
       // and each result names the wire id of its own call.
       const seen = new Map<string, number>();
       const wire = calls.map((call) => {

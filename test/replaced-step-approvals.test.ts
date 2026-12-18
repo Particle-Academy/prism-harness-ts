@@ -224,7 +224,7 @@ describe('G-397: a parked step a later tool-call step replaced', () => {
     // the reader rows), where each step is answered in its own result run:
     // the later step's 'a' with ran:3, the replaced step's 'a' with its denial.
     const sent = requestView(await r.session.thread().readerRows());
-    // Each step's call is answered under the id it is SENT with (G-540: the
+    // Each step's call is answered under the id it is SENT with (the
     // later step's reused 'a' goes on the wire as a_1).
     const answerFor = (n: number): unknown[] => sent.flatMap((row, at) => {
       const own = row.type === 'assistant' ? (row.tool_calls as JsonObject[]).find((call) => (call.arguments as JsonObject).n === n) : undefined;
@@ -361,7 +361,7 @@ describe("G-397: a step's own results are counted through the end of the thread"
     expect(await replacedFor(r.session, 1)).toBe(1);
     expect(await outcomesOf(r.session, 3)).toEqual([]);
     expect(await outcomesOf(r.session, 4)).toEqual([REPEATED]);
-    // G-540: the forged result, which the readers give the later step's
+    // The forged result, which the readers give the later step's
     // first call, carries another call's arguments. Sent in order it would
     // answer that call with another's result, so the request is refused and
     // nothing is sent.
