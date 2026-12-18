@@ -1181,7 +1181,7 @@ export class Session {
         return 'ok';
       }
       if (run.status === 'awaiting_tool' && !requested) {
-        // Waiting on tools that outlast its turn (G-391.6 A): no process runs
+        // Waiting on tools that outlast its turn: no process runs
         // it, so it is settled here. Its pending calls end with a fixed text,
         // and it never resumes.
         await this.#recordCancel(runId);
@@ -1196,7 +1196,7 @@ export class Session {
         return 'ok';
       }
       if (!requested && await this.endedHolding(runId)) {
-        // A run that ENDED while its step was held (G-391.6 A): only its
+        // A run that ENDED while its step was held: only its
         // held tools are cancelled, decided again under the SESSION lock
         // (AgentRuntime.cancelHeldTools), where no completion or new turn
         // can interleave. Nothing is written here.
@@ -1748,7 +1748,7 @@ export class Session {
   /**
    * Whether run `id` ENDED (failed or completed, as stored) while its step
    * is still held on tools that outlast its turn, with neither the run nor
-   * its held tools cancelled yet (G-391.6 A). Read without a lock: the
+   * its held tools cancelled yet. Read without a lock: the
    * runtime decides again under the session lock.
    *
    * @internal
@@ -2093,7 +2093,7 @@ export class Session {
    * lock is not re-entrant).
    *
    * Decided from the STORED state, under its lock, and written only while
-   * the run still holds its lease (G-472 W2b F2): a run that lost its lease
+   * the run still holds its lease: a run that lost its lease
    * writes nothing, so it never ends the run another worker began, and a
    * cancelled end is no exception.
    */
@@ -2105,10 +2105,10 @@ export class Session {
       // A run that is not the one in flight does not overwrite it. A late worker
       // reporting on a superseded run would otherwise mark the live one finished.
       if (current !== null && current.id !== id) return null;
-      // Nor does a runner start that never recorded its task row (G-387
-      // round 9): it stays absent, and the run before it stays current.
+      // Nor does a runner start that never recorded its task row: it
+      // stays absent, and the run before it stays current.
       if (current === null && isJsonObject(state.run) && state.run.id === id && Object.hasOwn(state.run, 'provisional')) return null;
-      // A run the reaper ended (G-391.5) is never overwritten: a worker that
+      // A run the reaper ended is never overwritten: a worker that
       // wakes after it was reaped no longer owns its run.
       if (current !== null && isJsonObject(current.reaped)) throw HarnessError.sessionLockLost();
       const details = requested ? { failure: 'cancelled', ended_as: status } : extra;
@@ -2122,7 +2122,7 @@ export class Session {
 
   /** What follows a run's end, outside the cancel lock. */
   async #afterRunEnd(id: string): Promise<void> {
-    // No longer a candidate for the reaper (G-391.5).
+    // No longer a candidate for the reaper.
     if (this.#runOwners.enabled()) await RunIndex.remove(this.#rawDurable, this.key(), id);
 
     // G-360: when the run is over, the plan reads the thread it left: the
@@ -2347,7 +2347,7 @@ function leaseRecord(token: string, runs: Record<string, number>): JsonObject {
 }
 
 /**
- * The actor a completing call names (G-391.6 A): only a METADATA context's
+ * The actor a completing call names: only a METADATA context's
  * non-empty actor, never `host` (the reserved value that names nobody), and
  * never a run's own context, which carries the actor of the turn it runs.
  */

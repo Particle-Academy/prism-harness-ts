@@ -294,7 +294,7 @@ export interface RunAwaitingTool extends HarnessAgentTag {
 }
 
 /**
- * A held call settled and its result is recorded (G-391.6 A): once per held
+ * A held call settled and its result is recorded: once per held
  * call, when the step that held it is recorded and every durable decision
  * about it (the step, a cancel, the run's end, the resume) is made.
  *

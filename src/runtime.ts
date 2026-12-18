@@ -630,7 +630,7 @@ export class AgentRuntime {
   }
 
   /**
-   * Settle every pending call past its deadline as expired (G-391.6 A); see
+   * Settle every pending call past its deadline as expired; see
    * `Session.expirePendingTools()`. Each call it expires is attributed to
    * `actor` (the host's when null), and a turn that resumes runs as it.
    *
@@ -658,7 +658,7 @@ export class AgentRuntime {
 
   /**
    * Settle the pending calls of run `runId`, which a person cancelled while
-   * it waited on them (G-391.6 A, F3), under the session lock: each settles
+   * it waited on them, under the session lock: each settles
    * with the interrupted text, the step is recorded, held tasks go back and
    * the run ends `cancelled`. It never resumes. A busy session throws
    * `session_locked`; the cancel flag is durable, so the next completion,
@@ -2707,7 +2707,7 @@ export class AgentRuntime {
     // calls' deadlines. A claim anyone else holds is not this run's to hold.
     await session.tasks({ now: () => this.pendingNow() }).holdClaimed(runId, awaiting[0]!.toolCallId, Math.max(...awaiting.map((call) => call.deadlineAt)), claimsOfThisTurn());
     await session.awaitTool(runId, called);
-    // Cancelled while its step ran (F3; G-285's cancel of a running run): the
+    // Cancelled while its step ran (the durable cancel of a running run): the
     // cancel lock turned its end `cancelled`. Its calls settle now, as
     // cancelled, and it never resumes; the caller's catch announces
     // run.cancelled instead of run.awaiting_tool, as for any cancelled end.
@@ -3525,7 +3525,7 @@ async function assertNotAwaitingTool(session: Session, now: () => number, cancel
   const refused = await session.changePendingTools(async (record): Promise<{ record: JsonObject | null | undefined; value: 'refused' | null }> => {
     if (record === null) return { record: undefined, value: null };
     // A cancelled run's record answered late completions until now: nothing
-    // waits on it, and the next request drops it (READY R2), once its run is
+    // waits on it, and the next request drops it, once its run is
     // ended, if a settle before this one could not end it.
     if (record.cancelled === true) {
       await endCancelledWaiting(session, record);

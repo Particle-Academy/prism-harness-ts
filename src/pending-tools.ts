@@ -38,7 +38,7 @@ export const CANCELLED_TEXT = INTERRUPTED_RESULT;
 export const CANCEL_REFUSED = 'Not run: the run was cancelled.';
 
 /**
- * Who settled a call when no actor was named (G-391.6 A): a completion
+ * Who settled a call when no actor was named: a completion
  * without one, a cancel, or an expiry a request found. It names nobody.
  */
 export const HOST_ACTOR = 'host';
