@@ -20,7 +20,7 @@
 - A listener that throws is reported like any other, and the request is still
   sent.
 
-### Added: prompt caching as intent (G-391.2)
+### Added: prompt caching as intent
 
 - `CachePolicy` and the mode keys `cache`, `sensitive` and `context_position`.
   A malformed declaration is refused (`mode_malformed`); a session may narrow
