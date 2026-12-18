@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-### Added: a blank end_turn is asked again, bounded, and otherwise ends `empty` (G-391.3)
+### Added: a blank end_turn is asked again, bounded, and otherwise ends `empty`
 
 - A step that ends cleanly with nothing visible in it (no text outside a fixed
   12-codepoint set, no tool call, no document) is blank. The run sends the
