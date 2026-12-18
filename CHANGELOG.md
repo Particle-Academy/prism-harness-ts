@@ -42,6 +42,11 @@
   before its turn begins, leaves the run `awaiting_tool` and emits
   `run.resume_left_for_host` (`runId`, `turnId`, `reason`); the host continues
   it with an empty-prompt send. `RunResumeLeftForHost` is exported.
+- A turn that resumes on its own is checked again in the same locks as the
+  run lease it takes, and writes nothing when the session moved on since its
+  tools settled (another run, a message after its step, an approval or a
+  pending call open); a run still waiting is then left for the host. While
+  it holds its lease, a new message on the session is refused `run_live`.
 - `fallback_backoff_ms` is capped at 5000. `thread().clear()` is refused while a
   call is pending.
 - A run that loses its session lease after its pending tool started, but

@@ -417,7 +417,16 @@ interface Stepping {
   locked?: boolean;
   /** True when this turn should mix `plan_updated` steps in itself (G-360); a decision stream watches before its decision steps. */
   watchPlan?: boolean;
+  /**
+   * The held run this turn resumes after its tools settled: checked again in
+   * the same locks as the run lease the turn takes, which no new message may
+   * join while the turn runs.
+   */
+  afterTool?: ResumeTarget;
 }
+
+/** A resume after settled tools whose run moved on: refused, nothing written. */
+class StaleResume extends Error {}
 
 /** A tool call's result as recorded, and how it ended. */
 interface Invoked {
@@ -835,6 +844,12 @@ export class AgentRuntime {
         await this.#resumeTurn(live, target, actor);
       });
     } catch (error) {
+      // The run moved on after the check above: nothing was written. If it
+      // still waits on its tools, as stored, the host is told.
+      if (error instanceof StaleResume) {
+        await this.#announceResumeLeft(session, target, error);
+        return;
+      }
       try {
         process.emitWarning(`prism-harness could not resume a turn after its pending tool settled: ${failureName(error)}.`);
       } catch {
@@ -874,7 +889,7 @@ export class AgentRuntime {
     let context = new RunContext(ledger, new RunBudget(stored.maxSteps, stored.maxCostUsd, stored.maxSeconds, stored.maxOutputTokensPerCall),
       null, 0, { actor, turnId: stored.turnId });
     if (stored.fallback !== null) context = context.withFallback(stored.fallback);
-    await this.#turn(session, '', stored.tools, context, [], undefined, { ...this.#observerStepping(context), runId, locked: true });
+    await this.#turn(session, '', stored.tools, context, [], undefined, { ...this.#observerStepping(context), runId, locked: true, afterTool: target });
   }
 
   /**
@@ -1816,7 +1831,9 @@ export class AgentRuntime {
       // A runner start's child lease is nested under the lease of the run
       // that started it (and so on to the root).
       const parentFence = start?.fence ?? null;
-      const taken = await session.takeRunLease(runId, holdTtl, clock(), prompt === '' && started === null, clock, parentFence);
+      const afterTool = stepping?.afterTool;
+      const taken = await session.takeRunLease(runId, holdTtl, clock(), prompt === '' && started === null, clock, parentFence,
+        afterTool === undefined ? null : { guard: () => stillResumable(session, afterTool) });
       lease = taken;
       const ownFence: RunWriteFence = { session, token: taken, runId, clock, parent: parentFence };
       runFence = ownFence;
@@ -3930,6 +3947,24 @@ function dueCalls(record: JsonObject, now: number, cancelled: boolean, expirer: 
  * `already_done`; it never resumes. Otherwise the record goes, and the run
  * resumes when its step asked no person and its context was stored whole.
  */
+/**
+ * Whether the held run `target` may still be resumed, read in the locks its
+ * resumed turn takes its run lease in: it is the session's run, still
+ * awaiting its tools as stored and not cancelled; no pending call is left;
+ * the last step in the thread is its own, with no message after it and no
+ * approval open. Otherwise StaleResume, with nothing written.
+ */
+async function stillResumable(session: Session, target: ResumeTarget): Promise<void> {
+  if (await session.runStatus(target.runId) !== 'awaiting_tool' || await session.cancelRequestedFor(target.runId)) throw new StaleResume();
+  if (await session.pendingToolRecord() !== null) throw new StaleResume();
+  const { rows, runIds } = await session.thread().heldRows();
+  let last = -1;
+  for (let at = rows.length - 1; at >= 0; at -= 1) if (rows[at]!.type === 'assistant') { last = at; break; }
+  if (last === -1 || runIds[last] !== target.runId) throw new StaleResume();
+  if (rows.slice(last + 1).some((row) => row.type === 'user')) throw new StaleResume();
+  if (pendingApprovalIds(rows).length > 0 || unresolvedApprovalIds(rows).length > 0) throw new StaleResume();
+}
+
 async function settleIfDone(session: Session, record: JsonObject, now: () => number, cancelled?: CancelledListener, opened?: () => void): Promise<{ record: JsonObject | null; resume: ResumeTarget | null }> {
   if (!recordCalls(record).every(callSettled) || typeof record.step_position !== 'number') return { record, resume: null };
   const runtime = session.planRuntime();

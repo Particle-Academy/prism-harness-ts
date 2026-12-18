@@ -311,6 +311,10 @@ export class HarnessError extends Error {
   }
 
   /** Names no session, run or thread key: a tool can put an error's text in front of the model. */
+  static runLiveBeside(): HarnessError {
+    return new HarnessError('run_live', 'This turn may not start (run_live): a resumed turn on its session is still live.');
+  }
+
   static runLive(): HarnessError {
     return new HarnessError('run_live', 'This run may not resume (run_live): another run on its session is still live.');
   }

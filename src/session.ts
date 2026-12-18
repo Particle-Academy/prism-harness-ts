@@ -1884,8 +1884,13 @@ export class Session {
    * refused with run_live, writing nothing. Once every entry has lapsed (or
    * after a reaper's bump) the next run takes a NEW token, so every run still
    * holding the old one finds its writes refused.
+   *
+   * `exclusive` (a turn resumed after its held tools settled): its `guard`
+   * runs inside these locks and refuses by throwing, and while its entry is
+   * live no new message joins: it is refused with run_live, writing nothing.
    */
-  async takeRunLease(runId: string, seconds: number, now: number, resume: boolean, clock: () => number = systemSeconds, parent: RunWriteFence | null = null): Promise<string> {
+  async takeRunLease(runId: string, seconds: number, now: number, resume: boolean, clock: () => number = systemSeconds, parent: RunWriteFence | null = null,
+    exclusive: { guard: () => Promise<void> } | null = null): Promise<string> {
     // Under the THREAD lock too: a run's own write checks its fence inside
     // that lock, so a takeover (a new token) waits for a write already past
     // its fence, and the lease never changes hands in the middle of one.
@@ -1894,9 +1899,16 @@ export class Session {
       // it is another worker resuming the same parked run right now.
       const live = record === null ? {} : liveRuns(record.runs, now, resume ? null : runId);
       if (resume && Object.keys(live).length > 0) throw HarnessError.runLive();
+      // A turn no new message may join holds its entry: refused, nothing written.
+      const held = record === null ? [] : record.exclusive.filter((id) => Object.hasOwn(live, id));
+      if (held.length > 0) throw HarnessError.runLiveBeside();
+      // An exclusive turn's own check, in the same locks as the lease it
+      // takes: whatever was written before it is in the thread now, and no
+      // new message can begin beside it once its entry is written.
+      if (exclusive !== null) await exclusive.guard();
       const token = record !== null && Object.keys(live).length > 0 ? record.token : randomBytes(16).toString('hex');
       await this.#mirrorLease(token);
-      return { record: leaseRecord(token, { ...live, [runId]: now + seconds }), value: token };
+      return { record: leaseRecord(token, { ...live, [runId]: now + seconds }, exclusive === null ? held : [...held, runId]), value: token };
     }));
     // A subagent child's lease is nested under its parent's (`parent`, the
     // fence of the run that started it): it is held only while every lease
@@ -2015,7 +2027,7 @@ export class Session {
   async renewRunLease(runId: string, token: string, seconds: number, now: number): Promise<void> {
     await this.#withLease(async (record) => {
       if (record === null || !ownsUnexpired(record, token, runId, now)) throw HarnessError.sessionLockLost();
-      return { record: leaseRecord(token, { ...liveRuns(record.runs, now, runId), [runId]: now + seconds }), value: undefined };
+      return { record: leaseRecord(token, { ...liveRuns(record.runs, now, runId), [runId]: now + seconds }, record.exclusive), value: undefined };
     });
   }
 
@@ -2084,7 +2096,7 @@ export class Session {
     await this.#withLease(async (record) => {
       if (record === null || record.token !== token || !Object.hasOwn(record.runs, runId)) return { record: null, value: undefined };
       const { [runId]: _ended, ...rest } = record.runs;
-      return { record: Object.keys(rest).length === 0 ? 'forget' : leaseRecord(token, rest), value: undefined };
+      return { record: Object.keys(rest).length === 0 ? 'forget' : leaseRecord(token, rest, record.exclusive), value: undefined };
     });
   }
 
@@ -2458,7 +2470,12 @@ export function inOwnTurnScope<T>(body: () => T): T {
 }
 
 /** A run lease record as stored (Session.takeRunLease). A reaper's bump has a token and no runs. */
-interface Lease { token: string; runs: Record<string, number> }
+/**
+ * `exclusive`: the runs whose entry no new message may join (a turn resumed
+ * after its held tools settled): while one is live, a new message is
+ * refused with run_live.
+ */
+interface Lease { token: string; runs: Record<string, number>; exclusive: string[] }
 
 function parseLease(value: JsonObject | null): Lease | null {
   if (value === null || typeof value.token !== 'string') return null;
@@ -2466,7 +2483,8 @@ function parseLease(value: JsonObject | null): Lease | null {
   if (isJsonObject(value.runs)) {
     for (const [id, until] of Object.entries(value.runs)) if (typeof until === 'number' && Number.isFinite(until)) runs[id] = until;
   }
-  return { token: value.token, runs };
+  const exclusive = Array.isArray(value.exclusive) ? value.exclusive.filter((id): id is string => typeof id === 'string') : [];
+  return { token: value.token, runs, exclusive };
 }
 
 /** Every entry but `except`'s that is still unexpired at `now`. */
@@ -2484,8 +2502,10 @@ function systemSeconds(): number {
   return Math.floor(Date.now() / 1000);
 }
 
-function leaseRecord(token: string, runs: Record<string, number>): JsonObject {
-  return { token, until: Math.max(...Object.values(runs)), runs };
+function leaseRecord(token: string, runs: Record<string, number>, exclusive: readonly string[] = []): JsonObject {
+  // Kept only for a run that still has an entry.
+  const kept = [...new Set(exclusive)].filter((id) => Object.hasOwn(runs, id));
+  return { token, until: Math.max(...Object.values(runs)), runs, ...(kept.length === 0 ? {} : { exclusive: kept }) };
 }
 
 /**

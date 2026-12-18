@@ -1023,6 +1023,14 @@ await session.completeTool(capability, reportText, RunContext.metadata(null, wor
   empty-prompt send. That turn runs under the context you give it, not the
   held run's stored offer, caps or settling actor, so pass the context you
   want it to have.
+- **The resumed turn runs alone.** It is checked again in the same locks as
+  the run lease it takes: the run must still be the session's, awaiting its
+  tools and not cancelled, with no pending call, its own step last in the
+  thread, no message after it and no approval open. Otherwise nothing is
+  written, and when the run still waits, `run.resume_left_for_host` is
+  emitted. While the resumed turn holds its lease, a new message on the
+  session is refused with `run_live`, writing nothing; send it again once the
+  turn has ended.
 - **Who completed it is yours to say.** `completeTool(capability, output,
   context)` and `expirePendingTools(context)` take an optional `RunContext`,
   and the call is attributed to its `actor`: authenticate the caller and pass

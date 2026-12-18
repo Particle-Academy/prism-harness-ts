@@ -367,6 +367,19 @@ export class Thread {
   }
 
   /**
+   * Every stored row as the readers take them, and the run that recorded
+   * each, read from the store: never the turn's snapshot, and without taking
+   * the thread lock, which the caller already holds (a check made in the same
+   * lock as the write it guards). @internal
+   */
+  async heldRows(): Promise<{ rows: JsonObject[]; runIds: (string | null)[] }> {
+    const store = this.store;
+    const entries = supportsAppendLog(store) ? ((await store.readLog(this.key)) ?? (await this.#stored())) : await this.#stored();
+
+    return { rows: this.#view(entries), runIds: runs(entries) };
+  }
+
+  /**
    * Every stored row as the readers take them, read INSIDE the thread lock and
    * never from the turn's snapshot, so a write already queued when it is
    * called (a listener's or a host's, made while the run was stopping) has

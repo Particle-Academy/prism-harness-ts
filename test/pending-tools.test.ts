@@ -2009,6 +2009,22 @@ describe('a new message beside a resumed turn', () => {
     expect(thread.at(-1)).toBe('assistant:Report written.');
   });
 
+  it('a host row written after the re-check: the resume writes nothing and is left for the host', async () => {
+    const r = new Rig();
+    r.queue.push(r.calls(['write_doc', 'call_w']), { text: 'Stale resume.', finishReason: 'stop' });
+    const held = await r.runtime.send(r.session(), 'Write the report');
+    afterRecheck(r, async () => { await r.session().thread().record([{ type: 'user', content: 'host note' }]); });
+    const warned = vi.spyOn(process, 'emitWarning').mockImplementation(() => {});
+
+    expect(await r.session().completeTool(r.capabilities[0]!, 'doc written')).toBe('ok');
+
+    expect(r.requests).toHaveLength(1);
+    expect((await rows(r)).at(-1)).toBe('user:host note');
+    expect(await r.session().runStatus(held.runId)).toBe('awaiting_tool');
+    expect(r.events.filter((event) => event.type === 'run.resume_left_for_host')).toEqual([expect.objectContaining({ runId: held.runId })]);
+    expect(warned).not.toHaveBeenCalled();
+  });
+
   it('a new message after the resumed turn ended runs as usual', async () => {
     const r = new Rig();
     r.queue.push(r.calls(['write_doc', 'call_w']), { text: 'Report written.', finishReason: 'stop' }, { text: 'Next.', finishReason: 'stop' });
