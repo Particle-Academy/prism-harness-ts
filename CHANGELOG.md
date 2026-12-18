@@ -16,7 +16,9 @@
 - The `complete_task` tool still calls a task source's own `release()` when a
   subclass of `StoreTaskSource` overrides it, or the source is of another
   kind; that call runs while the run's lease, and every lease above it, is
-  held.
+  held, under their locks. Keep such a `release()` short: those locks last
+  10 seconds, and while it runs, renewals and fenced writes on those leases
+  wait for it.
 - A subagent start refused because the calling run lost its lease ends that
   run with `session_lock_lost` instead of becoming a tool result. A plan tool
   whose write is refused returns the refusal as its result.

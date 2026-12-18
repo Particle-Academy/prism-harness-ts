@@ -426,6 +426,42 @@ describe('the model\'s task tool, against a task source of the host\'s own', () 
     expect((await store.find(task.id()))?.state()).toBe('claimed');
   });
 
+  it('the source\'s release runs under the run\'s lease lock: a retake started inside it waits until it has returned', async () => {
+    let calls = 0;
+    const w = rig(async () => (calls++ === 0
+      ? { text: '', finishReason: 'tool_calls', toolCalls: [{ id: 't1', name: 'complete_task', arguments: { outcome: 'done' } }] }
+      : { text: 'after', finishReason: 'stop' }));
+    const a = w.make('A');
+    const store = a.session().tasks();
+    await store.add('do it');
+    const task = (await store.claim('w-1'))!;
+    const leaseKey = `${a.session().key()}:lease`;
+    let retaken = false;
+    let retakenDuringRelease: boolean | null = null;
+    let retaking: Promise<void> | null = null;
+    const source = {
+      claim: (worker: string, leaseSeconds?: number) => store.claim(worker, leaseSeconds),
+      find: (id: string) => store.find(id),
+      release: async (t: AgentTask, worker: string, outcome: TaskOutcome) => {
+        // Another worker starts a retake of this run's lease, as a takeover
+        // does (under the lease lock), while the release is in flight.
+        retaking = w.ephemeral.withLock(`${leaseKey}-lock`, async () => {
+          await w.ephemeral.put(leaseKey, { token: 'b'.repeat(32), until: w.clock.now + TTL, runs: { run_b: w.clock.now + TTL } });
+        }).then(() => { retaken = true; });
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        retakenDuringRelease = retaken;
+        await store.release(t, worker, outcome);
+      },
+    } as unknown as AgentTaskSource;
+    toolsOf(a).registerFactory('complete_task', agentCompletionTool({ source, task, worker: 'w-1', authorizer: w.authorizer() }));
+
+    await outcome(a.runtime.send(a.session(), 'from A'));
+    await retaking;
+    expect(retakenDuringRelease).toBe(false);
+    expect(retaken).toBe(true);
+    expect((await store.find(task.id()))?.state()).toBe('done');
+  });
+
   it('control: with the lease held the source\'s release closes the task once', async () => {
     let calls = 0;
     const w = rig(async () => (calls++ === 0
