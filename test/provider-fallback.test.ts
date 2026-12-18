@@ -47,7 +47,7 @@ const PRICING = {
 /** The fake key each provider's own credentials resolve to, by provider: a host client's own resolution. */
 const KEYS: Record<string, string> = { anthropic: 'fake-anthropic-key-PRIMARY', openai: 'fake-openai-key-SECONDARY' };
 
-type Reply = LlmResponse | Error | ((request: LlmRequest) => LlmResponse | Error);
+type Reply = LlmResponse | Error | ((request: LlmRequest) => LlmResponse | Error | Promise<LlmResponse | Error>);
 
 class Wire {
   readonly sent: { request: LlmRequest; key: string }[] = [];
@@ -72,7 +72,7 @@ class Wire {
     this.sent.push({ request, key: KEYS[request.provider] ?? 'none' });
     const next = this.replies.get(request.model)?.shift();
     if (next === undefined) throw new Error(`No scripted reply for ${request.model}`);
-    const value = typeof next === 'function' ? next(request) : next;
+    const value = typeof next === 'function' ? await next(request) : next;
     if (value instanceof Error) throw value;
     return value;
   };
@@ -93,8 +93,11 @@ class Rig {
   readonly runtime: AgentRuntime;
   readonly harness: PrismHarness;
   readonly durable = new Store('durable');
+  readonly ephemeralStore = new Store('volatile');
   /** What the tick tool throws after it has run, when set. */
   tickError: Error | null = null;
+  /** Awaited inside each wait between attempts. */
+  onWait: (() => Promise<void>) | null = null;
 
   constructor(mode: ModeConfig, config: RuntimeConfig = {}, baseUrl?: (provider: string) => string | null) {
     const events = new HarnessEvents();
@@ -106,10 +109,10 @@ class Rig {
       modes, tools, events, client: this.wire.client,
       config: { pricing: PRICING, ...config },
       limitWindows: this.windows,
-      fallbackTimer: { wait: async (ms: number) => { this.waits.push(ms); } },
+      fallbackTimer: { wait: async (ms: number) => { this.waits.push(ms); await this.onWait?.(); } },
       ...(baseUrl === undefined ? {} : { providerBaseUrl: baseUrl }),
     });
-    const durable = this.durable, ephemeral = new Store('volatile');
+    const durable = this.durable, ephemeral = this.ephemeralStore;
     this.harness = new PrismHarness({ drivers: { ephemeral: () => ephemeral, durable: () => durable }, stores: { ephemeral: 'ephemeral', durable: 'durable' }, runtime: this.runtime });
   }
 
@@ -548,6 +551,57 @@ describe('G-391.6 B: sequential provider fallback', () => {
     r.wire.reply('claude-a', () => { run.ledger.cancel('host stop'); return failure; });
 
     await expect(r.runtime.send(r.session(), 'go', undefined, run)).rejects.toBe(failure);
+    expect(r.wire.models()).toEqual(['claude-a']);
+  });
+
+  it('never falls back after a cancel from another process during the failing attempt', async () => {
+    const r = new Rig(withChain([{ provider: 'openai', model: 'gpt-a' }, { provider: 'openai', model: 'gpt-b' }]));
+    const failure = overloaded();
+    let outcome = '';
+    // Another process: its own Session object over the same stores, writing only the durable flag.
+    r.wire.reply('claude-a', async () => {
+      const other = r.session();
+      outcome = await other.cancel((await other.run())!.id);
+      return failure;
+    });
+
+    await expect(r.runtime.send(r.session(), 'go')).rejects.toBeDefined();
+
+    expect(outcome).toBe('ok');
+    expect(r.wire.models()).toEqual(['claude-a']);
+    expect(r.of('run.fell_back')).toEqual([]);
+  });
+
+  it('a cancel from another process during the wait between attempts makes no further attempt', async () => {
+    const r = new Rig(withChain([{ provider: 'openai', model: 'gpt-a' }]), { fallback_backoff_ms: 250 });
+    r.wire.reply('claude-a', overloaded()).reply('gpt-a', text('ok'));
+    let outcome = '';
+    r.onWait = async () => {
+      const other = r.session();
+      outcome = await other.cancel((await other.run())!.id);
+    };
+
+    await expect(r.runtime.send(r.session(), 'go')).rejects.toBeDefined();
+
+    expect(r.waits).toEqual([250]);
+    expect(outcome).toBe('ok');
+    expect(r.wire.models()).toEqual(['claude-a']);
+  });
+
+  it('a run whose lease another worker took during the failing attempt makes no further attempt', async () => {
+    const r = new Rig(withChain([{ provider: 'openai', model: 'gpt-a' }]));
+    r.wire.reply('claude-a', async () => {
+      // Another worker takes the session over: the lease's token changes.
+      const key = `${r.session().key()}:lease`;
+      for (const store of [r.durable, r.ephemeralStore]) {
+        const lease = await store.get(key);
+        if (lease !== null) await store.put(key, { ...lease, token: 'f'.repeat(32) });
+      }
+      return overloaded();
+    }).reply('gpt-a', text('ok'));
+
+    await expect(r.runtime.send(r.session(), 'go')).rejects.toMatchObject({ code: 'session_lock_lost' });
+
     expect(r.wire.models()).toEqual(['claude-a']);
   });
 

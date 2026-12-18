@@ -57,6 +57,12 @@ class Store extends MemorySessionStore {
   failThreadOnce = false;
   /** Called once, after the next read of the pending record (another process interleaving there). */
   afterPendingRead: (() => Promise<void>) | null = null;
+  /** Awaited before each lock is taken, by key (another process acting between two locks). */
+  beforeLock: ((key: string) => Promise<void>) | null = null;
+  override async withLock<T>(key: string, callback: () => T | Promise<T>, ttlSeconds?: number, waitSeconds?: number): Promise<T> {
+    await this.beforeLock?.(key);
+    return super.withLock(key, callback, ttlSeconds, waitSeconds);
+  }
   override async get(key: string): Promise<JsonObject | null> {
     const value = await super.get(key);
     if (this.afterPendingRead !== null && key.endsWith(':pending-tools')) {
@@ -96,6 +102,8 @@ class Rig {
   clock = 1_800_000_000;
   writer: WriterOptions = {};
   stop: (() => void | Promise<void>) | null = null;
+  /** Awaited inside each model call, by its index, before it answers. */
+  onRequest: ((index: number) => Promise<void>) | null = null;
   readonly runtime: AgentRuntime;
   readonly harness: PrismHarness;
 
@@ -127,7 +135,9 @@ class Rig {
       now: () => this.clock,
       client: async (request) => {
         this.requests.push(request);
-        return this.queue.shift() ?? { text: 'Done.', finishReason: 'stop' };
+        const reply = this.queue.shift() ?? { text: 'Done.', finishReason: 'stop' };
+        await this.onRequest?.(this.requests.length - 1);
+        return reply;
       },
     });
     const durable = this.durable, ephemeral = this.ephemeral;
@@ -1492,5 +1502,104 @@ describe('the run reaper and a run waiting on its tools', () => {
     expect(r.of('run.reaped')).toEqual([]);
     expect(r.of('run.suspect')).toEqual([]);
     expect(await RunIndex.all(r.durable)).toEqual({});
+  });
+});
+
+describe('a resumed turn and the session lock', () => {
+  /** Let every other pending promise run as far as it can. */
+  const settle = async (): Promise<void> => { for (let turn = 0; turn < 50; turn += 1) await new Promise((resolve) => setImmediate(resolve)); };
+
+  /** The thread's rows, as role and text, in order. */
+  const rows = async (r: Rig): Promise<string[]> => (await r.session().thread().messages())
+    .map((entry) => `${String(entry.message.type)}:${typeof entry.message.content === 'string' ? entry.message.content : ''}`);
+
+  // Every turn that holds the session lock (a stream, a decision) waits for
+  // the resumed turn, entered through completeTool() and expirePendingTools().
+  it.each([['completeTool'], ['expirePendingTools']])('a streamed turn started while %s resumes the turn waits for it, or is refused session_locked; the resume is unaffected', async (entry) => {
+    const r = new Rig();
+    r.queue.push(r.calls(['write_doc', 'call_w']), { text: 'Report written.', finishReason: 'stop' }, { text: 'Second answer.', finishReason: 'stop' });
+    await r.runtime.send(r.session(), 'Write the report');
+    let concurrent: Promise<string> | null = null;
+    r.onRequest = async (index) => {
+      if (index !== 1) return;
+      concurrent = (async () => {
+        for await (const _step of r.runtime.streamSteps(r.session(), 'new message')) { /* drained */ }
+      })().then(() => 'ok', (error: { code?: string }) => error.code ?? 'threw');
+      await settle();
+    };
+
+    if (entry === 'completeTool') {
+      expect(await r.session().completeTool(r.capabilities[0]!, 'doc written')).toBe('ok');
+    } else {
+      r.clock += 901;
+      expect(await r.session().expirePendingTools()).toBe(1);
+    }
+    const outcome = await concurrent!;
+
+    const thread = await rows(r);
+    const resumed = thread.indexOf('assistant:Report written.');
+    expect(resumed).toBeGreaterThan(-1);
+    if (outcome === 'session_locked') {
+      expect(thread).not.toContain('user:new message');
+    } else {
+      expect(outcome).toBe('ok');
+      // Strictly after the resumed turn: its message and answer follow the resume's reply.
+      expect(thread.indexOf('user:new message')).toBeGreaterThan(resumed);
+      expect(thread.indexOf('assistant:Second answer.')).toBeGreaterThan(resumed);
+    }
+  });
+
+  /**
+   * Run `act` once, as another process, between the completion's settle and
+   * the resume: at the first session-lock acquisition after the pending
+   * record is gone.
+   */
+  const betweenSettleAndResume = (r: Rig, act: () => Promise<void>): void => {
+    const key = r.session().key();
+    let done = false;
+    const hook = async (lockKey: string): Promise<void> => {
+      if (done || lockKey !== key || (await r.durable.get(`${key}:pending-tools`)) !== null) return;
+      done = true;
+      await act();
+    };
+    r.durable.beforeLock = hook;
+    r.ephemeral.beforeLock = hook;
+  };
+
+  it('a cancel that lands between the settle and the resume: the turn never resumes', async () => {
+    const r = new Rig();
+    r.queue.push(r.calls(['write_doc', 'call_w']), { text: 'Report written.', finishReason: 'stop' });
+    const response = await r.runtime.send(r.session(), 'Write the report');
+    const started = r.of('run.started').length;
+    let cancelled = '';
+    betweenSettleAndResume(r, async () => { cancelled = await cancelCurrent(r.session()); });
+    const warned = vi.spyOn(process, 'emitWarning').mockImplementation(() => {});
+
+    expect(await r.session().completeTool(r.capabilities[0]!, 'doc written')).toBe('ok');
+
+    expect(cancelled).toBe('ok');
+    expect(r.requests).toHaveLength(1);
+    expect(r.of('run.started')).toHaveLength(started);
+    expect((await r.session().run())?.id).toBe(response.runId);
+    expect(await r.session().runStatus(response.runId)).toBe('awaiting_tool');
+    // Not a failed resume: nothing is reported.
+    expect(warned).not.toHaveBeenCalled();
+  });
+
+  it('a run another worker began between the settle and the resume: the waiting run never resumes over it', async () => {
+    const r = new Rig();
+    r.queue.push(r.calls(['write_doc', 'call_w']), { text: 'Report written.', finishReason: 'stop' });
+    await r.runtime.send(r.session(), 'Write the report');
+    const started = r.of('run.started').length;
+    const OTHER = '00000000-0000-4000-8000-000000000001';
+    betweenSettleAndResume(r, async () => { await r.session().beginRun(OTHER, 'chat', 'anthropic', 'claude-a'); });
+    const warned = vi.spyOn(process, 'emitWarning').mockImplementation(() => {});
+
+    expect(await r.session().completeTool(r.capabilities[0]!, 'doc written')).toBe('ok');
+
+    expect(r.requests).toHaveLength(1);
+    expect(r.of('run.started')).toHaveLength(started);
+    expect((await r.session().run())?.id).toBe(OTHER);
+    expect(warned).not.toHaveBeenCalled();
   });
 });
