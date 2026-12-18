@@ -101,6 +101,13 @@ describe('a result whose JSON form drops or nulls part of it', () => {
     ['Infinity', () => [Number.POSITIVE_INFINITY]],
     ['a Map', () => ({ m: new Map([['k', 1]]) })],
     ['a Set', () => new Set([1])],
+    // Text that is not well-formed (a lone surrogate) has no UTF-8 form: the
+    // reference records such output as the tool failing.
+    ['a string with a lone high surrogate', () => 'bad\ud800'],
+    ['a string with a lone low surrogate', () => '\udc00 tail'],
+    ['a lone surrogate in a nested string', () => ({ a: ['ok', { b: 'x\ud83d' }] })],
+    ['a lone surrogate in an object key', () => ({ ['k\udfff']: 1 })],
+    ['a lone surrogate in what a toJSON returns', () => ({ a: { toJSON: () => '\ud800' } })],
   ] as [string, () => unknown][]) {
     it(`${label}: the tool failing with the fixed text, stored and sent alike; the run continues`, async () => {
       const r = rig([], { B: make }, calls('B'));
@@ -133,6 +140,9 @@ describe('results with a faithful JSON form are unchanged', () => {
     ['an undefined property inside an array', () => [{ b: undefined, c: 1 }], '[{"c":1}]'],
     ['an undefined property of what a toJSON returns', () => ({ a: { toJSON: () => ({ x: undefined, y: 2 }) } }), '{"a":{"y":2}}'],
     ['a property whose toJSON returns undefined', () => ({ a: { toJSON: () => undefined }, b: 1 }), '{"b":1}'],
+    // A surrogate PAIR is well-formed text (an emoji), kept as it is.
+    ['a string with a surrogate pair', () => 'ok \ud83d\ude00', 'ok \ud83d\ude00'],
+    ['a surrogate pair nested, and in a key', () => ({ ['\ud83d\ude00']: ['\ud83d\ude00'] }), '{"\ud83d\ude00":["\ud83d\ude00"]}'],
   ] as [string, () => unknown, string][]) {
     it(`${label}: recorded as its JSON text, ok`, async () => {
       const r = rig([], { B: make }, calls('B'));
