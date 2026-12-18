@@ -126,6 +126,7 @@ describe('a result whose JSON form drops or nulls part of it', () => {
     ['a WeakMap', () => ({ w: new WeakMap() })],
     ['a WeakSet', () => ({ w: new WeakSet() })],
     ['a Map with its Symbol.toStringTag overridden', () => ({ m: Object.defineProperty(new Map([['k', 1]]), Symbol.toStringTag, { value: 'Object' }) })],
+    ['a Uint8Array with its Symbol.toStringTag overridden', () => ({ u: Object.defineProperty(Uint8Array.from([1, 2]), Symbol.toStringTag, { value: 'Object' }) })],
     ['an Error with its Symbol.toStringTag overridden', () => ({ e: new (class extends Error { get [Symbol.toStringTag]() { return 'Object'; } })('boom') })],
     // From another realm, where `instanceof` against this realm's built-ins is false.
     ['an Error from another realm', () => ({ e: runInNewContext("new Error('boom')") })],
