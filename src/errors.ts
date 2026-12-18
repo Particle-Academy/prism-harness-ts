@@ -181,6 +181,8 @@ export interface HarnessErrorOptions {
 
 /** The lease-loss errors the harness itself raised (HarnessError.isLeaseLost). */
 const LEASE_LOST = new WeakSet<object>();
+/** Lease losses a subagent start raised for the run that called it (endsCallingRun). */
+const ENDS_CALLING_RUN = new WeakSet<object>();
 
 export class HarnessError extends Error {
   readonly code: HarnessErrorCode;
@@ -285,9 +287,12 @@ export class HarnessError extends Error {
       'offer_probe_required: a step that asks for approval needs the runtime to record which of its tools are offered. Register it: new PrismHarness({ ..., runtime }). Nothing was written.');
   }
 
-  /** The reference's text, exactly. */
-  static sessionLockLost(): HarnessError {
-    const error = new HarnessError('session_lock_lost', 'session_lock_lost: the harness run no longer owns the session lock.');
+  /**
+   * The reference's text, exactly. `cause` is the failure the run was
+   * handling when its write was refused, kept so it is never lost.
+   */
+  static sessionLockLost(cause?: unknown): HarnessError {
+    const error = new HarnessError('session_lock_lost', 'session_lock_lost: the harness run no longer owns the session lock.', cause === undefined ? {} : { cause });
     LEASE_LOST.add(error);
     return error;
   }
@@ -300,6 +305,21 @@ export class HarnessError extends Error {
    */
   static isLeaseLost(error: unknown): boolean {
     return typeof error === 'object' && error !== null && LEASE_LOST.has(error);
+  }
+
+  /**
+   * Mark the harness's own lease loss as one a subagent start raised because
+   * the run calling it lost its lease: the call then ends that run with this
+   * error (and its cause) instead of becoming a tool result. @internal
+   */
+  static endingCallingRun(error: HarnessError): HarnessError {
+    if (LEASE_LOST.has(error)) ENDS_CALLING_RUN.add(error);
+    return error;
+  }
+
+  /** Whether `error` was marked by endingCallingRun(). @internal */
+  static endsCallingRun(error: unknown): boolean {
+    return typeof error === 'object' && error !== null && ENDS_CALLING_RUN.has(error);
   }
 
   /** Names no session, run or thread key: a tool can put an error's text in front of the model. */

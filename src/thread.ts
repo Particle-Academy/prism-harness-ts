@@ -236,7 +236,11 @@ export class Thread {
     // A write its caller fenced (a decision, under the session lock): the
     // same conditioned write, against the fence the caller took.
     const given = options.fence;
-    const fence: RunFence | undefined = runFence ?? (given === undefined ? undefined : {
+    // A fence given for a run this worker fences (a person's message the
+    // runtime delivers at a step boundary) gets that run's own checks: its
+    // entry unexpired, and every lease above it held.
+    const registered = given !== undefined && runId !== null ? runFences.get(fenceKey(runId, given.token)) : undefined;
+    const fence: RunFence | undefined = runFence ?? registered ?? (given === undefined ? undefined : {
       lease: given,
       check: async () => { if ((await store.get(given.key))?.token !== given.token) throw HarnessError.sessionLockLost(); },
     });
@@ -248,13 +252,20 @@ export class Thread {
     // itself as a window; the host is told once (warnUnconditioned).
     const owned = async (conditioned: ((leaseKey: string, token: string) => Promise<boolean>) | undefined, plain: () => Promise<void>): Promise<void> => {
       if (fence === undefined) return plain();
-      if (conditioned !== undefined) {
-        if (!(await conditioned(fence.lease.key, fence.lease.token))) throw HarnessError.sessionLockLost();
-        return;
-      }
-      warnUnconditioned(store);
-      await fence.check();
-      await plain();
+      // The lease is asserted (its run's entry unexpired, for a run's fence)
+      // immediately before the store's conditioned write, which then catches
+      // a takeover atomically through the token. A subagent child's write is
+      // made while every lease above its own is held (`hold`).
+      const write = async (): Promise<void> => {
+        await fence.check();
+        if (conditioned !== undefined) {
+          if (!(await conditioned(fence.lease.key, fence.lease.token))) throw HarnessError.sessionLockLost();
+          return;
+        }
+        warnUnconditioned(store);
+        await plain();
+      };
+      await (fence.hold === undefined ? write() : fence.hold(write));
     };
     const forced = inRun !== null && options.supersede === true;
     const build = inRun !== null ? options.build : undefined;
@@ -537,6 +548,8 @@ export function recordingInRun<T>(runId: string, record: () => T): T {
 interface RunFence {
   check: () => Promise<void>;
   lease: { key: string; token: string };
+  /** Runs the check and the write while every lease above the run's is held (a subagent child's). */
+  hold?: <T>(work: () => Promise<T>) => Promise<T>;
 }
 
 const runFences = new Map<string, RunFence>();
@@ -547,8 +560,8 @@ const runFences = new Map<string, RunFence>();
  * called. @internal Called by the runtime for each turn, with the run lease
  * it took.
  */
-export function fenceRun(runId: string, check: () => Promise<void>, lease: { key: string; token: string }): () => void {
-  const fence: RunFence = { check, lease };
+export function fenceRun(runId: string, check: () => Promise<void>, lease: { key: string; token: string }, hold?: <T>(work: () => Promise<T>) => Promise<T>): () => void {
+  const fence: RunFence = hold === undefined ? { check, lease } : { check, lease, hold };
   const key = fenceKey(runId, lease.token);
   runFences.set(key, fence);
   return () => { if (runFences.get(key) === fence) runFences.delete(key); };
