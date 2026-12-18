@@ -533,8 +533,8 @@ export function turnSteps(rows: readonly JsonObject[]): number {
  * #106 and #107): replayView(), with each assistant row a host recorded (not
  * the runtime: `harness` is not true on its reader row) stripped of provider
  * content that is not its own (withoutHostToolItems), and every row a host
- * recorded stripped of provider tool calls and results that are not its own
- * (withoutForeignProviderTools). Rows the runtime wrote
+ * recorded stripped of every provider tool call and result
+ * (withoutProviderTools). Rows the runtime wrote
  * are sent byte for byte as stored; the stored rows never change.
  *
  * @internal
@@ -542,80 +542,31 @@ export function turnSteps(rows: readonly JsonObject[]): number {
 function requestView$(rows: readonly JsonObject[]): JsonObject[] {
   return threadView(withoutRepeatedItemIds(placedRows(rows).filter((row) => !isNoRow(row)).map((row) => {
     if (row.harness === true) return row;
-    const own = withoutForeignProviderTools(row);
+    const own = withoutProviderTools(row);
     return own.type === 'assistant' ? withoutHostToolItems(own) : own;
   })));
 }
 
-/** The provider tool keys a prism client replays from a row's additional_content as given. */
+/** The provider tool keys a prism client replays from a row's additional_content as given: never sent from a host row. */
 const PROVIDER_TOOL_KEYS = ['provider_tool_calls', 'provider_tool_results'] as const;
 
 /**
- * A host row (any type) with only the provider tool content of its OWN calls.
- * Everything is judged on its JSON form, taken once, and the judged form is
- * what is sent: each `provider_tool_calls` and `provider_tool_results` entry,
- * and the id and name of each of the row's tool calls (stepCalls()), are
- * serialised once; an entry that cannot be serialised is dropped. Each own
- * call claims at most one entry of each kind, as withoutForeignContent()
- * counts each call once: a `provider_tool_calls` entry is kept when its id and
- * name are those of an own call, a `provider_tool_results` entry when its
- * tool_use_id is an own call's id, and an id that appears more than once among
- * the own calls, the provider tool calls or the provider tool results keeps no
- * entry at all. A row with no tool calls (a note, a user row) keeps none. A
- * key left with no entry is dropped; every other key is kept. Rows the runtime
- * wrote never come here.
+ * A host row (any type) without provider tool content: its
+ * `additional_content` is sent with no `provider_tool_calls` and no
+ * `provider_tool_results`, whatever its own calls are; every other key is
+ * kept. Read once from a copy, and with no `toJSON` of the host's left on the
+ * copy or the row, so what is sent cannot put either key back when it is
+ * serialised. Rows the runtime wrote never come here.
  */
-function withoutForeignProviderTools(row: JsonObject): JsonObject {
+function withoutProviderTools(row: JsonObject): JsonObject {
   if (!isObject(row.additional_content)) return row;
   const additional = row.additional_content;
   if (!PROVIDER_TOOL_KEYS.some((key) => Object.hasOwn(additional, key)) && typeof additional.toJSON !== 'function') return row;
   const kept: JsonObject = { ...additional };
-  const rawCalls = kept.provider_tool_calls;
-  const rawResults = kept.provider_tool_results;
-  delete kept.provider_tool_calls;
-  delete kept.provider_tool_results;
+  for (const key of PROVIDER_TOOL_KEYS) delete kept[key];
   if (typeof kept.toJSON === 'function') delete kept.toJSON;
-  const calls = isToolStep(row) ? jsonForms(row.tool_calls).filter(isObject) : [];
-  const owned = once(calls.map((call) => nonEmpty(call.id)));
-  const own = new Map(calls.filter((call) => owned.has(nonEmpty(call.id) ?? '')).map((call) => [call.id as string, text(call.name)]));
-  const toolCallForms = jsonForms(rawCalls).filter(isObject);
-  const toolResultForms = jsonForms(rawResults).filter(isObject);
-  const singleCalls = once(toolCallForms.map((entry) => nonEmpty(entry.id)));
-  const singleResults = once(toolResultForms.map((entry) => nonEmpty(entry.tool_use_id)));
-  const toolCalls = toolCallForms.filter((entry) => {
-    const id = nonEmpty(entry.id);
-    return id !== null && singleCalls.has(id) && own.get(id) === text(entry.name);
-  });
-  const toolResults = toolResultForms.filter((entry) => {
-    const id = nonEmpty(entry.tool_use_id);
-    return id !== null && singleResults.has(id) && own.has(id);
-  });
-  if (toolCalls.length > 0) kept.provider_tool_calls = toolCalls;
-  if (toolResults.length > 0) kept.provider_tool_results = toolResults;
-  const { toJSON: _toJSON, ...rest } = row;
-  return { ...(typeof _toJSON === 'function' ? rest : row), additional_content: kept };
-}
-
-/** Each entry of `value` (when it is an array) as its JSON form, read once; an entry that cannot be serialised is left out. */
-function jsonForms(value: JsonValue | undefined): JsonValue[] {
-  if (!Array.isArray(value)) return [];
-  const forms: JsonValue[] = [];
-  for (const entry of Array.from(value)) {
-    try {
-      const serialised = JSON.stringify(entry);
-      if (typeof serialised === 'string') forms.push(JSON.parse(serialised) as JsonValue);
-    } catch {
-      // Not serialisable: not sent.
-    }
-  }
-  return forms;
-}
-
-/** The non-null ids that appear exactly once in `ids`. */
-function once(ids: readonly (string | null)[]): Set<string> {
-  const counts = new Map<string, number>();
-  for (const id of ids) if (id !== null) counts.set(id, (counts.get(id) ?? 0) + 1);
-  return new Set([...counts].filter(([, count]) => count === 1).map(([id]) => id));
+  const { toJSON: rowToJSON, ...rest } = row;
+  return { ...(typeof rowToJSON === 'function' ? rest : row), additional_content: kept };
 }
 
 /**

@@ -2,17 +2,12 @@
 
 ## Unreleased
 
-### Changed: a host row sends only provider tool content that belongs to its own calls
+### Changed: provider tool content on rows the host recorded is not replayed
 
-- A row a host records is sent with `additional_content.provider_tool_calls`
-  and `provider_tool_results` entries only when they belong to one of that
-  row's own tool calls (a call by id and name, a result by `tool_use_id`).
-  Rows the runtime wrote are sent as recorded; stored rows never change.
-- Each of the row's calls keeps at most one provider tool call and one
-  provider tool result; an id that appears more than once keeps no entry.
-- The entries and the row's call ids and names are judged on their JSON form,
-  read once, and that form is what is sent; an entry that cannot be
-  serialised is left out.
+- A row a host records is sent without `additional_content.provider_tool_calls`
+  and `provider_tool_results`, whatever its own tool calls are; every other key
+  is kept. Rows the runtime wrote are sent as recorded; stored rows never
+  change.
 
 ### Changed: a run's own durable writes are fenced by its lease
 
