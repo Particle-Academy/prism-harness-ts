@@ -109,6 +109,32 @@ describe('a result whose JSON form drops or nulls part of it', () => {
     ['a lone surrogate in an object key', () => ({ ['k\udfff']: 1 })],
     ['a lone surrogate in what a toJSON returns', () => ({ a: { toJSON: () => '\ud800' } })],
     ['a lone surrogate in a String object', () => ({ a: new String('\ud800') })], // eslint-disable-line no-new-wrappers
+    // Built-ins whose state JSON.stringify cannot see: written as `{}`, an
+    // index map, or `null`, none of which is the value.
+    ['an Error', () => ({ e: new Error('boom') })],
+    ['an Error subclass with its own field', () => ({ e: new (class extends Error { code = 'E1'; })('boom') })],
+    ['a RegExp', () => ({ r: /x/ })],
+    ['an ArrayBuffer', () => ({ b: new ArrayBuffer(2) })],
+    ['a SharedArrayBuffer', () => ({ b: new SharedArrayBuffer(2) })],
+    ['a DataView', () => ({ v: new DataView(new ArrayBuffer(2)) })],
+    ['a Uint8Array', () => ({ u: Uint8Array.from([1, 2]) })],
+    ['a Float64Array', () => [new Float64Array([0.5])]],
+    ['a Promise', () => ({ p: Promise.resolve(1) })],
+    ['a WeakRef', () => ({ w: new WeakRef({}) })],
+    ['a FinalizationRegistry', () => ({ f: new FinalizationRegistry(() => undefined) })],
+    ['a WeakMap', () => ({ w: new WeakMap() })],
+    ['a WeakSet', () => ({ w: new WeakSet() })],
+    ['a Map with its Symbol.toStringTag overridden', () => ({ m: Object.assign(new Map([['k', 1]]), { [Symbol.toStringTag]: 'Object' }) })],
+    ['an Error with its Symbol.toStringTag overridden', () => ({ e: new (class extends Error { get [Symbol.toStringTag]() { return 'Object'; } })('boom') })],
+    ['an invalid Date', () => ({ at: new Date(Number.NaN) })],
+    ['an invalid Date at the top level', () => new Date(Number.NaN)],
+    ['an invalid Date in an array', () => [new Date(0), new Date(Number.NaN)]],
+    // A property keyed by a Symbol is left out of the JSON form.
+    ['a Symbol-keyed property', () => ({ a: 1, [Symbol('s')]: 2 })],
+    ['a Symbol-keyed property two levels deep', () => ({ a: [{ b: 1, [Symbol('s')]: 2 }] })],
+    // A boxed primitive is written through the same conversion JSON uses.
+    ['a Number object whose Symbol.toPrimitive gives NaN', () => ({ n: new (class extends Number { [Symbol.toPrimitive]() { return Number.NaN; } })(1) })],
+    ['a String object whose Symbol.toPrimitive gives a lone surrogate', () => ({ s: new (class extends String { [Symbol.toPrimitive]() { return '\ud800'; } })('ok') })],
   ] as [string, () => unknown][]) {
     it(`${label}: the tool failing with the fixed text, stored and sent alike; the run continues`, async () => {
       const r = rig([], { B: make }, calls('B'));
@@ -134,6 +160,14 @@ describe('results with a faithful JSON form are unchanged', () => {
     ['an object with an array', () => ({ a: [1, 'x', null, true], b: { c: -0.5 } }), '{"a":[1,"x",null,true],"b":{"c":-0.5}}'],
     ['a Date (toJSON)', () => ({ at: new Date(0) }), '{"at":"1970-01-01T00:00:00.000Z"}'],
     ['a class instance', () => new (class { a = 1; })(), '{"a":1}'],
+    ['a valid Date at the top level', () => new Date(0), '"1970-01-01T00:00:00.000Z"'],
+    ['a plain object', () => ({ k: 'v', n: 1 }), '{"k":"v","n":1}'],
+    ['a Number object', () => ({ n: new Number(3) }), '{"n":3}'], // eslint-disable-line no-new-wrappers
+    ['a String object', () => ({ s: new String('s') }), '{"s":"s"}'], // eslint-disable-line no-new-wrappers
+    ['a Boolean object', () => [new Boolean(false)], '[false]'], // eslint-disable-line no-new-wrappers
+    ['a Number object whose Symbol.toPrimitive gives a finite number', () => ({ n: new (class extends Number { [Symbol.toPrimitive]() { return 7; } })(1) }), '{"n":7}'],
+    ['a non-enumerable Symbol-keyed property', () => Object.defineProperty({ a: 1 }, Symbol('s'), { value: 2, enumerable: false }), '{"a":1}'],
+    ['an Error with a toJSON', () => ({ e: Object.assign(new Error('x'), { toJSON(this: Error) { return { message: this.message }; } }) }), '{"e":{"message":"x"}}'],
     ['the same object twice (not a cycle)', () => { const shared = { v: 1 }; return [shared, shared]; }, '[{"v":1},{"v":1}]'],
     // An object property whose value is undefined is left out, as JSON.stringify writes it.
     ['an undefined object property', () => ({ name: 'n', note: undefined }), '{"name":"n"}'],
