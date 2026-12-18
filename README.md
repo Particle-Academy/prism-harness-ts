@@ -1120,8 +1120,11 @@ await harness.beatWorkers();
 ```
 
 Each run records its owner when it begins: the installation id, host, pid, the process's start
-identity, a lease id, and when its lease ends (the agent's `lock_ttl`, default 300 s). The
-reaper ends a run only when **all** of these hold: it is still `running` and **this
+identity, a lease id, and when its lease ends (the agent's `lock_ttl`, default 300 s). Each
+renewal of the run's lease moves that end forward too, in the same step and only while the
+lease is still the run's own and unexpired, so a run that keeps renewing is live to the reaper
+however long it runs; a renewal never shortens it and never writes a run record that is not
+that run's, running. The reaper ends a run only when **all** of these hold: it is still `running` and **this
 installation's**; it is **not parked** on a person's decision (a parked run here reads
 `running`, and is never reaped); its lease ended more than `skewMargin` (30 s) ago on the
 reaper's clock; there is a **positive death signal** (on the reaper's own host, the recorded

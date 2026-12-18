@@ -2022,13 +2022,51 @@ export class Session {
    * its own entry is unexpired at `now`. Otherwise it throws
    * session_lock_lost and writes nothing: a lapsed lease is never brought
    * back, whether or not another worker took it since. `seconds` is the ttl
-   * the lease was taken with. @internal
+   * the lease was taken with.
+   *
+   * On an installation that reaps, the same renewal extends the owner the
+   * run recorded (`run.owner.lease_until`, which the run reaper judges
+   * liveness from) to `seconds` past the owner's own clock, never shortening
+   * it and keeping its lease id: inside the lease's lock, after the check
+   * above, and only on a running record of `runId` that carries an owner. It
+   * updates that record and never creates one. The run state's lock is taken
+   * first, then the lease's, the order every write of the run state takes
+   * them in. @internal
    */
   async renewRunLease(runId: string, token: string, seconds: number, now: number): Promise<void> {
-    await this.#withLease(async (record) => {
+    const renew = (): Promise<void> => this.#withLease(async (record) => {
       if (record === null || !ownsUnexpired(record, token, runId, now)) throw HarnessError.sessionLockLost();
+      if (this.#runOwners.enabled()) await this.#extendOwner(runId, token, seconds);
       return { record: leaseRecord(token, { ...liveRuns(record.runs, now, runId), [runId]: now + seconds }, record.exclusive), value: undefined };
     });
+    if (!this.#runOwners.enabled()) return renew();
+    await this.#ephemeral.withLock(this.#ephemeralKey(), renew, 10, 5);
+  }
+
+  /**
+   * Extend `runId`'s recorded owner, the caller holding the run state's lock
+   * and the lease's lock with the lease found to be `token`'s and unexpired.
+   * A store whose condition for the lease is its mirror is written
+   * conditioned on that mirror; the lease record's own store is written
+   * plainly, its lock already held here. Anything other than a running
+   * record of `runId` with an owner is left as it is.
+   */
+  async #extendOwner(runId: string, token: string, seconds: number): Promise<void> {
+    const name = this.#ephemeralKey();
+    const state = await this.#ephemeral.get(name);
+    const run = state !== null && isJsonObject(state.run) ? state.run : null;
+    if (run === null || run.id !== runId || run.status !== 'running' || !isJsonObject(run.owner)) return;
+    const current = run.owner.lease_until;
+    const until = Math.max(typeof current === 'number' ? current : 0, this.#runOwners.leaseUntil(seconds));
+    if (until === current) return;
+    const next: JsonObject = { ...state, run: { ...run, owner: { ...run.owner, lease_until: until } } };
+    const condition = this.leaseConditionIn(this.#ephemeral);
+    if (condition !== null && condition !== this.#leaseKey() && this.#ephemeral.putIfLease !== undefined) {
+      if (!(await this.#ephemeral.putIfLease(name, next, condition, token, this.#ttlSeconds))) throw HarnessError.sessionLockLost();
+    } else {
+      await this.#ephemeral.put(name, next, this.#ttlSeconds);
+    }
+    this.#cachedState = next;
   }
 
   /**
