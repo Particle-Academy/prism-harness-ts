@@ -16,9 +16,9 @@ const sentRows = (rows: JsonObject[]): JsonObject[] => withWireIds(resultsInCall
  */
 
 const FILE = new URL('./fixtures/harness-wire-id-vectors.json', import.meta.url);
-// prism-parity a64493f, line endings as LF. The `responses`
+// prism-parity b56c175, line endings as LF. The `responses`
 // and `mistral` sections are core's (raw provider items), not the request view's.
-const PINNED = 'b150e1c0d599e49b34e85e44d297124f6e0faf46f992deeb97cf0cf521cf8c90';
+const PINNED = 'bdee1b7cc8288d02e3c1d475a34e41729fef68c2d6e51753f7625bbd347ab8ee';
 
 interface Call { id: string; name?: string; arguments?: JsonObject; call_id?: string }
 interface Message { role: 'user' | 'assistant' | 'tool_results'; content?: string; tool_calls?: Call[]; content_blocks?: JsonObject[]; output_items?: JsonObject[]; results?: { id: string; name?: string; arguments?: JsonObject; call_id?: string; content: string }[] }
