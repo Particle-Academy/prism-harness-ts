@@ -13,6 +13,10 @@
   step settles, the release of a start's holds). A run that lost its lease
   writes nothing and is refused `session_lock_lost`. Holds a run takes are not
   fenced. A host's own writes are not fenced.
+- The `complete_task` tool still calls a task source's own `release()` when a
+  subclass of `StoreTaskSource` overrides it, or the source is of another
+  kind; that call runs while the run's lease, and every lease above it, is
+  held.
 - A subagent start refused because the calling run lost its lease ends that
   run with `session_lock_lost` instead of becoming a tool result. A plan tool
   whose write is refused returns the refusal as its result.
