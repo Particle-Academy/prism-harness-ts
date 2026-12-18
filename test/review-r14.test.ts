@@ -330,7 +330,10 @@ describe('item 1: a supersede while an approved call is running (PR1, PR2)', () 
         during = await r.session().thread().record([row]).then(() => 'recorded', code);
         count = (await r.rows()).length;
       };
-      await r.runtime.send(r.session(), '');
+      // Round 18 (Lane C A16): a host STEP with an open call is a newer step
+      // that waits: the run takes no further model step (parked_elsewhere).
+      const resumed = await r.runtime.send(r.session(), '').then(() => 'ok', code);
+      expect(resumed).toBe(kind === 'assistant_tool_step' ? 'parked_elsewhere' : 'ok');
       expect(during).toBe('recorded');
 
       const rows = await r.rows();
