@@ -483,12 +483,14 @@ identity (its id or its result id), whatever the item's type, so two items
 with one label never share a fate. Such an item keeps only its identity keys
 (`type`, `id`, `call_id`, `name`, `status`, `tool_use_id`) as written when
 their value is text, and the
-argument field its exact type carries as `"]"`: `input` on a `tool_use`,
-`server_tool_use` or `mcp_tool_use` block, `arguments` on a `function_call`
-item. Every other key of it is dropped, at any depth. An object that names the
+argument field its exact type carries as `"]"`: `input` on a `tool_use`
+block, `arguments` on a `function_call` item. Every other key of it is
+dropped, at any depth. A `server_tool_use` or `mcp_tool_use` block naming a
+refused call, or an item naming one whose `name` is not text, is not stored
+at all, and neither is the result paired with it. An object that names the
 call anywhere in `additional_content`, inside a wrapper or under any other
 key, is stored the same way, and a call named beside a refused one in such an
-object is refused with it. Provider state is judged in the JSON form it is
+object is refused with it. Every row is judged in the JSON form it is
 stored in, taken once: a `toJSON`, a getter or a class instance counts as what
 it serialises to, and a value that cannot be serialised is refused before
 anything is stored. A usable call's string arguments are stored

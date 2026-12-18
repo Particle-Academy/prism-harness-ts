@@ -2,6 +2,7 @@ import type { JsonObject, JsonValue } from './json.js';
 import { createHash } from 'node:crypto';
 import { UNUSABLE_ARGUMENTS_RECORD, phpArgumentsJson, usableArguments } from './tool-arguments.js';
 import { canonicalJson } from './tool-policy.js';
+import { HarnessError } from './errors.js';
 
 /**
  * The rows a run writes to a thread, in the shape the PHP reference stores.
@@ -181,14 +182,19 @@ export function assistantRow(
   };
 }
 
+/** The keys a refused call's row keeps besides its id, name, arguments and flag: the row's own shape. */
+const CALL_ROW_KEYS = ['result_id', 'reasoning_id', 'reasoning_summary'] as const;
+
 /**
  * A call whose arguments are unusable, as it is recorded and viewed (round 18,
  * thr-0055): UNUSABLE_ARGUMENTS_RECORD in place of its arguments, flagged
- * `arguments_malformed: true`, its other keys in place. @internal
+ * `arguments_malformed: true`, with its result and reasoning ids in place.
+ * Any other key on it is not kept. @internal
  */
 export function unusableCallRecord(call: ToolCallRow): ToolCallRow {
-  const { id, name, arguments: _arguments, arguments_malformed: _flag, ...rest } = call;
-  return { id, name, arguments: UNUSABLE_ARGUMENTS_RECORD, arguments_malformed: true, ...rest } as unknown as ToolCallRow;
+  const out: Record<string, unknown> = { id: call.id, name: call.name, arguments: UNUSABLE_ARGUMENTS_RECORD, arguments_malformed: true };
+  for (const key of Object.keys(call)) if ((CALL_ROW_KEYS as readonly string[]).includes(key)) out[key] = (call as Record<string, unknown>)[key];
+  return out as unknown as ToolCallRow;
 }
 
 /**
@@ -395,16 +401,34 @@ function objectsIn(value: JsonValue, depth: number): { object: JsonObject; depth
 
 /**
  * The one argument field kept on a refused call's item, as the marker, by
- * the item's type matched exactly: `input` on an Anthropic tool_use,
- * server_tool_use or mcp_tool_use block, `arguments` on a Responses
- * function_call item. An item of any other type keeps no argument field.
+ * the item's type matched exactly: `input` on an Anthropic tool_use block,
+ * `arguments` on a Responses function_call item. An item of any other type
+ * keeps no argument field.
  */
 const SEALED_FIELD_OF: ReadonlyMap<string, string> = new Map([
   ['tool_use', 'input'],
-  ['server_tool_use', 'input'],
-  ['mcp_tool_use', 'input'],
   ['function_call', 'arguments'],
 ]);
+
+/**
+ * The item types, matched exactly, that are not stored at all when they name
+ * a refused call: a server or MCP tool use, which the provider replays only
+ * beside its result. Their paired result is left out with them.
+ */
+const DROPPED_TYPES: ReadonlySet<string> = new Set(['server_tool_use', 'mcp_tool_use']);
+
+/** What sealValue() returns for a value that is not stored at all. */
+const DROP: unique symbol = Symbol('not stored');
+
+/**
+ * Whether an object naming a refused call is left out whole rather than
+ * stored sealed: a server or MCP tool use, or an item whose `name` is not
+ * text (it could not be paired with its call by name).
+ */
+function leftOut(value: JsonObject): boolean {
+  if (typeof value.type === 'string' && DROPPED_TYPES.has(value.type)) return true;
+  return Object.hasOwn(value, 'name') && typeof value.name !== 'string';
+}
 
 /**
  * An object naming a refused call as it is stored: its identity keys
@@ -431,31 +455,70 @@ function sameForm(form: JsonObject, value: JsonObject): boolean {
 
 /**
  * A value with every object in it, at any depth, that names a refused call
- * stored in its sealed form (sealedForm()). An object naming none is walked
- * for one that does (a call item inside a wrapper) and otherwise kept. A
- * value past the depth ceiling is sealed whole. Unchanged values keep their
- * identity.
+ * stored in its sealed form (sealedForm()), or left out (DROP) when it is a
+ * server or MCP tool use or its name is not text; the ids of what is left
+ * out are added to `dropped`. An object naming none is walked for one that
+ * does (a call item inside a wrapper) and otherwise kept. A value past the
+ * depth ceiling is sealed whole. Unchanged values keep their identity.
  */
-function sealValue(value: JsonValue, identities: ReadonlySet<string>, depth: number): JsonValue {
+function sealValue(value: JsonValue, identities: ReadonlySet<string>, depth: number, dropped: Set<string>): JsonValue | typeof DROP {
   if (Array.isArray(value)) {
     if (depth >= SEAL_DEPTH) return UNUSABLE_ARGUMENTS_RECORD;
     let changed = false;
-    const out = value.map((entry) => { const next = sealValue(entry, identities, depth + 1); changed ||= next !== entry; return next; });
+    const out: JsonValue[] = [];
+    for (const entry of value) {
+      const next = sealValue(entry, identities, depth + 1, dropped);
+      if (next !== entry) changed = true;
+      if (next !== DROP) out.push(next);
+    }
     return changed ? out : value;
   }
   if (!isObject(value)) return value;
   if (depth >= SEAL_DEPTH) return UNUSABLE_ARGUMENTS_RECORD;
   const { texts, deep } = linksOf(value, depth);
   if (deep || texts.some((name) => identities.has(name))) {
+    if (leftOut(value)) {
+      if (typeof value.id === 'string' && value.id !== '') dropped.add(value.id);
+      return DROP;
+    }
     const form = sealedForm(value);
     return sameForm(form, value) ? value : form;
   }
   let changed = false;
   const out: JsonObject = {};
   for (const [key, inner] of Object.entries(value)) {
-    const next = sealValue(inner!, identities, depth + 1);
-    changed ||= next !== inner;
-    out[key] = next;
+    const next = sealValue(inner!, identities, depth + 1, dropped);
+    if (next !== inner) changed = true;
+    if (next !== DROP) out[key] = next;
+  }
+  return changed ? out : value;
+}
+
+/**
+ * A value with every object whose `tool_use_id` is one of `ids` left out
+ * (DROP), at any depth below the ceiling: the results paired with a block
+ * that is not stored.
+ */
+function withoutPaired(value: JsonValue, ids: ReadonlySet<string>, depth: number): JsonValue | typeof DROP {
+  if (depth >= SEAL_DEPTH) return value;
+  if (Array.isArray(value)) {
+    let changed = false;
+    const out: JsonValue[] = [];
+    for (const entry of value) {
+      const next = withoutPaired(entry, ids, depth + 1);
+      if (next !== entry) changed = true;
+      if (next !== DROP) out.push(next);
+    }
+    return changed ? out : value;
+  }
+  if (!isObject(value)) return value;
+  if (typeof value.tool_use_id === 'string' && ids.has(value.tool_use_id)) return DROP;
+  let changed = false;
+  const out: JsonObject = {};
+  for (const [key, inner] of Object.entries(value)) {
+    const next = withoutPaired(inner!, ids, depth + 1);
+    if (next !== inner) changed = true;
+    if (next !== DROP) out[key] = next;
   }
   return changed ? out : value;
 }
@@ -499,17 +562,31 @@ function closeRefused(calls: readonly SealCall[], content: JsonObject, refused: 
 
 /**
  * The content with every object in it, under any key and at any depth, that
- * names a refused call (by its id or result id) stored in its sealed form.
+ * names a refused call (by its id or result id) stored in its sealed form,
+ * or left out together with the results paired with it. A key whose whole
+ * value is left out is not stored.
  */
 function sealedInFull(content: JsonObject, calls: readonly SealCall[], refused: ReadonlySet<number>): JsonObject {
   const identities = refusedIdentities(calls, refused);
   if (identities.size === 0) return content;
-  let out: JsonObject | null = null;
+  const dropped = new Set<string>();
+  let changed = false;
+  let out: JsonObject = {};
   for (const [key, value] of Object.entries(content)) {
-    const next = sealValue(value!, identities, 1);
-    if (next !== value) (out ??= { ...content })[key] = next;
+    const next = sealValue(value!, identities, 1, dropped);
+    if (next !== value) changed = true;
+    if (next !== DROP) out[key] = next;
   }
-  return out ?? content;
+  if (dropped.size > 0) {
+    const paired: JsonObject = {};
+    for (const [key, value] of Object.entries(out)) {
+      const next = withoutPaired(value!, dropped, 1);
+      if (next !== value) changed = true;
+      if (next !== DROP) paired[key] = next;
+    }
+    out = paired;
+  }
+  return changed ? out : content;
 }
 
 /**
@@ -548,17 +625,17 @@ export function jsonForm(value: unknown): JsonValue | undefined {
   return (JSON.parse(text) as { value?: JsonValue }).value;
 }
 
-/** An assistant row with its additional_content in its JSON form (dropped when that form is absent). */
-function withJsonContent(message: JsonObject): JsonObject {
-  if (!Object.hasOwn(message, 'additional_content')) return message;
-  const form = jsonForm(message.additional_content);
-  const out: JsonObject = {};
-  // Keys keep their order: the stored row's shape is compared byte for byte.
-  for (const [key, value] of Object.entries(message)) {
-    if (key !== 'additional_content') out[key] = value!;
-    else if (form !== undefined) out[key] = form;
-  }
-  return out;
+/**
+ * A row as the JSON form it is stored in, taken once (a toJSON, a getter, a
+ * proxy or a class instance anywhere in it is what it serialises to, never
+ * re-read). An assistant row's additional_content that is not an object is
+ * not stored.
+ */
+function storedForm(given: JsonObject): JsonObject {
+  const form = jsonForm(given);
+  if (!isObject(form)) throw HarnessError.unmappableContent('a message to store does not serialise to a JSON object');
+  if (form.type === 'assistant' && Object.hasOwn(form, 'additional_content') && !isObject(form.additional_content)) delete form.additional_content;
+  return form;
 }
 
 /**
@@ -571,10 +648,9 @@ function withJsonContent(message: JsonObject): JsonObject {
  * @internal
  */
 export function storedAsRun(given: JsonObject): JsonObject {
-  if (given.type === 'assistant') {
-    // Judged, sealed and stored as one JSON form, read once (a toJSON, a
-    // getter or a class instance is what it serialises to, never re-read).
-    const message = withJsonContent(given);
+  // Judged, sealed and stored as one JSON form, read once.
+  const message = storedForm(given);
+  if (message.type === 'assistant') {
     const rows = Array.isArray(message.tool_calls) ? message.tool_calls : [];
     const content = isObject(message.additional_content) ? message.additional_content : null;
     if (!rows.some(isObject) && content === null) return message;
@@ -593,13 +669,13 @@ export function storedAsRun(given: JsonObject): JsonObject {
     if (content !== null) next.additional_content = sealed.content;
     return next;
   }
-  if (given.type === 'tool_result' && Array.isArray(given.tool_results) && given.tool_results.some((entry) => isObject(entry) && Object.hasOwn(entry, 'args'))) {
+  if (message.type === 'tool_result' && Array.isArray(message.tool_results) && message.tool_results.some((entry) => isObject(entry) && Object.hasOwn(entry, 'args'))) {
     return {
-      ...given,
-      tool_results: given.tool_results.map((entry) => (isObject(entry) && Object.hasOwn(entry, 'args') ? { ...entry, args: usableArguments(entry.args) ?? {} } : entry)),
+      ...message,
+      tool_results: message.tool_results.map((entry) => (isObject(entry) && Object.hasOwn(entry, 'args') ? { ...entry, args: usableArguments(entry.args) ?? {} } : entry)),
     };
   }
-  return given;
+  return message;
 }
 
 export function toolResultEntry(call: ToolCallInput, result: string): ToolResultEntry {
