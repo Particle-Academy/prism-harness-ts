@@ -586,3 +586,48 @@ describe('a host row is judged and stored as its JSON form, read once', () => {
     expect(withMark(held)).toEqual([]);
   });
 });
+
+describe('a refused server or MCP tool use beside a client call is never sent back', () => {
+  const SIBLING: Record<string, { calls: LlmResponse['toolCalls']; content: JsonObject; server: string; send: (c: Core, messages: unknown[], system: unknown[]) => JsonValue; provider: string }> = {
+    'anthropic server_tool_use': {
+      calls: [{ id: 'toolu_c', name: 'echo', arguments: { x: 1 } }, { id: 'srvtoolu_1', name: 'web_search', arguments: RAW as unknown as JsonObject }],
+      content: { content_blocks: [{ type: 'tool_use', id: 'toolu_c', name: 'echo', input: { x: 1 } }, { type: 'server_tool_use', id: 'srvtoolu_1', name: 'web_search', input: RAW }] },
+      server: 'srvtoolu_1', provider: 'anthropic', send: (c, messages) => c.anthropic(messages),
+    },
+    'anthropic mcp_tool_use': {
+      calls: [{ id: 'toolu_c', name: 'echo', arguments: { x: 1 } }, { id: 'mcptoolu_1', name: 'lookup', arguments: RAW as unknown as JsonObject }],
+      content: { content_blocks: [{ type: 'tool_use', id: 'toolu_c', name: 'echo', input: { x: 1 } }, { type: 'mcp_tool_use', id: 'mcptoolu_1', name: 'lookup', server_name: 'srv', input: RAW }] },
+      server: 'mcptoolu_1', provider: 'anthropic', send: (c, messages) => c.anthropic(messages),
+    },
+    'openai responses': {
+      calls: [{ id: 'fc_c', resultId: 'call_c', name: 'echo', arguments: { x: 1 } }, { id: 'srvtoolu_1', resultId: 'srvtoolu_1', name: 'web_search', arguments: RAW as unknown as JsonObject }],
+      content: { output_items: [{ type: 'function_call', id: 'fc_c', call_id: 'call_c', name: 'echo', arguments: '{"x":1}' }, { type: 'server_tool_use', id: 'srvtoolu_1', name: 'web_search', input: RAW }] },
+      server: 'srvtoolu_1', provider: 'openai responses', send: (c, messages, system) => c.responses(messages, system),
+    },
+  };
+  for (const [name, shape] of Object.entries(SIBLING)) {
+    it(`${name}: the client call and its result are sent; the server call and any answer for it are not; the thread keeps it refused`, async () => {
+      const c = await core();
+      const { step, requests, persisted, ran } = await runOnce(shape.calls, shape.content);
+      expect(ran).toEqual([{ x: 1 }]);
+      // The stored record keeps the server call, refused.
+      expect((step.tool_calls as JsonObject[]).find((entry) => entry.id === shape.server)).toMatchObject({ arguments: ']', arguments_malformed: true });
+      expect(persisted()).not.toContain(MARK);
+      expect(persisted()).not.toMatch(/\\?"input\\?":\[/);
+      const sent = requests[1]!;
+      const text = JSON.stringify(sent);
+      expect(text).not.toContain(MARK);
+      expect(text).not.toContain(shape.server);
+      expect(text).not.toContain('"input":[');
+      const messages = sent.map((row) => c.messageFromObject(row));
+      const body = shape.send(c, messages.filter((m) => m.type !== 'system'), messages.filter((m) => m.type === 'system'));
+      const wire = JSON.stringify(body);
+      expect(wire).not.toContain(shape.server);
+      expect(wire).not.toContain('Not run');
+      expect(wire).not.toContain('"input":[');
+      expect(wire).not.toContain(MARK);
+      expect(wire).toContain(shape.calls![0]!.id);
+      expect(unpaired(shape.provider, body)).toEqual([]);
+    });
+  }
+});
