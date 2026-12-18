@@ -177,6 +177,16 @@
   was recorded first; listeners should treat the first terminal event for a
   run id as final.
 
+### Changed: a subagent child fails when a granted call is revoked
+
+- A linked subagent child whose approved call the tool authorization policy now refuses (the grant was revoked while it waited) fails with `call_not_authorized` instead of continuing: no further provider request, and no other tool runs. Top-level sessions are unchanged.
+- **Behaviour change:** an approved tool call now never runs once the run that resumed its approval ended failed. A later continue answers it "Not run: the run this call was approved in ended failed." instead of running it. This applies to top-level sessions as well as subagent children.
+- An approved call whose run cannot be accounted for (its run record is missing and the resuming run does not continue that run, or another run already took the step's approvals up) is answered "Not run: the run this call was approved in cannot be accounted for." and is not run. Neither answer emits a `tool_denied`. A run id begun again keeps the marks of its run record.
+- A later call of a refused child step that the person denied keeps the person's denial and its one `person` event.
+- The runtime's own park writes a random mark (`harness_park_mark`) into the step row and into the parking run's durable record, with a digest of the offer the park stored. A step stored with the park stamp (`harness_unsupplied`) resumes only when the asking run's record carries the same mark; otherwise its approved calls are answered "Not run: the run this call was approved in cannot be accounted for.". A stored step whose mark has no stamp, or whose stored offer differs from the one its park recorded, is refused with `offer_probe_required`. A host-written step carries no mark.
+- `beginRun()` refuses, with the new code `run_id_taken`, a run id that a step the runtime wrote already names, except the parked run continued under its own id.
+- These run-record marks (the run that took up a step's approvals, the park mark, and a failed end) are written only while the run still holds its run lease. A worker whose session another worker has taken over writes none of them, so it neither takes up nor ends the approvals that worker is now to resolve.
+
 ### Fixed: a run that lost its session stores nothing more, and a host's copy of a call is no call (G-387 round 18)
 
 - Every turn holds a run lease on its session (`<sessionKey>:lease`, for the
