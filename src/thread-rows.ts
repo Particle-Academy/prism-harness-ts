@@ -567,8 +567,10 @@ export function turnSteps(rows: readonly JsonObject[]): number {
  */
 function requestView$(rows: readonly JsonObject[]): JsonObject[] {
   // G-391.3: the blank-turn projection, as replayView() applies it. After the
-  // repeated-item pass, so a host copy of a blank turn's provider items is
-  // still read as a copy and never sends what the projection dropped.
+  // repeated-item pass, which reads the blank row's ORIGINAL items: a host
+  // row reusing an item id of a blank turn the runtime wrote is read as a
+  // copy and sent without its provider items (pinned in the blank-end-turn
+  // tests).
   return threadView(withoutRepeatedItemIds(placedRows(rows).filter((row) => !isNoRow(row)).map((row) => (row.harness === true || row.type !== 'assistant' ? row : withoutHostToolItems(row)))).map(projectBlank)).map(withoutBlankMarks);
 }
 

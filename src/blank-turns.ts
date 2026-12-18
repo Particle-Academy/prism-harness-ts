@@ -7,8 +7,8 @@ import type { JsonObject, JsonValue } from './json.js';
  *
  * THE COUNT IS BOUNDED, AND EVERY ATTEMPT IS A REAL STEP. A model (or a prompt
  * written to make it) that always answers blank must not spin: a continuation
- * is only taken while the run's own step budget has room, it goes through the
- * same gates as any step (cancel, time, cost), and the mode's limit is at most
+ * is only taken while the run's budget has room (steps, time and cost), it goes
+ * through the same gates as any step (cancel first), and the mode's limit is at most
  * `MAX`. A run that runs out ends EMPTY: visible, never success.
  *
  * THE CONTINUATION TEXT IS A CONSTANT FROM CONFIG. It is never built from model

@@ -1862,11 +1862,7 @@ export class AgentRuntime {
       // host step with an ungated call and no request): this run's next step
       // would replace it.
       const sent = await thread.readerRows();
-      const pausedAt = pausedStepIndex(sent);
-      if (pausedAt !== null && pausedAt >= history && isToolStep(sent[pausedAt]) && unresolvedApprovalIds(sent).length > 0) throw HarnessError.parkedElsewhere();
-      let newest = -1;
-      for (let at = sent.length - 1; at >= history; at -= 1) if (isToolStep(sent[at])) { newest = at; break; }
-      if (newest !== -1 && answeredCalls(sent, newest).some((answered) => answered === false)) throw HarnessError.parkedElsewhere();
+      if (parkedSince(sent, history)) throw HarnessError.parkedElsewhere();
 
       // Renewed before every model step (round 18): a run that lost its
       // lease takes no further step, and delivers nothing.
@@ -2058,7 +2054,7 @@ export class AgentRuntime {
         steps?.stepFinish(response.text, blankStep);
         if (blankStep) {
           // G-285: a cancel wins over a continuation. Then the bound, then
-          // the step budget: every continuation is a real step.
+          // every budget (steps, time, cost): every continuation is a real step.
           // Cancel FIRST, before the bound and the step budget: the run ends
           // as a cancelled run ends at any step boundary today (the pre-step
           // gate's stop), never as a plain `empty`, and takes no continuation.
@@ -2067,7 +2063,10 @@ export class AgentRuntime {
 
             return schema === undefined ? finished : { ...finished, structured: null } as StructuredAgentResponse;
           }
-          if (blankContinued < blank.limit && run.ledger.steps < run.budget.maxSteps) {
+          // Every budget, not only steps (as the late-input step reads it): a
+          // run with no time or money left writes no continuation it would
+          // never send.
+          if (blankContinued < blank.limit && run.ledger.exhaustion(run.budget) === null) {
             // The text is the mode's constant, never anything from the turn.
             const continuation: JsonObject = {
               type: 'user',
@@ -2079,8 +2078,7 @@ export class AgentRuntime {
             // decided inside the thread lock. A row another writer recorded
             // since (a host, a tool's own send, another run) is never followed
             // by the harness's own user row, which would supersede a step it
-            // parked and deny its calls: nothing is written, and the gates at
-            // the top of the loop decide (a newer paused step stops the run).
+            // parked and deny its calls: nothing is written.
             const blankAt = recordedStep?.position;
             const written = await recordingInRun(runId, () => thread.record([continuation], runId, {
               build: (stored) => (blankAt !== undefined && stored.length === blankAt ? [continuation] : []),
@@ -2088,9 +2086,15 @@ export class AgentRuntime {
             if (written.length > 0) {
               blankContinued += 1;
               this.#announceContinued(session, runId, run, blankContinued, blank.limit);
+              // The next step passes every pre-step gate (cancel, steps, time, cost).
+              continue;
             }
-            // The next step passes every pre-step gate (cancel, steps, time, cost).
-            continue;
+            // Nothing written: the model is NOT asked again, so a writer that
+            // lands a row after every blank step never takes the run past
+            // 1 + limit requests for blank answers. A newer step waiting on
+            // approval stops the run as the pre-step gate stops it; anything
+            // else ends it EMPTY below.
+            if (parkedSince(await thread.readerRows(), history)) throw HarnessError.parkedElsewhere();
           }
           // EMPTY: never a clean stop, and for a structured turn no document
           // and no schema check on the blank text.
@@ -3319,4 +3323,20 @@ async function cancelReallyRequested(session: Session, runId: string, run: RunCo
   } catch {
     return false;
   }
+}
+
+/**
+ * Whether a step NEWER than a run's history (`history`, the row index its
+ * own rows start at) is parked: it waits on an unresolved approval, or the
+ * newest such tool-call step has a call with no result. The run's next model
+ * step would replace it, so the run takes none (round 16, item 3; round 18).
+ */
+function parkedSince(rows: readonly JsonObject[], history: number): boolean {
+  const pausedAt = pausedStepIndex(rows);
+  if (pausedAt !== null && pausedAt >= history && isToolStep(rows[pausedAt]) && unresolvedApprovalIds(rows).length > 0) return true;
+  for (let at = rows.length - 1; at >= history; at -= 1) {
+    if (isToolStep(rows[at])) return answeredCalls(rows, at).some((answered) => answered === false);
+  }
+
+  return false;
 }

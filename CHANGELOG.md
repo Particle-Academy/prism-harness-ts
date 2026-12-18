@@ -8,9 +8,9 @@
   12-codepoint set, no tool call, no document) is blank. The run sends the
   mode's `continuation_text` (default `Please continue.`) and asks again, up to
   `blank_continuations` times (0 to 3, default 1), each through every pre-step
-  gate. The limit or the step budget ends it `empty`; a cancel, checked
-  first, ends it cancelled (`outcome` and `stopReason` `cancelled`, never
-  `max_steps`).
+  gate. The limit, or a step, time or cost budget with nothing left, ends it
+  `empty` with no continuation written; a cancel, checked first, ends it
+  cancelled (`outcome` and `stopReason` `cancelled`, never `max_steps`).
 - An empty run's `finishReason` (response, `run.finished`, run row) reads
   `empty`, never `stop`. Responses and `run.finished` carry `outcome`,
   `stopReason`, `providerStopReason` and `blankContinuations`; responses also
@@ -37,8 +37,10 @@
   `cancelRequested()` and ends it `run_cancelled` with `run.cancelled`, on a
   structured turn too.
 - The continuation is written only while the blank row is still the thread's
-  last row; a step another writer parked in between is never superseded (the
-  run stops with `parked_elsewhere`). It is one of the run's own rows, so it is
+  last row. When another writer recorded a row in between, nothing is written
+  and the model is not asked again: a step parked there is never superseded
+  (the run stops with `parked_elsewhere`), and any other row ends the run
+  `empty`. It is one of the run's own rows, so it is
   written through the run lease's write fence: a run whose lease was taken
   after the blank row writes no continuation and fails `session_lock_lost`.
 

@@ -597,11 +597,15 @@ block. The run used to complete as `stop` with an empty answer. Now that step is
   takes a new step through every normal gate: steps, time, cost and cancel. A cancel
   is read first and always wins: no continuation is sent, and the run ends as a
   cancelled run does (`finishReason` `budget_exhausted`, `stoppedBecause`
-  `cancelled`), not as `empty`. The continuation is `continuation_text` (default
+  `cancelled`), not as `empty`. A continuation is written only while the run has
+  steps, time and money left; with any of them spent, none is written and the run
+  ends `empty`. The continuation is `continuation_text` (default
   `Please continue.`), a constant from config, never built from the turn. It is
   written only while the blank turn is still the thread's last row: when anything
-  else was recorded in between, nothing is written and the run's normal gates decide
-  (a step parked there stops the run with `parked_elsewhere`; it is never denied).
+  else was recorded in between, nothing is written and the model is not asked again.
+  A step parked there stops the run with `parked_elsewhere` (it is never denied); any
+  other row ends the run `empty`. So a blank answer is asked again at most
+  `blank_continuations` times, whatever else writes to the thread.
 - **It ends `empty` when the continuations do not recover it.**
   - `response.empty` is true, `response.outcome` is `empty`, `response.stopReason` is
     `end_turn` and `response.isError` is false.
