@@ -48,10 +48,13 @@ class Store extends MemorySessionStore {
   }
 }
 
-function rig(failFirstRequest = false) {
+function rig(failFirstRequest = false, conditioned = true) {
   const clock = { now: 1_800_000_000 };
   const ephemeral = new Store('volatile');
   const durable = new Store('durable');
+  // A durable store with no putIfLease: a run's own write is checked against
+  // its lease just before the store call instead of in the same step.
+  if (!conditioned) Object.defineProperty(durable, 'putIfLease', { value: undefined });
   const handlers = { alpha: 0, bravo: 0 };
   const state = { requests: 0, beforeRequest: null as Hook };
   const runtime = new AgentRuntime({
@@ -136,6 +139,29 @@ describe('a run record write as the run\'s own is fenced by its lease', () => {
     expect(r.handlers).toEqual({ alpha: 1, bravo: 1 });
   });
 
+  it('marks no asking run resolved_by a worker that lost the lease between its two resolving writes, and the new owner still resolves them', async () => {
+    const r = rig();
+    expect(await r.send('go')).toBeNull();
+    const asked = (await r.session().run())!.id;
+    await r.approveAll();
+    let release: (() => Promise<void>) | null = null;
+    // Only the second write: the `resolves` mark has already landed.
+    r.durable.matches = (text) => text.includes('"resolved_by"');
+    r.durable.onRecordWrite = async () => { release = await r.takeOver(); };
+
+    expect(await r.send('')).toMatchObject({ code: 'session_lock_lost' });
+    expect(release).not.toBeNull();
+    expect(r.handlers).toEqual({ alpha: 0, bravo: 0 });
+    const marked = Object.entries(await r.records()).filter(([, entry]) => Object.hasOwn(entry, 'resolved_by'));
+    expect(marked).toEqual([]);
+    expect(Object.hasOwn((await r.records())[asked] ?? {}, 'resolved_by')).toBe(false);
+
+    await release!();
+    r.clock.now += 60;
+    expect(await r.send('')).toBeNull();
+    expect(r.handlers).toEqual({ alpha: 1, bravo: 1 });
+  });
+
   it('writes no park mark once another worker took the lease', async () => {
     const r = rig();
     r.durable.matches = (text) => text.includes('"park_mark"');
@@ -156,6 +182,58 @@ describe('a run record write as the run\'s own is fenced by its lease', () => {
 
   it('marks no run failed once another worker took the lease', async () => {
     const r = rig(true);
+    r.state.beforeRequest = async () => { await r.takeOver(); };
+    await r.send('go');
+
+    const ended = Object.entries(await r.records()).filter(([, entry]) => entry.ended === 'failed').map(([id]) => id);
+    expect(ended).toEqual([]);
+  });
+});
+
+describe('with a durable store that has no putIfLease, a run record write is checked against the lease before it lands', () => {
+  let warn: ReturnType<typeof vi.spyOn>;
+  beforeEach(() => { warn = vi.spyOn(console, 'warn').mockImplementation(() => {}); });
+  afterEach(() => {
+    expect(warn.mock.calls.some((call) => String(call[0]).includes('putIfLease'))).toBe(true);
+    warn.mockRestore();
+  });
+
+  it('records who resolves the approvals when the run still holds its lease (control)', async () => {
+    const r = rig(false, false);
+    expect(await r.send('go')).toBeNull();
+    const asked = (await r.session().run())!.id;
+    await r.approveAll();
+    expect(await r.send('')).toBeNull();
+
+    expect(r.handlers).toEqual({ alpha: 1, bravo: 1 });
+    const resolver = (await r.session().run())!.id;
+    expect(resolving(await r.records()).sort()).toEqual([`${asked} resolved_by ${resolver}`, `${resolver} resolves ${asked}`].sort());
+  });
+
+  it('marks no asking run resolved_by a worker that lost the lease, runs nothing, and the new owner still resolves them', async () => {
+    const r = rig(false, false);
+    expect(await r.send('go')).toBeNull();
+    await r.approveAll();
+    let release: (() => Promise<void>) | null = null;
+    // Taken over while the `resolves` write is in the store call, after its
+    // check: the next write, `resolved_by`, is checked and refused.
+    r.durable.matches = (text) => text.includes('"resolves"');
+    r.durable.onRecordWrite = async () => { release = await r.takeOver(); };
+
+    expect(await r.send('')).toMatchObject({ code: 'session_lock_lost' });
+    expect(release).not.toBeNull();
+    expect(r.handlers).toEqual({ alpha: 0, bravo: 0 });
+    const marked = Object.entries(await r.records()).filter(([, entry]) => Object.hasOwn(entry, 'resolved_by'));
+    expect(marked).toEqual([]);
+
+    await release!();
+    r.clock.now += 60;
+    expect(await r.send('')).toBeNull();
+    expect(r.handlers).toEqual({ alpha: 1, bravo: 1 });
+  });
+
+  it('marks no run failed once another worker took the lease', async () => {
+    const r = rig(true, false);
     r.state.beforeRequest = async () => { await r.takeOver(); };
     await r.send('go');
 
