@@ -78,7 +78,7 @@ import {
   pendingRefusal,
   recordCalls,
   settled as callSettled,
-  wellFormed,
+  wellFormedCapability,
   type AwaitingTool,
   type CompleteOutcome,
 } from './pending-tools.js';
@@ -581,7 +581,7 @@ export class AgentRuntime {
    */
   async completeTool(session: Session, capability: string, output: unknown, actor: string | null = null): Promise<CompleteOutcome> {
     // The format first, before any read.
-    if (!wellFormed(capability)) return 'unknown';
+    if (!wellFormedCapability(capability)) return 'unknown';
     const text = outputText(output);
     const result = await this.#pendingLocked(session, (live) => live.changePendingTools<{ outcome: CompleteOutcome; resume: Resumption | null }>(async (record) => {
       // A cancelled run's settled record: its run is ended first, if a

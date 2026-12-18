@@ -126,7 +126,7 @@ export function capabilityHash(capability: string): string {
 }
 
 /** Whether `capability` is shaped like one this package issues; anything else is `unknown` before any read. */
-export function wellFormed(capability: unknown): capability is string {
+export function wellFormedCapability(capability: unknown): capability is string {
   return typeof capability === 'string' && CAPABILITY.test(capability);
 }
 
