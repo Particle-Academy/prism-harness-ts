@@ -3,6 +3,7 @@ import { isJsonObject } from './json.js';
 import { HarnessError } from './errors.js';
 import type { Durability, SessionStore } from './stores/session-store.js';
 import { isDurable } from './stores/session-store.js';
+import { writeAsRun, type RunWriteFence } from './lease-write.js';
 import type { RunBudget, RunLedger } from './subagents.js';
 import { runStopText } from './subagents.js';
 import {
@@ -257,6 +258,22 @@ export class StoreTaskSource implements AgentTaskSource {
    * see `assertOutcome`, and the ordering note there.
    */
   async release(task: AgentTask, worker: string, outcome: TaskOutcome): Promise<void> {
+    await this.#release(task, worker, outcome, null);
+  }
+
+  /**
+   * release(), made by a run as its own write (the model's task tool): it
+   * lands only while that run still holds its session lease (`fence`); a run
+   * that lost it writes nothing and is refused session_lock_lost. A host's
+   * release() is never fenced.
+   *
+   * @internal Called by agentCompletionTool.
+   */
+  async releaseAsRun(task: AgentTask, worker: string, outcome: TaskOutcome, fence: RunWriteFence | null): Promise<void> {
+    await this.#release(task, worker, outcome, fence);
+  }
+
+  async #release(task: AgentTask, worker: string, outcome: TaskOutcome, fence: RunWriteFence | null): Promise<void> {
     const recorded = assertOutcome(outcome);
 
     assertIdentifier(worker, 'worker id');
@@ -275,7 +292,7 @@ export class StoreTaskSource implements AgentTaskSource {
       const refusal = refuseUnheld(raw, worker, now);
 
       if (refusal !== null) {
-        if (changed) await this.#write(records, stored.nextId);
+        if (changed) await this.#write(records, stored.nextId, fence);
 
         throw refusal;
       }
@@ -285,7 +302,7 @@ export class StoreTaskSource implements AgentTaskSource {
       // different things depending on the state it sits beside.
       records[index] = makeRecord(raw.id, raw.instruction, recorded, null, null);
 
-      await this.#write(records, stored.nextId);
+      await this.#write(records, stored.nextId, fence);
     });
   }
 
@@ -440,13 +457,13 @@ export class StoreTaskSource implements AgentTaskSource {
     return { records, nextId };
   }
 
-  async #write(records: readonly AgentTaskRecord[], nextId: number): Promise<void> {
+  async #write(records: readonly AgentTaskRecord[], nextId: number, fence: RunWriteFence | null = null): Promise<void> {
     const payload: JsonObject = {
       tasks: records.map((record) => ({ ...record })) as unknown as JsonValue[],
       next_id: nextId,
     };
 
-    await this.#store.put(this.#key, payload);
+    await writeAsRun(this.#store, this.#key, payload, fence);
   }
 }
 
