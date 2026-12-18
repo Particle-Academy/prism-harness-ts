@@ -1,3 +1,5 @@
+import { types } from 'node:util';
+
 /** The fixed text a tool result with no JSON form is recorded with (the same in every language). */
 export const RESULT_NOT_SERIALISABLE = "The tool's result could not be serialised, so it was not recorded.";
 
@@ -7,26 +9,48 @@ const UNFAITHFUL: unique symbol = Symbol('unfaithful');
 /** A UTF-16 code unit of a surrogate pair standing alone: text with no UTF-8 form. */
 const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
 
-/**
- * Built-ins whose state JSON.stringify cannot see: their entries, bytes,
- * message or settled value are dropped, leaving `{}` or an index map.
- */
-const OPAQUE_TAGS = new Set([
-  'Map', 'Set', 'WeakMap', 'WeakSet', 'WeakRef', 'FinalizationRegistry', 'Promise',
-  'Error', 'RegExp', 'ArrayBuffer', 'SharedArrayBuffer', 'DataView',
-  'Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array', 'Uint16Array', 'Int32Array', 'Uint32Array',
-  'Float16Array', 'Float32Array', 'Float64Array', 'BigInt64Array', 'BigUint64Array',
-].map((tag) => `[object ${tag}]`));
+/** The only tags whose JSON form is the object itself: its own enumerable properties, or its indices. */
+const PLAIN_TAGS = new Set(['[object Object]', '[object Array]']);
 
-/** The same built-ins by prototype, so an overridden Symbol.toStringTag cannot hide one. */
-const OPAQUE_TYPES: Function[] = [
-  Map, Set, WeakMap, WeakSet, WeakRef, FinalizationRegistry, Promise, Error, RegExp, ArrayBuffer, SharedArrayBuffer, DataView,
+/** The shared prototype of every typed array (Int8Array's parent). */
+const TypedArray = Object.getPrototypeOf(Int8Array) as Function;
+
+/**
+ * Built-ins by prototype, so a tag overridden with Symbol.toStringTag (or a
+ * Proxy, which reports the target's prototype) cannot pass one off as plain.
+ */
+const BUILT_IN_TYPES: Function[] = [
+  Map, Set, WeakMap, WeakSet, WeakRef, FinalizationRegistry, Promise, Error, RegExp, Date,
+  ArrayBuffer, SharedArrayBuffer, DataView, TypedArray, Number, String, Boolean,
 ];
 
-function isOpaque(value: object): boolean {
-  return OPAQUE_TAGS.has(Object.prototype.toString.call(value))
-    || ArrayBuffer.isView(value)
-    || OPAQUE_TYPES.some((type) => value instanceof type);
+/** The same built-ins by internal slot, which holds across realms and whatever the tag says. */
+function isBuiltIn(value: object): boolean {
+  return ArrayBuffer.isView(value)
+    || types.isAnyArrayBuffer(value)
+    || types.isMap(value)
+    || types.isSet(value)
+    || types.isWeakMap(value)
+    || types.isWeakSet(value)
+    || types.isPromise(value)
+    || types.isNativeError(value)
+    || types.isRegExp(value)
+    || types.isDate(value)
+    || types.isBoxedPrimitive(value)
+    || types.isGeneratorObject(value)
+    || types.isArgumentsObject(value)
+    || BUILT_IN_TYPES.some((type) => value instanceof type);
+}
+
+/**
+ * Whether JSON.stringify writes `value` as itself: a plain object or an
+ * array (a class instance, an object with no prototype and a Proxy of either
+ * included), and no other kind of object.
+ */
+function isPlain(value: object): boolean {
+  if (!PLAIN_TAGS.has(Object.prototype.toString.call(value)) || isBuiltIn(value)) return false;
+  // An array is written by its indices alone: a named property is left out.
+  return !Array.isArray(value) || Object.keys(value).length === value.length;
 }
 
 /** Whether `value` carries the internal slot `valueOf` checks (a boxed primitive of that kind). */
@@ -72,20 +96,24 @@ function hasEnumerableSymbolKey(value: object): boolean {
  * value: a function or Symbol anywhere in it; `undefined` in an array slot,
  * an array hole, or as the whole value a toJSON returns at the top level; a
  * number JSON has no form for (NaN, Infinity), including what a boxed
- * Number converts to; an invalid Date (written as `null`); a built-in whose
- * state JSON cannot see (a Map, Set, WeakMap, WeakSet, WeakRef,
- * FinalizationRegistry, Promise, Error, RegExp, ArrayBuffer,
- * SharedArrayBuffer, DataView or typed array), found by its tag or its
- * prototype; an own enumerable Symbol-keyed property (left out); or text
- * that is not well-formed, a lone surrogate in a string, a boxed String or
- * a key, which has no UTF-8 form (the reference records such output as the
- * tool failing). Each check sees what is serialised, after toJSON: a
- * built-in whose toJSON returns a plain form is kept as that form. A class
- * instance is serialised by its own enumerable properties; state held only
- * in private fields is not visible to this check. An object property whose value is `undefined` (or whose toJSON
- * returns it) is left out, as JSON.stringify writes it: an absent optional
- * field. Refusing is the replacer throwing, so the value is walked once, by
- * the serialiser itself, after each toJSON has run.
+ * Number converts to; an invalid Date value (written as `null`); any object
+ * other than a plain object or an array, such as a Map, Set, Promise, Error,
+ * RegExp, ArrayBuffer, typed array, Headers or generator, whose state JSON
+ * cannot see, found by its tag, its prototype and its internal slots, from
+ * any realm and behind a Proxy that reports it; an array with a named
+ * property, or an own enumerable Symbol-keyed property (both left out); or
+ * text that is not well-formed, a lone surrogate in a string, a boxed String
+ * or a key, which has no UTF-8 form (the reference records such output as
+ * the tool failing). A boxed Number or String is converted as JSON converts
+ * it, and refused where that conversion throws. Each check sees what is
+ * serialised, after toJSON: a valid Date, or a built-in whose toJSON returns
+ * a plain form, is kept as that form. A class instance, an object with no
+ * prototype and a Proxy of a plain object or array are serialised by their
+ * own enumerable properties; state held only in private fields is not
+ * visible to this check. An object property whose value is `undefined` (or
+ * whose toJSON returns it) is left out, as JSON.stringify writes it: an
+ * absent optional field. Refusing is the replacer throwing, so the value is
+ * walked once, by the serialiser itself, after each toJSON has run.
  */
 export function resultText(result: unknown): string | undefined {
   if (typeof result === 'string') return LONE_SURROGATE.test(result) ? undefined : result;
@@ -114,20 +142,21 @@ export function resultText(result: unknown): string | undefined {
             if (isInvalidDateAt(this, key)) throw UNFAITHFUL;
             return value;
           }
-          // A boxed primitive is converted here, as JSON.stringify would
-          // (through Symbol.toPrimitive), once, and the primitive returned.
+          // A boxed primitive is converted here with the conversion
+          // JSON.stringify uses (through Symbol.toPrimitive, throwing where it
+          // throws), once, and the primitive returned.
           if (hasSlot(Number.prototype.valueOf, value)) {
-            const number = Number(value);
+            const number = +(value as unknown as number);
             if (!Number.isFinite(number)) throw UNFAITHFUL;
             return number;
           }
           if (hasSlot(String.prototype.valueOf, value)) {
-            const text = String(value);
+            const text = `${value as unknown as string}`;
             if (LONE_SURROGATE.test(text)) throw UNFAITHFUL;
             return text;
           }
           if (hasSlot(Boolean.prototype.valueOf, value)) return value;
-          if (isOpaque(value)) throw UNFAITHFUL;
+          if (!isPlain(value)) throw UNFAITHFUL;
           // A Symbol-keyed property is left out of the JSON form.
           if (hasEnumerableSymbolKey(value)) throw UNFAITHFUL;
           return value;

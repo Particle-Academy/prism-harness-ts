@@ -147,6 +147,8 @@ describe('a result whose JSON form drops or nulls part of it', () => {
     // of object is written as `{}` or an index map, which is not the value.
     ['a Proxy of a Uint8Array', () => ({ u: new Proxy(Uint8Array.from([1, 2]), {}) })],
     ['a Proxy of a Map', () => ({ m: new Proxy(new Map([['k', 1]]), {}) })],
+    ['a Proxy of an Error', () => ({ e: new Proxy(new Error('boom'), {}) })],
+    ['a Proxy of a Promise', () => ({ p: new Proxy(Promise.resolve(1), {}) })],
     ['a Proxy of a Number object', () => ({ n: new Proxy(new Number(3), {}) })], // eslint-disable-line no-new-wrappers
     ['a Headers', () => ({ h: new Headers({ a: '1' }) })],
     ['a URLSearchParams', () => ({ q: new URLSearchParams('a=1') })],

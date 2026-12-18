@@ -66,18 +66,24 @@
   anywhere in it (at the top level, or nested in an object or array at any
   depth), `undefined` in an array slot or as an array hole, a number with no
   JSON form (`NaN`, `Infinity`, including what a `Number` object converts to
-  through `Symbol.toPrimitive`), an invalid `Date` (written as `null`), a
-  built-in whose state JSON cannot see (`Map`, `Set`, `WeakMap`, `WeakSet`,
-  `WeakRef`, `FinalizationRegistry`, `Promise`, `Error`, `RegExp`,
-  `ArrayBuffer`, `SharedArrayBuffer`, `DataView` or a typed array, found by
-  its tag or its prototype, from any realm), an own enumerable Symbol-keyed
-  property (left out of the JSON form), or text that is not well-formed (a
-  lone surrogate in a returned string, a nested string, a `String` object or
-  a key), which has no UTF-8 form. Each check applies to what is serialised,
-  after `toJSON()`: a valid `Date`, or a built-in whose `toJSON()` returns a
-  plain form, is kept as that form. A class instance is serialised by its own
-  enumerable properties, as before. Other calls in the same step keep their
-  own results, and no call runs again.
+  through `Symbol.toPrimitive`), an invalid `Date` value (written as `null`),
+  any object other than a plain object or an array (a `Map`, `Set`,
+  `WeakMap`, `WeakSet`, `WeakRef`, `FinalizationRegistry`, `Promise`,
+  `Error`, `RegExp`, `ArrayBuffer`, `SharedArrayBuffer`, `DataView`, typed
+  array, `Headers`, `URLSearchParams`, `Response`, generator or `arguments`
+  object, whose state JSON cannot see), found by its tag, its prototype and
+  its internal slots, from any realm and behind a `Proxy` that reports it,
+  an array with a named property or an own enumerable Symbol-keyed property
+  (both left out of the JSON form), or text that is not well-formed (a lone
+  surrogate in a returned string, a nested string, a `String` object or a
+  key), which has no UTF-8 form. A `Number` or `String` object is converted
+  as `JSON.stringify` converts it, and refused where that conversion throws
+  (a `Number` object converting to a BigInt). Each check applies to what is
+  serialised, after `toJSON()`: a valid `Date`, or a built-in whose
+  `toJSON()` returns a plain form, is kept as that form. A class instance, an
+  object with no prototype and a `Proxy` of a plain object or array are
+  serialised by their own enumerable properties, as before. Other calls in
+  the same step keep their own results, and no call runs again.
 - An object property whose value is `undefined` is left out of the recorded
   result, as `JSON.stringify` writes it. A tool that returns `undefined`
   itself is recorded as `null`; the PHP reference reports a tool returning
