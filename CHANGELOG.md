@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-### Added: a per-step deadline (G-430)
+### Added: a per-step deadline
 
 - `step_deadline` in the runtime config, an agent's config or a mode, and
   `session.withStepDeadline(seconds)` for the calls made through that Session
