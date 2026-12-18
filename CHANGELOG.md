@@ -8,6 +8,11 @@
   and `provider_tool_results`, whatever its own tool calls are; every other key
   is kept. Rows the runtime wrote are sent as recorded; stored rows never
   change.
+- The same holds for provider tool content in a host row's `content_blocks`
+  (server tool use and provider tool result blocks) and `output_items`
+  (provider tool call items other than function calls, and their outputs).
+- A host row is sent as a fresh copy of its own fields, with its
+  `additional_content` in its JSON form.
 
 ### Changed: a run's own durable writes are fenced by its lease
 

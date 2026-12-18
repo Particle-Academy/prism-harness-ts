@@ -307,11 +307,11 @@ describe('a host row\'s provider tool content is not sent, whatever its entries 
       const fetchResultBlock = (toolUseId: string): JsonObject => ({ type: 'web_fetch_tool_result', tool_use_id: toolUseId, content: { type: 'web_fetch_result', url: 'https://example.test', content: 'SMUGGLED page text.' } });
       const message = (words: string): JsonObject => ({ type: 'message', id: 'msg_1', role: 'assistant', content: [{ type: 'output_text', text: words, annotations: [] }] });
 
-      it('a host assistant note whose content blocks carry a provider tool result: only its text block is sent', async () => {
+      it('a host assistant note whose content blocks carry a provider tool result: no content block is sent', async () => {
         const extra = { content_blocks: [{ type: 'text', text: 'note' }, fetchResultBlock('srvtoolu_x')] };
         const { messages } = await sendAfter(approval, [{ type: 'assistant', content: 'note', tool_calls: [], additional_content: extra, tool_approval_requests: [] }]);
         expect(JSON.stringify(messages)).not.toContain('SMUGGLED');
-        expect(additional(sentRow(messages, 'assistant', 'note')).content_blocks).toEqual([{ type: 'text', text: 'note' }]);
+        expect(additional(sentRow(messages, 'assistant', 'note')).content_blocks).toBeUndefined();
       });
 
       it('a host assistant row whose content blocks carry a server tool use and its result for its own call: neither block is sent', async () => {
@@ -330,11 +330,11 @@ describe('a host row\'s provider tool content is not sent, whatever its entries 
         expect(wire).not.toContain('web_search_call');
       });
 
-      it('a host assistant note whose output items carry a provider tool output: only its message item is sent', async () => {
+      it('a host assistant note whose output items carry a provider tool output: no output item is sent', async () => {
         const extra = { output_items: [message('note'), { type: 'computer_call_output', call_id: 'cu_1', output: { type: 'computer_screenshot', image_url: 'SMUGGLED' } }] };
         const { messages } = await sendAfter(approval, [{ type: 'assistant', content: 'note', tool_calls: [], additional_content: extra, tool_approval_requests: [] }]);
         expect(JSON.stringify(messages)).not.toContain('SMUGGLED');
-        expect(additional(sentRow(messages, 'assistant', 'note')).output_items).toEqual([message('note')]);
+        expect(additional(sentRow(messages, 'assistant', 'note')).output_items).toBeUndefined();
       });
     });
   }

@@ -533,7 +533,7 @@ export function turnSteps(rows: readonly JsonObject[]): number {
  * #106 and #107): replayView(), with each assistant row a host recorded (not
  * the runtime: `harness` is not true on its reader row) stripped of provider
  * content that is not its own (withoutHostToolItems), and every row a host
- * recorded stripped of every provider tool call and result
+ * recorded sent as a fresh copy with no provider tool content
  * (withoutProviderTools). Rows the runtime wrote
  * are sent byte for byte as stored; the stored rows never change.
  *
@@ -551,22 +551,61 @@ function requestView$(rows: readonly JsonObject[]): JsonObject[] {
 const PROVIDER_TOOL_KEYS = ['provider_tool_calls', 'provider_tool_results'] as const;
 
 /**
- * A host row (any type) without provider tool content: its
- * `additional_content` is sent with no `provider_tool_calls` and no
- * `provider_tool_results`, whatever its own calls are; every other key is
- * kept. Read once from a copy, and with no `toJSON` of the host's left on the
- * copy or the row, so what is sent cannot put either key back when it is
- * serialised. Rows the runtime wrote never come here.
+ * A host row (any type) as a FRESH plain object without provider tool
+ * content; the row itself is never returned. Its own enumerable fields are
+ * copied (each read once) with no `toJSON` of the host's, and its
+ * `additional_content` is read once and replaced by its JSON form (own
+ * enumerable properties only; left out when it cannot be serialised), so
+ * neither a later read, a prototype nor serialisation can add anything. From
+ * that form, `provider_tool_calls` and `provider_tool_results` are dropped,
+ * and when `content_blocks` holds a block of a type outside HOST_BLOCK_TYPES
+ * (a server tool use, a provider tool result) or `output_items` an item of a
+ * type outside HOST_ITEM_TYPES (any `*_call` item but a function call, or
+ * its output), every key of PROVIDER_CONTENT_KEYS is dropped together, as
+ * withoutForeignContent() drops them (fail closed). Every other key is kept,
+ * and the copy stays a row withoutCopiedCalls() emptied when the row was
+ * one. Rows the runtime wrote never come here.
  */
 function withoutProviderTools(row: JsonObject): JsonObject {
-  if (!isObject(row.additional_content)) return row;
-  const additional = row.additional_content;
-  if (!PROVIDER_TOOL_KEYS.some((key) => Object.hasOwn(additional, key)) && typeof additional.toJSON !== 'function') return row;
-  const kept: JsonObject = { ...additional };
-  for (const key of PROVIDER_TOOL_KEYS) delete kept[key];
-  if (typeof kept.toJSON === 'function') delete kept.toJSON;
-  const { toJSON: rowToJSON, ...rest } = row;
-  return { ...(typeof rowToJSON === 'function' ? rest : row), additional_content: kept };
+  const copy: JsonObject = { ...row };
+  if (typeof copy.toJSON === 'function') delete copy.toJSON;
+  if (COPY_EMPTIED.has(row)) COPY_EMPTIED.add(copy);
+  if (COPY_OF_ROW.has(row)) COPY_OF_ROW.add(copy);
+  if (!Object.hasOwn(copy, 'additional_content')) return copy;
+  const form = jsonForm(copy.additional_content);
+  if (form === undefined) {
+    delete copy.additional_content;
+    return copy;
+  }
+  if (isObject(form)) {
+    for (const key of PROVIDER_TOOL_KEYS) delete form[key];
+    if (holdsOther(form.content_blocks, HOST_BLOCK_TYPES) || holdsOther(form.output_items, HOST_ITEM_TYPES)) {
+      for (const key of PROVIDER_CONTENT_KEYS) delete form[key];
+    }
+  }
+  copy.additional_content = form;
+  return copy;
+}
+
+/** Content block types a host row may send: its text, its reasoning, its own calls and the blocks withoutForeignContent() judges. */
+const HOST_BLOCK_TYPES: ReadonlySet<string> = new Set(['text', 'thinking', 'redacted_thinking', 'tool_use', 'tool_result', 'fallback']);
+
+/** OpenAI output item types a host row may send: its message, its reasoning, its function calls and the items withoutForeignContent() judges. */
+const HOST_ITEM_TYPES: ReadonlySet<string> = new Set(['message', 'reasoning', 'function_call', 'function_call_output']);
+
+/** Whether `entries` is a list holding an entry that is not an object whose type is in `types`. */
+function holdsOther(entries: JsonValue | undefined, types: ReadonlySet<string>): boolean {
+  return Array.isArray(entries) && entries.some((entry) => !isObject(entry) || typeof entry.type !== 'string' || !types.has(entry.type));
+}
+
+/** `value` as its JSON form, read once; undefined when it cannot be serialised. */
+function jsonForm(value: unknown): JsonValue | undefined {
+  try {
+    const serialised = JSON.stringify(value);
+    return typeof serialised === 'string' ? JSON.parse(serialised) as JsonValue : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /**
