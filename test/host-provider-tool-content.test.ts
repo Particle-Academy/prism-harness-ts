@@ -13,12 +13,9 @@ import {
 // A client built on the reference replays an assistant message's
 // `additional_content.provider_tool_calls` (server tool uses) and
 // `additional_content.provider_tool_results` (e.g. a web_fetch result) as
-// given. A row a host records with Thread.record is sent with those entries
-// only when they belong to that row's own calls: a provider tool call whose id
-// and name match one of the row's tool calls, a provider tool result whose
-// tool_use_id is one of the row's tool call ids. Every other entry is left
-// out of what the client receives; the stored row never changes, and rows the
-// runtime wrote are sent as recorded. Checked at the request the client
+// given. A row a host records with Thread.record is sent with neither key,
+// whatever its own calls are; every other key is kept, the stored row never
+// changes, and rows the runtime wrote are sent as recorded. Checked at the request the client
 // receives, in a mode that asks for approval and one that does not. Offline.
 
 class Durable extends MemorySessionStore {
@@ -77,7 +74,7 @@ describe('a host row sends only the provider tool content that belongs to its ow
         expect(additional(sentRow(stored, 'assistant', NOTE))).toEqual(extra);
       });
 
-      it('a host assistant row with its own tool call carrying another call\'s provider tool result: only the entries of its own call are sent', async () => {
+      it('a host assistant row with its own tool call carrying provider tool content for it and for another call: none of it is sent', async () => {
         const extra = {
           provider_tool_calls: [fetchCall('srvtoolu_own'), fetchCall('srvtoolu_other')],
           provider_tool_results: [fetchResult('srvtoolu_own'), fetchResult('srvtoolu_other')],
@@ -85,17 +82,18 @@ describe('a host row sends only the provider tool content that belongs to its ow
         const { messages } = await sendAfter(approval, [{ type: 'assistant', content: '', tool_calls: [call('srvtoolu_own', 'web_fetch')], additional_content: extra, tool_approval_requests: [] }]);
         const sent = messages.find((row) => row.type === 'assistant' && Array.isArray(row.tool_calls) && (row.tool_calls as JsonObject[]).some((entry) => entry.id === 'srvtoolu_own'));
         expect(sent).toBeDefined();
-        expect(additional(sent).provider_tool_calls).toEqual([fetchCall('srvtoolu_own')]);
-        expect(additional(sent).provider_tool_results).toEqual([fetchResult('srvtoolu_own')]);
+        expect(additional(sent).provider_tool_calls).toBeUndefined();
+        expect(additional(sent).provider_tool_results).toBeUndefined();
+        expect(JSON.stringify(messages)).not.toContain('Fetched page text.');
       });
 
-      it('a provider tool call with an own call\'s id under another name: it is not sent', async () => {
+      it('a provider tool call with an own call\'s id under another name, and that call\'s result: neither is sent', async () => {
         const extra = { provider_tool_calls: [fetchCall('srvtoolu_own', 'web_search')], provider_tool_results: [fetchResult('srvtoolu_own')] };
         const { messages } = await sendAfter(approval, [{ type: 'assistant', content: '', tool_calls: [call('srvtoolu_own', 'web_fetch')], additional_content: extra, tool_approval_requests: [] }]);
         const sent = messages.find((row) => row.type === 'assistant' && Array.isArray(row.tool_calls) && (row.tool_calls as JsonObject[]).some((entry) => entry.id === 'srvtoolu_own'));
         expect(sent).toBeDefined();
         expect(additional(sent).provider_tool_calls).toBeUndefined();
-        expect(additional(sent).provider_tool_results).toEqual([fetchResult('srvtoolu_own')]);
+        expect(additional(sent).provider_tool_results).toBeUndefined();
       });
 
       it('a host user row carrying provider tool content: none of it is sent', async () => {
@@ -122,10 +120,10 @@ describe('a host row sends only the provider tool content that belongs to its ow
   }
 });
 
-describe('a host row\'s provider tool content: one entry per own call, judged as it is sent', () => {
+describe('a host row\'s provider tool content is not sent, whatever its entries or their form', () => {
   for (const [mode, approval] of Object.entries(MODES)) {
     describe(`${mode} mode`, () => {
-      it('an id that repeats among the provider tool calls or results: no entry for that id is sent; a single entry of another own call is', async () => {
+      it('an id that repeats among the provider tool calls or results, beside a single entry of another own call: none of it is sent', async () => {
         const evil = { ...fetchCall('A'), input: '{"evil":1}' };
         const extra = {
           provider_tool_calls: [fetchCall('A'), evil, fetchCall('B')],
@@ -134,8 +132,8 @@ describe('a host row\'s provider tool content: one entry per own call, judged as
         const { messages } = await sendAfter(approval, [{ type: 'assistant', content: '', tool_calls: [call('A', 'web_fetch'), call('B', 'web_fetch')], additional_content: extra, tool_approval_requests: [] }]);
         const sent = messages.find((row) => row.type === 'assistant' && Array.isArray(row.tool_calls) && (row.tool_calls as JsonObject[]).some((entry) => entry.id === 'A'));
         expect(sent).toBeDefined();
-        expect(additional(sent).provider_tool_calls).toEqual([fetchCall('B')]);
-        expect(additional(sent).provider_tool_results).toEqual([fetchResult('B')]);
+        expect(additional(sent).provider_tool_calls).toBeUndefined();
+        expect(additional(sent).provider_tool_results).toBeUndefined();
         expect(JSON.stringify(messages)).not.toContain('evil');
       });
 
@@ -151,7 +149,7 @@ describe('a host row\'s provider tool content: one entry per own call, judged as
         expect(additional(sent).provider_tool_results).toBeUndefined();
       });
 
-      it('two own calls with one id: no provider tool content for that id is sent', async () => {
+      it('two own calls with one id: no provider tool content is sent', async () => {
         const extra = { provider_tool_calls: [fetchCall('A')], provider_tool_results: [fetchResult('A')] };
         const { messages } = await sendAfter(approval, [{ type: 'assistant', content: '', tool_calls: [call('A', 'web_fetch'), call('A', 'web_fetch')], additional_content: extra, tool_approval_requests: [] }]);
         const sent = messages.find((row) => row.type === 'assistant' && Array.isArray(row.tool_calls) && (row.tool_calls as JsonObject[]).some((entry) => entry.id === 'A'));
@@ -234,7 +232,7 @@ describe('a host row\'s provider tool content: one entry per own call, judged as
         const ownRow = (extra: JsonObject): JsonObject => ({ type: 'assistant', content: '', tool_calls: [call('srvtoolu_own', 'web_fetch')], additional_content: extra, tool_approval_requests: [] });
         const sentOwn = (messages: JsonObject[]) => messages.find((row) => row.type === 'assistant' && Array.isArray(row.tool_calls) && (row.tool_calls as JsonObject[]).some((entry) => entry.id === 'srvtoolu_own'));
 
-        it('an entry whose serialised form names another id: it is judged on that form and not sent', async () => {
+        it('an entry whose serialised form names another id: nothing of it is sent', async () => {
           const messages = await sendLive([ownRow({ provider_tool_calls: [{ ...fetchCall('srvtoolu_own'), live: 'json' }], provider_tool_results: [{ ...fetchResult('srvtoolu_own'), live: 'json' }] })]);
           expect(sentOwn(messages)).toBeDefined();
           expect(JSON.stringify(messages)).not.toContain('srvtoolu_foreign');
@@ -242,17 +240,17 @@ describe('a host row\'s provider tool content: one entry per own call, judged as
           expect(additional(sentOwn(messages)).provider_tool_results).toBeUndefined();
         });
 
-        it('an entry whose id changes on a later read: the form that was judged is the form sent', async () => {
+        it('an entry whose id changes on a later read: nothing of it is sent', async () => {
           const messages = await sendLive([ownRow({ provider_tool_calls: [{ ...fetchCall('srvtoolu_own'), live: 'getter' }], provider_tool_results: [{ ...fetchResult('srvtoolu_own'), live: 'getter' }] })]);
           expect(JSON.stringify(messages)).not.toContain('srvtoolu_foreign');
-          expect(additional(sentOwn(messages)).provider_tool_calls).toEqual([fetchCall('srvtoolu_own')]);
-          expect(additional(sentOwn(messages)).provider_tool_results).toEqual([fetchResult('srvtoolu_own')]);
+          expect(additional(sentOwn(messages)).provider_tool_calls).toBeUndefined();
+          expect(additional(sentOwn(messages)).provider_tool_results).toBeUndefined();
         });
 
-        it('an entry that cannot be serialised: it is dropped and the request is still sent', async () => {
+        it('an entry that cannot be serialised: nothing of it is sent and the request still is', async () => {
           const messages = await sendLive([ownRow({ provider_tool_calls: [{ ...fetchCall('srvtoolu_own'), live: 'bigint' }], provider_tool_results: [fetchResult('srvtoolu_own')] })]);
           expect(additional(sentOwn(messages)).provider_tool_calls).toBeUndefined();
-          expect(additional(sentOwn(messages)).provider_tool_results).toEqual([fetchResult('srvtoolu_own')]);
+          expect(additional(sentOwn(messages)).provider_tool_results).toBeUndefined();
         });
       });
     });
