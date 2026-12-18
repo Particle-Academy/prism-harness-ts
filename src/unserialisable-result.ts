@@ -19,27 +19,46 @@ const TypedArray = Object.getPrototypeOf(Int8Array) as Function;
  * Built-ins by prototype, so a tag overridden with Symbol.toStringTag (or a
  * Proxy, which reports the target's prototype) cannot pass one off as plain.
  */
-const BUILT_IN_TYPES: Function[] = [
+const BUILT_IN_PROTOTYPES: ReadonlySet<unknown> = new Set([
   Map, Set, WeakMap, WeakSet, WeakRef, FinalizationRegistry, Promise, Error, RegExp, Date,
   ArrayBuffer, SharedArrayBuffer, DataView, TypedArray, Number, String, Boolean,
-];
+].map((type) => type.prototype as unknown));
 
-/** The same built-ins by internal slot, which holds across realms and whatever the tag says. */
+/** Past this many prototypes the chain is not an ordinary one, and is refused. */
+const MAX_PROTOTYPE_DEPTH = 1_000;
+
+/** Whether a built-in's prototype is on the chain: `instanceof` for them all, in one walk. */
+function inheritsBuiltIn(value: object): boolean {
+  let prototype: unknown = Object.getPrototypeOf(value);
+  for (let depth = 0; prototype !== null; depth += 1) {
+    if (depth >= MAX_PROTOTYPE_DEPTH || BUILT_IN_PROTOTYPES.has(prototype)) return true;
+    prototype = Object.getPrototypeOf(prototype);
+  }
+  return false;
+}
+
+/**
+ * The same built-ins by internal slot, which holds across realms and whatever
+ * the tag says. Each is a look-up, never an exception thrown and caught.
+ */
 function isBuiltIn(value: object): boolean {
   return ArrayBuffer.isView(value)
     || types.isAnyArrayBuffer(value)
     || types.isMap(value)
     || types.isSet(value)
+    || types.isMapIterator(value)
+    || types.isSetIterator(value)
     || types.isWeakMap(value)
     || types.isWeakSet(value)
     || types.isPromise(value)
     || types.isNativeError(value)
     || types.isRegExp(value)
     || types.isDate(value)
-    || types.isBoxedPrimitive(value)
     || types.isGeneratorObject(value)
     || types.isArgumentsObject(value)
-    || BUILT_IN_TYPES.some((type) => value instanceof type);
+    || types.isKeyObject(value)
+    || types.isCryptoKey(value)
+    || inheritsBuiltIn(value);
 }
 
 /**
@@ -53,27 +72,13 @@ function isPlain(value: object): boolean {
   return !Array.isArray(value) || Object.keys(value).length === value.length;
 }
 
-/** Whether `value` carries the internal slot `valueOf` checks (a boxed primitive of that kind). */
-function hasSlot(valueOf: () => unknown, value: object): boolean {
-  try {
-    valueOf.call(value);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 /** An own data property holding a Date with no time value (its toJSON gives `null`). */
 function isInvalidDateAt(holder: unknown, key: string): boolean {
   if (typeof holder !== 'object' || holder === null) return false;
   // The descriptor, not a read: a getter is not run a second time.
   const own = Object.getOwnPropertyDescriptor(holder, key);
-  if (own === undefined || !('value' in own)) return false;
-  try {
-    return Number.isNaN(Date.prototype.getTime.call(own.value));
-  } catch {
-    return false;
-  }
+  if (own === undefined || !('value' in own) || !types.isDate(own.value)) return false;
+  return Number.isNaN(Date.prototype.getTime.call(own.value));
 }
 
 function hasEnumerableSymbolKey(value: object): boolean {
@@ -97,10 +102,12 @@ function hasEnumerableSymbolKey(value: object): boolean {
  * an array hole, or as the whole value a toJSON returns at the top level; a
  * number JSON has no form for (NaN, Infinity), including what a boxed
  * Number converts to; an invalid Date value (written as `null`); any object
- * other than a plain object or an array, such as a Map, Set, Promise, Error,
- * RegExp, ArrayBuffer, typed array, Headers or generator, whose state JSON
- * cannot see, found by its tag, its prototype and its internal slots, from
- * any realm and behind a Proxy that reports it; an array with a named
+ * other than a plain object or an array, such as a Map, Set, Map or Set
+ * iterator, Promise, Error, RegExp, ArrayBuffer, typed array, KeyObject,
+ * Headers or generator, whose state JSON cannot see, found by its tag and its
+ * prototype (also behind a Proxy that reports them) and by its internal slot
+ * where the runtime exposes one, which holds for a value from another realm
+ * whatever its tag says; an array with a named
  * property, or an own enumerable Symbol-keyed property (both left out); or
  * text that is not well-formed, a lone surrogate in a string, a boxed String
  * or a key, which has no UTF-8 form (the reference records such output as
@@ -142,20 +149,24 @@ export function resultText(result: unknown): string | undefined {
             if (isInvalidDateAt(this, key)) throw UNFAITHFUL;
             return value;
           }
-          // A boxed primitive is converted here with the conversion
-          // JSON.stringify uses (through Symbol.toPrimitive, throwing where it
-          // throws), once, and the primitive returned.
-          if (hasSlot(Number.prototype.valueOf, value)) {
-            const number = +(value as unknown as number);
-            if (!Number.isFinite(number)) throw UNFAITHFUL;
-            return number;
+          // A boxed primitive (found by its internal slot) is converted here
+          // with the conversion JSON.stringify uses (through
+          // Symbol.toPrimitive, throwing where it throws), once, and the
+          // primitive returned. A boxed BigInt or Symbol has no JSON form.
+          if (types.isBoxedPrimitive(value)) {
+            if (types.isNumberObject(value)) {
+              const number = +(value as unknown as number);
+              if (!Number.isFinite(number)) throw UNFAITHFUL;
+              return number;
+            }
+            if (types.isStringObject(value)) {
+              const text = `${value as unknown as string}`;
+              if (LONE_SURROGATE.test(text)) throw UNFAITHFUL;
+              return text;
+            }
+            if (types.isBooleanObject(value)) return value;
+            throw UNFAITHFUL;
           }
-          if (hasSlot(String.prototype.valueOf, value)) {
-            const text = `${value as unknown as string}`;
-            if (LONE_SURROGATE.test(text)) throw UNFAITHFUL;
-            return text;
-          }
-          if (hasSlot(Boolean.prototype.valueOf, value)) return value;
           if (!isPlain(value)) throw UNFAITHFUL;
           // A Symbol-keyed property is left out of the JSON form.
           if (hasEnumerableSymbolKey(value)) throw UNFAITHFUL;
