@@ -64,7 +64,7 @@ import { usableArguments } from './tool-arguments.js';
 import { admitAttachments } from './attachments.js';
 import { HarnessError } from './errors.js';
 import { errorCode, failureName, runFailure } from './failures.js';
-import type { HarnessEvent, HarnessEvents, ToolDecisionEvent } from './events.js';
+import type { HarnessEvent, HarnessEvents, ProviderDroppedMark, ToolDecisionEvent } from './events.js';
 import { ToolPolicy, argsDigest } from './tool-policy.js';
 import type { AgentMode, ModeRegistry } from './modes.js';
 import { inOwnTurnScope, type ChildRefs, type Session } from './session.js';
@@ -79,9 +79,11 @@ import type { HarnessTool, ResolvedTool, ToolAuthorizer, ToolRegistry } from './
 import { settleWithRefusalScope } from './refusals.js';
 import { RunStepTagger, StepChannel, type RunStep, type ToolCallOutcome } from './steps.js';
 import { planApprovalGate } from './plans/tools.js';
+import { buildPromptLayout, contextIndex, hostMarksFromOptions, providerDroppedMarks, refuseSensitiveMarks, type PromptLayoutShape } from './prompt-cache.js';
 import { inRunTool, type SkillRegistry } from './skills.js';
 import { ToolOffer } from './tool-offer.js';
 import { InjectedInput, type InjectionConfig } from './injected-input.js';
+import { providerToolMarks, providerToolsForRun, providerToolsWithin, type ProviderToolDeclaration } from './provider-tools.js';
 
 /**
  * What the runtime needs from a model, and NOTHING MORE.
@@ -110,6 +112,30 @@ export interface LlmRequest {
    */
   providerOptions: Readonly<JsonObject>;
   /**
+   * The provider tools this step carries (Anthropic's `web_fetch`, for one):
+   * the mode's `provider_tools`, narrowed by the session. Empty unless the
+   * mode declares some. A client passes them to its provider call (for
+   * prism-ts, `withProviderTools()`, a `ProviderTool` per entry) and counts a
+   * `cache_control` in their options as a cache mark; the harness already has.
+   */
+  providerTools: ProviderToolDeclaration[];
+  /**
+   * How to lay the request out for the provider's prompt cache, the
+   * same JSON the PHP reference's `PromptLayout::toArray()` returns:
+   * `systemBlocks` (send these as the system prompt, block #1 marked with its
+   * `cacheTtl` where the provider takes marks), `contextMessages` (system
+   * messages to insert at `contextIndex`), `conversationMark` (Anthropic's
+   * top-level automatic `cache_control`), `promptCacheKey` (OpenAI/Mistral
+   * `prompt_cache_key`) and `dropped`.
+   *
+   * A client that reads `layout` sends `systemBlocks` INSTEAD of
+   * `systemPrompt`, and counts any cache mark of its own against Anthropic's
+   * four. A client that predates it reads `systemPrompt` and is unchanged.
+   */
+  layout: PromptLayoutShape;
+  /** Where `layout.contextMessages` go in `messages`: after the last user message. Null when there are none to insert there. */
+  contextIndex: number | null;
+  /**
    * The JSON Schema a structured turn asks the answer to satisfy.
    *
    * Absent on an ordinary turn. A client passes it to its provider's structured
@@ -118,6 +144,21 @@ export interface LlmRequest {
    * before the caller sees it.
    */
   schema?: Readonly<JsonObject>;
+  /**
+   * Where the client passes on what its provider library dropped from this
+   * request before sending it (for prism-ts, hand this to
+   * `withOnCacheMarksDropped()`). The harness emits it as a
+   * `provider.cache_marks_dropped` event, once per call with marks and never
+   * for an empty list, with each mark's codes only. It never throws, so it
+   * never stops the request; a client that does not call it is unchanged.
+   * It reports only while the client's call is open: called after the call
+   * has settled, it does nothing.
+   *
+   * Optional on the type so a request built by hand (a client's own test)
+   * still compiles; the harness always sets it. Call it as
+   * `request.onCacheMarksDropped?.(dropped)`.
+   */
+  onCacheMarksDropped?: (dropped: readonly ProviderDroppedMark[]) => void;
 }
 
 export interface LlmToolCall {
@@ -469,6 +510,37 @@ export class AgentRuntime {
     });
   }
 
+  /**
+   * Pass on to the host what core dropped from one request of this run
+   * (`provider.cache_marks_dropped`): core's report, once per report, never
+   * for an empty one. Core calls this before the request is sent, and a hook
+   * that throws would stop the send, so nothing here throws: the marks are
+   * read defensively, and a listener's failure is reported by `emit()`.
+   */
+  #reportProviderDrops(session: Session, runId: string, provider: string, model: string, dropped: unknown): void {
+    try {
+      const marks = providerDroppedMarks(dropped);
+      if (marks.length === 0) return;
+      this.#events?.emit({
+        type: 'provider.cache_marks_dropped',
+        sessionKey: session.key(),
+        runId,
+        provider,
+        model,
+        step: marks.reduce((lowest, mark) => Math.min(lowest, mark.step), marks[0]!.step),
+        marks,
+        ...(session.agent === null ? {} : { harnessAgent: session.agent }),
+      });
+    } catch (error) {
+      // Observation only: the request it reports on is still sent.
+      try {
+        process.emitWarning(`prism-harness could not report the cache marks core dropped: ${failureName(error)}.`);
+      } catch {
+        // A host's warning handler that throws is the host's; the request goes on.
+      }
+    }
+  }
+
   /** @internal The injection settings (G-391.4), read by `Session.inject()`. */
   injectionConfig(): InjectionConfig {
     return this.#injection;
@@ -626,7 +698,7 @@ export class AgentRuntime {
    * runs in a parent turn's context instead: its cancel, time, steps and
    * cost stop the start too.
    */
-  async #startRunner(session: Session, runId: string, prompt: string, mode: AgentMode, run: RunContext, membership: TreeMembership, context: RunContext, start: { mode: string | null; host: RunContext | null; fence: RunWriteFence | null }, runnerBinding: ModelBinding | null, savedRefs: ChildRefs, holdTtl: number): Promise<RunnerStart> {
+  async #startRunner(session: Session, runId: string, prompt: string, mode: AgentMode, run: RunContext, membership: TreeMembership, context: RunContext, start: { mode: string | null; host: RunContext | null; fence: RunWriteFence | null; providerTools: readonly ProviderToolDeclaration[] | null }, runnerBinding: ModelBinding | null, savedRefs: ChildRefs, holdTtl: number): Promise<RunnerStart> {
     const host = start.host;
     // The lease of the run whose turn is starting this child: every write
     // the start makes (the child's records and mode, its undo, and the
@@ -699,7 +771,7 @@ export class AgentRuntime {
         savedRefs.tree, savedRefs.planLedger, await RunTrees.treeCancelled(session, savedRefs.tree));
       const committed = await session.rememberChildStart(runnerBinding, membership.depth, own.ceiling,
         { runId, steps: own.own_left, at: now }, holdTtl, refs, start.mode,
-        async () => (await pendingState(session, (await session.thread().readerRows()))) === 'answerable', fence);
+        async () => (await pendingState(session, (await session.thread().readerRows()))) === 'answerable', fence, start.providerTools);
       if (committed === 'busy') throw new StartRefused('child_busy', 'denied');
       if (committed === 'waiting') throw new StartRefused('child_waiting', 'denied');
       const steps = run.ledger.steps, cost = run.ledger.costUsd, unmetered = run.ledger.unmeteredRuns;
@@ -1306,6 +1378,19 @@ export class AgentRuntime {
       : (route.binding === 'runner' || route.binding === 'host' ? execution?.binding ?? null : null);
     const provider = await this.#choose(session, mode, binding, 'provider');
     const model = await this.#choose(session, mode, binding, 'model');
+    // The run's provider tools: the mode's, narrowed by the session. A name
+    // the mode does not declare is refused HERE, before the run begins and
+    // before anything of it is written. A subagent's run then keeps only
+    // those the run that started it sent: given on the start when the runner
+    // starts it, else as a start saved them on the child (a new message, a
+    // resume), so no later turn on the child sends one its parent did not.
+    // Unbounded (null) only for a session the runner never started: a runner
+    // start with no calling turn, and a child whose binding is read off its
+    // paused row, with no bound saved, get none.
+    const pausedRowBinding = legacyBinding !== null && (await session.childBinding()) === null;
+    const providerToolBound = (start?.providerTools ?? await session.childProviderTools())
+      ?? (start !== null || pausedRowBinding ? [] : null);
+    const providerTools = providerToolsWithin(providerToolsForRun(mode.providerTools, await session.providerTools()), providerToolBound);
     const runId = stepping?.runId ?? randomUUID();
     const tag = session.agent === null ? {} : { harnessAgent: session.agent };
     // G-381: which run tree this run belongs to, its budget route and its
@@ -1333,7 +1418,7 @@ export class AgentRuntime {
     // its run begins (c). A refusal, from the gate or a commit race, has
     // written nothing. Once committed, a later stop only stops model steps.
     const started = start === null ? null
-      : await this.#startRunner(session, runId, prompt, mode, run, membership, context!, start, runnerBinding, savedRefs, holdTtl);
+      : await this.#startRunner(session, runId, prompt, mode, run, membership, context!, { ...start, providerTools: providerToolBound }, runnerBinding, savedRefs, holdTtl);
     if (started === null && run.tooDeep()) {
       throw HarnessError.runNotPermitted(
         `This run is nested ${run.depth} deep, at or past the ceiling. Nobody debugs a tree that deep, ` +
@@ -1487,6 +1572,13 @@ export class AgentRuntime {
       const modePrompt = this.#skills === undefined ? mode.systemPrompt : this.#skills.augmentPrompt(mode.systemPrompt, mode.skills);
       const systemPrompt = planContext.trim() === '' ? modePrompt
         : (modePrompt === '' ? planContext : `${modePrompt}\n\n${planContext}`);
+      // Refused before anything is recorded when the session asks
+      // for more caching than the mode allows.
+      const cachePolicy = mode.cache.narrowedBy(await session.cachePolicy());
+      // Provider tools render first: a `cache_control` in their options is a
+      // mark the client sends, and counts against the four like any other.
+      const hostMarks = [...providerToolMarks(providerTools), ...hostMarksFromOptions(mode.providerOptions)];
+      refuseSensitiveMarks(provider, mode.sensitive, hostMarks);
       // The plan tools, when the host and this mode turned plans on. They gate
       // themselves, so the mode's approval list and the host policy never
       // wrap them; the authorizer still filters them like any other tool.
@@ -1623,7 +1715,10 @@ export class AgentRuntime {
       // outside this scope an approved subagent would run in no tree, at the
       // depth and on the budget of the context the host wired its tool with.
       const turn = run;
-      return await activeTurns.run({ sessionKey: session.key(), runId, run: turn, fence: runFence, renew: renewLease }, async () => {
+      // The provider tools this run sends, whole: a subagent it starts sends
+      // only the same tools (type, name and options) among them.
+      const sentProviderTools = structuredClone(providerTools) as ProviderToolDeclaration[];
+      return await activeTurns.run({ sessionKey: session.key(), runId, run: turn, fence: runFence, renew: renewLease, providerTools: sentProviderTools }, async () => {
         // A RESUME (an empty prompt) acts on the decisions recorded since the
         // run stopped, before any model call, so the results land after the
         // calls they answer. A new prompt supersedes the step instead
@@ -1689,7 +1784,27 @@ export class AgentRuntime {
           }
         }
 
-        return this.#loop(session, mode, turn, runId, provider, model, offered, called, systemPrompt, schema, steps, stored.length, toolOffer);
+        // Laid out once per run, after the offer is final. The plan
+        // context is Volatile; the policy is the mode's, narrowed by the session.
+        const layout = buildPromptLayout(provider, model, modePrompt,
+          planContext === '' ? [] : [{ text: planContext, stable: false }],
+          cachePolicy, offered.map((tool) => tool.name),
+          hostMarks, mode.contextPosition, prompt !== '', mode.sensitive);
+        // Once per run, as the reference: the layout is laid out once per run
+        // and each request gets a copy. Codes only, never prompt text.
+        if (layout.dropped.length > 0) {
+          this.#events?.emit({
+            type: 'cache.marks_dropped',
+            sessionKey: session.key(),
+            runId,
+            provider,
+            model,
+            dropped: layout.dropped.map((drop) => ({ mark: drop.mark, reason: drop.reason })),
+            ...tag,
+          });
+        }
+
+        return this.#loop(session, mode, turn, runId, provider, model, offered, called, systemPrompt, layout, providerTools, schema, steps, stored.length, toolOffer);
       });
     } catch (error) {
       // THE MODEL'S OWN WORDS DO NOT BELONG IN A RUN ROW OR AN EVENT. A schema
@@ -1838,6 +1953,8 @@ export class AgentRuntime {
     initialOffer: readonly HarnessTool[],
     called: string[],
     systemPrompt: string,
+    layout: PromptLayoutShape,
+    providerTools: readonly ProviderToolDeclaration[],
     schema?: Readonly<JsonObject>,
     steps?: RunStepTagger,
     history = Number.POSITIVE_INFINITY,
@@ -1907,17 +2024,34 @@ export class AgentRuntime {
       const request = delivered ? await thread.readerRows() : sent;
 
       steps?.stepStart();
-      const response = await this.#client({
-        systemPrompt,
-        // G-415: a host row is sent without provider content not its own.
-        messages: requestView(request),
-        tools: offered,
-        provider,
-        model,
-        providerOptions: mode.providerOptions,
-        ...(run.budget.maxOutputTokensPerCall === null ? {} : { maxOutputTokens: run.budget.maxOutputTokensPerCall }),
-        ...(schema === undefined ? {} : { schema }),
-      });
+      const messages = requestView(request);
+      // The cache-mark hook reports only while this call is open: once the
+      // call settles (answered or failed), a client that kept the hook can no
+      // longer put an event on a run that has moved on.
+      let hookOpen = true;
+      let response: LlmResponse;
+      try {
+        // Each request its own copy: a client that edits the layout it was
+        // handed never changes a later step of the same run.
+        response = await this.#client({
+          systemPrompt,
+          // G-415: a host row is sent without provider content not its own.
+          messages,
+          layout: structuredClone(layout),
+          contextIndex: contextIndex(layout, messages),
+          tools: offered,
+          provider,
+          model,
+          providerOptions: mode.providerOptions,
+          // Each request its own copy, as the layout.
+          providerTools: structuredClone(providerTools) as ProviderToolDeclaration[],
+          ...(run.budget.maxOutputTokensPerCall === null ? {} : { maxOutputTokens: run.budget.maxOutputTokensPerCall }),
+          ...(schema === undefined ? {} : { schema }),
+          onCacheMarksDropped: (dropped) => { if (hookOpen) this.#reportProviderDrops(session, runId, provider, model, dropped); },
+        });
+      } finally {
+        hookOpen = false;
+      }
 
       run.ledger.recordSteps(1);
       run.ledger.recordCost(response.costUsd ?? null, session.agent);
@@ -3145,7 +3279,7 @@ function assertDecisions(decisions: unknown): ApprovalDecision[] {
 }
 
 /** The turn whose tools are running, for the code those tools call. */
-const activeTurns = new AsyncLocalStorage<{ sessionKey: string; runId: string; run: RunContext; fence: RunWriteFence | null; renew: (() => Promise<void>) | null }>();
+const activeTurns = new AsyncLocalStorage<{ sessionKey: string; runId: string; run: RunContext; fence: RunWriteFence | null; renew: (() => Promise<void>) | null; providerTools: readonly ProviderToolDeclaration[] }>();
 
 /**
  * The run id and run context of the turn running on this session whose tool
@@ -3155,10 +3289,10 @@ const activeTurns = new AsyncLocalStorage<{ sessionKey: string; runId: string; r
  *
  * @internal Read by SubagentRunner.
  */
-export function activeTurn(sessionKey: string): { runId: string; run: RunContext; fence: RunWriteFence | null; renew: (() => Promise<void>) | null } | null {
+export function activeTurn(sessionKey: string): { runId: string; run: RunContext; fence: RunWriteFence | null; renew: (() => Promise<void>) | null; providerTools: readonly ProviderToolDeclaration[] } | null {
   const turn = activeTurns.getStore();
 
-  return turn === undefined || turn.sessionKey !== sessionKey ? null : { runId: turn.runId, run: turn.run, fence: turn.fence, renew: turn.renew };
+  return turn === undefined || turn.sessionKey !== sessionKey ? null : { runId: turn.runId, run: turn.run, fence: turn.fence, renew: turn.renew, providerTools: turn.providerTools };
 }
 
 /**

@@ -9,6 +9,7 @@ import type { AppendLogStore, SessionStore } from './stores/session-store.js';
 import { StoreTaskSource } from './store-task-source.js';
 import type { StoreTaskSourceOptions } from './store-task-source.js';
 import { HarnessError } from './errors.js';
+import { CachePolicy } from './prompt-cache.js';
 import { Thread, forgetThreadSnapshot, warnUnconditioned } from './thread.js';
 import { endedByStart, pausedApprovalIds, pendingApprovalIds, revocableApprovalIds, standingDecisions, stepRequests, storedBinding, supersededApprovals, unresolvedApprovalIds } from './thread-rows.js';
 import type { ThreadMessage } from './thread.js';
@@ -18,6 +19,7 @@ import { RunIndex, RunOwners } from './runs.js';
 import type { ModelBinding } from './subagents.js';
 import type { AgentRuntime } from './runtime.js';
 import { PlansDisabled } from './plans/refusal.js';
+import { requestedProviderTools, storedProviderToolBound, type ProviderToolDeclaration } from './provider-tools.js';
 import { InjectedInput, type InjectableMessage } from './injected-input.js';
 import type { PlanHandle, Plans } from './plans/plans.js';
 
@@ -308,6 +310,53 @@ export class Session {
     return this.#write('provider', provider);
   }
 
+  /**
+   * The cache policy this session's runs ask for, or null for the
+   * mode's. A run may NARROW its mode's policy and never widen it: a wider
+   * request is refused with `cache_policy_widened` when the run starts. A
+   * stored policy that no longer reads is the narrowest one.
+   */
+  async cachePolicy(): Promise<CachePolicy | null> {
+    const cache = (await this.state()).cache;
+    if (typeof cache !== 'object' || cache === null || Array.isArray(cache)) return null;
+    try {
+      return CachePolicy.fromConfig(cache);
+    } catch {
+      return CachePolicy.off();
+    }
+  }
+
+  async usingCache(policy: CachePolicy | null): Promise<this> {
+    return this.#write('cache', policy === null ? null : policy.toArray());
+  }
+
+  /**
+   * The provider tools this session's runs keep, by name, or null for all
+   * the mode declares. A run may NARROW its mode's provider tools and never
+   * add one: a name the mode does not declare is refused with
+   * `provider_tool_undeclared` when the run starts.
+   */
+  async providerTools(): Promise<string[] | null> {
+    const names = (await this.state()).provider_tools;
+    if (names === undefined || names === null) return null;
+    try {
+      return requestedProviderTools(names);
+    } catch {
+      // A stored list that no longer reads is the narrowest one, never the mode's.
+      return [];
+    }
+  }
+
+  /**
+   * Narrow the provider tools this session's runs send to the ones named;
+   * null for all the mode declares. Names only: a run cannot supply a
+   * declaration, so it cannot add a tool or widen one's options. Refused
+   * with `provider_tool_undeclared` when it is not a list of names.
+   */
+  async usingProviderTools(names: readonly string[] | null): Promise<this> {
+    return this.#write('provider_tools', requestedProviderTools(names));
+  }
+
   async state(): Promise<JsonObject> {
     this.#cachedState ??= (await this.#ephemeral.get(this.#ephemeralKey())) ?? {};
 
@@ -471,6 +520,27 @@ export class Session {
     const binding = storedBinding(record.child_binding);
 
     return binding === null ? null : { session: binding.session, declared: binding.declared, parentMode: binding.parent_mode };
+  }
+
+  /**
+   * The provider tools the run that started this child sent, or null when
+   * none bounds it: only a session the runner never started (no saved
+   * binding and no saved run tree references). Every turn on the child the
+   * runner does not start sends only what its mode declares within them.
+   * Kept in the DURABLE half with the binding. A runner child whose record
+   * has no bound (saved by an earlier version, or as null), a record not yet
+   * confirmed, and a value that does not read as a list of declarations all
+   * bound it to none.
+   *
+   * @internal Read by the runtime.
+   */
+  async childProviderTools(): Promise<ProviderToolDeclaration[] | null> {
+    const record = await this.#childRecord();
+    if (record === 'unconfirmed') return [];
+    const runnerChild = (record.child_binding !== undefined && record.child_binding !== null)
+      || (record.child_refs !== undefined && record.child_refs !== null);
+
+    return storedProviderToolBound(record.child_provider_tools, runnerChild);
   }
 
   /**
@@ -664,7 +734,7 @@ export class Session {
    *
    * @internal Written by the runtime when a runner start commits.
    */
-  async rememberChildStart(binding: ModelBinding | null, depth: number, ceiling: number, hold: { runId: string; steps: number; at: number }, ttlSeconds: number, refs: ChildRefs, mode: string | null = null, waiting: () => Promise<boolean> = async () => false, fence: RunWriteFence | null = null): Promise<ChildStart | 'busy' | 'waiting'> {
+  async rememberChildStart(binding: ModelBinding | null, depth: number, ceiling: number, hold: { runId: string; steps: number; at: number }, ttlSeconds: number, refs: ChildRefs, mode: string | null = null, waiting: () => Promise<boolean> = async () => false, fence: RunWriteFence | null = null, providerTools: readonly ProviderToolDeclaration[] | null = null): Promise<ChildStart | 'busy' | 'waiting'> {
     let result: ChildStart | 'busy' | 'waiting' = 'busy';
     this.#assertWritable();
     const name = this.#durableKey();
@@ -695,6 +765,11 @@ export class Session {
           tree: refs.tree === null ? null : { ...refs.tree },
           plan_ledger: refs.planLedger === null ? null : { ...refs.planLedger },
         },
+        // The provider tools the starting run sent; every later turn on the
+        // child keeps within them. Never null: with none given, the bound
+        // already saved stays, and with none saved the child gets none.
+        child_provider_tools: (providerTools ?? storedProviderToolBound(stored.child_provider_tools, true) ?? [])
+          .map((tool) => ({ type: tool.type, name: tool.name, options: structuredClone(tool.options) })),
         // PROVISIONAL (round 9): every reader treats all of the above as
         // absent until this run's task row is in the child's thread. A
         // start that fails before it needs no second write to be safe.
@@ -2066,7 +2141,7 @@ export interface ChildStart {
 }
 
 /** The child records a runner start writes in its one locked write. */
-const CHILD_START_KEYS: readonly string[] = ['child_binding', 'child_depth', 'child_ceiling', 'child_steps', 'child_refs', 'child_provisional', 'child_confirmed_refs'];
+const CHILD_START_KEYS: readonly string[] = ['child_binding', 'child_depth', 'child_ceiling', 'child_steps', 'child_refs', 'child_provisional', 'child_confirmed_refs', 'child_provider_tools'];
 
 /** Stored child refs as the runtime reads them, or null when the value is not a refs record. */
 function storedRefs(refs: JsonValue | undefined): ChildRefs | null {

@@ -5,6 +5,8 @@ import type { Subagent } from './subagents.js';
 import { isAgentId, subagentFromConfig } from './subagents.js';
 import { validateAgent } from './address.js';
 import { RegistrationCollision, registrationOwner } from './registration.js';
+import { CachePolicy } from './prompt-cache.js';
+import { normaliseProviderTools, type ProviderToolDeclaration } from './provider-tools.js';
 
 export interface ModeConfig {
   system_prompt?: string;
@@ -23,6 +25,18 @@ export interface ModeConfig {
   agents?: readonly string[];
   /** Whether runs in this mode may keep an agent plan (G-360). Off unless true; anything but a boolean is refused. */
   plans?: boolean;
+  /** What runs in this mode may cache at the provider: system off|5m|1h, conversation off|on, key off|auto. */
+  cache?: Record<string, unknown>;
+  /** A sensitive mode defaults conversation caching to off. */
+  sensitive?: boolean;
+  /** Where Volatile context goes: `conversation` (default, after the history) or `system_prompt` (the pre-0.12 position). */
+  context_position?: 'conversation' | 'system_prompt';
+  /**
+   * Provider tools every run in this mode sends (Anthropic's `web_fetch`, for
+   * one): each `{ type, name?, options? }`. None unless declared; the only
+   * allow-list a run's narrowing is checked against.
+   */
+  provider_tools?: readonly unknown[];
 }
 
 export interface ModeRegistryConfig {
@@ -41,6 +55,12 @@ export interface ModeRegistryConfig {
  * its tools need a human first.
  */
 export class AgentMode {
+  /**
+   * Provider tools every run in this mode sends, as plain data copied once
+   * from the declaration. None unless declared. See `provider-tools.ts`.
+   */
+  readonly providerTools: readonly ProviderToolDeclaration[];
+
   constructor(
     readonly name: string,
     readonly systemPrompt: string,
@@ -61,7 +81,17 @@ export class AgentMode {
     readonly agents: readonly string[] = [],
     /** Whether runs in this mode may keep an agent plan (G-360). Off unless set. */
     readonly plans: boolean = false,
-  ) {}
+    /** What runs in this mode may cache. */
+    readonly cache: CachePolicy = CachePolicy.defaults(),
+    /** Where Volatile context goes. */
+    readonly contextPosition: 'conversation' | 'system_prompt' = 'conversation',
+    /** A sensitive mode defaults conversation caching to off. */
+    readonly sensitive: boolean = false,
+    /** Each `{ type, name?, options? }`; checked and copied here. */
+    providerTools: readonly unknown[] = [],
+  ) {
+    this.providerTools = normaliseProviderTools(name, providerTools);
+  }
 
   /**
    * Whether a named tool needs a human before it runs IN THIS MODE.
@@ -83,6 +113,24 @@ export class ModeRegistry {
   constructor(private readonly config: ModeRegistryConfig = {}, private readonly agent: string | null = null, private readonly root?: ModeRegistry) {
     if (config.refuseDuplicates !== undefined && typeof config.refuseDuplicates !== 'boolean') throw new TypeError('refuseDuplicates must be a boolean');
     validateAgent(agent);
+    // Provider tools are copied at entry: a host that edits its own config
+    // object afterwards changes no run. A declaration that does not copy is
+    // kept as given, and refused when its mode is resolved.
+    if (config.modes !== undefined && Object.values(config.modes).some((mode) => (mode as ModeConfig | null)?.provider_tools !== undefined)) {
+      const modes: Record<string, ModeConfig> = {};
+      for (const [name, mode] of Object.entries(config.modes)) {
+        let copied = mode;
+        if ((mode as ModeConfig | null)?.provider_tools !== undefined) {
+          try {
+            copied = { ...mode, provider_tools: normaliseProviderTools(name, mode.provider_tools) };
+          } catch {
+            // Refused at resolve(), with the mode's name.
+          }
+        }
+        modes[name] = copied;
+      }
+      this.config = { ...config, modes };
+    }
     for (const name of Object.keys(config.modes ?? {})) this.#owners.set(name, registrationOwner(config.owner, agent));
     for (const key of ['config', 'agent', 'root']) Object.defineProperty(this, key, { writable: false, configurable: false });
   }
@@ -191,6 +239,8 @@ export class ModeRegistry {
       mode.model ?? null,
       agents,
       plans,
+      ...cacheFor(wanted, mode),
+      mode.provider_tools ?? [],
     );
   }
 
@@ -277,4 +327,22 @@ function providerOptionsFor(name: string, declared: unknown): Readonly<JsonObjec
   }
 
   return declared;
+}
+
+/**
+ * `cache`, `context_position` and `sensitive`. Refused when
+ * malformed, never ignored: a typo must not leave a sensitive mode's
+ * conversation cached.
+ */
+function cacheFor(name: string, mode: ModeConfig): [CachePolicy, 'conversation' | 'system_prompt', boolean] {
+  const sensitive: unknown = mode.sensitive ?? false;
+  const position: unknown = mode.context_position ?? 'conversation';
+  const declared: unknown = mode.cache ?? {};
+  const malformed = (): HarnessError => new HarnessError('mode_malformed', `Harness mode [${name}] declares a malformed cache, context_position or sensitive setting.`);
+  if (typeof sensitive !== 'boolean' || (position !== 'conversation' && position !== 'system_prompt')) throw malformed();
+  try {
+    return [CachePolicy.fromConfig(declared, sensitive), position, sensitive];
+  } catch {
+    throw malformed();
+  }
 }

@@ -29,7 +29,10 @@ export type { AddressIndexPage } from './address-index.js';
 export type { AgentHarnessConfig, HarnessOptions, RunsConfig } from './harness.js';
 
 export { AgentMode, ModeRegistry } from './modes.js';
+export { CACHE_MARK_LIMIT, CachePolicy, buildPromptLayout, contextIndex, hostMarksFromOptions, planBreakpoints, prefixDigest, promptCacheKey, providerDroppedMarks, refuseSensitiveMarks } from './prompt-cache.js';
+export type { CacheKeyPolicy, CacheTtl, ContextEntry, ConversationCache, DroppedMark, HostMark, PromptLayoutShape, SystemBlock, SystemCache } from './prompt-cache.js';
 export type { ModeConfig, ModeRegistryConfig } from './modes.js';
+export type { ProviderToolDeclaration } from './provider-tools.js';
 
 export { MAX_DEPTH, RunBudget, RunContext, RunLedger, Subagent, bindingRoute, isAgentId, subagentFromConfig } from './subagents.js';
 export type { BindingRoute, ModelBinding, ModelChoice, RunMetadata } from './subagents.js';
@@ -47,6 +50,7 @@ export type {
 
 export { HarnessEvents } from './events.js';
 export type {
+  CacheMarksDropped,
   HarnessAgentTag,
   HarnessEvent,
   HarnessListener,
@@ -68,6 +72,10 @@ export type {
   ToolDenied,
   PlanBudgetExhausted,
   PlanUpdated,
+  ProviderBreakpointMark,
+  ProviderCacheMarksDropped,
+  ProviderDroppedMark,
+  ProviderToolOutputMark,
   ToolsActivated,
   RunInputInjected,
 } from './events.js';

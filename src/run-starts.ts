@@ -1,6 +1,7 @@
 import { HarnessError } from './errors.js';
 import type { RunContext } from './subagents.js';
 import type { RunWriteFence } from './lease-write.js';
+import type { ProviderToolDeclaration } from './provider-tools.js';
 
 /**
  * What a runner start (the subagent runner starting a child) is decided
@@ -94,6 +95,13 @@ interface StartMark {
    * many short steps keeps its session. A refusal stops the child.
    */
   renew: (() => Promise<void>) | null;
+  /**
+   * The provider tools the starting run sent, or null when the subagent
+   * tool ran in no turn (the runtime then keeps the child's saved bound, or
+   * gives it none). The child sends only what its own mode declares that is
+   * the same tool as one of them.
+   */
+  providerTools: readonly ProviderToolDeclaration[] | null;
 }
 
 /**
@@ -139,15 +147,15 @@ export const RunStarts = {
    * (written only once the start commits) and the host context the subagent
    * tool was wired with, whose stops the gate also reads.
    */
-  starting(context: RunContext, mode: string | null, host: RunContext | null, fence: RunWriteFence | null = null, renew: (() => Promise<void>) | null = null): RunContext {
-    START_MARKS.set(context, { mode, host, fence, renew });
+  starting(context: RunContext, mode: string | null, host: RunContext | null, fence: RunWriteFence | null = null, renew: (() => Promise<void>) | null = null, providerTools: readonly ProviderToolDeclaration[] | null = null): RunContext {
+    START_MARKS.set(context, { mode, host, fence, renew, providerTools: providerTools === null ? null : Object.freeze(structuredClone([...providerTools])) });
 
     return context;
   },
 
   /** What the runner marked on `context`, or a mark with no mode and no host. */
   startOf(context: RunContext): StartMark {
-    return START_MARKS.get(context) ?? { mode: null, host: null, fence: null, renew: null };
+    return START_MARKS.get(context) ?? { mode: null, host: null, fence: null, renew: null, providerTools: null };
   },
 };
 

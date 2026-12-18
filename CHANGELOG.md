@@ -2,6 +2,73 @@
 
 ## Unreleased
 
+### Added: provider tools per mode
+
+- Provider tools per mode (`provider_tools`, such as Anthropic's `web_fetch`): off unless a mode declares them, carried on every model request of the run as `request.providerTools`; a session may narrow them by name (`usingProviderTools()`) and never add one, an undeclared name is refused with `provider_tool_undeclared`; a `cache_control` in their options counts against the four cache marks.
+- A subagent is offered only provider tools its parent run kept: a child run sends a tool its own mode declares only when the starting run sent the same tool (the same type, name and options), a grandchild within what the child sent, and the bound is saved with the child so later turns on it keep it. A tool that differs from the parent's in type or options under the same name is left out of the child's request. The bound fails closed: a runner child with no saved bound, or whose binding comes only from its paused row, sends none, and a subagent tool run outside any turn keeps the bound saved on the child, never replacing it with none.
+
+### Changed (breaking): `LlmRequest.providerTools` is required
+
+- Breaking for code that builds an `LlmRequest` itself: `providerTools` is required; pass `[]`.
+
+### Added: what core drops from a request reaches the host
+
+- A `provider.cache_marks_dropped` event (`ProviderCacheMarksDropped`): what
+  Prism core left out of a request it was about to send (marks in tool output,
+  breakpoints a provider's budget gave up), once per request that dropped
+  anything and never for an empty report. It carries `sessionKey`, `runId`,
+  `provider`, `model`, `step`, `marks` and, for a named agent, `harnessAgent`.
+- Every request the harness sends carries `onCacheMarksDropped` (optional on
+  the type, so a hand-built request still compiles); a client built on
+  prism-ts hands it to `withOnCacheMarksDropped()`, and must decode
+  JSON-string tool output before core can see, and report, its marks. Each
+  mark keeps core's keys only, so no tool output reaches a listener whatever a
+  client passes on. Codes only: a `type`, `id` or `location` that is not a
+  code is null, and a mark whose `origin` or `reason` is not one is left out.
+  The event's `step` is the lowest step among its marks.
+- A listener that throws is reported like any other, and the request is still
+  sent.
+
+### Added: prompt caching as intent
+
+- `CachePolicy` and the mode keys `cache`, `sensitive` and `context_position`.
+  A malformed declaration is refused (`mode_malformed`); a session may narrow
+  the policy (`usingCache()`) and never widen it (`cache_policy_widened`).
+- Every request carries `layout` and `contextIndex`: system blocks with the
+  breakpoint for block #1, volatile context as system messages after the
+  newest user message (never user text), Anthropic's moving mark, an
+  OpenAI/Mistral `prompt_cache_key`, and the marks dropped to stay within four.
+  Byte for byte the PHP reference's layout (`prompt-cache-layout` corpus).
+- The prompt-cache key is built only from the mode's shared prefix, never from
+  a session, participant, tenant or Stable context.
+- A `sensitive` mode never caches its context or conversation: every context
+  is Volatile whatever it declared, declaring conversation caching on is
+  refused, and a host cache mark after the system prompt is refused with
+  `cache_policy_widened` before anything is sent, for every provider and
+  whatever value holds the option. Context is Stable only by an explicit
+  `true`.
+- Each request carries its own copy of the layout: a client that edits it
+  never changes a later step of the same run.
+- `systemPrompt` is unchanged, so a client that does not read the layout behaves as
+  before.
+- Stored provider content (`content_blocks`, `thinking_blocks`,
+  `provider_tool_results`) keeps no cache mark: each block's own
+  `cache_control`, every one at any depth in a block's `content` (a list or an
+  object), every one anywhere in a tool result and in every
+  `provider_tool_results` entry, and the same in a nested list of blocks, is
+  removed when the row is written and whenever a row is read. Every cache
+  mark at any depth across a replayed provider tool call or result entry
+  (`provider_tool_calls`, `provider_tool_results`) is removed; a `*_use`
+  block's `input` is kept as sent. The key in any
+  ASCII letter case (`Cache_Control`) is a mark too; lookalikes are data and
+  are kept. A tool call's `input`, a thinking `signature` and a citation are
+  kept byte for byte.
+- The layout is built once per run and each model call gets one copy; a
+  layout that cannot be built sends nothing and records nothing.
+- A `cache.marks_dropped` event, once per run that drops any of the
+  harness's own cache marks, with the same `{ mark, reason }` codes as
+  `layout.dropped` and no prompt text. A run that drops none emits nothing.
+
 ### Changed: a run's own durable writes are fenced by its lease
 
 - Every durable write a run makes for itself lands only while it still holds
