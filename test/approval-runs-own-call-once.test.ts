@@ -197,7 +197,10 @@ describe('an old approval id never authorizes a new call', () => {
           await drain(r.agent.streamSteps(r.session, ''));
           await r.agent.send(r.session, '');
           expect(r.ran).toEqual(stepOne);
-          // Step 2's call has no outcome but "not answered": never a result of its own.
+          // The primary check is the outcome below: step 2's call is answered
+          // only as not answered. The run count above is a second, separate
+          // check. The step's tool scope does not hold it here: it names both
+          // tools, and the control below runs the same step under a fresh id.
           const stepTwo = (await r.session.thread().messages()).map((entry) => entry.message).filter((row) => row.type === 'tool_result')
             .flatMap((row) => row.tool_results as JsonObject[])
             .filter((entry) => entry.tool_call_id === call.id && entry.tool_name === call.name && JSON.stringify(entry.args) === JSON.stringify(call.arguments));
@@ -205,5 +208,66 @@ describe('an old approval id never authorizes a new call', () => {
         });
       }
     }
+  }
+});
+
+/** Rewrite the parked call in the stored rows, keeping every other mark the store holds. */
+async function swapParkedCall(session: Session, change: (call: JsonObject) => JsonObject): Promise<void> {
+  const thread = session.thread() as unknown as { store: MemorySessionStore; key: string };
+  const payload = (await thread.store.get(thread.key))!;
+  const messages = payload.messages as JsonObject[];
+  const step = messages.find((entry) => (entry.message as JsonObject).type === 'assistant')!;
+  const row = step.message as JsonObject;
+  step.message = { ...row, tool_calls: (row.tool_calls as JsonObject[]).map(change) };
+  await thread.store.put(thread.key, payload);
+}
+
+const UNBOUND = 'Not run: this call is not the one that was approved, or it is no longer open.';
+
+describe('an approval binds to the call it was asked for, as stored', () => {
+  const SWAPS: [string, (call: JsonObject) => JsonObject, string, number][] = [
+    ['other arguments', (call) => ({ ...call, arguments: { n: 2 } }), 'echo', 2],
+    ['another tool', (call) => ({ ...call, name: 'other' }), 'other', 1],
+  ];
+  for (const how of WRITERS) {
+    for (const [label, change, name, n] of SWAPS) {
+      it(`(${how}) the parked call swapped to ${label} after the approval never runs, with one outcome`, async () => {
+        const r = rig([{ id: 'c1', name: 'echo', arguments: { n: 1 } }]);
+        const [pending] = (await r.agent.send(r.session, 'go')).pendingApprovals;
+        if (how === 'streamDecision') {
+          // The streamed decision continues the run in the same call, so the
+          // swap lands after the park and before the decision.
+          await swapParkedCall(r.session, change);
+          await write(r, how, [{ approvalId: pending!.id, approved: true }]);
+        } else {
+          await write(r, how, [{ approvalId: pending!.id, approved: true }]);
+          await swapParkedCall(r.session, change);
+        }
+        for (let i = 0; i < 3; i += 1) await r.agent.send(r.session, '');
+
+        expect(r.ran).toEqual([]);
+        expect(await outcomes(r.session, name, n)).toEqual([UNBOUND]);
+      });
+    }
+  }
+});
+
+describe('control: the same host-written step under a fresh approval id runs', () => {
+  for (const how of WRITERS) {
+    it(`(${how}) approved through this writer, the later step's call runs once`, async () => {
+      const r = rig([{ id: 'c1', name: 'echo', arguments: { n: 1 } }]);
+      const [pending] = (await r.agent.send(r.session, 'go')).pendingApprovals;
+      await recordDecisions(r.session, [{ approvalId: pending!.id, approved: true }]);
+      await r.agent.send(r.session, '');
+      expect(r.ran).toEqual(['echo:1']);
+
+      await laterStep(r.session, { id: 'c2', name: 'echo', arguments: { n: 2 } }, 'apr_fresh');
+      await write(r, how, [{ approvalId: 'apr_fresh', approved: true }]);
+      if (how !== 'streamDecision') await r.agent.send(r.session, '');
+      await r.agent.send(r.session, '');
+
+      expect(r.ran).toEqual(['echo:1', 'echo:2']);
+      expect(await outcomes(r.session, 'echo', 2)).toEqual(['echo ran 2']);
+    });
   }
 });
