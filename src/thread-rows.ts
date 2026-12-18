@@ -408,7 +408,8 @@ const SEALED_FIELD_OF: ReadonlyMap<string, string> = new Map([
 
 /**
  * An object naming a refused call as it is stored: its identity keys
- * (IDENTITY_KEYS) as given, the argument field its exact type carries
+ * (IDENTITY_KEYS) as given when their value is text (an object, array or any
+ * other value under one is dropped, with everything in it), the argument field its exact type carries
  * (SEALED_FIELD_OF) as UNUSABLE_ARGUMENTS_RECORD, and nothing else, at any
  * depth. Keys keep their written order.
  */
@@ -416,7 +417,7 @@ function sealedForm(value: JsonObject): JsonObject {
   const sealedField = typeof value.type === 'string' ? SEALED_FIELD_OF.get(value.type) : undefined;
   const out: JsonObject = {};
   for (const [key, inner] of Object.entries(value)) {
-    if (IDENTITY_KEYS.has(key)) out[key] = inner!;
+    if (IDENTITY_KEYS.has(key)) { if (typeof inner === 'string') out[key] = inner; }
     else if (key === sealedField) out[key] = UNUSABLE_ARGUMENTS_RECORD;
   }
   return out;
@@ -536,6 +537,31 @@ function itemOwner(item: JsonObject, type: string, calls: readonly SealCall[], c
 }
 
 /**
+ * Provider state as the JSON form it is stored in, taken once: the same
+ * round trip a store makes, so what is judged is exactly what is stored. A
+ * value that cannot be serialised throws here, before anything is stored.
+ * @internal
+ */
+export function jsonForm(value: unknown): JsonValue | undefined {
+  if (value === undefined) return undefined;
+  const text = JSON.stringify({ value });
+  return (JSON.parse(text) as { value?: JsonValue }).value;
+}
+
+/** An assistant row with its additional_content in its JSON form (dropped when that form is absent). */
+function withJsonContent(message: JsonObject): JsonObject {
+  if (!Object.hasOwn(message, 'additional_content')) return message;
+  const form = jsonForm(message.additional_content);
+  const out: JsonObject = {};
+  // Keys keep their order: the stored row's shape is compared byte for byte.
+  for (const [key, value] of Object.entries(message)) {
+    if (key !== 'additional_content') out[key] = value!;
+    else if (form !== undefined) out[key] = form;
+  }
+  return out;
+}
+
+/**
  * A row as it is STORED (G-472, thr-0056: store what ran), whoever writes it:
  * each call's arguments as what it runs with, its decoded object ("", null,
  * [], {} and "0" as {}), or UNUSABLE_ARGUMENTS_RECORD flagged
@@ -544,8 +570,11 @@ function itemOwner(item: JsonObject, type: string, calls: readonly SealCall[], c
  * is persisted.
  * @internal
  */
-export function storedAsRun(message: JsonObject): JsonObject {
-  if (message.type === 'assistant') {
+export function storedAsRun(given: JsonObject): JsonObject {
+  if (given.type === 'assistant') {
+    // Judged, sealed and stored as one JSON form, read once (a toJSON, a
+    // getter or a class instance is what it serialises to, never re-read).
+    const message = withJsonContent(given);
     const rows = Array.isArray(message.tool_calls) ? message.tool_calls : [];
     const content = isObject(message.additional_content) ? message.additional_content : null;
     if (!rows.some(isObject) && content === null) return message;
@@ -564,13 +593,13 @@ export function storedAsRun(message: JsonObject): JsonObject {
     if (content !== null) next.additional_content = sealed.content;
     return next;
   }
-  if (message.type === 'tool_result' && Array.isArray(message.tool_results) && message.tool_results.some((entry) => isObject(entry) && Object.hasOwn(entry, 'args'))) {
+  if (given.type === 'tool_result' && Array.isArray(given.tool_results) && given.tool_results.some((entry) => isObject(entry) && Object.hasOwn(entry, 'args'))) {
     return {
-      ...message,
-      tool_results: message.tool_results.map((entry) => (isObject(entry) && Object.hasOwn(entry, 'args') ? { ...entry, args: usableArguments(entry.args) ?? {} } : entry)),
+      ...given,
+      tool_results: given.tool_results.map((entry) => (isObject(entry) && Object.hasOwn(entry, 'args') ? { ...entry, args: usableArguments(entry.args) ?? {} } : entry)),
     };
   }
-  return message;
+  return given;
 }
 
 export function toolResultEntry(call: ToolCallInput, result: string): ToolResultEntry {

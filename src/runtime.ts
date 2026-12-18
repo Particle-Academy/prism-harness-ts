@@ -43,6 +43,7 @@ import {
   newResults,
   stepCalls,
   unusableCallRecord,
+  jsonForm,
   sealedCalls,
   storedAsRun,
   type ToolCallRow,
@@ -1930,9 +1931,13 @@ export class AgentRuntime {
       // A call is refused, too, when the provider item it is read from carries
       // arguments core refuses (G-494): the stored row says so, so it never runs.
       const received = responseToolCalls(response.toolCalls);
+      // The turn's provider state as the JSON form it is stored in, read
+      // once: what is judged here is what is sealed and stored below.
+      const providerState = jsonForm(response.additionalContent);
+      const additionalContent = isJsonObject(providerState) ? providerState as JsonObject : undefined;
       const refusedByItems = sealedCalls(
         received.map((call) => ({ id: call.id, result_id: call.resultId ?? null, arguments: call.arguments as unknown })),
-        isJsonObject(response.additionalContent) ? response.additionalContent as JsonObject : null,
+        additionalContent ?? null,
       ).refused;
       const toolCalls = received.map((call, at) => {
         const usable = refusedByItems.has(at) ? null : usableArguments(call.arguments);
@@ -1944,7 +1949,7 @@ export class AgentRuntime {
       if (steps !== undefined) {
         // Provider state names reasoning `thinking` (Anthropic, as prism-ts
         // records it); the client returns a whole response, so each is one delta.
-        const thinking = response.additionalContent?.thinking;
+        const thinking = additionalContent?.thinking;
         if (typeof thinking === 'string' && thinking !== '') steps.thinking(thinking);
         if (response.text !== '') steps.text(response.text);
       }
@@ -1989,8 +1994,8 @@ export class AgentRuntime {
       // turn's provider state, and the approvals it is waiting on (G-58).
       const answering = schema !== undefined && toolCalls.length === 0;
       const metadata: JsonObject | undefined = answering
-        ? { ...(response.additionalContent ?? {}), structured: response.structured ?? null }
-        : (response.additionalContent as JsonObject | undefined);
+        ? { ...(additionalContent ?? {}), structured: response.structured ?? null }
+        : additionalContent;
 
       const row: JsonObject = assistantRow(response.text, toolCalls, metadata, requests);
       // A call whose arguments the client could not use is recorded as the

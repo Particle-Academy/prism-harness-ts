@@ -6,7 +6,7 @@
 
 - A refused call's stored provider item keeps only its identity and sealed
   arguments: its identity keys (`type`, `id`, `call_id`, `name`, `status`,
-  `tool_use_id`) as written, and the argument field its exact type carries as
+  `tool_use_id`) as written when their value is text, and the argument field its exact type carries as
   the string `"]"` (`input` on a `tool_use`, `server_tool_use` or
   `mcp_tool_use` block, `arguments` on a `function_call` item). Every other key
   is dropped at every depth.
@@ -14,6 +14,9 @@
   under any key and inside wrappers, not only the three item lists. A call
   named beside a refused one in such an object is refused with it, so a
   stored row seals to itself.
+- Provider state is judged, sealed and stored as one JSON form, taken once.
+  A `toJSON`, a getter or a class instance counts as what it serialises to.
+  A value that cannot be serialised is refused before anything is stored.
 - A row stored this way is accepted by prism-ts when it is sent again.
 
 ### Changed: a run's own durable writes are fenced by its lease

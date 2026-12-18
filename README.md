@@ -481,13 +481,17 @@ A step's provider items (`output_items`, `content_blocks` and `tool_calls` in
 an item that belongs to a refused call holds `"]"`, matched by the call's
 identity (its id or its result id), whatever the item's type, so two items
 with one label never share a fate. Such an item keeps only its identity keys
-(`type`, `id`, `call_id`, `name`, `status`, `tool_use_id`) as written, and the
+(`type`, `id`, `call_id`, `name`, `status`, `tool_use_id`) as written when
+their value is text, and the
 argument field its exact type carries as `"]"`: `input` on a `tool_use`,
 `server_tool_use` or `mcp_tool_use` block, `arguments` on a `function_call`
 item. Every other key of it is dropped, at any depth. An object that names the
 call anywhere in `additional_content`, inside a wrapper or under any other
 key, is stored the same way, and a call named beside a refused one in such an
-object is refused with it. A usable call's string arguments are stored
+object is refused with it. Provider state is judged in the JSON form it is
+stored in, taken once: a `toJSON`, a getter or a class instance counts as what
+it serialises to, and a value that cannot be serialised is refused before
+anything is stored. A usable call's string arguments are stored
 as the PHP reference writes them with `json_encode`: `\/` for a slash,
 non-ASCII as lowercase `\uXXXX`, whole floats without `.0`. An integer up to
 the 64-bit range keeps every digit when it arrives as text; a number the
