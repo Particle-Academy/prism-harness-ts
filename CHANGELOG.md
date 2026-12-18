@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### Changed: provider tool content on rows the host recorded is not replayed
+
+- A row a host records is sent without `additional_content.provider_tool_calls`
+  and `provider_tool_results`, whatever its own tool calls are; every other key
+  is kept. Rows the runtime wrote are sent as recorded; stored rows never
+  change.
+- A host row whose `content_blocks` hold a block other than text, thinking,
+  `tool_use`, `tool_result` or fallback (a server tool use, a provider tool
+  result), or whose `output_items` hold an item other than a message,
+  reasoning, a function call or its output, is sent without `content_blocks`,
+  `output_items` or thinking; the client maps it from `content` and
+  `tool_calls`.
+- A host row is sent as a fresh copy of its own fields, with its
+  `additional_content` in its JSON form.
+
 ### Changed: a run's own durable writes are fenced by its lease
 
 - Every durable write a run makes for itself lands only while it still holds
