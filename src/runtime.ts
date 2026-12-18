@@ -68,6 +68,7 @@ import type { HarnessEvent, HarnessEvents, ToolDecisionEvent } from './events.js
 import { ToolPolicy, argsDigest } from './tool-policy.js';
 import type { AgentMode, ModeRegistry } from './modes.js';
 import { inOwnTurnScope, type ChildRefs, type Session } from './session.js';
+import { underAncestors, type RunWriteFence } from './lease-write.js';
 import { schemaName, schemaProblems } from './structured.js';
 import { MAX_DEPTH, RunBudget, RunContext, RunLedger, bindingRoute, type ModelBinding, type RunStop } from './subagents.js';
 import { RunTrees, type RunTreeRef, type TreeMembership } from './run-trees.js';
@@ -656,8 +657,12 @@ export class AgentRuntime {
    * runs in a parent turn's context instead: its cancel, time, steps and
    * cost stop the start too.
    */
-  async #startRunner(session: Session, runId: string, prompt: string, mode: AgentMode, run: RunContext, membership: TreeMembership, context: RunContext, start: { mode: string | null; host: RunContext | null }, runnerBinding: ModelBinding | null, savedRefs: ChildRefs, holdTtl: number): Promise<RunnerStart> {
+  async #startRunner(session: Session, runId: string, prompt: string, mode: AgentMode, run: RunContext, membership: TreeMembership, context: RunContext, start: { mode: string | null; host: RunContext | null; fence: RunWriteFence | null }, runnerBinding: ModelBinding | null, savedRefs: ChildRefs, holdTtl: number): Promise<RunnerStart> {
     const host = start.host;
+    // The lease of the run whose turn is starting this child: every write
+    // the start makes (the child's records and mode, its undo, and the
+    // refunds of its holds) is that run's, fenced by it. Its debits are not.
+    const fence = start.fence;
     const plans = session.planService();
     const now = Math.floor(Date.now() / 1000);
     // -- read: nothing is written before the gate ------------------------------
@@ -709,8 +714,8 @@ export class AgentRuntime {
     const release = async (): Promise<void> => {
       if (released) return;
       released = true;
-      if (tree !== null && treeHold !== null) await RunTrees.releaseStart(session, tree.request, treeHold, runId);
-      await plans?.release(session, runId);
+      if (tree !== null && treeHold !== null) await RunTrees.releaseStart(session, tree.request, treeHold, runId, fence);
+      await plans?.release(session, runId, fence);
     };
     try {
       let planned: { run: RunContext; planLeft: number | null } = { run, planLeft: null };
@@ -725,7 +730,7 @@ export class AgentRuntime {
         savedRefs.tree, savedRefs.planLedger, await RunTrees.treeCancelled(session, savedRefs.tree));
       const committed = await session.rememberChildStart(runnerBinding, membership.depth, own.ceiling,
         { runId, steps: own.own_left, at: now }, holdTtl, refs, start.mode,
-        async () => (await pendingState(session, (await session.thread().readerRows()))) === 'answerable');
+        async () => (await pendingState(session, (await session.thread().readerRows()))) === 'answerable', fence);
       if (committed === 'busy') throw new StartRefused('child_busy', 'denied');
       if (committed === 'waiting') throw new StartRefused('child_waiting', 'denied');
       const steps = run.ledger.steps, cost = run.ledger.costUsd, unmetered = run.ledger.unmeteredRuns;
@@ -738,7 +743,7 @@ export class AgentRuntime {
         if (undone) return;
         undone = true;
         try {
-          await session.undoChildStart(committed, Math.floor(Date.now() / 1000), holdTtl);
+          await session.undoChildStart(committed, Math.floor(Date.now() / 1000), holdTtl, fence);
         } finally {
           if (run.ledger.steps === steps && run.ledger.costUsd === cost && run.ledger.unmeteredRuns === unmetered) await release();
         }
@@ -1380,6 +1385,10 @@ export class AgentRuntime {
     // Every row the run writes as its own is fenced by it (fenceRun), and it
     // is renewed before every model step and every tool call.
     let lease: string | null = null;
+    // The run's own fence (its session and token), kept past the lease's
+    // release for nothing: the holds are settled before it (below).
+    let runFence: RunWriteFence | null = null;
+    let renewLease: (() => Promise<void>) | null = null;
     let unfence: () => void = () => {};
     const endLease = async (): Promise<void> => {
       unfence();
@@ -1398,10 +1407,33 @@ export class AgentRuntime {
     try {
       // Inside this try (round 13): a start that committed (b) and fails
       // here, before its run began, ends its own view and is undone too.
-      const taken = await session.takeRunLease(runId, holdTtl, this.#clock(), prompt === '' && started === null);
+      const clock = this.#clock;
+      // A runner start's child lease is nested under the lease of the run
+      // that started it (and so on to the root).
+      const parentFence = start?.fence ?? null;
+      const taken = await session.takeRunLease(runId, holdTtl, clock(), prompt === '' && started === null, clock, parentFence);
       lease = taken;
-      unfence = fenceRun(runId, async () => { if (!(await session.holdsRunLease(taken))) throw HarnessError.sessionLockLost(); }, session.runLeaseCondition(taken));
-      this.#leases.set(runId, async () => { await session.renewRunLease(runId, taken, holdTtl, this.#clock()); });
+      const ownFence: RunWriteFence = { session, token: taken, runId, clock, parent: parentFence };
+      runFence = ownFence;
+      // The fence asserts the run's own entry is unexpired on the runtime's
+      // clock, as the lease was written with it, just before every
+      // conditioned write; the store's conditioned write catches a takeover.
+      unfence = fenceRun(runId, async () => { if (!(await session.holdsRunLease(taken, runId, clock()))) throw HarnessError.sessionLockLost(); }, session.runLeaseCondition(taken),
+        parentFence === null ? undefined : (work) => underAncestors(ownFence, work));
+      // A run renews bottom-up: its own lease first, then the run that
+      // started it, then that run's parent, to the root. Each link is the
+      // same conditional renewal. A parent waiting on a child keeps its
+      // session, and a refusal anywhere stops the chain there with
+      // session_lock_lost: no lease above it is renewed, and the child stops.
+      const ancestors = start?.renew ?? null;
+      const own = async (): Promise<void> => { await session.renewRunLease(runId, taken, holdTtl, clock()); };
+      // What a child of this run calls: this run's own renewal, then its ancestors'.
+      const renew = async (): Promise<void> => {
+        await own();
+        if (ancestors !== null) await ancestors();
+      };
+      renewLease = renew;
+      this.#leases.set(runId, renew);
       this.#leaseConditions.set(runId, session.runLeaseCondition(taken));
       if (steps !== undefined && stepping?.watchPlan === true) unwatchPlan = await this.#watchPlan(session, steps);
       // A runner start wrote the child's mode with its records (b).
@@ -1415,7 +1447,14 @@ export class AgentRuntime {
       unwatchPlan();
       await endLease();
       session.endChildStartView(runId);
-      await started?.undo();
+      // An undo the parent's lease refuses reports the lease loss, which
+      // matters most to the caller, with the start's own failure as its cause.
+      try {
+        await started?.undo();
+      } catch (undoFailure) {
+        if (HarnessError.isLeaseLost(undoFailure)) throw HarnessError.sessionLockLost(error);
+        throw undoFailure;
+      }
       throw error;
     }
     // A turn that holds part of its delegation's step budget (G-387): the
@@ -1431,8 +1470,9 @@ export class AgentRuntime {
       if (holdsReleased) return;
       holdsReleased = true;
       // A root run that holds part of a run tree's budget settles it.
-      await RunTrees.finished(session, runId);
-      if (delegation !== null) await settleDelegation(delegation.session, runId, run.ledger.steps - delegation.startSteps, this.#setting(session, 'lock_ttl') ?? RESOLUTION_LOCK_SECONDS);
+      // Refunds, fenced by this run's own lease: a run that lost it lands neither.
+      await RunTrees.finished(session, runId, runFence);
+      if (delegation !== null) await settleDelegation(delegation.session, runId, run.ledger.steps - delegation.startSteps, this.#setting(session, 'lock_ttl') ?? RESOLUTION_LOCK_SECONDS, runFence);
     };
     // On success too (round 13): #finish releases before run.finished, so
     // no listener observes a hold of a run that has already ended.
@@ -1618,7 +1658,7 @@ export class AgentRuntime {
       // outside this scope an approved subagent would run in no tree, at the
       // depth and on the budget of the context the host wired its tool with.
       const turn = run;
-      return await activeTurns.run({ sessionKey: session.key(), runId, run: turn }, async () => {
+      return await activeTurns.run({ sessionKey: session.key(), runId, run: turn, fence: runFence, renew: renewLease }, async () => {
         // A RESUME (an empty prompt) acts on the decisions recorded since the
         // run stopped, before any model call, so the results land after the
         // calls they answer. A new prompt supersedes the step instead
@@ -1678,7 +1718,7 @@ export class AgentRuntime {
         // changes nothing.
         if (started !== null) {
           try {
-            await session.confirmChildStart(runId);
+            await session.confirmChildStart(runId, start?.fence ?? null);
           } catch {
             // The task row is the authority; the marks read as confirmed.
           }
@@ -1749,10 +1789,23 @@ export class AgentRuntime {
       // the cleanup; a host's error with that code fails the run as any other.
       const lost = HarnessError.isLeaseLost(error);
 
+      // A failed end the fence refuses (the lease was lost after the error)
+      // is the same lease loss: nothing is announced, and the caller gets it,
+      // as on the cancel path above.
+      let endLost: unknown = null;
       try {
         if (!lost) await session.failRun(runId, failure);
-      } catch {
-        // The event is still emitted and the error still reaches the caller.
+      } catch (refusal) {
+        if (HarnessError.isLeaseLost(refusal)) endLost = refusal;
+        // Otherwise the event is still emitted and the error still reaches the caller.
+      }
+      if (endLost !== null) {
+        try {
+          await releaseHolds();
+        } catch {
+          // Each settle reports its own failure.
+        }
+        throw endLost;
       }
       // A cancel set before the run's end turned it cancelled (G-285): its
       // end is announced as one, never as run.failed.
@@ -1794,12 +1847,19 @@ export class AgentRuntime {
       // While the lease is still held (G-472 W2b F2): the sequence is the
       // run's own state, written only while the run still holds its lease.
       if (steps !== undefined) await rememberSeq(session, runId, steps);
+      // Settled while the lease is still held (a parked run's holds settle
+      // here): a refund is fenced by it, and one made after its release
+      // would be refused. Settling never throws.
+      try {
+        await releaseHolds();
+      } catch {
+        // Each settle reports its own failure.
+      }
       await endLease();
       session.endChildStartView(runId);
       unwatchPlan();
       this.#childRefs.delete(runId);
       this.#releases.delete(runId);
-      await releaseHolds();
     }
   }
 
@@ -2494,6 +2554,8 @@ export class AgentRuntime {
           // The started row, written only while the call is still open on its
           // step: a call a superseding write already answered (it was denied
           // as replaced while an earlier call ran) never runs.
+          // Renewed before an approved call starts (its started row included).
+          await this.#leases.get(runId)?.();
           const start = await this.#start(thread, runId, work.position, at, input, approvalId);
           if (start === 'answered') continue;
           if (start !== true) {
@@ -2774,6 +2836,10 @@ export class AgentRuntime {
     // recover, and losing the whole turn to one bad call is worse. A refused
     // call is different and is left to propagate — see `authorizedTool`.
     if (error instanceof HarnessError && error.code === 'call_not_authorized') throw error;
+    // A subagent start refused because this run lost its lease ends the run
+    // with that error, and with the child's own failure as its cause. Any
+    // other tool's refusal (a plan tool's included) is the call's result.
+    if (HarnessError.endsCallingRun(error)) throw error;
 
     return {
       entry: toolResultEntry(call, `The tool failed: ${toolFailureText(error)}`),
@@ -3225,7 +3291,7 @@ function assertDecisions(decisions: unknown): ApprovalDecision[] {
 }
 
 /** The turn whose tools are running, for the code those tools call. */
-const activeTurns = new AsyncLocalStorage<{ sessionKey: string; runId: string; run: RunContext }>();
+const activeTurns = new AsyncLocalStorage<{ sessionKey: string; runId: string; run: RunContext; fence: RunWriteFence | null; renew: (() => Promise<void>) | null }>();
 
 /**
  * The run id and run context of the turn running on this session whose tool
@@ -3235,10 +3301,35 @@ const activeTurns = new AsyncLocalStorage<{ sessionKey: string; runId: string; r
  *
  * @internal Read by SubagentRunner.
  */
-export function activeTurn(sessionKey: string): { runId: string; run: RunContext } | null {
+export function activeTurn(sessionKey: string): { runId: string; run: RunContext; fence: RunWriteFence | null; renew: (() => Promise<void>) | null } | null {
   const turn = activeTurns.getStore();
 
-  return turn === undefined || turn.sessionKey !== sessionKey ? null : { runId: turn.runId, run: turn.run };
+  return turn === undefined || turn.sessionKey !== sessionKey ? null : { runId: turn.runId, run: turn.run, fence: turn.fence, renew: turn.renew };
+}
+
+/**
+ * Whether `error` is the harness's own lease loss AND the turn whose tool is
+ * executing now no longer holds its lease: the run itself lost its session.
+ * A lease loss of some other run (a child's own) is not. @internal
+ */
+export async function turnLostItsLease(error: unknown): Promise<boolean> {
+  if (!HarnessError.isLeaseLost(error)) return false;
+  const fence = activeTurns.getStore()?.fence ?? null;
+  if (fence === null) return false;
+  try {
+    return !(await fence.session.holdsRunLease(fence.token, fence.runId, fence.clock()));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The lease of the turn whose tool is executing now, or null outside one: a
+ * tool that writes durable state as the run (the model's task tool) is
+ * fenced by it. @internal
+ */
+export function activeRunFence(): RunWriteFence | null {
+  return activeTurns.getStore()?.fence ?? null;
 }
 
 /** The context a run EXECUTES under: a metadata-only context states no run tree. */
@@ -3251,7 +3342,7 @@ function executionContext(context: RunContext | undefined): RunContext | undefin
  * Isolated: a failed write leaves the hold, which is charged in full once
  * the lock TTL has passed, so a crash can only over-charge the delegation.
  */
-async function settleDelegation(session: Session, runId: string, took: number, ttl: number): Promise<void> {
+async function settleDelegation(session: Session, runId: string, took: number, ttl: number, fence: RunWriteFence | null): Promise<void> {
   // Tried twice (round 13): one failed read at the end of a completed run
   // must not leave its delegation over-charged, which would refuse the
   // child's next turn. A settle is idempotent (a hold settled once is gone,
@@ -3259,9 +3350,12 @@ async function settleDelegation(session: Session, runId: string, took: number, t
   // a second try can never charge twice.
   for (let attempt = 1; ; attempt += 1) {
     try {
-      await session.settleChildSteps(runId, took, Math.floor(Date.now() / 1000), ttl);
+      await session.settleChildSteps(runId, took, Math.floor(Date.now() / 1000), ttl, fence);
       return;
     } catch (error) {
+      // A settle the lease refused wrote nothing and will be refused again:
+      // a stale refund simply does not land (the hold expires, an over-charge).
+      if (HarnessError.isLeaseLost(error)) return;
       if (attempt >= 2) {
         process.emitWarning(`A delegation step budget update failed: ${failureName(error)}.`);
         return;

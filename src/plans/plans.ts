@@ -6,6 +6,7 @@ import type { JsonObject } from '../json.js';
 import type { ModeRegistry } from '../modes.js';
 import type { AgentResponse, AgentRuntime } from '../runtime.js';
 import type { ChildRefs, Session } from '../session.js';
+import { writeAsRun, type RunWriteFence } from '../lease-write.js';
 import { StepChannel, type RunStep } from '../steps.js';
 import type { SessionStore } from '../stores/session-store.js';
 import { RunTrees } from '../run-trees.js';
@@ -149,10 +150,19 @@ export class Plans {
     return typeof plan === 'object' && plan !== null && !Array.isArray(plan) ? plan as unknown as Plan : null;
   }
 
-  /** Write a plan, compare-and-set on its revision. Refused with `plan.conflict` when the stored revision is not the one read. */
+  /**
+   * Write a plan, compare-and-set on its revision. Refused with `plan.conflict` when the stored revision is not the one read.
+   *
+   * A write made through a session a run is running on (its plan tools, its
+   * plan context, its plan bookkeeping) is that run's own: it lands only
+   * while the run still holds its lease, else nothing is written and it is
+   * refused session_lock_lost. A host's write through a session of its own
+   * is not fenced.
+   */
   async write(session: Session, plan: Plan, expectedRevision: number | null): Promise<void> {
     const store = session.planStore();
     const name = key(session.key());
+    const fence = session.heldRunFence();
     await store.withLock(name, async () => {
       const current = (await store.get(name))?.plan;
       const live = typeof current === 'object' && current !== null && !Array.isArray(current) ? current as unknown as Plan : null;
@@ -160,10 +170,10 @@ export class Plans {
       if (revision !== expectedRevision && !(expectedRevision === null && live !== null && !PlanMachine.isLive(live))) {
         throw PlanRefused.because('plan.conflict');
       }
-      await store.put(name, { plan: plan as unknown as JsonObject });
+      await writeAsRun(store, name, { plan: plan as unknown as JsonObject }, fence);
     }, 10, 5);
 
-    await this.#indexed(session.key(), plan);
+    await this.#indexed(session.key(), plan, fence);
     this.#announce(session, plan);
   }
 
@@ -192,14 +202,14 @@ export class Plans {
     return this.mutate(session, (current) => PlanMachine.reconcile(current, pending, decided, this.now(), runId, superseding, ended));
   }
 
-  async #indexed(sessionKey: string, plan: Plan): Promise<void> {
+  async #indexed(sessionKey: string, plan: Plan, fence: RunWriteFence | null): Promise<void> {
     const store = this.#indexStore();
     if (store === null) return;
     await store.withLock(Plans.INDEX_KEY, async () => {
       const index = { ...((await store.get(Plans.INDEX_KEY)) ?? {}) };
       if (PlanMachine.isLive(plan)) index[sessionKey] = plan.id;
       else delete index[sessionKey];
-      await store.put(Plans.INDEX_KEY, index);
+      await writeAsRun(store, Plans.INDEX_KEY, index, fence);
     }, 10, 5);
   }
 
@@ -255,6 +265,8 @@ export class Plans {
     try {
       await this.reconciled(session);
     } catch (error) {
+      // A run that lost its lease is refused, as for any of its own writes.
+      if (HarnessError.isLeaseLost(error)) throw error;
       // The run is over either way; the next advance reconciles again.
       reportQuietly(error);
     }
@@ -283,6 +295,8 @@ export class Plans {
     try {
       plan = await this.reconciled(session, prompt !== '', await this.runId(session));
     } catch (error) {
+      // A run that lost its lease is refused, as for any of its own writes.
+      if (HarnessError.isLeaseLost(error)) throw error;
       reportQuietly(error);
 
       return '';
@@ -490,13 +504,16 @@ export class Plans {
    * Drop the hold planTurn() took for a run that did not go ahead (a runner
    * start refused while it committed), unspent. Isolated: a failed release
    * leaves the hold, which is charged in full once it expires.
+   *
+   * A REFUND, fenced by the lease of the run whose turn made the start
+   * (`fence`): a stale one writes nothing and is reported quietly.
    */
-  async release(session: Session, runId: string): Promise<void> {
+  async release(session: Session, runId: string, fence: RunWriteFence | null = null): Promise<void> {
     const turn = this.#budgetTurns.get(runId);
     if (turn === undefined || turn.session !== session.key()) return;
     this.#budgetTurns.delete(runId);
     try {
-      await this.#budgetWriteAt(session.planStore(), turn.ledger, turn.plan, this.budgetSettings(), (state) => [PlanBudget.settle(state, runId, 0, 0), null]);
+      await this.#budgetWriteAt(session.planStore(), turn.ledger, turn.plan, this.budgetSettings(), (state) => [PlanBudget.settle(state, runId, 0, 0), null], fence);
     } catch (error) {
       reportQuietly(error);
     }
@@ -560,7 +577,7 @@ export class Plans {
     return record !== null && record.planId === planId ? record as unknown as PlanBudgetState : null;
   }
 
-  /** Replace a finished turn's hold with what it spent. */
+  /** Replace a finished turn's hold with what it spent: a REFUND, fenced by that run's own lease. */
   async #settleTurn(session: Session): Promise<void> {
     const run = await session.run();
     const turn = run === null ? undefined : this.#budgetTurns.get(run.id);
@@ -570,7 +587,7 @@ export class Plans {
     const steps = ledger.steps - turn.steps;
     const cost = ledger.unmeteredRuns > turn.unmetered ? null : PlanBudget.micros(Math.max(0, ledger.costUsd - turn.cost));
     try {
-      await this.#budgetWriteAt(session.planStore(), turn.ledger, turn.plan, this.budgetSettings(), (state) => [PlanBudget.settle(state, run.id, steps, cost), null]);
+      await this.#budgetWriteAt(session.planStore(), turn.ledger, turn.plan, this.budgetSettings(), (state) => [PlanBudget.settle(state, run.id, steps, cost), null], session.runFence(run.id));
     } catch (error) {
       // The hold stays and is charged in full once it expires.
       reportQuietly(error);
@@ -594,6 +611,8 @@ export class Plans {
     planId: string,
     settings: PlanBudgetSettings,
     change: (state: PlanBudgetState) => [PlanBudgetState, T],
+    /** A refund's fence (the spending run's lease); a debit passes none. */
+    fence: RunWriteFence | null = null,
   ): Promise<[PlanBudgetState, T]> {
     const name = budgetKey(sessionKey);
 
@@ -601,7 +620,8 @@ export class Plans {
       const stored = await store.get(name);
       const state = stored !== null && stored.planId === planId ? stored as unknown as PlanBudgetState : PlanBudget.open(planId, settings);
       const [next, result] = change(state);
-      await store.put(name, next as unknown as JsonObject);
+      if (fence === null) await store.put(name, next as unknown as JsonObject);
+      else await writeAsRun(store, name, next as unknown as JsonObject, fence);
 
       return [next, result] as [PlanBudgetState, T];
     }, 10, 5);
