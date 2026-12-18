@@ -9,6 +9,8 @@
  * beyond adding the person's text.
  */
 
+import { types } from 'node:util';
+
 /** A user message a person may inject: exactly one text part, nothing else. */
 export interface InjectableMessage {
   type: 'user';
@@ -61,8 +63,10 @@ export const InjectedInput = {
     if (typeof message === 'string') {
       text = message;
     } else {
-      if (typeof message !== 'object' || message === null || Array.isArray(message)) return null;
-      const record = message as Record<string, unknown>;
+      // One data-only snapshot of plain data: every value below is read from
+      // it, so what is measured is exactly what is kept and sent.
+      const record = plainSnapshot(message);
+      if (record === null) return null;
       if (Object.keys(record).some((key) => !MESSAGE_KEYS.has(key)) || record.type !== 'user' || typeof record.content !== 'string') return null;
       const parts = record.additional_content;
       if (parts !== undefined && !(Array.isArray(parts) && parts.length === 0)) return null;
@@ -128,6 +132,29 @@ export const InjectedInput = {
     return config?.on_turn_end === 'continue';
   },
 };
+
+/**
+ * A copy of `value`'s own properties when it is a plain object whose
+ * properties are all plain data (string keys, no accessors, no Proxy); null
+ * otherwise.
+ * Each value is taken once, so a getter or Proxy cannot answer one read with
+ * one thing and the next with another.
+ */
+function plainSnapshot(value: unknown): Record<string, unknown> | null {
+  if (typeof value !== 'object' || value === null || Array.isArray(value) || types.isProxy(value)) return null;
+  const prototype: unknown = Object.getPrototypeOf(value);
+  if (prototype !== Object.prototype && prototype !== null) return null;
+  const descriptors = Object.getOwnPropertyDescriptors(value);
+  const copy: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+  for (const key of Reflect.ownKeys(descriptors)) {
+    if (typeof key !== 'string') return null;
+    const descriptor = descriptors[key]!;
+    if (!('value' in descriptor) || descriptor.enumerable !== true) return null;
+    copy[key] = descriptor.value;
+  }
+
+  return copy;
+}
 
 function bounded(value: unknown, fallback: number, hard: number): number {
   if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) return fallback;

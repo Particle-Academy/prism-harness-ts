@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Changed: `Session.inject()` takes a message object only as plain data
+
+- A message object passed to `Session.inject()` must be a plain object whose
+  properties are plain data. One with a getter, a Proxy, a class instance or
+  a `String` object is refused. The message is read once, and the text that
+  is size-checked is the text that is queued and sent.
+
 ### Changed: a run's own durable writes are fenced by its lease
 
 - Every durable write a run makes for itself lands only while it still holds
