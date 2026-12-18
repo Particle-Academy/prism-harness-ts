@@ -4,12 +4,17 @@
 
 ### Changed: a refused call's provider items are sealed in full
 
-- A refused call's provider items in `output_items`, `content_blocks` and
-  `tool_calls` are sealed in full: every argument field (`arguments`, `input`,
-  `partial_json`, `args`, `parameters`) at any depth inside an item that names
-  the call is stored as `"]"`, nested items and fields under other keys
-  included, and an item naming the call from inside a wrapper item is sealed
-  the same way. Items naming no refused call are stored as written.
+- A refused call's stored provider item keeps only its identity and sealed
+  arguments: its identity keys (`type`, `id`, `call_id`, `name`, `status`,
+  `tool_use_id`) as written, and the argument field its exact type carries as
+  the string `"]"` (`input` on a `tool_use`, `server_tool_use` or
+  `mcp_tool_use` block, `arguments` on a `function_call` item). Every other key
+  is dropped at every depth.
+- This applies to every object in `additional_content` that names the call,
+  under any key and inside wrappers, not only the three item lists. A call
+  named beside a refused one in such an object is refused with it, so a
+  stored row seals to itself.
+- A row stored this way is accepted by prism-ts when it is sent again.
 
 ### Changed: a run's own durable writes are fenced by its lease
 
