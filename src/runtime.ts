@@ -1783,12 +1783,21 @@ export class AgentRuntime {
       // cleanup, as the reference's SessionLockLost::afterRejectedWrite.
       // By identity, never by code: only the harness's own lease loss skips
       // the cleanup; a host's error with that code fails the run as any other.
-      const lost = HarnessError.isLeaseLost(error);
+      let lost = HarnessError.isLeaseLost(error);
+      // A lease lost while the step was in flight shows only here: the fenced
+      // end is refused. Then the run is as one whose own error was the lease
+      // loss: it announces nothing, and the caller gets the lease loss, as the
+      // cancel path above.
+      let leaseLost: unknown = null;
 
       try {
         if (!lost) await session.failRun(runId, failure, deadlineLabelOf(error, runId));
-      } catch {
-        // The event is still emitted and the error still reaches the caller.
+      } catch (refused) {
+        if (HarnessError.isLeaseLost(refused)) {
+          lost = true;
+          leaseLost = refused;
+        }
+        // Otherwise the event is still emitted and the error still reaches the caller.
       }
       // A cancel set before the run's end turned it cancelled (G-285): its
       // end is announced as one, never as run.failed.
@@ -1822,6 +1831,7 @@ export class AgentRuntime {
           ...tag,
         });
       }
+      if (leaseLost !== null) throw leaseLost;
 
       throw error;
     } finally {

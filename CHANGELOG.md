@@ -29,6 +29,9 @@
   bool, a string, a getter that throws) is charged as unmetered, on time as
   well as late, so a cost cap fails closed on it rather than staying open; the
   ledger itself refuses such a value.
+- A run whose session lease another worker took while a step was in flight,
+  and whose step then failed (a deadline stop or a client error), reports
+  `session_lock_lost` and announces no failure; nothing of its end is written.
 
 ### Changed: the public tool registry drops a name nothing supplies
 
