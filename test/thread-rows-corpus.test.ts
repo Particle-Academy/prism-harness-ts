@@ -229,6 +229,9 @@ async function outputFor(testCase: RowsCase): Promise<unknown> {
 /** Set to an absolute path to write what this port produces for every row (for the parity recorder). */
 const RECORD = process.env.HARNESS_THREAD_ROWS_RECORD;
 
+/** Rows the Python port has not recorded yet (in_run); TypeScript and PHP must still agree on them. */
+const PENDING_PY = ['thr-0078', 'thr-0079'];
+
 describe('harness-thread-rows corpus', () => {
   if (RECORD !== undefined && RECORD !== '') {
     it("records this port's rows", async () => {
@@ -251,9 +254,16 @@ describe('harness-thread-rows corpus', () => {
   });
 
   it('agrees with the reference and the Python port on every row', () => {
-    // Every row is recorded in all three languages (0.9.0 included): none may be missing.
-    expect(corpus.cases.filter((testCase) => testCase.rows.py === null || testCase.rows.ts === null).map((testCase) => testCase.id)).toEqual([]);
+    // Every row is recorded in all three languages (0.9.0 included): none may
+    // be missing but the rows the Python port has not recorded yet, which
+    // must leave PENDING_PY once it does.
+    expect(corpus.cases.filter((testCase) => testCase.rows.ts === null).map((testCase) => testCase.id)).toEqual([]);
+    expect(corpus.cases.filter((testCase) => testCase.rows.py === null).map((testCase) => testCase.id)).toEqual(PENDING_PY);
     for (const testCase of corpus.cases) {
+      if (PENDING_PY.includes(testCase.id)) {
+        expect(testCase.rows.ts, testCase.id).toBe(testCase.rows.php);
+        continue;
+      }
       expect([testCase.rows.ts, testCase.rows.py], testCase.id).toEqual([testCase.rows.php, testCase.rows.php]);
       expect(testCase.agrees, testCase.id).toBe(true);
     }

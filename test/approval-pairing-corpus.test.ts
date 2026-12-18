@@ -263,6 +263,18 @@ async function record(row: PairingCase): Promise<unknown> {
   // The code each round was refused with, or null (0.2.0, rows with
   // `supersede` or `later`): the later step's rounds first, then the row's.
   const refusals: (string | null)[] = [];
+  // A resume the harness refuses (duplicate_tool_call_id: a stored result
+  // contradicts its call where the call's id repeats in the request), in
+  // order. Reported only when there is one; no corpus row records it yet.
+  const resumeRefusals: string[] = [];
+  const resume = async (): Promise<void> => {
+    try {
+      await runtime.send(session, '');
+    } catch (error) {
+      if (!(error instanceof HarnessError && error.code === 'duplicate_tool_call_id')) throw error;
+      resumeRefusals.push(error.code);
+    }
+  };
   const rounds: [[number, boolean][], string[]][] = [
     ...(later?.rounds ?? []).map((round): [[number, boolean][], string[]] => [round, laterIds]),
     ...row.rounds.map((round): [[number, boolean][], string[]] => [round, pending.map((approval) => approval.id)]),
@@ -276,9 +288,9 @@ async function record(row: PairingCase): Promise<unknown> {
       if (!(error instanceof HarnessError && error.code === 'approval_not_pending')) throw error;
       refusals.push(error.code);
     }
-    await runtime.send(session, '');
+    await resume();
   }
-  for (let resume = 0; resume < (later?.resumes ?? 0); resume += 1) await runtime.send(session, '');
+  for (let again = 0; again < (later?.resumes ?? 0); again += 1) await resume();
 
   // The decision the thread RECORDED for each approval the first step issued,
   // in issue order (0.2.0): the first answer, or null when none was recorded;
@@ -311,6 +323,7 @@ async function record(row: PairingCase): Promise<unknown> {
     if (later !== undefined) outcome.later_outcomes = segmentOutcomes(later.calls, steps[1] ?? []);
     outcome.refusals = refusals;
   }
+  if (resumeRefusals.length > 0) outcome.resume_refusals = resumeRefusals;
   // 0.6.0: every request the fake model received answers every call of
   // every step it carries, exactly once, in that step's own result run.
   if (row.supersede === 'concurrent_user' || row.supersede === 'concurrent_text') outcome.sent = sent.every((request) => answersInOwnRun(request.messages));
@@ -397,6 +410,18 @@ function sameJson(a: unknown, b: unknown): boolean {
   return JSON.stringify(canonical(a)) === JSON.stringify(canonical(b));
 }
 
+/**
+ * Rows whose resumes the harness refuses (duplicate_tool_call_id) and the
+ * corpus does not record yet, with the refusals each must show: a later
+ * step's result states the earlier same-id call's arguments.
+ */
+const PENDING_RESUME_REFUSALS = new Map<string, string[]>([
+  // Every send after the forged row (each round's resume, then the row's
+  // resumes) is refused: four each.
+  ['apr-0021', ['duplicate_tool_call_id', 'duplicate_tool_call_id', 'duplicate_tool_call_id', 'duplicate_tool_call_id']],
+  ['apr-0022', ['duplicate_tool_call_id', 'duplicate_tool_call_id', 'duplicate_tool_call_id', 'duplicate_tool_call_id']],
+]);
+
 /** Set to an absolute path to write what this port measures for every row (for the parity recorder). */
 const RECORD = process.env.HARNESS_APPROVAL_PAIRING_RECORD;
 
@@ -415,8 +440,25 @@ describe('harness-approval-pairing corpus', () => {
   });
 
   for (const row of corpus.cases) {
+    const pending = PENDING_RESUME_REFUSALS.get(row.id);
+    if (pending !== undefined) {
+      // A result that contradicts its call where the call's id repeats
+      // anywhere in the request refuses every request holding it, so each
+      // resume after it is refused and sends nothing. The corpus does not
+      // record that yet: everything else it expects must still hold, and
+      // once it records the refusal this row must leave the pending list.
+      it(`${row.id}: ${row.title} (resumes refused; corpus pending)`, async () => {
+        expect((row.expected as Record<string, unknown>).resume_refusals, 'the corpus now records the refusal: drop the row from PENDING_RESUME_REFUSALS').toBeUndefined();
+        expect(await record(row)).toEqual({ ...(row.expected as Record<string, unknown>), resume_refusals: pending });
+      });
+      continue;
+    }
     it(`${row.id}: ${row.title}`, async () => {
       expect(await record(row)).toEqual(row.expected);
     });
   }
+
+  it('the rows pending a recorded resume refusal are rows of the corpus', () => {
+    expect([...PENDING_RESUME_REFUSALS.keys()].filter((id) => !corpus.cases.some((row) => row.id === id))).toEqual([]);
+  });
 });
