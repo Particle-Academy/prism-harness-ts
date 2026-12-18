@@ -98,8 +98,11 @@ describe('G-472 review F2: a run that lost its lease writes no run state', () =>
       bRun = (await w.b.runtime.send(w.b.session(), 'from B')).runId;
       throw new Error('provider down (scripted)');
     });
-    // A's own failure is still reported to its caller; it is only never stored.
-    expect(await code(w.a.runtime.send(w.a.session(), 'go'))).toBe('provider down (scripted)');
+    // The failed end A would write is refused for the lost lease, and that
+    // refusal is what A's caller gets, as on the cancel path: a run that lost
+    // its lease announces nothing and writes nothing (it was the provider's
+    // error before the end write asserted the lease).
+    expect(await code(w.a.runtime.send(w.a.session(), 'go'))).toBe('session_lock_lost');
     const run = await w.b.session().run();
     expect(run?.id).toBe(bRun);
     expect(run?.status).toBe('completed');
