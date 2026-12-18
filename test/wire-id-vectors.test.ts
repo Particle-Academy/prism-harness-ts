@@ -16,12 +16,12 @@ const sentRows = (rows: JsonObject[]): JsonObject[] => withWireIds(resultsInCall
  */
 
 const FILE = new URL('./fixtures/harness-wire-id-vectors.json', import.meta.url);
-// prism-parity 9c6664c, line endings as LF. The `responses`
+// prism-parity a64493f, line endings as LF. The `responses`
 // and `mistral` sections are core's (raw provider items), not the request view's.
-const PINNED = '45d166adde4b552a7debfa476819a384b8ef2641e3cf3f75919b4ff135342f82';
+const PINNED = 'b150e1c0d599e49b34e85e44d297124f6e0faf46f992deeb97cf0cf521cf8c90';
 
 interface Call { id: string; name?: string; arguments?: JsonObject; call_id?: string }
-interface Message { role: 'user' | 'assistant' | 'tool_results'; content?: string; tool_calls?: Call[]; content_blocks?: JsonObject[]; results?: { id: string; name?: string; arguments?: JsonObject; content: string }[] }
+interface Message { role: 'user' | 'assistant' | 'tool_results'; content?: string; tool_calls?: Call[]; content_blocks?: JsonObject[]; output_items?: JsonObject[]; results?: { id: string; name?: string; arguments?: JsonObject; call_id?: string; content: string }[] }
 interface Vector { id: string; messages: Message[]; expected: { sent?: JsonObject[]; refused?: string } }
 
 const text = readFileSync(FILE, 'utf8');
@@ -35,11 +35,23 @@ interface CoreVector { id: string; provider: string; messages: Message[]; expect
  * items, no call_id, every id given and every argument a map). Their
  * expected body is read back as its tool call and tool result ids, in order.
  */
-const viewable = vectors.core.vectors.filter((vector) => ['anthropic', 'openai-chat'].includes(vector.provider)
+const plain = vectors.core.vectors.filter((vector) => ['anthropic', 'openai-chat'].includes(vector.provider)
   && vector.messages.every((message) => ['user', 'assistant', 'tool_results'].includes(message.role)
     && message.content_blocks === undefined
     && (message.tool_calls ?? []).every((call) => typeof call.id === 'string' && call.id !== '' && call.call_id === undefined && (call.arguments === undefined || (typeof call.arguments === 'object' && !Array.isArray(call.arguments))))
     && (message.results ?? []).every((result) => typeof result.id === 'string' && result.id !== '')));
+
+/**
+ * And the refused vectors whose stored provider content (a `tool_use` block,
+ * a Responses `function_call` item) holds no call: the request view keeps
+ * such content in the row's additional content.
+ */
+const STORED_NO_CALL = [
+  'core-stored-block-without-call-repeats-id-contradiction-later-step',
+  'core-stored-block-without-call-repeats-id-contradiction-own-step',
+  'core-stored-item-without-call-repeats-call-id-contradiction',
+];
+const viewable = [...plain, ...vectors.core.vectors.filter((vector) => STORED_NO_CALL.includes(vector.id))];
 
 /** Vector messages as the rows the request view holds. A Responses result names its call by call_id. */
 function rowsOf(messages: readonly Message[]): JsonObject[] {
@@ -53,13 +65,18 @@ function rowsOf(messages: readonly Message[]): JsonObject[] {
         type: 'assistant',
         content: '',
         tool_calls: calls.map((call) => ({ id: call.id, name: call.name ?? 'weather', arguments: call.arguments ?? {}, result_id: call.call_id ?? null, reasoning_id: null, reasoning_summary: null })),
-        additional_content: message.content_blocks === undefined ? {} : { content_blocks: message.content_blocks },
+        additional_content: {
+          ...(message.content_blocks === undefined ? {} : { content_blocks: message.content_blocks }),
+          ...(message.output_items === undefined ? {} : { output_items: message.output_items }),
+        },
         tool_approval_requests: [],
       } as JsonObject;
     }
     return {
       type: 'tool_result',
       tool_results: (message.results ?? []).map((result) => {
+        // A core result carries its Responses call_id beside its id.
+        if (result.call_id !== undefined) return { tool_call_id: result.id, ...(result.name === undefined ? {} : { tool_name: result.name }), args: result.arguments ?? {}, result: result.content, tool_call_result_id: result.call_id, artifacts: [] };
         const responses = latest.find((call) => call.call_id === result.id);
         // A result's tool name as the vector gives it; none given reads as no name.
         return { tool_call_id: responses?.id ?? result.id, ...(result.name === undefined ? {} : { tool_name: result.name }), args: result.arguments ?? {}, result: result.content, tool_call_result_id: responses === undefined ? null : result.id, artifacts: [] };
@@ -133,6 +150,7 @@ describe('the shared core vectors the request view can hold', () => {
     expect(viewable.map((vector) => vector.id)).toEqual(expect.arrayContaining([
       'core-repeated-id-across-steps-contradiction-anthropic',
       'core-repeated-id-across-steps-contradiction-openai-chat',
+      ...STORED_NO_CALL,
     ]));
   });
 
