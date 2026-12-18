@@ -12,6 +12,7 @@ import {
   type Session,
 } from '../src/index.js';
 import { ARGUMENTS_AS_SENT } from '../src/thread-rows.js';
+import { parkAsRuntime } from './support/run-own-rows.js';
 
 // A host assistant row whose every call is an exact copy of an earlier call
 // is no row at all, text included, when it also re-carries an earlier row's
@@ -66,7 +67,7 @@ describe('a host copy of a whole parked row', () => {
   for (const [label, copy] of WHOLE) {
     it(`${label}: is no row; the parked step stays the one decided, its call runs once, and the copy is not sent`, async () => {
       const r = rig();
-      await r.session.thread().record([{ type: 'user', content: 'go' }, parked], 'run_x');
+      await parkAsRuntime(r.session, [{ type: 'user', content: 'go' }, parked], ['echo'], 'run_x');
       await r.session.thread().record([copy()]);
       await recordApproval(r.session, 'apr_s', true);
       await r.agent.send(r.session, '');
@@ -83,7 +84,7 @@ describe('a host copy of a whole parked row', () => {
 
   it('control: text and no re-carried state is a text row that replaces the step', async () => {
     const r = rig();
-    await r.session.thread().record([{ type: 'user', content: 'go' }, parked], 'run_x');
+    await parkAsRuntime(r.session, [{ type: 'user', content: 'go' }, parked], ['echo'], 'run_x');
     await r.session.thread().record([{ type: 'assistant', content: 'Sure, running it.', tool_calls: [{ ...call }], tool_approval_requests: [], additional_content: {}, harness_tool_names: ['echo'] }]);
     await expect(recordApproval(r.session, 'apr_s', true)).rejects.toMatchObject({ code: 'approval_not_pending' });
     await r.agent.send(r.session, '').catch(() => undefined);
@@ -95,7 +96,7 @@ describe('a host copy of a whole parked row', () => {
 describe('a host row with text that copies a call but asks its OWN new approval', () => {
   it('is a text row: the parked step reads replaced, nothing runs, and its text is sent', async () => {
     const r = rig();
-    await r.session.thread().record([{ type: 'user', content: 'go' }, parked], 'run_x');
+    await parkAsRuntime(r.session, [{ type: 'user', content: 'go' }, parked], ['echo'], 'run_x');
     await r.session.thread().record([{ type: 'assistant', content: 'Mine.', tool_calls: [{ ...call }], tool_approval_requests: [{ ...request, approval_id: 'apr_new' }], additional_content: {}, harness_tool_names: ['echo'] }]);
     await expect(recordApproval(r.session, 'apr_s', true)).rejects.toMatchObject({ code: 'approval_not_pending' });
     await r.agent.send(r.session, '').catch(() => undefined);
