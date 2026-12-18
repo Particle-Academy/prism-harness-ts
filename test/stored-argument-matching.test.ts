@@ -74,6 +74,9 @@ async function thread(s: Session, earlier: JsonValue | null, parked: JsonValue, 
     );
   }
   rows.push({ type: 'user', content: 'two' }, step('c1', parked, 'apr_s'));
+  // The run that parked is the session's run, as for any parked runtime step
+  // (a run that is not, and that no run record holds, cannot be accounted for).
+  await s.beginRun('run_x', 'chat', 'synthetic', 'offline', 'none', 0);
   if (host) await s.thread().record(rows, 'run_x');
   else await recordingInRunLeased(s, 'run_x', () => s.thread().record(rows, 'run_x'));
 }

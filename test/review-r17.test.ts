@@ -396,7 +396,10 @@ describe('item 3: nested parks and ungated outcomes', () => {
     await recordApproval(r.session(), pending[0]!, true);
     r.queue.push({ text: 'Resumed.', finishReason: 'stop' });
     await r.runtime.send(r.session(), '');
-    expect(r.echoed).toEqual([1]);
+    // The run that ASKED the approval ended failed, so the approval ends with
+    // it and the gated call never runs (G-500, the reference's rule: fail
+    // closed for a top-level run too). Before G-500 it ran here.
+    expect(r.echoed).toEqual([]);
     expect(r.freed).toEqual([]);
     const rows = await r.rows();
     const f1 = outcomes(rows, 7, 'free');
