@@ -14,6 +14,7 @@ import {
   RunBudget,
   RunContext,
   RunLedger,
+  RunOutcome,
   Session,
   ToolRegistry,
   pendingTool,
@@ -1814,3 +1815,50 @@ describe('a pending call written by a run that lost its lease', () => {
   });
 });
 
+
+describe('a run held on a tool that outlasts its turn reports awaiting_tool', () => {
+  it('outcome awaiting_tool, stopReason end_turn, never an error or empty', async () => {
+    const r = new Rig();
+    r.queue.push(r.calls(['write_doc', 'call_w']));
+
+    const response = await r.runtime.send(r.session(), 'go');
+
+    expect(response).toMatchObject({ finishReason: 'awaiting_tool', outcome: 'awaiting_tool', stopReason: 'end_turn', providerStopReason: null, isError: false, empty: false });
+    expect(r.of('run.finished')).toHaveLength(0);
+  });
+
+  it('takes precedence over awaiting_approval when the held step also asked a person', async () => {
+    const r = new Rig({ requires_approval: ['tick'] });
+    r.queue.push(r.calls(['write_doc', 'call_w'], ['tick', 'call_t']));
+
+    const response = await r.runtime.send(r.session(), 'go');
+
+    expect(pendingApprovalIds(await r.session().thread().readerRows())).toHaveLength(1);
+    expect(response).toMatchObject({ outcome: 'awaiting_tool', stopReason: 'end_turn', isError: false });
+  });
+
+  it('a stream ends with the same outcome', async () => {
+    const r = new Rig();
+    r.queue.push(r.calls(['write_doc', 'call_w']));
+    const stream = r.runtime.streamSteps(r.session(), 'go');
+    let step = await stream.next();
+    while (step.done !== true) step = await stream.next();
+
+    expect(step.value).toMatchObject({ outcome: 'awaiting_tool', stopReason: 'end_turn' });
+  });
+
+  it('the pure mapping matches the reference', () => {
+    expect(RunOutcome.AWAITING_TOOL).toBe('awaiting_tool');
+    expect(RunOutcome.outcome('tool_calls', true, false, true)).toBe('awaiting_tool');
+    expect(RunOutcome.stopReason('tool_calls', false, false, true)).toBe('end_turn');
+    expect(RunOutcome.outcome('stop', false, false, true)).toBe('awaiting_tool');
+    // An empty end and a failed step keep their own reading.
+    expect(RunOutcome.outcome('stop', false, true, true)).toBe('empty');
+    expect(RunOutcome.outcome('error', false, false, true)).toBe('failed');
+    expect(RunOutcome.stopReason('error', false, false, true)).toBeNull();
+    // Without a held call, nothing changes.
+    expect(RunOutcome.outcome('tool_calls', true, false)).toBe('awaiting_approval');
+    expect(RunOutcome.outcome('tool_calls', false, false)).toBe('max_steps');
+    expect(RunOutcome.ofRun('awaiting_tool', false)).toEqual({ outcome: 'awaiting_tool', stopReason: 'end_turn', isError: false });
+  });
+});
