@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { JsonObject, JsonValue } from './json.js';
-import { isJsonObject } from './json.js';
+import { isHarnessRow, isJsonObject, ownJsonCopy } from './json.js';
 import { ANSWERS_STEP_KEY, CALL_BINDING_KEY, ENDED_BY_START_KEY, NOT_RUN_KEY, REPLACED_STEP_KEY, STARTED_KEY, SUPERSEDED_KEY, markedOwners, onlyACopy, storedAsRun, UNSUPPLIED_AT_PARK_KEY, unsuppliedNames, pausedStepIndex, supersededRow, supersedes, withBoundRequests, withoutCopiedCalls } from './thread-rows.js';
 import { HarnessError } from './errors.js';
 
@@ -89,12 +89,20 @@ const ROW_MARKS: readonly string[] = [ANSWERS_STEP_KEY, STARTED_KEY, ENDED_BY_ST
  */
 export function readerRows(entries: readonly { message: JsonObject; harness?: boolean }[]): JsonObject[] {
   // G-418 / G-472 F2 (round 18): an exact host copy of a call is no call, for every reader.
-  return withoutCopiedCalls(entries.map((entry) => readerRow(entry.message, entry.harness === true)));
+  return withoutCopiedCalls(entries.map((entry) => readerRow(entry.message, isHarnessRow(entry))));
 }
 
-function readerRow(message: JsonObject, harness: boolean): JsonObject {
+/**
+ * A row as the readers take it: ALWAYS a fresh copy of the stored message's
+ * own fields in their JSON form (ownJsonCopy(): nothing inherited, nothing a
+ * getter or `toJSON` could change on a later read), with `harness` set by the
+ * entry alone.
+ */
+function readerRow(stored: JsonObject, harness: boolean): JsonObject {
+  const message = ownJsonCopy(stored);
   if (harness) return { ...message, harness: true };
-  const marked = Object.hasOwn(message, 'harness') || ROW_MARKS.some((key) => Object.hasOwn(message, key))
+  delete message.harness;
+  const marked = ROW_MARKS.some((key) => Object.hasOwn(message, key)) || ROW_MARKS.some((key) => Object.hasOwn(message, key))
     || (Array.isArray(message.tool_results) && message.tool_results.some((entry) => isJsonObject(entry) && Object.hasOwn(entry, NOT_RUN_KEY)))
     || (Array.isArray(message.tool_approval_requests) && message.tool_approval_requests.some((entry) => isJsonObject(entry) && Object.hasOwn(entry, CALL_BINDING_KEY)));
   if (!marked) return message;
@@ -109,7 +117,7 @@ function readerRow(message: JsonObject, harness: boolean): JsonObject {
   };
   const row: JsonObject = {};
   for (const [key, value] of Object.entries(message)) {
-    if (key === 'harness' || ROW_MARKS.includes(key)) continue;
+    if (ROW_MARKS.includes(key)) continue;
     row[key] = key === 'tool_results' && Array.isArray(value) ? value.map(without(NOT_RUN_KEY))
       : key === 'tool_approval_requests' && Array.isArray(value) ? value.map(without(CALL_BINDING_KEY))
         : value as JsonValue;
@@ -350,7 +358,7 @@ export class Thread {
 
   /** Stored entries as the readers take them (readerRows). */
   #view(entries: readonly JsonObject[]): JsonObject[] {
-    return readerRows(entries.map((entry) => ({ message: this.#toMessage(entry).message, harness: entry.harness === true })));
+    return readerRows(entries.map((entry) => ({ message: this.#toMessage(entry).message, harness: isHarnessRow(entry) })));
   }
 
   /**
@@ -630,11 +638,11 @@ function supersedingAt(rows: readonly JsonObject[], runIds: readonly (string | n
   if (step !== null) {
     // ONE TRUST SIGNAL (round 16): only rows the runtime wrote make a run an
     // owner; a run id a host row carries is never evidence of anything.
-    const own = rows[step]?.harness === true ? runIds[step] ?? null : null;
+    const own = isHarnessRow(rows[step]) ? runIds[step] ?? null : null;
     if (own !== null) owners.add(own);
     const markedBy = markedOwners(rows);
     for (const [index, row] of rows.entries()) {
-      if (index <= step || row.harness !== true) continue;
+      if (index <= step || !isHarnessRow(row)) continue;
       const runId = runIds[index] ?? null;
       // A result row a harness mark gives to an EARLIER step (round 15) is
       // that step's: its run does not own this one.

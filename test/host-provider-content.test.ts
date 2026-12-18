@@ -120,7 +120,8 @@ describe('G-415: a host row\'s provider content is sent only when it is that row
   it('a host row whose provider content IS its own (same calls, same text, no reasoning) is sent as recorded, on both providers', async () => {
     const own = { output_items: [message('Looking.'), openaiCall('fc_1')], content_blocks: [{ type: 'text', text: 'Looking.' }, toolUse('fc_1')] };
     // OpenAI's text is the first part of the last output item: here the call, so empty.
-    const openai = await sendWith(hostRow('', { output_items: [message('Looking.'), openaiCall('fc_1')] }, [call('fc_1')]));
+    // An OpenAI call item is the row's own only with its call_id as the call's result_id.
+    const openai = await sendWith(hostRow('', { output_items: [message('Looking.'), openaiCall('fc_1')] }, [{ ...call('fc_1'), result_id: 'c_fc_1' }]));
     expect(additional(openai.sent).output_items).toEqual(own.output_items);
     const anthropic = await sendWith(hostRow('Looking.', { content_blocks: own.content_blocks }, [call('fc_1')]));
     expect(additional(anthropic.sent).content_blocks).toEqual(own.content_blocks);

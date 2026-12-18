@@ -8,14 +8,21 @@
   and `provider_tool_results`, whatever its own tool calls are; every other key
   is kept. Rows the runtime wrote are sent as recorded; stored rows never
   change.
-- A host row whose `content_blocks` hold a block other than text, thinking,
-  `tool_use`, `tool_result` or fallback (a server tool use, a provider tool
-  result), or whose `output_items` hold an item other than a message,
-  reasoning, a function call or its output, is sent without `content_blocks`,
-  `output_items` or thinking; the client maps it from `content` and
+- A host row's `content_blocks` and `output_items` are sent only when every
+  entry is one the harness can check: a text block (`text` only), a thinking,
+  redacted thinking or `tool_use` block, a `tool_result` block whose content
+  is text; a message item whose parts are `output_text` with no annotations
+  or a refusal, a reasoning item, a `function_call` item or its output. A
+  block with citations or a nested block, an entry with a key its type does
+  not have, or any other type leaves the row without `content_blocks`,
+  `output_items` and thinking; the client maps it from `content` and
   `tool_calls`.
-- A host row is sent as a fresh copy of its own fields, with its
-  `additional_content` in its JSON form.
+- A `function_call` item is a host row's own only when its id, name and
+  `call_id` are those of one of the row's calls (`call_id` as the call's
+  `result_id`).
+- Only a row's own `harness` field marks it as written by the runtime; an
+  inherited one does not. Every row is read as a fresh copy of its own fields
+  in their JSON form.
 
 ### Changed: a run's own durable writes are fenced by its lease
 

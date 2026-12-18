@@ -1,4 +1,5 @@
 import type { JsonObject, JsonValue } from './json.js';
+import { isHarnessRow, ownJsonCopy } from './json.js';
 import { createHash } from 'node:crypto';
 import { UNUSABLE_ARGUMENTS_RECORD, phpArgumentsJson, usableArguments } from './tool-arguments.js';
 import { canonicalJson } from './tool-policy.js';
@@ -505,7 +506,7 @@ function replayView$(rows: readonly JsonObject[], synthesise = true): JsonObject
  * rows the resolution maps back to the stored rows by assistant ordinal.
  */
 function isNoRow(row: JsonObject): boolean {
-  return row.type === 'assistant' && row.harness !== true && onlyACopy(row);
+  return row.type === 'assistant' && !isHarnessRow(row) && onlyACopy(row);
 }
 
 /**
@@ -523,7 +524,7 @@ export function turnSteps(rows: readonly JsonObject[]): number {
   for (let index = rows.length - 1; index >= 0; index -= 1) {
     const row = rows[index]!;
     if (row.type === 'user') break;
-    if (row.type === 'assistant' && (row.harness === true || isToolStep(row))) steps += 1;
+    if (row.type === 'assistant' && (isHarnessRow(row) || isToolStep(row))) steps += 1;
   }
   return steps;
 }
@@ -541,7 +542,7 @@ export function turnSteps(rows: readonly JsonObject[]): number {
  */
 function requestView$(rows: readonly JsonObject[]): JsonObject[] {
   return threadView(withoutRepeatedItemIds(placedRows(rows).filter((row) => !isNoRow(row)).map((row) => {
-    if (row.harness === true) return row;
+    if (isHarnessRow(row)) return row;
     const own = withoutProviderTools(row);
     return own.type === 'assistant' ? withoutHostToolItems(own) : own;
   })));
@@ -552,60 +553,85 @@ const PROVIDER_TOOL_KEYS = ['provider_tool_calls', 'provider_tool_results'] as c
 
 /**
  * A host row (any type) as a FRESH plain object without provider tool
- * content; the row itself is never returned. Its own enumerable fields are
- * copied (each read once) with no `toJSON` of the host's, and its
- * `additional_content` is read once and replaced by its JSON form (own
- * enumerable properties only; left out when it cannot be serialised), so
- * neither a later read, a prototype nor serialisation can add anything. From
- * that form, `provider_tool_calls` and `provider_tool_results` are dropped,
- * and when `content_blocks` holds a block of a type outside HOST_BLOCK_TYPES
- * (a server tool use, a provider tool result) or `output_items` an item of a
- * type outside HOST_ITEM_TYPES (any `*_call` item but a function call, or
- * its output), every key of PROVIDER_CONTENT_KEYS is dropped together, as
- * withoutForeignContent() drops them (fail closed). Every other key is kept,
- * and the copy stays a row withoutCopiedCalls() emptied when the row was
- * one. Rows the runtime wrote never come here.
+ * content; the row itself is never returned. The copy is the row's own
+ * fields in their JSON form (ownJsonCopy(): nothing inherited, every nested
+ * getter and `toJSON` resolved once, a field that cannot be serialised left
+ * out), with no `harness` field. From its `additional_content`,
+ * `provider_tool_calls` and `provider_tool_results` are dropped, and when
+ * `content_blocks` or `output_items` hold an entry HOST_REPLAYABLE does not
+ * describe (an unknown type, a key its type does not have, a citation or
+ * annotation, a nested block), every key of PROVIDER_CONTENT_KEYS is dropped
+ * together, as withoutForeignContent() drops them (fail closed); the client
+ * then maps the row from `content` and `tool_calls`. Every other key is
+ * kept, and the copy stays a row withoutCopiedCalls() emptied when the row
+ * was one. Rows the runtime wrote never come here.
  */
 function withoutProviderTools(row: JsonObject): JsonObject {
-  const copy: JsonObject = { ...row };
-  if (typeof copy.toJSON === 'function') delete copy.toJSON;
+  const copy = ownJsonCopy(row);
+  delete copy.harness;
   if (COPY_EMPTIED.has(row)) COPY_EMPTIED.add(copy);
   if (COPY_OF_ROW.has(row)) COPY_OF_ROW.add(copy);
-  if (!Object.hasOwn(copy, 'additional_content')) return copy;
-  const form = jsonForm(copy.additional_content);
-  if (form === undefined) {
-    delete copy.additional_content;
-    return copy;
+  const additional = copy.additional_content;
+  if (!isObject(additional)) return copy;
+  for (const key of PROVIDER_TOOL_KEYS) delete additional[key];
+  if (!replayable(additional.content_blocks, HOST_REPLAYABLE.blocks) || !replayable(additional.output_items, HOST_REPLAYABLE.items)) {
+    for (const key of PROVIDER_CONTENT_KEYS) delete additional[key];
   }
-  if (isObject(form)) {
-    for (const key of PROVIDER_TOOL_KEYS) delete form[key];
-    if (holdsOther(form.content_blocks, HOST_BLOCK_TYPES) || holdsOther(form.output_items, HOST_ITEM_TYPES)) {
-      for (const key of PROVIDER_CONTENT_KEYS) delete form[key];
-    }
-  }
-  copy.additional_content = form;
   return copy;
 }
 
-/** Content block types a host row may send: its text, its reasoning, its own calls and the blocks withoutForeignContent() judges. */
-const HOST_BLOCK_TYPES: ReadonlySet<string> = new Set(['text', 'thinking', 'redacted_thinking', 'tool_use', 'tool_result', 'fallback']);
+const isString = (value: JsonValue | undefined): boolean => typeof value === 'string';
+const optional = (check: (value: JsonValue | undefined) => boolean) => (value: JsonValue | undefined): boolean => value === undefined || value === null || check(value);
+const any = (): boolean => true;
+const textBlocks = (value: JsonValue | undefined): boolean => typeof value === 'string'
+  || (Array.isArray(value) && value.every((block) => isObject(block) && block.type === 'text' && isString(block.text) && Object.keys(block).every((key) => key === 'type' || key === 'text')));
+const emptyList = (value: JsonValue | undefined): boolean => Array.isArray(value) && value.length === 0;
+const messageParts = (value: JsonValue | undefined): boolean => Array.isArray(value) && value.every((part) => isObject(part) && (
+  (part.type === 'output_text' && isString(part.text) && optional(emptyList)(part.annotations) && optional(isString)(part.refusal)
+    && Object.keys(part).every((key) => ['type', 'text', 'annotations', 'refusal'].includes(key)))
+  || (part.type === 'refusal' && isString(part.refusal) && Object.keys(part).every((key) => key === 'type' || key === 'refusal'))));
 
-/** OpenAI output item types a host row may send: its message, its reasoning, its function calls and the items withoutForeignContent() judges. */
-const HOST_ITEM_TYPES: ReadonlySet<string> = new Set(['message', 'reasoning', 'function_call', 'function_call_output']);
+/** Per key of a block or item type, what its value must hold. */
+type Checks = Readonly<Record<string, (value: JsonValue | undefined) => boolean>>;
 
-/** Whether `entries` is a list holding an entry that is not an object whose type is in `types`. */
-function holdsOther(entries: JsonValue | undefined, types: ReadonlySet<string>): boolean {
-  return Array.isArray(entries) && entries.some((entry) => !isObject(entry) || typeof entry.type !== 'string' || !types.has(entry.type));
-}
+/**
+ * What a host row may replay of its provider content: for each Anthropic
+ * content block type (`blocks`) and OpenAI output item type (`items`), the
+ * only keys an entry of that type may carry and what each must hold. An
+ * entry of another type, with another key, or with a value its check
+ * refuses (a nested block, a citation, an annotation) is not replayable.
+ * `tool_result`, `reasoning` and `function_call_output` entries are
+ * described here, but withoutForeignContent() still sends no provider
+ * content for a host row that holds one.
+ *
+ * @internal
+ */
+export const HOST_REPLAYABLE: { readonly blocks: ReadonlyMap<string, Checks>; readonly items: ReadonlyMap<string, Checks> } = {
+  blocks: new Map<string, Checks>([
+    ['text', { text: isString }],
+    ['thinking', { thinking: isString, signature: optional(isString) }],
+    ['redacted_thinking', { data: isString }],
+    ['tool_use', { id: isString, name: isString, input: any }],
+    ['tool_result', { tool_use_id: isString, content: optional(textBlocks), is_error: optional((value) => typeof value === 'boolean') }],
+  ]),
+  items: new Map<string, Checks>([
+    ['message', { id: optional(isString), role: optional((value) => value === 'assistant'), status: optional(isString), content: messageParts }],
+    ['reasoning', { id: optional(isString), summary: any, encrypted_content: any, content: any, status: any }],
+    ['function_call', { id: optional(isString), call_id: isString, name: isString, arguments: isString, status: optional(isString) }],
+    ['function_call_output', { id: any, call_id: any, output: any, status: any }],
+  ]),
+};
 
-/** `value` as its JSON form, read once; undefined when it cannot be serialised. */
-function jsonForm(value: unknown): JsonValue | undefined {
-  try {
-    const serialised = JSON.stringify(value);
-    return typeof serialised === 'string' ? JSON.parse(serialised) as JsonValue : undefined;
-  } catch {
-    return undefined;
-  }
+/** Whether `entries` (when a list) holds only entries `described` describes: a known type, only that type's keys, each value as its check requires. */
+function replayable(entries: JsonValue | undefined, described: ReadonlyMap<string, Checks>): boolean {
+  if (!Array.isArray(entries)) return true;
+  return entries.every((entry) => {
+    if (!isObject(entry) || typeof entry.type !== 'string') return false;
+    const keys = described.get(entry.type);
+    if (keys === undefined) return false;
+    return Object.keys(entry).every((key) => key === 'type' || (Object.hasOwn(keys, key) && keys[key]!(entry[key])))
+      && Object.entries(keys).every(([key, check]) => Object.hasOwn(entry, key) || check(undefined));
+  });
 }
 
 /**
@@ -620,10 +646,10 @@ function jsonForm(value: unknown): JsonValue | undefined {
  */
 function withoutRepeatedItemIds(rows: readonly JsonObject[]): JsonObject[] {
   const seen = new Set<string>();
-  for (const row of rows) if (row.harness === true && row.type === 'assistant') for (const id of providerItemIds(row)) seen.add(id);
+  for (const row of rows) if (isHarnessRow(row) && row.type === 'assistant') for (const id of providerItemIds(row)) seen.add(id);
   const out: JsonObject[] = [];
   for (const row of rows) {
-    if (row.harness === true || row.type !== 'assistant') { out.push(row); continue; }
+    if (isHarnessRow(row) || row.type !== 'assistant') { out.push(row); continue; }
     let next = row;
     const additional = isObject(row.additional_content) ? row.additional_content : null;
     if (additional !== null && contentItemIds(additional).some((id) => seen.has(id))) {
@@ -685,7 +711,7 @@ function phpTrim(text: string): string {
 export function withoutCopiedCalls(rows: readonly JsonObject[]): JsonObject[] {
   // No host row holds a call with an id: nothing can be a copy, and no
   // argument is digested (a long argument list is read once, not twice).
-  if (!rows.some((row) => row.harness !== true && row.type === 'assistant' && Array.isArray(row.tool_calls)
+  if (!rows.some((row) => !isHarnessRow(row) && row.type === 'assistant' && Array.isArray(row.tool_calls)
     && row.tool_calls.some((call) => isObject(call) && nonEmpty(call.id) !== null))) return [...rows];
   const carried = new Set<string>();
   // Approval ids and provider item ids earlier rows with a tool_calls list
@@ -705,7 +731,7 @@ export function withoutCopiedCalls(rows: readonly JsonObject[]): JsonObject[] {
     const own: string[] = [];
     for (const call of row.tool_calls) {
       const k = isObject(call) ? copyKey(call) : null;
-      if (row.harness !== true && k !== null && carried.has(k)) { removed.push(text((call as JsonObject).id)); continue; }
+      if (!isHarnessRow(row) && k !== null && carried.has(k)) { removed.push(text((call as JsonObject).id)); continue; }
       if (k !== null) own.push(k);
       kept.push(call);
     }
@@ -822,6 +848,8 @@ function withoutForeignContent(row: JsonObject): JsonObject {
   if (!isObject(row.additional_content)) return row;
   const additional = row.additional_content;
   const own = callPrints(stepCalls(row).map((call) => [text(call.id), text(call.name)]));
+  // An OpenAI call item is the row's own only with its call_id: the row's call's result_id.
+  const ownItems = callPrints(stepCalls(row).map((call) => [text(call.id), text(call.name), text(call.result_id)]));
   const content = typeof row.content === 'string' ? row.content : '';
   const outputItems = additional.output_items;
   const contentBlocks = additional.content_blocks;
@@ -830,7 +858,7 @@ function withoutForeignContent(row: JsonObject): JsonObject {
     // Every tool-shaped item counts (round 18 ruling): each `*_call` item
     // but function_call_output, so an item no call of the row matches
     // (web_search_call, an unknown kind) fails closed.
-    && callPrints(outputItems.filter(isObject).filter((item) => typeof item.type === 'string' && item.type.endsWith('_call')).map((item) => [text(item.id), text(item.name)])) === own
+    && callPrints(outputItems.filter(isObject).filter((item) => typeof item.type === 'string' && item.type.endsWith('_call')).map((item) => [text(item.id), text(item.name), text(item.call_id)])) === ownItems
     && (openaiText(outputItems) === content || openaiMessageText(outputItems) === content));
   // A fallback block changes which blocks prism-ts sends (from the last one
   // on, every block; before it, no tool_use), so blocks that hold one are
@@ -859,9 +887,9 @@ const REASONING_KEYS = ['thinking', 'thinking_signature', 'thinking_blocks'] as 
 /** What a prism client replays from an assistant row as given: left out together (G-415). */
 const PROVIDER_CONTENT_KEYS = ['output_items', 'content_blocks', ...REASONING_KEYS] as const;
 
-/** A multiset of (id, name) pairs, as one comparable string. */
-function callPrints(pairs: [string, string][]): string {
-  return pairs.map(([id, name]) => `${id.length}:${id}${name.length}:${name}`).sort().join('|');
+/** A multiset of call fingerprints ((id, name), or (id, name, call_id)), as one comparable string. */
+function callPrints(prints: string[][]): string {
+  return prints.map((fields) => fields.map((field) => `${field.length}:${field}`).join('')).sort().join('|');
 }
 
 /** An OpenAI reply's text as the reference reads it (r18-READY 2.2): the output_text parts of its message items, concatenated. */
@@ -972,12 +1000,12 @@ function replayOrder(rows: readonly JsonObject[], synthesise = true): readonly J
   const owned = new Map<number, JsonObject[]>();
   for (const [index, row] of rows.entries()) {
     const owner = answersOf[index];
-    if (owner === null || owner === undefined || (row.harness === true && isStartedRow(row))) continue;
+    if (owner === null || owner === undefined || (isHarnessRow(row) && isStartedRow(row))) continue;
     owned.set(owner, [...(owned.get(owner) ?? []), row]);
   }
   const out: JsonObject[] = [];
   for (const [index, row] of rows.entries()) {
-    if (row.harness === true && isStartedRow(row)) continue;
+    if (isHarnessRow(row) && isStartedRow(row)) continue;
     // A result row is replayed with the step it answers, never where it sits.
     if (answersOf[index] !== null && answersOf[index] !== undefined) continue;
     out.push(row);
@@ -1375,7 +1403,7 @@ function markedOwner$(rows: readonly JsonObject[], index: number): number | unde
 
 /** markedOwner(), computed (rowIndex() keeps it). */
 function ownerOf(rows: readonly JsonObject[], row: JsonObject, index: number): number | undefined {
-  if (row.type !== 'tool_result' || row.harness !== true) return undefined;
+  if (row.type !== 'tool_result' || !isHarnessRow(row)) return undefined;
   const mark = row[ANSWERS_STEP_KEY];
   if (!isObject(mark) || typeof mark.position !== 'number' || !Number.isSafeInteger(mark.position)) return undefined;
   const step = mark.position - 1;
@@ -2007,14 +2035,14 @@ function unansweredReplacedSteps$(rows: readonly PositionedRow[], gated: (name: 
     // ONE TRUST SIGNAL (round 16): only rows the runtime wrote make a run an
     // owner (a reader row the harness wrote carries `harness: true`).
     const owners = new Set<string>();
-    if (rows[index]!.runId !== null && step.harness === true) owners.add(rows[index]!.runId!);
+    if (rows[index]!.runId !== null && isHarnessRow(step)) owners.add(rows[index]!.runId!);
     let end = -1;
     for (let at = index + 1; at < rows.length; at += 1) {
       const { message, runId } = rows[at]!;
       if (isToolStep(message)) { end = at; break; }
       // A result row a harness mark gives to another step is not this one's (round 15).
       const owner = markedOwner(messages, at);
-      if (message.type === 'tool_result' && message.harness === true && runId !== null && list(message.tool_results).length > 0 && (owner === undefined || owner === index)) owners.add(runId);
+      if (message.type === 'tool_result' && isHarnessRow(message) && runId !== null && list(message.tool_results).length > 0 && (owner === undefined || owner === index)) owners.add(runId);
       if ((message.type === 'user' || message.type === 'assistant') && (runId === null || !owners.has(runId))) { end = at; break; }
     }
     if (end === -1) continue;
