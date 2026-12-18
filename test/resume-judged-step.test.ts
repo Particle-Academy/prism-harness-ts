@@ -16,12 +16,9 @@ import { pendingApprovalIds } from '../src/thread-rows.js';
 import { parkAsRuntime } from './support/run-own-rows.js';
 
 /**
- * A resume judges the paused step from a read it takes without the session
- * lock (what the step offers, how its tools are gated), then resolves it
- * under the lock. A step written in between, by anyone, is not the step it
- * judged: the resume is refused with `offer_probe_required`, with nothing
- * written and nothing run. Driven deterministically by a store that lets a
- * writer act at the moment the resolution asks for the session lock.
+ * A resume acts only on the step it judged; a step written in between
+ * refuses the resume (`offer_probe_required`), with nothing written and
+ * nothing run.
  */
 const network = vi.fn(() => { throw new Error('No network in this test.'); });
 beforeEach(() => { vi.stubGlobal('fetch', network); });
@@ -83,15 +80,14 @@ describe('a resume answers only the step it judged', () => {
     expect(w.ran).toEqual({ weather: 1, booking: 0 });
   });
 
-  it('judged a runtime step; a host step lands and is denied before the lock: refused, nothing written, nothing run', async () => {
+  it('a step written in between and denied refuses the resume: nothing written, nothing run', async () => {
     const w = world();
     w.queue.push({ text: '', finishReason: 'tool_calls', toolCalls: [{ id: 'r1', name: 'weather', arguments: { q: 'A' } }] });
     await w.runtime.send(w.session(), 'go');
     for (const id of pendingApprovalIds(await w.session().thread().readerRows())) await recordApproval(w.session(), id, true);
     let before: JsonObject[] = [];
     window.act = async () => {
-      // The host's step and its denial, in the host's own write (the turn
-      // holds the session lock, the thread's own lock is free).
+      // A step and its denial, in one write.
       await w.session().thread().record([hostStep('h1', 'booking'), { type: 'tool_result', tool_results: [], tool_approval_responses: [{ approval_id: 'apr_h1', approved: false, reason: null }] }]);
       before = await w.rows();
     };
@@ -105,7 +101,7 @@ describe('a resume answers only the step it judged', () => {
     expect(w.requests.length).toBe(requestsBefore);
   });
 
-  it('judged a host step that can only be denied; a runtime step lands and is approved before the lock: refused, nothing written, nothing run', async () => {
+  it('a step written in between and approved refuses the resume: nothing written, nothing run', async () => {
     const w = world();
     await w.session().thread().record([{ type: 'user', content: 'Weather?' }, hostStep('h1', 'weather')]);
     await recordApproval(w.session(), 'apr_h1', false);
