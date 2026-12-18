@@ -10,6 +10,12 @@
 export type HarnessErrorCode =
   /** A lock on a session key could not be acquired before the wait expired. */
   | 'session_locked'
+  /**
+   * The run no longer owns its session (G-387 round 18 / G-391.5): its lease
+   * lapsed and another worker, or the run reaper, took the session. The write
+   * that found it stored nothing.
+   */
+  | 'session_lock_lost'
   /** A store that reports itself volatile was configured for durable state. */
   | 'unsafe_state_configuration'
   /** A store slot names a driver nothing is registered under. */
