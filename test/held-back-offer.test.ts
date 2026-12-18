@@ -18,6 +18,9 @@ beforeEach(() => { vi.stubGlobal('fetch', network); });
 afterEach(() => { expect(network).not.toHaveBeenCalled(); vi.unstubAllGlobals(); });
 class Mem extends MemorySessionStore { constructor(private readonly kind: Durability) { super(); } override durability(): Durability { return this.kind; } }
 const SKILLS = join(fileURLToPath(new URL('.', import.meta.url)), 'fixtures', 'g391-skills');
+// The reference's digest of a declaration of booking alone: SHA-256 of the
+// bytes ["booking"] (its worked example, HeldSkillToolHostStepTest).
+const BOOKING = 'ff0601ab34e6419ef2e689a3c2135199e908447a7ec8ff7950147a1dadca1fcf';
 const code = (e: unknown) => String((e as { code?: string }).code ?? (e as Error).message);
 type Reply = { text: string; finishReason: string; toolCalls?: { id: string; name: string; arguments: JsonObject }[] };
 
@@ -25,27 +28,27 @@ type Reply = { text: string; finishReason: string; toolCalls?: { id: string; nam
  * A skill directory of the test's own: `travel` and `other` both declare
  * booking, so two runtimes can hold the same tool behind different skills.
  */
-function ownSkills(): string {
+function ownSkills(declares = 'booking'): string {
   const root = mkdtempSync(join(tmpdir(), 'prism-held-back-'));
   for (const name of ['travel', 'other']) {
     mkdirSync(join(root, name));
-    writeFileSync(join(root, name, 'SKILL.md'), ['---', `name: ${name}`, `description: The ${name} skill.`, 'tools: [booking]', '---', '', `Read ${name}/NOTES.md.`, ''].join('\n'));
+    writeFileSync(join(root, name, 'SKILL.md'), ['---', `name: ${name}`, `description: The ${name} skill.`, `tools: [${declares}]`, '---', '', `Read ${name}/NOTES.md.`, ''].join('\n'));
     writeFileSync(join(root, name, 'NOTES.md'), `${name} notes.\n`);
   }
   return root;
 }
 
-function world(opts: { r1Skills: string[]; r2Skills?: string[]; register: boolean; skillsRoot?: string }) {
+function world(opts: { r1Skills: string[]; r2Skills?: string[]; register: boolean; skillsRoot?: string; r2SkillsRoot?: string }) {
   const ran: Record<string, number> = { search: 0, weather: 0, booking: 0 };
   const tools = new ToolRegistry();
   for (const name of Object.keys(ran)) tools.register({ name, handle: async () => { ran[name]! += 1; return `${name} done`; } });
   const offers: string[][] = [];
   const queue: Reply[] = [];
   const client = async (req: LlmRequest) => { offers.push(req.tools.map((t) => t.name)); return queue.shift() ?? { text: 'Done.', finishReason: 'stop' }; };
-  const mk = (skills: string[]) => new AgentRuntime({ client: client as never, tools, skills: new SkillRegistry(opts.skillsRoot ?? SKILLS),
+  const mk = (skills: string[], root = opts.skillsRoot ?? SKILLS) => new AgentRuntime({ client: client as never, tools, skills: new SkillRegistry(root),
     modes: new ModeRegistry({ default: 'w', modes: { w: { system_prompt: 'W.', tools: ['search', 'weather', 'booking'], requires_approval: ['booking', 'weather'], skills, max_steps: 6 } } }) } as never);
   const R1 = mk(opts.r1Skills);
-  const R2 = mk(opts.r2Skills ?? opts.r1Skills);
+  const R2 = mk(opts.r2Skills ?? opts.r1Skills, opts.r2SkillsRoot ?? opts.skillsRoot ?? SKILLS);
   const harness = new PrismHarness({ drivers: { e: () => new Mem('volatile'), d: () => new Mem('durable') }, stores: { ephemeral: 'e', durable: 'd' }, ...(opts.register ? { runtime: R1 } : {}) });
   const session = (): Session => harness.for({ type: 'User', id: 1 }).session('h') as unknown as Session;
   let n = 0;
@@ -195,13 +198,13 @@ describe('a resumed run releases only what the parking run read', () => {
     w.calls(['skill_read', { skill: 'travel', path: 'NOTES.md' }]); w.calls(['weather', { q: 'x' }]);
     await send(w.R1, w.session(), 'go');
     const parked = await w.park();
-    expect(parked?.harness_skills_read).toEqual(['travel']);
+    expect(parked?.harness_skills_read).toEqual([{ skill: 'travel', declaration: BOOKING }]);
     await w.approveAll();
     w.calls(['booking', { q: 'resumed' }]);
     await send(w.R1, w.session(), '');
     const again = await w.park();
     // The resumed run carries the parking run's reads onto its own park.
-    expect(again?.harness_skills_read).toEqual(['travel']);
+    expect(again?.harness_skills_read).toEqual([{ skill: 'travel', declaration: BOOKING }]);
     await w.approveAll();
     await send(w.R1, w.session(), '');
 
@@ -219,5 +222,53 @@ describe('a resumed run releases only what the parking run read', () => {
     await send(w.R1, w.session(), '').catch(() => undefined);
 
     expect(w.ran.booking).toBe(0);
+  });
+});
+
+// A skill releases a held tool only with the declaration it had when the
+// parking run read it (the reference's harness_skills_read record: by skill,
+// the digest of the tool names it declared then).
+describe('a skill releases a held tool only with the declaration it had when read', () => {
+  const results = async (w: ReturnType<typeof world>) => (await w.session().thread().messages()).map((m) => m.message).filter((m) => m.type === 'tool_result')
+    .flatMap((m) => (Array.isArray(m.tool_results) ? m.tool_results as JsonObject[] : [])).filter((entry) => entry.tool_name === 'booking').map((entry) => entry.result);
+
+  for (const [label, resumerDeclares, runs] of [
+    ['the same declaration (control)', 'booking', true],
+    ['the same names in another order, repeated (control)', 'booking, booking', true],
+    ['a tool added to the skill between the park and the resume', 'booking, search', false],
+  ] as const) {
+    it(`${label}: the approved held call ${runs ? 'runs once' : 'never runs'}`, async () => {
+      const w = world({ r1Skills: ['travel'], register: true, skillsRoot: ownSkills('booking'), r2SkillsRoot: ownSkills(resumerDeclares) });
+      w.calls(['skill_read', { skill: 'travel', path: 'NOTES.md' }]); w.calls(['booking', { q: 'Paris' }]);
+      expect(await send(w.R1, w.session(), 'go')).toBe('awaiting_approval');
+      expect((await w.park())?.harness_skills_read).toEqual([{ skill: 'travel', declaration: BOOKING }]);
+      await w.approveAll();
+      await send(w.R2, w.session(), '');
+
+      expect(w.ran.booking).toBe(runs ? 1 : 0);
+      expect(await results(w)).toEqual([runs ? 'booking done' : 'Tool call was not run because its tool is not offered']);
+    });
+  }
+
+  it('a same-name skill whose declaration at the park was different releases nothing', async () => {
+    // The parking runtime's travel declares search only, so it does not hold booking back.
+    const w = world({ r1Skills: ['travel'], register: true, skillsRoot: ownSkills('search'), r2SkillsRoot: ownSkills('booking') });
+    w.calls(['skill_read', { skill: 'travel', path: 'NOTES.md' }]); w.calls(['booking', { q: 'Paris' }]);
+    expect(await send(w.R1, w.session(), 'go')).toBe('awaiting_approval');
+    await w.approveAll();
+    w.calls(['booking', { q: 'again' }]);
+    await send(w.R2, w.session(), '');
+    await w.approveAll();
+    await send(w.R2, w.session(), '').catch(() => undefined);
+
+    expect(w.ran.booking).toBe(0);
+  });
+
+  it('the record of a parking run that read a skill declaring two tools holds their sorted names\' digest', async () => {
+    const w = world({ r1Skills: ['travel'], register: true, skillsRoot: ownSkills('search, booking, search') });
+    w.calls(['skill_read', { skill: 'travel', path: 'NOTES.md' }]); w.calls(['booking', { q: 'Paris' }]);
+    expect(await send(w.R1, w.session(), 'go')).toBe('awaiting_approval');
+    // The reference's worked example for ["booking","search"].
+    expect((await w.park())?.harness_skills_read).toEqual([{ skill: 'travel', declaration: '69562b4a03fd8d1918f9edb5001989814ec612de2789f25a69162ff4c31f53d3' }]);
   });
 });

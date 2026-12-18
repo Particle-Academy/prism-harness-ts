@@ -9,7 +9,7 @@ import type { Clock } from './store-task-source.js';
 import type { Thread, ThreadMessage } from './thread.js';
 import {
   assistantRow,
-  approvalToolScope, approvalRunSteps, pausedRunState, turnDecisions, pausedSkillsRead, SKILLS_READ_KEY,
+  approvalToolScope, approvalRunSteps, pausedRunState, turnDecisions, pausedSkillsRead, SKILLS_READ_KEY, declarationDigest,
   threadView,
   replayView,
   requestView,
@@ -1688,7 +1688,7 @@ export class AgentRuntime {
       // its parking run read is taken from the step the locked read holds,
       // and that must be the step judged here (#resolveApprovals).
       const judged = started === null && prompt === '' ? judgedStep(stored) : null;
-      offered = toolOffer.settle(offered, this.#declared(mode), scoped, scoped && judged === null ? pausedSkillsRead(stored) : []);
+      offered = toolOffer.settle(offered, this.#declared(mode), scoped, scoped && judged === null ? pausedSkillsRead(stored) : new Map());
       const called: string[] = [];
 
       // The tools this turn calls run inside it: a subagent tool reads the
@@ -2846,7 +2846,8 @@ export class AgentRuntime {
     // the tree would not run, a refused task completion) says so there, and
     // nothing another call, run or session does can reach it.
     // While it runs, a successful skill_read inside it is this run's (G-391.4).
-    const skillRead = toolOffer === undefined ? null : (skill: string): void => { toolOffer.read(skill); };
+    // With the declaration the skill has as read: what a resume compares.
+    const skillRead = toolOffer === undefined ? null : (skill: string): void => { toolOffer.read(skill, declarationDigest(this.#skills?.declaredTools(skill) ?? [])); };
     const settled = await settleWithRefusalScope(async () => await inRunTool(skillRead, async () => await tool.handle(call.arguments)));
 
     if (settled.ok) {

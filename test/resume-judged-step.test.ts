@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -5,7 +6,7 @@ import {
   AgentRuntime, MemorySessionStore, ModeRegistry, PrismHarness, RunBudget, RunContext, RunLedger, SkillRegistry, ToolRegistry, recordApproval,
   type Durability, type JsonObject, type LlmRequest, type Session,
 } from '../src/index.js';
-import { pausedSkillsRead, pendingApprovalIds } from '../src/thread-rows.js';
+import { declarationDigest, pausedSkillsRead, pendingApprovalIds } from '../src/thread-rows.js';
 
 // A resume judges its paused step from a read without the session lock, then
 // acts under the lock. The step it acts on must be the step it judged, and
@@ -135,17 +136,37 @@ describe('a resume acts only on the step it judged', () => {
 });
 
 describe('the skills a parking run read', () => {
+  const D1 = 'ff0601ab34e6419ef2e689a3c2135199e908447a7ec8ff7950147a1dadca1fcf';
+  const D2 = '69562b4a03fd8d1918f9edb5001989814ec612de2789f25a69162ff4c31f53d3';
   const step = (extra: JsonObject): JsonObject[] => [
     { type: 'user', content: 'q' },
-    { type: 'assistant', content: '', tool_calls: [{ id: 'c1', name: 'weather', arguments: {} }], tool_approval_requests: [{ approval_id: 'a1', tool_call_id: 'c1' }], harness_skills_read: ['travel'], ...extra },
+    { type: 'assistant', content: '', tool_calls: [{ id: 'c1', name: 'weather', arguments: {} }], tool_approval_requests: [{ approval_id: 'a1', tool_call_id: 'c1' }], harness_skills_read: [{ skill: 'travel', declaration: D1 }], ...extra },
   ];
+  const read = (rows: JsonObject[]) => Object.fromEntries(pausedSkillsRead(rows));
 
-  it('are read from a row the runtime wrote', () => {
-    expect(pausedSkillsRead(step({ harness: true }))).toEqual(['travel']);
+  it('are read from a row the runtime wrote, each skill with its declaration', () => {
+    expect(read(step({ harness: true }))).toEqual({ travel: D1 });
   });
 
   it('are never read from a row the runtime did not write, even when the row still carries the field', () => {
-    expect(pausedSkillsRead(step({}))).toEqual([]);
-    expect(pausedSkillsRead(step({ harness: false }))).toEqual([]);
+    expect(read(step({}))).toEqual({});
+    expect(read(step({ harness: false }))).toEqual({});
+  });
+
+  it('keep only well-formed entries, and drop a skill named twice with different declarations', () => {
+    expect(read(step({ harness: true, harness_skills_read: [
+      'travel', { skill: '', declaration: D1 }, { skill: 'a', declaration: D1.toUpperCase() }, { skill: 'b', declaration: `${D1}0` },
+      { skill: 'c', declaration: 7 }, { skill: 'd', declaration: D1 }, { skill: 'd', declaration: D1 }, { skill: 'e', declaration: D1 }, { skill: 'e', declaration: D2 },
+    ] }))).toEqual({ d: D1 });
+    expect(read(step({ harness: true, harness_skills_read: { skill: 'travel', declaration: D1 } }))).toEqual({});
+  });
+});
+
+describe('the digest of a skill\'s declaration', () => {
+  it('matches the reference\'s worked examples byte for byte', () => {
+    expect(declarationDigest(['booking'])).toBe('ff0601ab34e6419ef2e689a3c2135199e908447a7ec8ff7950147a1dadca1fcf');
+    expect(declarationDigest(['search', 'booking', 'search'])).toBe('69562b4a03fd8d1918f9edb5001989814ec612de2789f25a69162ff4c31f53d3');
+    expect(declarationDigest([])).toBe('4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945');
+    expect(declarationDigest(['travel.book', 'Booking', 'booking'])).toBe(createHash('sha256').update('["Booking","booking","travel.book"]').digest('hex'));
   });
 });
