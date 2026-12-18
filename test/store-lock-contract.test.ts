@@ -36,10 +36,10 @@ const OUT_OF_PROCESS_API = String.raw`(node:)?(worker_threads|child_process|clus
 // A static import or re-export (`import ... from`, `export ... from`), a
 // require(), a dynamic import(), or a Worker constructed directly.
 const OUT_OF_PROCESS = new RegExp([
-  String.raw`\bfrom\s+['"]${OUT_OF_PROCESS_API}['"]`,
-  String.raw`\bimport\s+['"]${OUT_OF_PROCESS_API}['"]`,
-  String.raw`\brequire\(\s*['"]${OUT_OF_PROCESS_API}['"]`,
-  String.raw`\bimport\(\s*['"]${OUT_OF_PROCESS_API}['"]`,
+  String.raw`\bfrom\s+['"\`]${OUT_OF_PROCESS_API}['"\`]`,
+  String.raw`\bimport\s+['"\`]${OUT_OF_PROCESS_API}['"\`]`,
+  String.raw`\brequire\(\s*['"\`]${OUT_OF_PROCESS_API}['"\`]`,
+  String.raw`\bimport\(\s*['"\`]${OUT_OF_PROCESS_API}['"\`]`,
   String.raw`\bnew\s+Worker\s*\(`,
 ].join('|'));
 const IDENTITY_QUERY = new Set([

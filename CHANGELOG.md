@@ -55,7 +55,8 @@
   the parent; that has no TypeScript counterpart: every ungated call runs in
   this process, one at a time, after its started row. A test proves it at
   `send()`, and a scan fails if src ever imports a worker or child-process
-  API outside the file store's identity query.
+  API, statically or by a literal specifier, outside the file store's
+  identity query.
 
 ### Changed: the public tool registry drops a name nothing supplies
 

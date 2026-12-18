@@ -80,7 +80,8 @@ export interface SessionStore {
    *    reader would let another call's reads share it.
    *  - A custom store is exclusive per key across every process sharing it,
    *    bounds the wait, releases on every exit (a rejection included),
-   *    expires a dead holder's lock after `ttlSeconds`, releases only its own
+   *    recovers a dead holder's lock (by its `ttlSeconds` expiry, or by
+   *    proving the holder dead), releases only its own
    *    hold, and resolves with the callback's value or rejects with its error
    *    unchanged.
    *  - Keys the harness makes up are locked like any other, including keys no
@@ -91,8 +92,10 @@ export interface SessionStore {
    *    as one step: under `<leaseKey>-lock` through this method, or in a
    *    transaction (README "The run lease"). `leaseKey` is the lease record,
    *    its `<sessionKey>:lease-mirror` copy, or a decision's
-   *    `<sessionKey>:write-fence`. They are called with the written
-   *    key's own lock held, so they take `<leaseKey>-lock` and nothing else.
+   *    `<sessionKey>:write-fence`. A run's own writes call them with the
+   *    written key's own lock held; the reaper's token swap and end-of-run
+   *    write do not. In every case they take `<leaseKey>-lock` and nothing
+   *    else.
    *  - Lock order: a key's own lock first, then the lease locks: each
    *    ancestor run's `<leaseKey>-lock`, root first, then the writing run's
    *    own (the lease record's, or its copy's). Taking a lease, the harness

@@ -1380,7 +1380,8 @@ custom store must keep:
 - **A custom store must:** be exclusive per key across every process that shares
   it; never run the callback without the lock; bound the wait by `waitSeconds`
   and then fail `session_locked`; release the lock on every exit, a rejection
-  included; let a dead holder's lock expire after `ttlSeconds`; release only its
+  included; recover a dead holder's lock (by its `ttlSeconds` expiry, or by
+  proving the holder dead); release only its
   own hold, never a lock another holder took after its own expired; and resolve
   with the callback's value, or reject with its error, unchanged.
 - **Keys the harness makes up.** `withLock` must accept any key and lock it
@@ -1394,8 +1395,9 @@ custom store must keep:
   transaction, as described under "The run lease". `leaseKey` is the lease
   record (`<sessionKey>:lease`), its copy (`<sessionKey>:lease-mirror`), or
   a decision's write fence (`<sessionKey>:write-fence`).
-  The harness calls them with the written key's own lock already held, so
-  they take the `<leaseKey>-lock` and nothing else.
+  A run's own writes call them with the written key's own lock held; the
+  reaper's token swap and end-of-run write do not. In every case they take
+  `<leaseKey>-lock` and nothing else.
 - **Lock order.** The harness takes a key's own lock first, then the lease
   locks: the `<leaseKey>-lock` of each run above the writing run, root first,
   then the writing run's own (the lease record's, or its copy's). Taking a
