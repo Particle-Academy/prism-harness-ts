@@ -91,7 +91,7 @@ export function withWireIds(rows: readonly JsonObject[]): JsonObject[] {
         const wire = claim(call.id);
         const resultId = typeof call.result_id === 'string' ? call.result_id : null;
         const wireResult = resultId === null ? null : resultId === call.id ? wire : claim(resultId);
-        own.push({ id: call.id, resultId, wire, wireResult, name: typeof call.name === 'string' ? call.name : null, argumentsKey: call.arguments_malformed === true ? null : canonicalKey(call.arguments), repeats: repeated.ids.has(call.id) || (resultId !== null && repeated.resultIds.has(resultId)) });
+        own.push({ id: call.id, resultId, wire, wireResult, name: typeof call.name === 'string' ? call.name : null, argumentsKey: call.arguments_malformed === true ? null : canonicalKey(call.arguments), repeats: repeatsIn(repeated, call.id, resultId) });
         if (wire === call.id && wireResult === resultId) return call;
         return { ...call, id: wire, ...(resultId === null ? {} : { result_id: wireResult }) };
       });
@@ -100,7 +100,7 @@ export function withWireIds(rows: readonly JsonObject[]): JsonObject[] {
       const held = stored.map((entry): TurnCall => {
         const wire = claim(entry.id);
         const wireResult = entry.resultId === null ? null : entry.resultId === entry.id ? wire : claim(entry.resultId);
-        return { id: entry.id, resultId: entry.resultId, wire, wireResult, name: entry.name, argumentsKey: entry.argumentsKey, repeats: repeated.ids.has(entry.id) || (entry.resultId !== null && repeated.resultIds.has(entry.resultId)) };
+        return { id: entry.id, resultId: entry.resultId, wire, wireResult, name: entry.name, argumentsKey: entry.argumentsKey, repeats: repeatsIn(repeated, entry.id, entry.resultId) };
       });
       turn.push(...own, ...held);
 
@@ -180,9 +180,9 @@ export function assertNoContradiction(rows: readonly JsonObject[]): void {
       calls = [
         ...named.map((call) => {
           const resultId = typeof call.result_id === 'string' ? call.result_id : null;
-          return { id: call.id as string, resultId, wire: '', wireResult: null, name: typeof call.name === 'string' ? call.name : null, argumentsKey: call.arguments_malformed === true ? null : canonicalKey(call.arguments), repeats: repeated.ids.has(call.id as string) || (resultId !== null && repeated.resultIds.has(resultId)), taken: false };
+          return { id: call.id as string, resultId, wire: '', wireResult: null, name: typeof call.name === 'string' ? call.name : null, argumentsKey: call.arguments_malformed === true ? null : canonicalKey(call.arguments), repeats: repeatsIn(repeated, call.id as string, resultId), taken: false };
         }),
-        ...stored.map((entry) => ({ id: entry.id, resultId: entry.resultId, wire: '', wireResult: null, name: entry.name, argumentsKey: entry.argumentsKey, repeats: repeated.ids.has(entry.id) || (entry.resultId !== null && repeated.resultIds.has(entry.resultId)), taken: false })),
+        ...stored.map((entry) => ({ id: entry.id, resultId: entry.resultId, wire: '', wireResult: null, name: entry.name, argumentsKey: entry.argumentsKey, repeats: repeatsIn(repeated, entry.id, entry.resultId), taken: false })),
       ];
       continue;
     }
@@ -215,8 +215,9 @@ interface TurnCall {
 }
 
 /**
- * The ids, and apart from them the result ids, more than one tool call of the
- * request carries, by the ids as stored.
+ * The ids, and apart from them the call_ids (a call's own id when it has no
+ * call_id), more than one tool call of the request carries, by the ids as
+ * stored.
  */
 function repeatedCallIds(rows: readonly JsonObject[]): { ids: Set<string>; resultIds: Set<string> } {
   const seen = { ids: new Set<string>(), resultIds: new Set<string>() };
@@ -230,15 +231,24 @@ function repeatedCallIds(rows: readonly JsonObject[]): { ids: Set<string>; resul
     const calls = (Array.isArray(row.tool_calls) ? row.tool_calls : []).filter((call): call is JsonObject => isObject(call) && typeof call.id === 'string');
     for (const call of calls) {
       count('ids', call.id as string);
-      if (typeof call.result_id === 'string') count('resultIds', call.result_id);
+      // A call with no call_id is sent under its own id as its call_id.
+      count('resultIds', typeof call.result_id === 'string' ? call.result_id : call.id as string);
     }
     // Stored provider content holding no call counts by its id and call_id.
     for (const entry of storedWithoutCall(row, calls)) {
       count('ids', entry.id);
-      if (entry.resultId !== null) count('resultIds', entry.resultId);
+      count('resultIds', entry.resultId ?? entry.id);
     }
   }
   return repeated;
+}
+
+/**
+ * Whether a call's id, or its call_id (its own id when it has none), is
+ * carried by more than one call of the request.
+ */
+function repeatsIn(repeated: { ids: Set<string>; resultIds: Set<string> }, id: string, resultId: string | null): boolean {
+  return repeated.ids.has(id) || repeated.resultIds.has(resultId ?? id);
 }
 
 /** A replayed `tool_use` block or `function_call` item that holds no call of its row. */
