@@ -872,3 +872,138 @@ describe('a step parked between the blank row and the continuation', () => {
     expect(ofType(seen, 'run.continued')).toHaveLength(0);
   });
 });
+
+// A row another writer records between a blank step and its continuation:
+// nothing is written, and the run is NOT asked again. The thread changed
+// under the run, so it ends EMPTY, and the count of requests for blank
+// answers stays at most 1 + the limit, with the counters and events exact.
+describe('a row another writer records after a blank step', () => {
+  const HOST_ROWS: [string, JsonObject][] = [
+    ['an assistant text row', { type: 'assistant', content: 'a host note', tool_calls: [], additional_content: {}, tool_approval_requests: [] }],
+    ['a user row', { type: 'user', content: 'a host line' }],
+  ];
+
+  it.each(HOST_ROWS)('ends the run empty without asking again when %s lands after every blank step', async (_name, hostRow) => {
+    const { session } = await rig();
+    const script = queue(Array.from({ length: 8 }, () => BLANK));
+    const events = new HarnessEvents();
+    const writes: Promise<unknown>[] = [];
+    events.listen((event) => {
+      if (event.type === 'run.stepped' && event.step.type === 'step_finish' && event.blank) writes.push(session.thread().record([structuredClone(hostRow)]));
+    });
+    const { runtime, seen } = world(script, modes({ blank_continuations: 1, max_steps: 8 }), { events, stepEvents: true });
+
+    const response = await runtime.send(session, 'Hello?');
+    await Promise.all(writes);
+
+    expect(script.requests.length).toBeLessThanOrEqual(2);
+    expect(script.requests).toHaveLength(1);
+    expect(response.outcome).toBe('empty');
+    expect(response.empty).toBe(true);
+    expect(response.finishReason).toBe('empty');
+    expect(response.blankContinuations).toBe(0);
+    expect(ofType(seen, 'run.continued')).toHaveLength(0);
+    expect(ofType(seen, 'run.finished')[0]).toMatchObject({ outcome: 'empty', blankContinuations: 0 });
+    const stored = await rows(session);
+    expect(stored.filter((row) => row[BlankTurns.ROW_ORIGIN] === 'harness')).toHaveLength(0);
+    expect(stored.filter((row) => row[BlankTurns.ROW_BLANK] === true)).toHaveLength(1);
+  });
+
+  it('counts only the continuations it wrote when the row lands after a later blank step', async () => {
+    const { session } = await rig();
+    const script = queue(Array.from({ length: 8 }, () => BLANK));
+    const events = new HarnessEvents();
+    const writes: Promise<unknown>[] = [];
+    let blanks = 0;
+    events.listen((event) => {
+      if (event.type === 'run.stepped' && event.step.type === 'step_finish' && event.blank) {
+        blanks += 1;
+        if (blanks === 2) writes.push(session.thread().record([{ type: 'user', content: 'a host line' }]));
+      }
+    });
+    const { runtime, seen } = world(script, modes({ blank_continuations: 3, max_steps: 8 }), { events, stepEvents: true });
+
+    const response = await runtime.send(session, 'Hello?');
+    await Promise.all(writes);
+
+    expect(script.requests).toHaveLength(2);
+    expect(response.outcome).toBe('empty');
+    expect(response.blankContinuations).toBe(1);
+    expect(ofType(seen, 'run.continued').map((event) => [event.attempt, event.max])).toEqual([[1, 3]]);
+    expect(ofType(seen, 'run.finished')[0]).toMatchObject({ outcome: 'empty', blankContinuations: 1 });
+    expect((await rows(session)).filter((row) => row[BlankTurns.ROW_ORIGIN] === 'harness')).toHaveLength(1);
+  });
+});
+
+// Every continuation goes through every budget, not only the step budget: a
+// run whose cost or time is already spent when a blank step ends writes no
+// continuation, announces none, and ends as a blank step with no step budget
+// left ends (EMPTY), never leaving an unsent continuation row behind.
+describe('a blank step with the cost or time budget spent', () => {
+  it('writes no continuation when the cost budget is spent', async () => {
+    const { session } = await rig();
+    const context = RunContext.root('host-cost', new RunBudget(8, 0.5));
+    const script = queue([{ ...BLANK, costUsd: 1 }, { ...text(), costUsd: 0 }]);
+    const { runtime, seen } = world(script);
+
+    const response = await runtime.send(session, 'Hello?', undefined, context);
+
+    expect(script.requests).toHaveLength(1);
+    expect(response.outcome).toBe('empty');
+    expect(response.blankContinuations).toBe(0);
+    expect(ofType(seen, 'run.continued')).toHaveLength(0);
+    const stored = await rows(session);
+    expect(stored.filter((row) => row[BlankTurns.ROW_ORIGIN] === 'harness')).toHaveLength(0);
+    expect(stored.some((row) => row.type === 'user' && row.content === BlankTurns.DEFAULT_TEXT)).toBe(false);
+  });
+
+  it('writes no continuation when the time budget is spent', async () => {
+    const { session } = await rig();
+    const context = RunContext.root('host-time', new RunBudget(8, null, 0.05));
+    const script = queue([BLANK, text()], (index) => { if (index === 1) { const until = Date.now() + 120; while (Date.now() < until) { /* spend the time budget */ } } });
+    const { runtime, seen } = world(script);
+
+    const response = await runtime.send(session, 'Hello?', undefined, context);
+
+    expect(script.requests).toHaveLength(1);
+    expect(response.outcome).toBe('empty');
+    expect(response.blankContinuations).toBe(0);
+    expect(ofType(seen, 'run.continued')).toHaveLength(0);
+    const stored = await rows(session);
+    expect(stored.filter((row) => row[BlankTurns.ROW_ORIGIN] === 'harness')).toHaveLength(0);
+    expect(stored.some((row) => row.type === 'user' && row.content === BlankTurns.DEFAULT_TEXT)).toBe(false);
+  });
+
+  it('replays nothing the run did not send on the next turn', async () => {
+    const { session } = await rig();
+    const context = RunContext.root('host-cost-next', new RunBudget(8, 0.5));
+    const script = queue([{ ...BLANK, costUsd: 1 }, text()]);
+    const { runtime } = world(script);
+
+    await runtime.send(session, 'Hello?', undefined, context);
+    await runtime.send(session, 'Again?');
+
+    expect(script.requests[1]!.messages.map((message) => message.content)).not.toContain(BlankTurns.DEFAULT_TEXT);
+  });
+});
+
+// The order of the request-view passes: a host row carrying an item id of a
+// blank turn the runtime wrote is read against the blank row's ORIGINAL
+// items (the repeated-item pass runs before the projection), so it is read as
+// a copy and sent without its provider items, never as content of its own
+// under an id the runtime's step used.
+it("reads a host row that reuses a blank turn's item id as a copy", async () => {
+  const { session } = await rig();
+  const blankItem = { id: 'msg_blank_1', type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '' }] };
+  const script = queue([{ text: '', finishReason: 'stop', additionalContent: { output_items: [blankItem] } }, text()]);
+  const { runtime } = world(script, modes({ blank_continuations: 0 }));
+
+  expect((await runtime.send(session, 'Hello?')).empty).toBe(true);
+  const hostItem = { ...blankItem, content: [{ type: 'output_text', text: 'host words' }] };
+  await session.thread().record([{ type: 'assistant', content: 'host words', tool_calls: [], additional_content: { output_items: [hostItem] }, tool_approval_requests: [] }]);
+  await runtime.send(session, 'Again?');
+
+  const sent = script.requests[1]!.messages;
+  expect(JSON.stringify(sent)).not.toContain('msg_blank_1');
+  expect(sent.find((message) => message.content === 'host words')).toMatchObject({ type: 'assistant', additional_content: {} });
+});
