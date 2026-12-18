@@ -1,4 +1,5 @@
 import { HarnessError } from './errors.js';
+import { parseFallback, type FallbackBinding } from './fallback.js';
 
 /**
  * How deep a run tree may nest.
@@ -576,6 +577,13 @@ export class RunContext {
     metadata: RunMetadata = {},
     /** Set for a subagent's child run; see `ModelBinding`. Null resolves like a root run. */
     readonly binding: ModelBinding | null = null,
+    /**
+     * This run's narrowing of its mode's fallback list: only the
+     * mode's bindings this list also names may answer it. Null keeps the
+     * mode's list; an empty list turns fallback off. It can never add a
+     * binding the mode does not list. Not inherited by a child run.
+     */
+    readonly fallback: readonly FallbackBinding[] | null = null,
   ) {
     // Runtime guards: these arrive from an app's request handling, and an
     // annotation stops nothing that came out of a JSON body.
@@ -608,27 +616,40 @@ export class RunContext {
 
   /** The same run, serving an ACP turn. */
   withTurn(turnId: string | null): RunContext {
-    return new RunContext(this.ledger, this.budget, this.parentRunId, this.depth, { turnId, actor: this.actor, metadataOnly: this.metadataOnly }, this.binding);
+    return new RunContext(this.ledger, this.budget, this.parentRunId, this.depth, { turnId, actor: this.actor, metadataOnly: this.metadataOnly }, this.binding, this.fallback);
   }
 
   /** The same run, acting for an actor the application has authorized. */
   withActor(actor: string | null): RunContext {
-    return new RunContext(this.ledger, this.budget, this.parentRunId, this.depth, { turnId: this.turnId, actor, metadataOnly: this.metadataOnly }, this.binding);
+    return new RunContext(this.ledger, this.budget, this.parentRunId, this.depth, { turnId: this.turnId, actor, metadataOnly: this.metadataOnly }, this.binding, this.fallback);
   }
 
   /** The same run tree under a different budget, keeping its metadata. */
   withBudget(budget: RunBudget): RunContext {
-    return new RunContext(this.ledger, budget, this.parentRunId, this.depth, { turnId: this.turnId, actor: this.actor, metadataOnly: this.metadataOnly }, this.binding);
+    return new RunContext(this.ledger, budget, this.parentRunId, this.depth, { turnId: this.turnId, actor: this.actor, metadataOnly: this.metadataOnly }, this.binding, this.fallback);
   }
 
   /** The same run under another model binding, keeping its tree, budget and metadata. */
   withBinding(binding: ModelBinding | null): RunContext {
-    return new RunContext(this.ledger, this.budget, this.parentRunId, this.depth, { turnId: this.turnId, actor: this.actor, metadataOnly: this.metadataOnly }, binding);
+    return new RunContext(this.ledger, this.budget, this.parentRunId, this.depth, { turnId: this.turnId, actor: this.actor, metadataOnly: this.metadataOnly }, binding, this.fallback);
   }
 
   /** The same run at another nesting depth, keeping its tree, budget, metadata and binding. */
   atDepth(depth: number): RunContext {
-    return new RunContext(this.ledger, this.budget, this.parentRunId, depth, { turnId: this.turnId, actor: this.actor, metadataOnly: this.metadataOnly }, this.binding);
+    return new RunContext(this.ledger, this.budget, this.parentRunId, depth, { turnId: this.turnId, actor: this.actor, metadataOnly: this.metadataOnly }, this.binding, this.fallback);
+  }
+
+  /**
+   * Narrow this run's fallback to the listed bindings. Each entry
+   * is `{provider, model, account?}`, read as strictly as a mode's list (a
+   * near-miss name is refused, never normalised). Null keeps the mode's list;
+   * `[]` turns fallback off. It can only remove bindings, never add one.
+   *
+   * @throws TypeError naming `fallback`
+   */
+  withFallback(bindings: readonly unknown[] | null): RunContext {
+    const parsed = bindings === null ? null : parseFallback(bindings, 'A run context');
+    return new RunContext(this.ledger, this.budget, this.parentRunId, this.depth, { turnId: this.turnId, actor: this.actor, metadataOnly: this.metadataOnly }, this.binding, parsed);
   }
 
   get rootRunId(): string {

@@ -76,7 +76,10 @@ const ROW_MARKS: readonly string[] = [ANSWERS_STEP_KEY, STARTED_KEY, ENDED_BY_ST
   'harness_binding', 'harness_tool_names', 'harness_tree', 'harness_plan_ledger', 'harness_agent_spend',
   // The reference's own marks (0.26.x replaced, its write-ahead journal):
   // never written here, read as absent on any row the runtime did not write.
-  'harness_replaced', 'harness_journal'];
+  'harness_replaced', 'harness_journal',
+  // G-391.3: a blank turn kept for audit, and a continuation the harness
+  // wrote after one. A host row carrying them reads as neither.
+  'harness_blank', 'harness_origin', 'harness_reason'];
 
 /**
  * The rows as every harness reader takes them (G-387 round 15): a row the
@@ -143,6 +146,8 @@ export class Thread {
     private readonly key: string,
     private readonly leaseOf: (runId: string) => string | null = () => null,
     private readonly offerProbe: ((names: readonly string[]) => Promise<ReadonlySet<string>>) | null = null,
+    /** Asked before `clear()`; throws to refuse (a session's turn waiting on a tool). */
+    private readonly beforeClear: (() => Promise<void>) | null = null,
   ) {}
 
   /** Existence probe only: never starts a log, migrates data or acquires a lock. */
@@ -362,6 +367,19 @@ export class Thread {
   }
 
   /**
+   * Every stored row as the readers take them, and the run that recorded
+   * each, read from the store: never the turn's snapshot, and without taking
+   * the thread lock, which the caller already holds (a check made in the same
+   * lock as the write it guards). @internal
+   */
+  async heldRows(): Promise<{ rows: JsonObject[]; runIds: (string | null)[] }> {
+    const store = this.store;
+    const entries = supportsAppendLog(store) ? ((await store.readLog(this.key)) ?? (await this.#stored())) : await this.#stored();
+
+    return { rows: this.#view(entries), runIds: runs(entries) };
+  }
+
+  /**
    * Every stored row as the readers take them, read INSIDE the thread lock and
    * never from the turn's snapshot, so a write already queued when it is
    * called (a listener's or a host's, made while the run was stopping) has
@@ -403,6 +421,7 @@ export class Thread {
    * side effect of clearing session state.
    */
   async clear(): Promise<void> {
+    if (this.beforeClear !== null) await this.beforeClear();
     const store = this.store;
     forgetThreadSnapshot(this.key);
 

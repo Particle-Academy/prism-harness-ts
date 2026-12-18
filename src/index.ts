@@ -29,6 +29,29 @@ export type { AddressIndexPage } from './address-index.js';
 export type { AgentHarnessConfig, HarnessOptions, RunsConfig } from './harness.js';
 
 export { AgentMode, ModeRegistry } from './modes.js';
+
+export {
+  ANSWERED_BY,
+  FALLBACK_IDENTIFIER,
+  FallbackBinding,
+  LimitWindows,
+  MAX_FALLBACK_BINDINGS,
+  ProviderUnavailable,
+  classifyAvailability,
+  statusReason,
+} from './fallback.js';
+export type { FallbackReason, FallbackTimer, RateLimitWindow } from './fallback.js';
+
+export {
+  DEFAULT_PENDING_DEADLINE,
+  MAX_PENDING_DEADLINE,
+  MIN_PENDING_DEADLINE,
+  PENDING_TEXT,
+  PendingTool,
+  HOST_ACTOR,
+  pendingTool,
+} from './pending-tools.js';
+export type { AwaitingTool, CompleteOutcome, PendingToolView } from './pending-tools.js';
 export type { ModeConfig, ModeRegistryConfig } from './modes.js';
 
 export { MAX_DEPTH, RunBudget, RunContext, RunLedger, Subagent, bindingRoute, isAgentId, subagentFromConfig } from './subagents.js';
@@ -47,12 +70,20 @@ export type {
 
 export { HarnessEvents } from './events.js';
 export type {
+  FallbackBindingWire,
+  RunAwaitingTool,
+  RunHeldToolsCancelled,
+  RunResumeLeftForHost,
+  RunPendingToolSettled,
+  RunFallbackSkipped,
+  RunFellBack,
   HarnessAgentTag,
   HarnessEvent,
   HarnessListener,
   RunCancelRequested,
   RunCancelled,
   RunFailed,
+  RunContinued,
   RunFinished,
   RunReaped,
   RunResumed,
@@ -107,6 +138,7 @@ export { diagnose } from './doctor.js';
 export type { DoctorFinding, DoctorReport, DoctorSubjects } from './doctor.js';
 
 export { AgentRuntime, recordApproval, recordDecisions } from './runtime.js';
+export { BlankTurns, RunOutcome } from './blank-turns.js';
 export { assistantRow, threadView, toolResultEntry, toolResultRow } from './thread-rows.js';
 export type {
   ApprovalDecisionEntry,

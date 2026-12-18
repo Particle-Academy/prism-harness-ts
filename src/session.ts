@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomBytes } from 'node:crypto';
+import { BlankTurns } from './blank-turns.js';
 import { ParticipantRef, SessionAddress } from './address.js';
 import { indexedStore, storeLockRank, StoreAddressIndex, underlyingStore } from './address-index.js';
 import { writeAsRun, type RunWriteFence } from './lease-write.js';
@@ -15,11 +16,12 @@ import type { ThreadMessage } from './thread.js';
 import type { HarnessEvent } from './events.js';
 import { RunTrees } from './run-trees.js';
 import { RunIndex, RunOwners } from './runs.js';
-import type { ModelBinding } from './subagents.js';
+import type { ModelBinding, RunContext } from './subagents.js';
 import type { AgentRuntime } from './runtime.js';
 import { PlansDisabled } from './plans/refusal.js';
 import { InjectedInput, type InjectableMessage } from './injected-input.js';
 import type { PlanHandle, Plans } from './plans/plans.js';
+import { HOST_ACTOR, pendingView, recordCalls, settled, type CompleteOutcome, type PendingToolView } from './pending-tools.js';
 
 /**
  * Who a session belongs to.
@@ -44,7 +46,8 @@ const RUN_HISTORY = 20;
 
 export interface RunState extends JsonObject {
   id: string;
-  status: 'running' | 'completed' | 'failed' | 'cancelled';
+  /** `awaiting_tool`: the run's step started a tool that outlasts the turn. */
+  status: 'running' | 'completed' | 'failed' | 'awaiting_tool' | 'cancelled';
   mode?: string;
   provider?: string;
   model?: string;
@@ -55,6 +58,11 @@ export interface RunState extends JsonObject {
   depth?: number;
   /** The last run step `seq` this run emitted, so a resumed stream continues it. */
   last_seq?: number;
+  /**
+   * The run had already ended (failed or completed) while its
+   * step was held, and its held tools were cancelled. Its status stands.
+   */
+  held_cancelled?: boolean;
   /** The run's tags, so a cancel from another process carries them (G-285). */
   parent_run_id?: string | null;
   root_run_id?: string | null;
@@ -80,8 +88,11 @@ export interface RunTags {
  * What `Session.cancel()` did (G-285). The same wire strings in every port.
  *
  * - `ok`: the cancel flag is set. A running run stops at its next step or
- *   tool; a run parked on a person is settled now. A repeat cancel of a run
- *   still running is `ok` too, and announces nothing a second time.
+ *   tool; a run parked on a person, or waiting on tools that outlast its
+ *   turn, is settled now. A repeat cancel of a run still running is `ok`
+ *   too, and announces nothing a second time. For a run that had already
+ *   ended with its step still held, `ok` means its held tools were cancelled
+ *   (the run keeps its status).
  * - `not-running`: one of this session's runs (the current one, or one of
  *   its last 20) that has ended, or whose cancel was already settled.
  *   Nothing changed.
@@ -308,6 +319,30 @@ export class Session {
     return this.#write('provider', provider);
   }
 
+  /**
+   * The blank end_turn continuations this session's runs asked for, if they
+   * asked (G-391.3). Null: the mode's own limit. A stored value that is not
+   * a whole number from 0 to 3 reads as not asked.
+   */
+  async blankContinuations(): Promise<number | null> {
+    const limit = (await this.state()).blank_continuations;
+
+    return BlankTurns.isLimit(limit) ? limit : null;
+  }
+
+  /**
+   * Ask for fewer blank end_turn continuations than the mode allows (G-391.3).
+   * A LOWER bound only: a run that asks for more than its mode allows is
+   * refused when it starts, before any request, never given the larger number.
+   *
+   * @throws RangeError outside 0..3, or for anything but a whole number
+   */
+  async usingBlankContinuations(limit: number): Promise<this> {
+    if (!BlankTurns.isLimit(limit)) throw new RangeError(`blank_continuations must be a whole number from 0 to ${BlankTurns.MAX}.`);
+
+    return this.#write('blank_continuations', limit);
+  }
+
   async state(): Promise<JsonObject> {
     this.#cachedState ??= (await this.#ephemeral.get(this.#ephemeralKey())) ?? {};
 
@@ -345,10 +380,16 @@ export class Session {
   #threadOf(): Thread {
     const store = this.#addressIndex ? indexedStore(this.#rawDurable, this.#addressIndex, this.address, 'durable', 'thread') : this.#durable;
     // The thread asks this session's offer which tools a step it parks can be
-    // served by (G-493); a session with no runtime has no offer to ask.
+    // served by; a session with no runtime has no offer to ask. The
+    // conversation is not cleared under a turn waiting on a tool: its
+    // held step belongs to this thread.
     const runtime = this.#runtime;
     return new Thread(store, `${this.key()}:thread`, (runId) => this.#runLeases.get(runId)?.token ?? null,
-      runtime === null ? null : (names) => runtime.offersNow(this, names));
+      runtime === null ? null : (names) => runtime.offersNow(this, names),
+      async () => {
+        const record = await this.pendingToolRecord();
+        if (record !== null && record.cancelled !== true && recordCalls(record).length > 0) throw HarnessError.awaitingTool();
+      });
   }
 
   async findThread(): Promise<Thread | null> {
@@ -529,6 +570,8 @@ export class Session {
    */
   async confirmChildStart(runId: string, fence: RunWriteFence | null = null): Promise<void> {
     this.#assertWritable();
+    // The confirmed run never inherits an earlier run's held-cancel mark.
+    await this.#forgetHeldCancel(runId);
     const name = this.#durableKey();
     // Written by the parent run that started the child, so fenced by the
     // parent's lease (`fence`), the mode and run marks below as well.
@@ -992,8 +1035,15 @@ export class Session {
    */
   async run(): Promise<RunState | null> {
     const run = await this.#currentRun();
+    if (run === null) return null;
+    const masked = await this.#withCancel(run);
+    // The held-tools cancel of a run that ended is its own durable key, never
+    // a write of the run row.
+    if ((masked.status === 'failed' || masked.status === 'completed') && await this.heldCancelledFor(masked.id)) {
+      return { ...masked, held_cancelled: true };
+    }
 
-    return run === null ? null : await this.#withCancel(run);
+    return masked;
   }
 
   /**
@@ -1007,6 +1057,13 @@ export class Session {
     if (idle && run.status !== 'cancelled' && await this.cancelRequestedFor(run.id)) return { ...run, status: 'cancelled', failure: 'cancelled' };
 
     return run;
+  }
+
+  /** @internal The current run, read past this instance's cached state. */
+  async freshRun(): Promise<RunState | null> {
+    this.#cachedState = null;
+
+    return this.run();
   }
 
   /** The current run by the provisional rule (G-387 round 9), as stored: never the cancel mask. */
@@ -1035,9 +1092,16 @@ export class Session {
    * @param depth the depth it runs at, from the same decision
    */
   async beginRun(id: string, mode: string, provider: string, model: string, tree?: { session: string; run: string } | 'host' | 'none', depth?: number, provisional = false, tags: RunTags = {}, leaseSeconds = 300): Promise<this> {
+    // Refused before ANY write, the held-cancel key included: a read-only
+    // resolution view never deletes a mark.
+    this.#assertWritable();
     // A runner start's run (G-387 round 9) is provisional until its task
     // row: it keeps the run the session had, which run() reads until then.
     const prior = provisional ? await this.#currentRun() : null;
+    // A reused run id never inherits an earlier run's held-cancel mark. A
+    // provisional start's mark is cleared only once the start is confirmed
+    // (confirmChildStart): a start that never commits leaves it standing.
+    if (!provisional) await this.#forgetHeldCancel(id);
     if (tree !== undefined) await this.#rememberRunTree(id, typeof tree === 'object' ? { session: tree.session, run: tree.run } : tree, depth ?? 0, provisional);
     // The run ids this session issued (G-285), newest last, so cancel() can
     // tell one of its own earlier runs (`not-running`) from an id it never
@@ -1109,6 +1173,8 @@ export class Session {
     if (typeof runId !== 'string' || !RUN_ID.test(runId)) return 'refused';
 
     const events: HarnessEvent[] = [];
+    let awaiting = false;
+    let endedHolding = false;
     const outcome = await this.#underCancelLock(async (): Promise<CancelOutcome> => {
       // Read fresh: the run is written by whichever process executes it.
       this.#cachedState = null;
@@ -1153,6 +1219,30 @@ export class Session {
 
         return 'ok';
       }
+      if (run.status === 'awaiting_tool' && !requested) {
+        // Waiting on tools that outlast its turn: no process runs
+        // it, so it is settled here. Its pending calls end with a fixed text,
+        // and it never resumes.
+        await this.#recordCancel(runId);
+        await this.#cancelTreeOf(runId);
+        awaiting = true;
+        const at = new Date().toISOString();
+        events.push({ type: 'run.cancel_requested', ...tags, state: 'awaiting_tool', at });
+        // Its one run.cancelled is announced here: the claim stops the
+        // settle that ends it from announcing a second.
+        if (await this.#claimCancelAnnouncement(runId)) events.push({ type: 'run.cancelled', ...tags, at });
+
+        return 'ok';
+      }
+      if (!requested && await this.endedHolding(runId)) {
+        // A run that ENDED while its step was held: only its
+        // held tools are cancelled, decided again under the SESSION lock
+        // (AgentRuntime.cancelHeldTools), where no completion or new turn
+        // can interleave. Nothing is written here.
+        endedHolding = true;
+
+        return 'not-running';
+      }
       if (requested || run.status === 'cancelled' || !(legacyParked || await this.#parkedOn(runId))) return 'not-running';
       // Parked on a person: no process is running it, so it is settled here.
       // Its approvals now read as cancelled and cannot be decided.
@@ -1181,6 +1271,24 @@ export class Session {
 
       return 'ok';
     });
+    if (endedHolding) return await runtime.cancelHeldTools(this, runId) ? 'ok' : 'not-running';
+    if (awaiting) {
+      // The request is announced first and the cancellation last. The calls
+      // settle in between, under the session lock; while another request
+      // holds it, the flag is durable and the next completion, expiry or
+      // request settles them as cancelled first.
+      const [requestedEvent, ...rest] = events;
+      if (requestedEvent !== undefined) runtime.announce(requestedEvent);
+      try {
+        await runtime.settleCancelledTools(this, runId);
+      } catch (error) {
+        if (!(error instanceof HarnessError && error.code === 'session_locked')) throw error;
+      } finally {
+        for (const event of rest) runtime.announce(event);
+      }
+
+      return outcome;
+    }
     // After the lock, in this process, in order.
     for (const event of events) runtime.announce(event);
 
@@ -1526,6 +1634,193 @@ export class Session {
   }
 
   /**
+   * The run waits on a tool that outlasts its turn: status
+   * `awaiting_tool`. A run that is not the one in flight is left alone, as
+   * `completeRun()` does.
+   *
+   * @internal Written by the runtime.
+   */
+  async awaitTool(id: string, toolCalls: readonly string[] = []): Promise<this> {
+    return this.#finishRun(id, 'awaiting_tool', { finish_reason: 'awaiting_tool', tool_calls: [...toolCalls] });
+  }
+
+  /**
+   * The held tools of run `id`, which had already ended, were cancelled:
+   * its status is unchanged, and `run()` reads
+   * `held_cancelled: true` for it. Recorded in its own durable key, keyed by
+   * run id (`<sessionKey>:held-cancel`), under that key's lock: never a write
+   * of the session's state or the run row, which another worker may have
+   * moved on.
+   *
+   * @internal Written by the runtime.
+   */
+  async markHeldCancelled(id: string): Promise<this> {
+    this.#assertWritable();
+    const name = this.#heldCancelKey();
+    await this.#durable.withLock(name, async () => {
+      const stored = await this.#durable.get(name);
+      const runs = isJsonObject(stored?.runs) ? { ...stored.runs } : {};
+      delete runs[id];
+      runs[id] = new Date().toISOString();
+      const kept = Object.keys(runs).slice(-RUN_HISTORY);
+      await this.#durable.put(name, { runs: Object.fromEntries(kept.map((key) => [key, runs[key]!])) });
+    }, 10, 5);
+
+    return this;
+  }
+
+  /** @internal Whether the held tools of run `id`, which had already ended, were cancelled. */
+  async heldCancelledFor(id: string): Promise<boolean> {
+    const stored = await this.#durable.get(this.#heldCancelKey());
+
+    return isJsonObject(stored?.runs) && Object.hasOwn(stored.runs, id);
+  }
+
+  async #forgetHeldCancel(id: string): Promise<void> {
+    this.#assertWritable();
+    const name = this.#heldCancelKey();
+    const peek = await this.#durable.get(name);
+    if (!isJsonObject(peek?.runs) || !Object.hasOwn(peek.runs, id)) return;
+    await this.#durable.withLock(name, async () => {
+      const stored = await this.#durable.get(name);
+      if (!isJsonObject(stored?.runs) || !Object.hasOwn(stored.runs, id)) return;
+      const runs = { ...stored.runs };
+      delete runs[id];
+      await this.#durable.put(name, { runs });
+    }, 10, 5);
+  }
+
+  #heldCancelKey(): string {
+    return `${this.key()}:held-cancel`;
+  }
+
+  // -- tools that outlast their turn -------------------------------
+
+  /**
+   * Complete a pending call with the capability its tool's `start` was
+   * handed, and its output (what the model reads as the call's result).
+   *
+   * `ok`: recorded; once every pending call of the step has settled, the
+   * step's results are written and the turn resumes as a new run (unless the
+   * step also waits on a person). `already_done`: that call already settled.
+   * `expired`: its deadline had passed; its result is the deadline error.
+   * `unknown`: no such call on THIS session (malformed, forged, guessed or
+   * another session's capability alike); nothing is written.
+   *
+   * Authorize before calling: whoever holds the capability completes the
+   * call. Never log the capability.
+   *
+   * WHO COMPLETED IT IS THE HOST'S TO SAY: pass `RunContext.metadata(null,
+   * actor)` naming the caller you authenticated. The call is attributed to
+   * that actor (`run.pending_tool_settled`'s `completedBy`), and a turn that
+   * resumes on its own runs as the actor that settled its last call. With no
+   * actor the completion is the host's (`host`). Only a metadata context
+   * names one: a run's own context names nobody, and neither does `host`.
+   * Never the actor of the turn that went pending, and never anything the
+   * output, the job or the stored record says.
+   */
+  async completeTool(capability: string, output: unknown, context?: RunContext): Promise<CompleteOutcome> {
+    if (this.#runtime === null) throw HarnessError.noAgentRuntime('complete a pending tool');
+    return this.#runtime.completeTool(this, capability, output, completer(context));
+  }
+
+  /**
+   * Settle every pending call whose deadline has passed as expired (and
+   * resume when all have settled). The number settled. Each call it expires
+   * is attributed to the actor `context` names, as for `completeTool()`.
+   */
+  async expirePendingTools(context?: RunContext): Promise<number> {
+    if (this.#runtime === null) throw HarnessError.noAgentRuntime('expire pending tools');
+    return this.#runtime.expirePendingTools(this, completer(context));
+  }
+
+  /** The calls this session's turn is waiting on: never a hash, never a capability. */
+  async pendingTools(): Promise<PendingToolView[]> {
+    return pendingView(await this.pendingToolRecord());
+  }
+
+  /** @internal The pending-tools record, `<sessionKey>:pending-tools` in the durable store. */
+  async pendingToolRecord(): Promise<JsonObject | null> {
+    return await this.#durable.get(this.#pendingToolsKey());
+  }
+
+  /**
+   * Change the pending-tools record under its own lock: `change` returns the
+   * record to store (null removes it) and a value.
+   *
+   * `runId`: a write of that run's own, made from inside its turn. The record
+   * is stored (or removed) only while the run lease this Session object took
+   * for it still holds, and every lease above it, through the same fenced
+   * write as the run's other own writes (writeAsRun); otherwise nothing is
+   * written and session_lock_lost is thrown. A run another worker took over
+   * never records a pending call, nor holds a step.
+   *
+   * @internal The runtime.
+   */
+  async changePendingTools<T>(change: (record: JsonObject | null) => Promise<{ record: JsonObject | null | undefined; value: T }>, runId?: string): Promise<T> {
+    this.#assertWritable();
+    const name = this.#pendingToolsKey();
+    const fence = runId === undefined ? null : this.runFence(runId);
+    if (runId !== undefined && fence === null) throw HarnessError.sessionLockLost();
+    return this.#durable.withLock(name, async () => {
+      const before = await this.#durable.get(name);
+      const { record, value } = await change(before === null ? null : structuredClone(before));
+      // undefined: unchanged.
+      if (record === null && before !== null) await writeAsRun(this.#durable, name, 'forget', fence);
+      else if (record !== null && record !== undefined) await writeAsRun(this.#durable, name, record, fence);
+
+      return value;
+    }, 10, 5);
+  }
+
+  /**
+   * Store the pending-tools record now, inside a `changePendingTools()`
+   * change that is still running: the CALLER holds that record's lock. For
+   * a write that must stand even when what follows it in the change throws.
+   *
+   * @internal The runtime.
+   */
+  async putPendingToolRecord(record: JsonObject): Promise<void> {
+    this.#assertWritable();
+    await this.#durable.put(this.#pendingToolsKey(), record);
+  }
+
+  #pendingToolsKey(): string {
+    return `${this.key()}:pending-tools`;
+  }
+
+  /**
+   * The status of run `id` in the run slot AS STORED, read fresh, or null
+   * when the slot holds another run or none. Never the cancel mask `run()`
+   * applies: a decision about whether a waiting run has ended reads this.
+   *
+   * @internal
+   */
+  async runStatus(id: string): Promise<string | null> {
+    const run = ((await this.#ephemeral.get(this.#ephemeralKey())) ?? {}).run;
+
+    return isJsonObject(run) && run.id === id && typeof run.status === 'string' ? run.status : null;
+  }
+
+  /**
+   * Whether run `id` ENDED (failed or completed, as stored) while its step
+   * is still held on tools that outlast its turn, with neither the run nor
+   * its held tools cancelled yet. Read without a lock: the
+   * runtime decides again under the session lock.
+   *
+   * @internal
+   */
+  async endedHolding(id: string): Promise<boolean> {
+    const status = await this.runStatus(id);
+    if (status !== 'failed' && status !== 'completed') return false;
+    const record = await this.pendingToolRecord();
+    if (record === null || record.run_id !== id || record.cancelled === true || record.cancel_requested === true) return false;
+    if (!recordCalls(record).some((call) => !settled(call))) return false;
+
+    return !(await this.cancelRequestedFor(id)) && !(await this.heldCancelledFor(id));
+  }
+
+  /**
    * The last run step `seq` this run emitted, so a resumed stream continues it.
    * A run that is not the one in flight is left alone, as `completeRun()` does.
    *
@@ -1589,8 +1884,13 @@ export class Session {
    * refused with run_live, writing nothing. Once every entry has lapsed (or
    * after a reaper's bump) the next run takes a NEW token, so every run still
    * holding the old one finds its writes refused.
+   *
+   * `exclusive` (a turn resumed after its held tools settled): its `guard`
+   * runs inside these locks and refuses by throwing, and while its entry is
+   * live no new message joins: it is refused with run_live, writing nothing.
    */
-  async takeRunLease(runId: string, seconds: number, now: number, resume: boolean, clock: () => number = systemSeconds, parent: RunWriteFence | null = null): Promise<string> {
+  async takeRunLease(runId: string, seconds: number, now: number, resume: boolean, clock: () => number = systemSeconds, parent: RunWriteFence | null = null,
+    exclusive: { guard: () => Promise<void> } | null = null): Promise<string> {
     // Under the THREAD lock too: a run's own write checks its fence inside
     // that lock, so a takeover (a new token) waits for a write already past
     // its fence, and the lease never changes hands in the middle of one.
@@ -1599,15 +1899,27 @@ export class Session {
       // it is another worker resuming the same parked run right now.
       const live = record === null ? {} : liveRuns(record.runs, now, resume ? null : runId);
       if (resume && Object.keys(live).length > 0) throw HarnessError.runLive();
+      // A turn no new message may join holds its entry: refused, nothing written.
+      const held = record === null ? [] : record.exclusive.filter((id) => Object.hasOwn(live, id));
+      if (held.length > 0) throw HarnessError.runLiveBeside();
+      // An exclusive turn's own check, in the same locks as the lease it
+      // takes: whatever was written before it is in the thread now, and no
+      // new message can begin beside it once its entry is written.
+      if (exclusive !== null) await exclusive.guard();
       const token = record !== null && Object.keys(live).length > 0 ? record.token : randomBytes(16).toString('hex');
       await this.#mirrorLease(token);
-      return { record: leaseRecord(token, { ...live, [runId]: now + seconds }), value: token };
+      return { record: leaseRecord(token, { ...live, [runId]: now + seconds }, exclusive === null ? held : [...held, runId]), value: token };
     }));
     // A subagent child's lease is nested under its parent's (`parent`, the
     // fence of the run that started it): it is held only while every lease
     // above it is too.
     this.#runLeases.set(runId, { token, clock, parent });
     return token;
+  }
+
+  /** Whether this Session object holds a run lease it took for `runId`. @internal */
+  holdsLeaseFor(runId: string): boolean {
+    return this.#runLeases.has(runId);
   }
 
   /**
@@ -1725,7 +2037,7 @@ export class Session {
     const renew = (): Promise<void> => this.#withLease(async (record) => {
       if (record === null || !ownsUnexpired(record, token, runId, now)) throw HarnessError.sessionLockLost();
       if (this.#runOwners.enabled()) await this.#extendOwner(runId, token, seconds);
-      return { record: leaseRecord(token, { ...liveRuns(record.runs, now, runId), [runId]: now + seconds }), value: undefined };
+      return { record: leaseRecord(token, { ...liveRuns(record.runs, now, runId), [runId]: now + seconds }, record.exclusive), value: undefined };
     });
     if (!this.#runOwners.enabled()) return renew();
     await this.#ephemeral.withLock(this.#ephemeralKey(), renew, 10, 5);
@@ -1822,7 +2134,7 @@ export class Session {
     await this.#withLease(async (record) => {
       if (record === null || record.token !== token || !Object.hasOwn(record.runs, runId)) return { record: null, value: undefined };
       const { [runId]: _ended, ...rest } = record.runs;
-      return { record: Object.keys(rest).length === 0 ? 'forget' : leaseRecord(token, rest), value: undefined };
+      return { record: Object.keys(rest).length === 0 ? 'forget' : leaseRecord(token, rest, record.exclusive), value: undefined };
     });
   }
 
@@ -1934,8 +2246,8 @@ export class Session {
     return this;
   }
 
-  async #finishRun(id: string, status: 'completed' | 'failed' | 'cancelled', extra: JsonObject): Promise<this> {
-    this.#assertWritable();
+  async #finishRun(id: string, status: RunEnd, extra: JsonObject): Promise<this> {
+    this.#runToFinish();
     // Under the cancel lock (G-285): a cancel that set the flag before this
     // point ends the run cancelled, even when its last step had already
     // finished, so a cancel that returned `ok` is never followed by a run
@@ -1945,41 +2257,123 @@ export class Session {
     //
     // The run reaper (G-391.5) ends a run under this same cancel lock, so a
     // run is ended exactly once, by its worker or by the reaper, never both.
-    //
-    // Decided from the STORED state, under its lock, and written only while
-    // the run still holds its lease (G-472 W2b F2): a run that lost its lease
-    // writes nothing, so it never ends the run another worker began, and a
-    // cancelled end is no exception.
-    let written = false;
-    await this.#underCancelLock(async (): Promise<void> => {
-      const requested = status !== 'cancelled' && await this.cancelRequestedFor(id);
-      await this.#changeState(async (state) => {
-        const current = await this.#runIn(state);
-        // A run that is not the one in flight does not overwrite it. A late worker
-        // reporting on a superseded run would otherwise mark the live one finished.
-        if (current !== null && current.id !== id) return null;
-        // Nor does a runner start that never recorded its task row (G-387
-        // round 9): it stays absent, and the run before it stays current.
-        if (current === null && isJsonObject(state.run) && state.run.id === id && Object.hasOwn(state.run, 'provisional')) return null;
-        // A run the reaper ended (G-391.5) is never overwritten: a worker that
-        // wakes after it was reaped no longer owns its run.
-        if (current !== null && isJsonObject(current.reaped)) throw HarnessError.sessionLockLost();
-        const details = requested ? { failure: 'cancelled', ended_as: status } : extra;
-        written = true;
+    const written = await this.#underCancelLock(() => this.#writeRunEnd(id, status, extra));
+    if (written) await this.#afterRunEnd(id);
 
-        return { ...state, run: { ...(current ?? { id }), ...details, id, status: requested ? 'cancelled' : status, finished_at: new Date().toISOString() } };
-      }, id);
-    });
-    if (!written) return this;
+    return this;
+  }
+
+  /** What every run end checks before it is written. */
+  #runToFinish(): void {
+    this.#assertWritable();
+  }
+
+  /**
+   * Write a run's end; whether it was written. The CALLER holds the cancel
+   * lock: `#finishRun()` takes it for this alone, `closeCancelledAwaiting()`
+   * for this and its claim together, so neither takes it twice (the cancel
+   * lock is not re-entrant).
+   *
+   * Decided from the STORED state, under its lock, and written only while
+   * the run still holds its lease: a run that lost its lease
+   * writes nothing, so it never ends the run another worker began, and a
+   * cancelled end is no exception.
+   */
+  async #writeRunEnd(id: string, status: RunEnd, extra: JsonObject): Promise<boolean> {
+    const requested = status !== 'cancelled' && await this.cancelRequestedFor(id);
+    let written = false;
+    await this.#changeState(async (state) => {
+      const current = await this.#runIn(state);
+      // A run that is not the one in flight does not overwrite it. A late worker
+      // reporting on a superseded run would otherwise mark the live one finished.
+      if (current !== null && current.id !== id) return null;
+      // Nor does a runner start that never recorded its task row: it
+      // stays absent, and the run before it stays current.
+      if (current === null && isJsonObject(state.run) && state.run.id === id && Object.hasOwn(state.run, 'provisional')) return null;
+      // A run the reaper ended is never overwritten: a worker that
+      // wakes after it was reaped no longer owns its run.
+      if (current !== null && isJsonObject(current.reaped)) throw HarnessError.sessionLockLost();
+      const details = requested ? { failure: 'cancelled', ended_as: status } : extra;
+      written = true;
+
+      return { ...state, run: { ...(current ?? { id }), ...details, id, status: requested ? 'cancelled' : status, finished_at: new Date().toISOString() } };
+    }, id);
+
+    return written;
+  }
+
+  /** What follows a run's end, outside the cancel lock. */
+  async #afterRunEnd(id: string): Promise<void> {
+    // No longer a candidate for the reaper.
     if (this.#runOwners.enabled()) await RunIndex.remove(this.#rawDurable, this.key(), id);
 
     // G-360: when the run is over, the plan reads the thread it left: the
     // approvals the run staged, and the ones a new message ended.
     await this.#plans?.afterTurn(this);
-
-    return this;
   }
+
+  /**
+   * End run `id`, waiting on tools that outlast its turn, as `cancelled`,
+   * when a cancel reached it: its own, or its run tree's.
+   *
+   * Under the cancel lock, the STORED status moves from `awaiting_tool` to
+   * `cancelled` here at most once, and the run's one `run.cancelled` is
+   * claimed with it. Whoever settles it (a completion, an expiry, a new
+   * request) and however they race, exactly one of them is told to announce
+   * it, and none is when its own cancel already did.
+   *
+   * One acquisition: the status check, the end and the claim are one
+   * section, and nothing in it takes the cancel lock again.
+   *
+   * @internal Called by the runtime when it settles a waiting run's tools.
+   * When it returns non-null the caller runs `afterCancelledAwaiting()`
+   * next, and announces `run.cancelled` (when told to) whatever that throws.
+   *
+   * @returns null when nothing was ended; otherwise whether the caller announces `run.cancelled`.
+   */
+  async closeCancelledAwaiting(runId: string): Promise<boolean | null> {
+    this.#runToFinish();
+
+    return this.#underCancelLock(async (): Promise<boolean | null> => {
+      if (await this.runStatus(runId) !== 'awaiting_tool' || !(await this.cancelRequestedFor(runId))) return null;
+      if (!(await this.#writeRunEnd(runId, 'cancelled', { failure: 'cancelled' }))) return null;
+
+      return this.#claimCancelAnnouncement(runId);
+    });
+  }
+
+  /**
+   * What follows the end `closeCancelledAwaiting()` wrote, outside the
+   * cancel lock: the reaper's index and the plan's reconcile. Kept apart so
+   * a failure here never costs the run the announcement its claim took.
+   *
+   * @internal Called by the runtime right after `closeCancelledAwaiting()`.
+   */
+  async afterCancelledAwaiting(runId: string): Promise<void> {
+    await this.#afterRunEnd(runId);
+  }
+
+  /**
+   * Claim a cancelled run's one `run.cancelled`: true the first time for a
+   * run, false ever after. Durable, beside the cancel flags under a key of
+   * its own (`<sessionKey>:cancel-announced`, `{"runs": {"<runId>":
+   * "<iso8601>"}}`), and bounded like them. Called under the cancel lock.
+   */
+  async #claimCancelAnnouncement(runId: string): Promise<boolean> {
+    const key = `${this.key()}:cancel-announced`;
+    const record = await this.#durable.get(key);
+    const runs: JsonObject = isJsonObject(record?.runs) ? { ...record.runs } : {};
+    if (Object.hasOwn(runs, runId)) return false;
+    runs[runId] = new Date().toISOString();
+    await this.#durable.put(key, { runs: Object.fromEntries(Object.entries(runs).slice(-RUN_HISTORY)) });
+
+    return true;
+  }
+
 }
+
+/** The statuses a run's end writes. */
+type RunEnd = 'completed' | 'failed' | 'awaiting_tool' | 'cancelled';
 
 interface ChildCount {
   steps: number;
@@ -2114,7 +2508,12 @@ export function inOwnTurnScope<T>(body: () => T): T {
 }
 
 /** A run lease record as stored (Session.takeRunLease). A reaper's bump has a token and no runs. */
-interface Lease { token: string; runs: Record<string, number> }
+/**
+ * `exclusive`: the runs whose entry no new message may join (a turn resumed
+ * after its held tools settled): while one is live, a new message is
+ * refused with run_live.
+ */
+interface Lease { token: string; runs: Record<string, number>; exclusive: string[] }
 
 function parseLease(value: JsonObject | null): Lease | null {
   if (value === null || typeof value.token !== 'string') return null;
@@ -2122,7 +2521,8 @@ function parseLease(value: JsonObject | null): Lease | null {
   if (isJsonObject(value.runs)) {
     for (const [id, until] of Object.entries(value.runs)) if (typeof until === 'number' && Number.isFinite(until)) runs[id] = until;
   }
-  return { token: value.token, runs };
+  const exclusive = Array.isArray(value.exclusive) ? value.exclusive.filter((id): id is string => typeof id === 'string') : [];
+  return { token: value.token, runs, exclusive };
 }
 
 /** Every entry but `except`'s that is still unexpired at `now`. */
@@ -2140,6 +2540,20 @@ function systemSeconds(): number {
   return Math.floor(Date.now() / 1000);
 }
 
-function leaseRecord(token: string, runs: Record<string, number>): JsonObject {
-  return { token, until: Math.max(...Object.values(runs)), runs };
+function leaseRecord(token: string, runs: Record<string, number>, exclusive: readonly string[] = []): JsonObject {
+  // Kept only for a run that still has an entry.
+  const kept = [...new Set(exclusive)].filter((id) => Object.hasOwn(runs, id));
+  return { token, until: Math.max(...Object.values(runs)), runs, ...(kept.length === 0 ? {} : { exclusive: kept }) };
+}
+
+/**
+ * The actor a completing call names: only a METADATA context's
+ * non-empty actor, never `host` (the reserved value that names nobody), and
+ * never a run's own context, which carries the actor of the turn it runs.
+ */
+function completer(context: RunContext | undefined): string | null {
+  if (context === undefined || context === null || context.metadataOnly !== true) return null;
+  const actor = context.actor;
+
+  return typeof actor === 'string' && actor !== '' && actor !== HOST_ACTOR ? actor : null;
 }

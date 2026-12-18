@@ -5,6 +5,8 @@ import type { Subagent } from './subagents.js';
 import { isAgentId, subagentFromConfig } from './subagents.js';
 import { validateAgent } from './address.js';
 import { RegistrationCollision, registrationOwner } from './registration.js';
+import { parseFallback, type FallbackBinding } from './fallback.js';
+import { BlankTurns } from './blank-turns.js';
 
 export interface ModeConfig {
   system_prompt?: string;
@@ -23,6 +25,21 @@ export interface ModeConfig {
   agents?: readonly string[];
   /** Whether runs in this mode may keep an agent plan (G-360). Off unless true; anything but a boolean is refused. */
   plans?: boolean;
+  /**
+   * The bindings a run in this mode may fall back to, in order, when its
+   * provider is unavailable: `{provider, model, account?}` each, at
+   * most 8, no duplicates. Absent or empty: no fallback. Every binding must be
+   * priced (`RuntimeConfig.pricing`). Malformed: refused with a TypeError.
+   */
+  fallback?: readonly unknown[] | null;
+  /**
+   * How many times a run in this mode asks again after a blank end_turn
+   * (G-391.3): a whole number from 0 (off) to 3. Default 1. A run may lower
+   * it, never raise it.
+   */
+  blank_continuations?: number;
+  /** The continuation's text, with visible text in it. Default "Please continue.". */
+  continuation_text?: string;
 }
 
 export interface ModeRegistryConfig {
@@ -61,6 +78,18 @@ export class AgentMode {
     readonly agents: readonly string[] = [],
     /** Whether runs in this mode may keep an agent plan (G-360). Off unless set. */
     readonly plans: boolean = false,
+    /**
+     * The bindings a run in this mode may fall back to, in order.
+     * Empty by default: nothing falls back unless the host lists it here.
+     */
+    readonly fallback: readonly FallbackBinding[] = [],
+    /**
+     * How many times a run in this mode asks again after a blank end_turn
+     * (G-391.3): 0 (off) to BlankTurns.MAX. A run may lower it, never raise it.
+     */
+    readonly blankContinuations: number = BlankTurns.DEFAULT_LIMIT,
+    /** The continuation's text: a constant from config, never built from a turn. */
+    readonly continuationText: string = BlankTurns.DEFAULT_TEXT,
   ) {}
 
   /**
@@ -177,6 +206,7 @@ export class ModeRegistry {
     if (typeof plans !== 'boolean') {
       throw new HarnessError('mode_malformed', `Harness mode [${wanted}] declares a malformed plans flag: expected true or false.`);
     }
+    const blank = blankContinuationsFor(wanted, mode);
 
     return new AgentMode(
       wanted,
@@ -191,6 +221,9 @@ export class ModeRegistry {
       mode.model ?? null,
       agents,
       plans,
+      parseFallback(mode.fallback, `Harness mode [${wanted}]`),
+      blank.limit,
+      blank.text,
     );
   }
 
@@ -255,6 +288,26 @@ function agentsFor(name: string, declared: unknown): string[] {
   }
 
   return [...declared];
+}
+
+/**
+ * A mode's blank end_turn continuation (G-391.3): `blank_continuations`, a
+ * whole number from 0 to BlankTurns.MAX (default 1), and `continuation_text`,
+ * a string with visible text (default "Please continue."). Anything else is
+ * refused, never coerced: a string "3" or a 4 would otherwise lift the bound a
+ * model that always answers blank is held to.
+ */
+function blankContinuationsFor(name: string, mode: ModeConfig): { limit: number; text: string } {
+  const limit: unknown = mode.blank_continuations ?? BlankTurns.DEFAULT_LIMIT;
+  if (!BlankTurns.isLimit(limit)) {
+    throw new HarnessError('mode_malformed', `Harness mode [${name}] declares a malformed blank_continuations: expected a whole number from 0 to ${BlankTurns.MAX}.`);
+  }
+  const text: unknown = mode.continuation_text ?? BlankTurns.DEFAULT_TEXT;
+  if (typeof text !== 'string' || BlankTurns.visiblyEmpty(text)) {
+    throw new HarnessError('mode_malformed', `Harness mode [${name}] declares a malformed continuation_text: expected a string with visible text.`);
+  }
+
+  return { limit, text };
 }
 
 function strings(value: readonly unknown[] | undefined): string[] {

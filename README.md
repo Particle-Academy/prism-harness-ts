@@ -586,6 +586,163 @@ The step, cost, and assistant response are recorded before the error is raised.
 Tools requested by that response are refused, with no pending approval authority,
 so approving or resuming later cannot execute them. A new turn can still be sent.
 
+## Provider fallback
+
+A mode may list the providers that answer when its own one is unavailable.
+The list is explicit and ordered, and nothing outside it is ever tried.
+
+```ts
+const modes = new ModeRegistry({ modes: { chat: {
+  provider: 'anthropic', model: 'claude-a',
+  fallback: [{ provider: 'openai', model: 'gpt-b' }, { provider: 'mistral', model: 'm-c', account: 'eu' }],
+} } });
+
+const runtime = new AgentRuntime({ client, modes, tools, config: {
+  pricing: { anthropic: { 'claude-a': price }, openai: { 'gpt-b': price }, mistral: { 'm-c': price } },
+  step_retries: 2,          // a step makes at most 1 + step_retries calls
+  fallback_backoff_ms: 0,   // the wait before each next attempt, at most 5000
+} });
+```
+
+- **Bindings.** `provider`, `model` and the optional `account` must each match
+  `/^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}$/` exactly: no trimming, no case
+  folding. A list has at most 8 entries. A malformed list is refused when the
+  mode resolves, not at the first failure. `account` only names the rate-limit
+  window a binding draws on; it is never sent to your client and never picks
+  credentials. Your client receives the binding as `request.provider` /
+  `request.model` and resolves that provider's own key.
+- **Your client only describes tools.** The harness runs every tool itself,
+  after your client returns, so an attempt dispatches nothing and a tool's own
+  failure is never a fallback trigger. A client must never run a tool itself.
+- **Only availability falls back.** A 429 (`rate_limited`), 529 (`overloaded`),
+  any other 5xx (`server_error`) and a connection failure move to the next
+  binding. A 4xx, a refusal (`code: 'response_refused'`), any `HarnessError`, a
+  step deadline and a timeout never do; they fail the step as before.
+- **Your client reports availability** by throwing `ProviderUnavailable(kind,
+  { status, retryAfter, rateLimits })`, or any error carrying a numeric
+  `status` or `statusCode` (and optionally `retryAfter` in seconds and
+  `rateLimits`), anywhere in its `cause` chain (up to 8 deep). An error that
+  carries `costUsd` is charged to the run's ledger.
+- **Priced at start.** Every binding in the chain needs finite, non-negative
+  input and output prices in `pricing`; otherwise the run is refused
+  `budget_unpriced` before any call.
+- **One ledger.** Every attempt counts as a step against the run's budget, and
+  a budget-exhausted retry rethrows the original failure.
+- **Sticky.** Once a binding answers, the run stays on it.
+- **Own content stays with its provider.** `providerOptions` go only to the
+  mode's own provider. A step another binding answered (its
+  `harness_answered_by` mark names another binding) reaches whoever answers
+  next without that binding's reasoning or provider state, with or without a
+  chain. Its calls keep their ids and result ids, which pair each call with
+  its result. A step whose replay carries provider file ids is
+  skipped on a different provider (`run.fallback_skipped`, `non_portable_content`).
+- **Events.** `run.fell_back` (`from`, `to`, `reason`, `primaryMayStillBill`,
+  `cacheLost: true`) for each hop, and `run.fallback_skipped` for a binding
+  passed over (`limit_exhausted`: its rate-limit window is still closed;
+  `non_portable_content`). The assistant
+  step records which binding answered in `additional_content.harness_answered_by`
+  when a chain exists.
+- `RunContext.withFallback(bindings)` narrows a run's chain to a subset of the
+  mode's list; it can never add a binding.
+- **Limit windows** are kept per `account` and per provider base URL: pass
+  `providerBaseUrl: (provider) => url` to `AgentRuntime` when your client
+  sends one provider name to more than one endpoint. A window read empty with
+  no reset time holds for 60 seconds, then reads unknown again.
+
+## Blank end_turn: an answer with nothing in it
+
+A provider can end a step cleanly with nothing in it, most often straight after tool
+results. That means no text a person can see, no tool call, sometimes only a thinking
+block. The run used to complete as `stop` with an empty answer. Now that step is
+**blank**, and the run handles it in three ways:
+
+- **It asks again, a bounded number of times.** The harness sends a continuation and
+  takes a new step through every normal gate: steps, time, cost and cancel. A cancel
+  is read first and always wins: no continuation is sent, and the run ends as a
+  cancelled run does (`finishReason` `budget_exhausted`, `stoppedBecause`
+  `cancelled`), not as `empty`. A continuation is written only while the run has
+  steps, time and money left; with any of them spent, none is written and the run
+  ends `empty`. The continuation is `continuation_text` (default
+  `Please continue.`), a constant from config, never built from the turn. It is
+  written only while the blank turn is still the thread's last row: when anything
+  else was recorded in between, nothing is written and the model is not asked again.
+  A step parked there stops the run with `parked_elsewhere` (it is never denied); any
+  other row ends the run `empty`. So a blank answer is asked again at most
+  `blank_continuations` times, whatever else writes to the thread.
+- **It ends `empty` when the continuations do not recover it.**
+  - `response.empty` is true, `response.outcome` is `empty`, `response.stopReason` is
+    `end_turn` and `response.isError` is false.
+  - The finish reason never reads as a clean stop: `response.finishReason`,
+    `run.finished`'s `finishReason` and the run row read `empty`.
+  - **Read `empty` or `outcome`.** A host that reads neither shows the person an empty
+    answer.
+- **It keeps the record honest.** The blank turn is kept in the thread, flagged
+  `harness_blank: true`. The continuation is stored as a user row with
+  `harness_origin: 'harness'` and `harness_reason: 'blank_end_turn'`, written by the
+  runtime, so it is never mistaken for the person's words. Only the runtime's own write
+  can set these keys: on a row recorded through `thread().record()` they read as absent.
+- **It sends the blank turn as `(no reply)`.** In what your client receives, a blank
+  turn the runtime recorded is one assistant message with the content `(no reply)`
+  (`BlankTurns.PLACEHOLDER`) and nothing else: no tool calls, no additional content,
+  no thinking. So the continuation never follows tool results directly. The same
+  holds when the conversation is replayed later, including the blank last turn of an
+  empty run, so live and replayed requests carry the same messages. The thread keeps
+  the turn as it was (empty, flagged); the placeholder is never stored. The row marks
+  are never sent to the client, and a row another writer recorded is sent as its own
+  content whatever keys it carries.
+
+```ts
+const modes = new ModeRegistry({
+  modes: {
+    chat: {
+      blank_continuations: 1,               // 0 (off) to 3; default 1
+      continuation_text: 'Please continue.',
+    },
+  },
+});
+
+await session.usingBlankContinuations(0);  // a run may LOWER it; asking for more is refused
+```
+
+A `blank_continuations` that is not a whole number from 0 to 3 (a string, a boolean, a
+fraction) and a `continuation_text` with nothing visible in it are refused with
+`mode_malformed` when the mode resolves, before any request. A session that asks for
+more than its mode allows is refused before its run begins.
+
+A step is blank when all of these hold:
+
+- it ended cleanly (finish reason `stop`, Anthropic `end_turn`);
+- it called no tool, client or provider-side (`provider_tool_calls` /
+  `provider_tool_results` empty);
+- the document, if one was asked for, is absent;
+- its text holds only these codepoints: U+0009 to U+000D, U+0020, U+00A0, U+200B to
+  U+200D, U+2060 and U+FEFF (`BlankTurns.INVISIBLE`).
+
+That set is the same one the PHP and Python harnesses use, never a language's own
+`trim()`. A length stop, a refusal and a pause are never blank, and neither is a string
+holding a lone surrogate.
+
+Every response and `run.finished` also carry the following. `run.continued` (`reason`,
+`attempt`, `max`, and no text) fires before each continuation.
+
+| field | values |
+|---|---|
+| `outcome` | `completed`, `empty`, `awaiting_approval`, `awaiting_tool`, `cancelled`, `max_steps`, `max_tokens`, `refusal`, `failed` |
+| `stopReason` | `end_turn`, `max_tokens`, `max_turn_requests`, `refusal`, `cancelled`; null when there is none |
+| `providerStopReason` | the provider's own stop reason; always null here, because `LlmResponse` carries no raw response |
+| `blankContinuations` | continuations the run took |
+
+A cancelled run (`budget_exhausted` with stop code `cancelled`) reads `cancelled` /
+`cancelled`. A run stopped by its step, time or cost budget reads `max_steps` /
+`max_turn_requests`; a run parked on approval reads `awaiting_approval` / `end_turn`.
+
+With `stepEvents` on, the `run.stepped` event for a blank step's `step_finish` has
+`blank: true`. Every other step has `false`. The flag is on the event, not in the
+step, so the step wire contract is unchanged.
+
+A blank **structured** step is continued the same way. One that stays blank ends
+`empty` with `structured: null`; its text is not checked against the schema.
+
 ## Approvals
 
 A mode names the tools a person must approve:
@@ -811,6 +968,144 @@ A decision must answer an approval the session is waiting on. `recordApproval()`
 answered, and refuse the whole batch when any one decision is like that. Nothing
 is written and nothing is sent, so a made-up id cannot cancel a real one, and a
 decision with nothing pending starts no model turn.
+
+## Tools that outlast their turn
+
+A tool whose work takes minutes (a report writer, a build, a human outside the
+chat) returns `pendingTool()` instead of a result:
+
+```ts
+import { RunContext, pendingTool } from '@particle-academy/prism-harness';
+
+tools.register({
+  name: 'write_report',
+  handle: (args) => pendingTool({
+    start: (capability) => queue.push({ args, capability }), // hand the job its capability
+    deadlineSeconds: 900,   // 1..86400, default 3600
+    handle: 'job-42',       // optional, shown to hosts; /^[A-Za-z0-9._:/@+-]{1,128}$/
+  }),
+});
+
+// later, from the job:
+// Name the caller you authenticated: the call is attributed to it.
+await session.completeTool(capability, reportText, RunContext.metadata(null, workerId)); // 'ok' | 'unknown' | 'expired' | 'already_done'
+```
+
+- The step's other calls run as usual. The model takes no further step: the run
+  is `awaiting_tool`, `send()` returns `finishReason: 'awaiting_tool'` with
+  `awaitingTool` (`toolCallId`, `toolName`, `deadlineAt`, `handle`), and
+  `run.awaiting_tool` is emitted (never `run.finished`). Its `outcome` is
+  `awaiting_tool` and its `stopReason` `end_turn`, even when the step also
+  asked a person for approval: never `completed`, `empty` or `max_steps`. A stream yields the fixed pending text for the
+  call.
+- **The capability is the only authority.** It is `phc_` plus 64 hex, handed to
+  `start` once; only its sha256 is stored and it is compared in constant time.
+  It never appears in an event, a step, a thread row, a stored value or a
+  response. A malformed, forged, guessed or other session's capability is
+  `unknown`, alike. A second completion while a sibling call is still pending is
+  `already_done`; once every call is settled the record is gone, and the
+  capability is `unknown`.
+- **Once every call is settled** the results are written in the step's order and
+  the turn resumes as an empty-prompt turn, with that path's usual events,
+  under the context the held run had: the same tool offer (narrowed and
+  authorized again), the same step, cost and time caps with what it had
+  already spent counted against them, the same turn id and fallback
+  narrowing. A run whose context cannot be stored whole (a structured turn, a
+  subagent child, a run under a model binding, a run tree or a plan's shared
+  budget) is settled and not resumed: send the empty prompt yourself. Nor is a
+  run that is no longer awaiting its tool. A resume that fails is reported by
+  class name only and swallowed; the completion stands.
+- **A resume left for you.** The resume takes the session lock with the
+  agent's `lock_ttl` / `lock_wait`. When it cannot (another request holds the
+  session longer than `lock_wait`) or fails before its turn begins, the run
+  stays `awaiting_tool` and `run.resume_left_for_host` (`runId`, `turnId`,
+  `reason`) is emitted. Nothing resumes it on its own: continue it with an
+  empty-prompt send. That turn runs under the context you give it, not the
+  held run's stored offer, caps or settling actor, so pass the context you
+  want it to have.
+- **The resumed turn runs alone.** It is checked again in the same locks as
+  the run lease it takes: the run must still be the session's, awaiting its
+  tools and not cancelled, with no pending call, and its own step, and every
+  row after it, written by the harness for that run (a row you record, under
+  any run id, counts as the session moving on), with no approval open.
+  Otherwise nothing is written, and when the run still waits,
+  `run.resume_left_for_host` is emitted. The resumed turn holds the session
+  lock and its run lease until it ends. Meanwhile `send()` and
+  `sendStructured()` on the session are refused with `run_live`, writing
+  nothing, and `streamSteps()` (like every call that takes the session lock)
+  waits up to `lock_wait` and is then refused `session_locked`. Send again once
+  the turn has ended.
+- **Who completed it is yours to say.** `completeTool(capability, output,
+  context)` and `expirePendingTools(context)` take an optional `RunContext`,
+  and the call is attributed to its `actor`: authenticate the caller and pass
+  `RunContext.metadata(null, workerId)`. With no actor the completion is the
+  host's, recorded as `host` (`HOST_ACTOR`). Only a metadata context names
+  one: handing back a run's own context names nobody, and so does naming
+  `host`. A completion after the deadline completed nothing (its output is
+  dropped), so the expired call is the host's. Calls a cancel settled, or a
+  request found expired, are the host's too. It is never the actor of the
+  turn that went pending, and never anything the output, the job or the
+  stored record says: the harness stamps it on the call when it settles.
+  When the step is recorded, `run.pending_tool_settled` (`toolCallId`,
+  `toolName`, `status` `done` / `expired` / `cancelled`, `completedBy`) is
+  emitted once per held call, and a turn that resumes on its own runs as the
+  actor that settled the last call (nobody, when the completing call also
+  found another call expired).
+- **Cancel.** `session.cancel(runId)`, the same durable cancel as any run's,
+  on a run waiting on its tools settles every pending call with `Tool call was
+  interrupted, it may have run` (each had started), records the step, returns
+  held tasks and ends the run `cancelled`; it never resumes, and a later
+  completion reads `already_done` until the session's next request. Events:
+  `run.cancel_requested` (`state` `awaiting_tool`) first, the calls'
+  `run.pending_tool_settled` next, `run.cancelled` last. When another request
+  holds the session lock, the cancel is still `ok` and durable: the next
+  completion, expiry or request settles the calls as cancelled first, so
+  their events follow `run.cancelled`. A run cancelled while its step still
+  ran (`state` `running`) ends `cancelled` once it holds its calls: they
+  settle as cancelled at once and the turn throws `run_cancelled` with
+  `run.cancelled`, never `run.awaiting_tool`. A pending tool whose run is
+  already cancelled never starts: it reads `Not run: the run was cancelled.`
+  A waiting run cancelled through its RUN TREE (a cancel of another run in
+  it) ends `cancelled` when its tool completes, expires or the next request
+  settles it, with its calls' `run.pending_tool_settled` first and
+  `run.cancelled` last. Each waiting run announces `run.cancelled` exactly
+  once, whichever settles it and however they race: the end and the claim
+  to announce it are one section under the cancel lock, the claim kept in
+  `<sessionKey>:cancel-announced` (newest 20). An end refused while another
+  holder keeps the cancel lock throws `session_locked` with the calls
+  settled and announced; the next completion, expiry or request ends it.
+- **A run that had already ended** (failed or completed) while its step was
+  held: `cancel(runId)` cancels its HELD TOOLS, not the run. Its status stays
+  what it was (it is what billing and UX read), `session.run()` reads
+  `held_cancelled: true` (kept in its own durable key, `<sessionKey>:held-cancel`,
+  never written onto the run row), and the events are `run.cancel_requested`
+  (`ended_holding`), the settled calls, then `run.held_tools_cancelled` (with
+  the `toolCallIds` the cancel settled), never `run.cancelled`. The cancel is
+  decided under the session lock: a completion or a new turn that came first
+  wins, and the cancel returns `not-running` with nothing written. While
+  another request holds the session lock, it throws `session_locked` having
+  written nothing; call it again. A second cancel returns `not-running`.
+- **Deadlines.** A completion past its deadline settles the call as expired
+  (`Error: the tool did not complete before its deadline.`), and so does
+  `session.expirePendingTools()` for every overdue call. Run it on a schedule.
+- **While a call is pending** a new message, a decision, a stream or
+  `thread().clear()` is refused `awaiting_tool` before anything is written. Once every deadline has passed, a
+  new message settles them as expired and proceeds.
+- **Refused, never started:** a deadline outside 1..86400 seconds or not an
+  integer, a malformed handle, and a pending tool outside a harness model step.
+  Each call reads a fixed `Not run: ...` result. A `start` that throws may
+  already have dispatched its job, so its call reads `Tool call was
+  interrupted, it may have run` (the error's text is never echoed).
+- `completeTool` and `expirePendingTools` take the session lock without
+  waiting; one that meets the run's own step holding it gets `session_locked`
+  and is sent again.
+- **Tasks.** A task the run's own turn claimed is `held` while its call is
+  pending, until the latest of its calls' deadlines (a claim anyone else made
+  is left alone): `claim` skips it, lease expiry ignores it, and `release` and
+  `extendLease` are refused. A hold past its deadline reads as the claim it was,
+  with a lease from the hold's end.
+- `session.pendingTools()` lists the calls (`toolCallId`, `toolName`, `status`,
+  `deadlineAt`, `handle`): never a hash, never a capability.
 
 ## Reaping runs whose worker died
 

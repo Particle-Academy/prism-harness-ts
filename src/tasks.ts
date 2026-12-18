@@ -27,10 +27,10 @@ import { HarnessError } from './errors.js';
  * `failed` task is re-queued by the APPLICATION, because automatic retry needs
  * backoff and attempt counts, and that is the scheduler this must not become.
  */
-export type TaskState = 'todo' | 'claimed' | 'done' | 'failed';
+export type TaskState = 'todo' | 'claimed' | 'held' | 'done' | 'failed';
 
 /** Every state, in the order the machine visits them. */
-export const TASK_STATES: readonly TaskState[] = ['todo', 'claimed', 'done', 'failed'];
+export const TASK_STATES: readonly TaskState[] = ['todo', 'claimed', 'held', 'done', 'failed'];
 
 /**
  * What `release()` records. Both are TERMINAL.
@@ -40,6 +40,16 @@ export const TASK_STATES: readonly TaskState[] = ['todo', 'claimed', 'done', 'fa
  * design exists to keep apart.
  */
 export type TaskOutcome = Extract<TaskState, 'done' | 'failed'>;
+
+/*
+ * `held` (the reference's fifth state): a claim the session's run
+ * holds for a tool that outlasts its turn. Never claimed, never
+ * lease-expired, never released or extended by a worker. It returns to
+ * `claimed` (same worker, a fresh lease) when the tool settles, or reads as
+ * `claimed` (lease from the hold's end) once its hold has passed. A held
+ * record carries `held_run`, `held_call` and `held_until`; no other record
+ * carries them, so every other record keeps its pinned bytes.
+ */
 
 /**
  * How long a claim holds by default: FIVE MINUTES.
@@ -151,6 +161,12 @@ export interface AgentTaskSource {
 export interface AgentTaskRecord {
   claimed_by: string | null;
   claimed_until: number | null;
+  /** Present only on a `held` record: the pending call it waits on. */
+  held_call?: string;
+  /** Present only on a `held` record: the run that went pending. */
+  held_run?: string;
+  /** Present only on a `held` record: integer unix seconds the hold lasts until. */
+  held_until?: number;
   id: string;
   instruction: string;
   state: TaskState;
@@ -263,6 +279,24 @@ export function taskRecordFrom(value: JsonObject | Record<string, unknown>): Age
 
   const claimedBy = loose.claimed_by;
   const claimedUntil = loose.claimed_until;
+
+  if (state === 'held') {
+    const heldRun = loose.held_run, heldCall = loose.held_call, heldUntil = loose.held_until;
+    if (typeof heldRun !== 'string' || typeof heldCall !== 'string' || typeof heldUntil !== 'number' || !Number.isSafeInteger(heldUntil) || typeof claimedBy !== 'string') {
+      throw HarnessError.unmappableContent(`the stored task [${id}] is held without its run, call, deadline or worker`);
+    }
+
+    return {
+      claimed_by: claimedBy,
+      claimed_until: typeof claimedUntil === 'number' ? Math.trunc(claimedUntil) : null,
+      held_call: heldCall,
+      held_run: heldRun,
+      held_until: heldUntil,
+      id,
+      instruction,
+      state,
+    };
+  }
 
   return {
     claimed_by: typeof claimedBy === 'string' ? claimedBy : null,

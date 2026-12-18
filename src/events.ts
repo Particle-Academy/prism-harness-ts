@@ -32,6 +32,13 @@ export type HarnessEvent =
   | RunCancelRequested
   | RunCancelled
   | RunStepped
+  | RunFellBack
+  | RunFallbackSkipped
+  | RunAwaitingTool
+  | RunPendingToolSettled
+  | RunHeldToolsCancelled
+  | RunResumeLeftForHost
+  | RunContinued
   | ToolAutoAllowed
   | ToolApprovalAsked
   | ToolApproved
@@ -149,6 +156,31 @@ export interface RunStepped extends HarnessAgentTag {
   parentRunId: string | null;
   rootRunId: string;
   step: RunStep;
+  /**
+   * True only on a `step_finish` whose model step ended cleanly with nothing
+   * in it: no visible text, no tool call (G-391.3). On the event, never in
+   * the step: the RunStep wire contract (g282.1) is unchanged.
+   */
+  blank: boolean;
+}
+
+/**
+ * A run asked the model again after a blank end_turn (G-391.3): one per
+ * continuation, before it is sent. It carries NO text, the model's or the
+ * continuation's; `attempt` of `max` says how far the bounded loop has gone.
+ * Observation only: a listener that throws never stops the run.
+ */
+export interface RunContinued extends HarnessAgentTag {
+  type: 'run.continued';
+  runId: string;
+  sessionKey: string;
+  /** Always `blank_end_turn`. */
+  reason: string;
+  attempt: number;
+  max: number;
+  parentRunId: string | null;
+  rootRunId: string;
+  at: string;
 }
 
 export interface RunFinished extends HarnessAgentTag {
@@ -161,6 +193,18 @@ export interface RunFinished extends HarnessAgentTag {
   steps: number;
   costUsd: number | null;
   at: string;
+  /**
+   * What the host must do with the run (G-391.3): `completed`, `empty`,
+   * `awaiting_approval`, `max_steps`, `max_tokens`, `refusal`.
+   * `finishReason` reads `empty` on an empty run, never `stop`.
+   */
+  outcome: string;
+  /** Normalised provider truth: end_turn, max_tokens, max_turn_requests, refusal; or null. */
+  stopReason: string | null;
+  /** The provider's own stop reason, a short token, or null. */
+  providerStopReason: string | null;
+  /** Blank end_turn continuations the run took. */
+  blankContinuations: number;
   /** Injected messages (G-391.4) still undelivered when the run ended; the next turn opens with them. */
   injectionsCarried: number;
 }
@@ -224,6 +268,132 @@ export interface RunFailed extends HarnessAgentTag {
   at: string;
 }
 
+/** One provider/model binding on the wire: never a credential. */
+export interface FallbackBindingWire {
+  provider: string;
+  model: string;
+  account: string | null;
+}
+
+/**
+ * A step's call failed on an availability failure and the step is being
+ * tried on the next binding the host listed.
+ *
+ * `reason` is `rate_limited`, `overloaded`, `server_error`, `connection` or
+ * `stalled` (reserved; nothing produces it yet). A switch loses
+ * the provider's prompt cache: `cacheLost` says so. `primaryMayStillBill` is
+ * true only for `stalled`, so a ledger counts both calls.
+ */
+export interface RunFellBack extends HarnessAgentTag {
+  type: 'run.fell_back';
+  sessionKey: string;
+  runId: string;
+  parentRunId: string | null;
+  rootRunId: string;
+  from: FallbackBindingWire;
+  to: FallbackBindingWire;
+  reason: 'rate_limited' | 'overloaded' | 'server_error' | 'connection' | 'stalled';
+  primaryMayStillBill: boolean;
+  cacheLost: true;
+  at: string;
+}
+
+/**
+ * A listed binding was passed over for a step:
+ * `non_portable_content` (the conversation carries a provider file id, and
+ * nothing is re-uploaded) or `limit_exhausted` (a window read for its account
+ * and provider is empty and not yet reset).
+ */
+export interface RunFallbackSkipped extends HarnessAgentTag {
+  type: 'run.fallback_skipped';
+  sessionKey: string;
+  runId: string;
+  parentRunId: string | null;
+  rootRunId: string;
+  binding: FallbackBindingWire;
+  reason: 'non_portable_content' | 'limit_exhausted';
+  at: string;
+}
+
+/**
+ * A run's step started a tool that outlasts the turn, and the run is waiting
+ * for it. Its run status is `awaiting_tool`; `run.finished` is NOT
+ * emitted. The ids of the pending calls and the latest deadline (unix
+ * seconds); never a capability, never a hash.
+ */
+export interface RunAwaitingTool extends HarnessAgentTag {
+  type: 'run.awaiting_tool';
+  sessionKey: string;
+  runId: string;
+  parentRunId: string | null;
+  rootRunId: string;
+  toolCallIds: readonly string[];
+  deadlineAt: number;
+  at: string;
+}
+
+/**
+ * A held call settled and its result is recorded: once per held
+ * call, when the step that held it is recorded and every durable decision
+ * about it (the step, a cancel, the run's end, the resume) is made.
+ *
+ * `completedBy` is WHO COMPLETED IT, a trust property: the actor the host
+ * named on the completing call (`Session.completeTool()` or
+ * `expirePendingTools()` with `RunContext.metadata(null, actor)`), or `host`
+ * when it named none, and for calls a cancel settled or a request found
+ * expired. Never a value the model, the tool's output, the job or the turn
+ * that went pending asserted. `status` is `done`, `expired` or `cancelled`.
+ */
+export interface RunPendingToolSettled extends HarnessAgentTag {
+  type: 'run.pending_tool_settled';
+  sessionKey: string;
+  runId: string;
+  parentRunId: string | null;
+  rootRunId: string | null;
+  turnId: string | null;
+  toolCallId: string | null;
+  toolName: string;
+  status: 'done' | 'expired' | 'cancelled';
+  completedBy: string;
+  at: string;
+}
+
+/**
+ * A run that had ALREADY ENDED (failed or completed) while its step was held
+ * had its held tools cancelled: their calls are settled and
+ * `session.run()` reads `held_cancelled: true` (its own durable key, never
+ * the run row). The run's own status and end stand,
+ * so this is never `run.cancelled`. Closes `run.cancel_requested`
+ * (`ended_holding`). `toolCallIds`: the calls the cancel settled (those still
+ * pending when it came).
+ */
+export interface RunHeldToolsCancelled extends HarnessAgentTag {
+  type: 'run.held_tools_cancelled';
+  sessionKey: string;
+  runId: string;
+  parentRunId: string | null;
+  rootRunId: string | null;
+  turnId: string | null;
+  toolCallIds: readonly string[];
+  at: string;
+}
+
+/**
+ * Every held call of a waiting run settled, but its resume could not run
+ * (most often: the session lock was not free within `lock_wait`). The run's
+ * status stays `awaiting_tool` and nothing resumes it on its own: the host
+ * continues it with an empty-prompt send. `reason` names the failure by its
+ * class (and a harness error's code), never its message.
+ */
+export interface RunResumeLeftForHost extends HarnessAgentTag {
+  type: 'run.resume_left_for_host';
+  sessionKey: string;
+  runId: string;
+  turnId: string | null;
+  reason: string;
+  at: string;
+}
+
 /**
  * A person asked for a run to stop, and the flag is now durable (G-285).
  *
@@ -241,8 +411,15 @@ export interface RunCancelRequested extends HarnessAgentTag {
   rootRunId: string | null;
   /** The ACP turn the run serves, when it serves one. */
   turnId: string | null;
-  /** `running`: the run stops at its next check. `parked`: it was waiting on a person and is now settled. */
-  state: 'running' | 'parked';
+  /**
+   * `running`: the run stops at its next check. `parked`: it was waiting on a
+   * person and is now settled. `awaiting_tool`: it was waiting on
+   * tools that outlast its turn; its pending calls settle as interrupted and
+   * `run.cancelled` follows them. `ended_holding`: it had already ended
+   * (failed or completed) with its step still held; only its held tools are
+   * cancelled, and `run.held_tools_cancelled` closes it, never `run.cancelled`.
+   */
+  state: 'running' | 'parked' | 'awaiting_tool' | 'ended_holding';
   at: string;
 }
 

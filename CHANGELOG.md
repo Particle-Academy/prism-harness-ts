@@ -2,6 +2,118 @@
 
 ## Unreleased
 
+### Added: tools that outlast their turn
+
+- A tool may return `pendingTool({ start, deadlineSeconds, handle })`. The run
+  goes `awaiting_tool` (`run.awaiting_tool`, `AgentResponse.awaitingTool`) and
+  resumes as an empty-prompt send once `session.completeTool(capability,
+  output, context)` or `session.expirePendingTools()` has settled every call.
+- Such a run reads `outcome` `awaiting_tool` and `stopReason` `end_turn`
+  (`RunOutcome.AWAITING_TOOL`), before `awaiting_approval` when its step also
+  asked a person; a failed step keeps `failed`.
+- The capability is single-use and only its sha256 is stored; a forged,
+  guessed or other session's capability is `unknown`. While a call is pending,
+  new turns and decisions are refused `awaiting_tool`.
+- Task state `held`: a task the waiting run's own turn claimed is never
+  reclaimed while its hold lasts (until the latest pending deadline).
+- A resumed turn keeps the held run's tool offer, caps (with what it already
+  spent), turn id and fallback narrowing; a run whose context cannot be
+  stored whole is settled and left for the host to resume.
+- `session.cancel(runId)` on a run waiting on its tools settles its pending
+  calls as interrupted, ends the run `cancelled` and never resumes it
+  (`run.cancel_requested` `awaiting_tool`, the settled calls, then
+  `run.cancelled`); a pending tool under a cancelled run never starts. For a
+  run that had already ended while holding, only its held tools are
+  cancelled: status kept, `held_cancelled: true` read from its own durable key
+  (never a run-row write), `run.held_tools_cancelled`; decided under the
+  session lock (a busy lock throws `session_locked`, nothing written; a
+  completion that came first wins). A `start` that throws reads as interrupted.
+- A waiting run cancelled through its run tree ends `cancelled` when its tool
+  completes, expires or the next request settles it, and every waiting run
+  announces `run.cancelled` exactly once (claimed with its end under the
+  cancel lock, kept in `<sessionKey>:cancel-announced`, newest 20), after its
+  settled calls and whatever fails after the end.
+- `completeTool(capability, output, context)` and `expirePendingTools(context)`
+  attribute each call to the actor a metadata `RunContext` names, or `host`;
+  `run.pending_tool_settled` names it as `completedBy`, and a turn that
+  resumes on its own runs as the actor that settled its last call, never as
+  the turn that went pending. `HOST_ACTOR` is exported.
+- A resume that cannot take the session lock within `lock_wait`, or fails
+  before its turn begins, leaves the run `awaiting_tool` and emits
+  `run.resume_left_for_host` (`runId`, `turnId`, `reason`); the host continues
+  it with an empty-prompt send. `RunResumeLeftForHost` is exported.
+- A turn that resumes on its own is checked again in the same locks as the
+  run lease it takes, and writes nothing when the session moved on since its
+  tools settled (another run, any row the harness did not write for that run
+  after its step, an approval or a pending call open); a run still waiting is
+  then left for the host. While it runs, `send()` and `sendStructured()` on
+  the session are refused `run_live`; `streamSteps()` waits up to `lock_wait`
+  and is then refused `session_locked`.
+- `fallback_backoff_ms` is capped at 5000. `thread().clear()` is refused while a
+  call is pending.
+- A run that loses its session lease after its pending tool started, but
+  before its step was held, no longer blocks the session: the next turn or
+  decision drops its record and proceeds, and that call's
+  `completeTool()` reads `unknown`. A run still holding its lease keeps its
+  record, and new turns are refused `awaiting_tool` as before.
+
+### Added: sequential provider fallback
+
+- A mode's `fallback` list of `{ provider, model, account? }` is tried in order
+  when the provider is unavailable (429, 529, 5xx, connection). A 4xx, a
+  refusal, a deadline or a timeout never falls back.
+- Config `step_retries`, `fallback_backoff_ms` and `pricing`. Every binding in
+  a chain must be priced, or the run is refused `budget_unpriced`.
+- Another binding's own content (reasoning, provider state) is stripped from
+  history for whoever answers next, with or without a chain; each call keeps
+  its ids and result ids, which pair it with its result.
+- Limit windows are kept per account and provider base URL
+  (`providerBaseUrl`); an empty window with no reset holds 60 seconds.
+- Events `run.fell_back` and `run.fallback_skipped`; `ProviderUnavailable`,
+  `FallbackBinding`, `LimitWindows` and `RunContext.withFallback()` exported.
+
+### Added: a blank end_turn is asked again, bounded, and otherwise ends `empty`
+
+- A step that ends cleanly with nothing visible in it (no text outside a fixed
+  12-codepoint set, no tool call, no document) is blank. The run sends the
+  mode's `continuation_text` (default `Please continue.`) and asks again, up to
+  `blank_continuations` times (0 to 3, default 1), each through every pre-step
+  gate. The limit, or a step, time or cost budget with nothing left, ends it
+  `empty` with no continuation written; a cancel, checked first, ends it
+  cancelled (`outcome` and `stopReason` `cancelled`, never `max_steps`).
+- An empty run's `finishReason` (response, `run.finished`, run row) reads
+  `empty`, never `stop`. Responses and `run.finished` carry `outcome`,
+  `stopReason`, `providerStopReason` and `blankContinuations`; responses also
+  carry `empty` and `isError`.
+- New event `run.continued` (no text). `run.stepped` carries `blank`, true only
+  on a blank step's `step_finish`; the step itself is unchanged.
+- The blank row is flagged `harness_blank`, the continuation row
+  `harness_origin` / `harness_reason`. They join the runtime-only marks: on a
+  row a host recorded they read as absent.
+- `session.usingBlankContinuations(n)` lowers the mode's limit; asking for more
+  is refused before the run begins. `BlankTurns` and `RunOutcome` are exported.
+- A structured turn that stays blank ends `empty` with `structured: null`, no
+  schema check.
+- What the client receives: a blank turn the runtime recorded is sent as one
+  assistant message `(no reply)` (`BlankTurns.PLACEHOLDER`) with no tool calls,
+  additional content or thinking, live and on replay alike (the blank last turn
+  of an empty run included). Storage is unchanged; the placeholder is never
+  stored. The blank-turn row marks are never sent to the client.
+- A cancel during the blank step is read before the limit and the step budget:
+  no continuation, and the run ends as a cancelled step does today, not
+  `empty`. A run tree ledger's cancel ends it `budget_exhausted`,
+  `stoppedBecause: 'cancelled'`; a person's durable cancel
+  (`session.cancel(runId)`, from any process) is read through the ledger's
+  `cancelRequested()` and ends it `run_cancelled` with `run.cancelled`, on a
+  structured turn too.
+- The continuation is written only while the blank row is still the thread's
+  last row. When another writer recorded a row in between, nothing is written
+  and the model is not asked again: a step parked there is never superseded
+  (the run stops with `parked_elsewhere`), and any other row ends the run
+  `empty`. It is one of the run's own rows, so it is
+  written through the run lease's write fence: a run whose lease was taken
+  after the blank row writes no continuation and fails `session_lock_lost`.
+
 ### Changed: a run's own durable writes are fenced by its lease
 
 - Every durable write a run makes for itself lands only while it still holds
