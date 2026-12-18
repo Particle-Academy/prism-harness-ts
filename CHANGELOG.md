@@ -50,9 +50,9 @@
   one record. A block or item that holds no call but carries the id of a
   call of its row is refused, before anything is sent, and is neither sent
   nor dropped: with the new code `unreplayable_stored_content` when it
-  names another tool than that call (whatever its arguments), and with
-  `duplicate_tool_call_id` when it names the same tool, or none, with
-  other arguments.
+  names another tool than that call, or no tool name, or one that is not
+  text (whatever its arguments), and with `duplicate_tool_call_id` when it
+  names the same tool with other arguments.
 - Stored provider content is sealed per call: when one model turn returns
   two calls under one provider id and only one of them carries arguments
   that do not decode, only that call and its item are stored as refused;

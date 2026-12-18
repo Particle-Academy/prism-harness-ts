@@ -217,9 +217,10 @@ export function assertNoContradiction(rows: readonly JsonObject[], options: Stor
  * anything else is checked and before any of a host row's provider content
  * is left out of the request, so such an item is refused, never sent and
  * never dropped. The tool name decides first: an item naming another tool
- * than every call of its row with its id is `unreplayable_stored_content`,
- * whatever its arguments; one naming that call's tool (or no tool) with
- * other arguments is `duplicate_tool_call_id`.
+ * than every call of its row with its id (or no tool name, or one that is
+ * not text, where that call's arguments are readable) is
+ * `unreplayable_stored_content`, whatever its arguments; one naming that
+ * call's tool with other arguments is `duplicate_tool_call_id`.
  *
  * @internal
  */
@@ -320,8 +321,9 @@ interface HeldItem {
  * never by its position. `unheld` lists the items holding no call.
  * `refused` says how the row is refused when one of those carries the id of
  * a call of its row (assertItemsHoldTheirCalls()): 'unreplayable' when such
- * an item names a tool no call of the row with its id has, else
- * 'duplicate' (the call's tool, or no tool, with other arguments).
+ * an item names a tool no call of the row with its id has (no name, or one
+ * that is not text, differs from a call whose arguments are readable),
+ * else 'duplicate' (the call's tool with other arguments).
  */
 function replayedItems(row: JsonObject, calls: readonly JsonObject[]): { held: HeldItem[]; unheld: StoredEntry[]; refused: 'unreplayable' | 'duplicate' | null } {
   const out = { held: [] as HeldItem[], unheld: [] as StoredEntry[], refused: null as 'unreplayable' | 'duplicate' | null };
@@ -347,9 +349,11 @@ function replayedItems(row: JsonObject, calls: readonly JsonObject[]): { held: H
       }
       const sharing = matched.filter((candidate) => sharesIdentity(item, candidate));
       if (sharing.length > 0) {
-        // The tool name decides first; an item naming no tool makes no claim through it.
+        // The tool name decides first. A missing or non-text name differs
+        // from a call whose arguments are readable, as another name does.
         const name = typeof item.name === 'string' && item.name !== '' ? item.name : null;
-        if (name !== null && sharing.every((candidate) => candidate.name !== name)) out.refused = 'unreplayable';
+        const differs = (candidate: ItemCall): boolean => (name === null ? candidate.arguments_malformed !== true : candidate.name !== name);
+        if (sharing.every(differs)) out.refused = 'unreplayable';
         else out.refused ??= 'duplicate';
       }
       const input = type === 'tool_use' ? item.input : parsedArguments(item.arguments);
