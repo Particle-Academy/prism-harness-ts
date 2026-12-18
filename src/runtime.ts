@@ -1386,11 +1386,9 @@ export class AgentRuntime {
       // A runner start's child lease is nested under the lease of the run
       // that started it (and so on to the root).
       const parentFence = start?.fence ?? null;
-      // A resume AND a new message are refused run_live while another run on
-      // the session holds an unexpired entry: a new message never runs beside
-      // a run whose session lock lapsed while it kept renewing its lease. A
-      // runner start is admitted by the start gate, and joins as before.
-      const taken = await session.takeRunLease(runId, holdTtl, clock(), started === null, clock, parentFence);
+      // Refused run_live while another run on the session holds an unexpired
+      // entry, whatever kind of turn this is (Session.takeRunLease).
+      const taken = await session.takeRunLease(runId, holdTtl, clock(), prompt === '' && started === null, clock, parentFence);
       lease = taken;
       const ownFence: RunWriteFence = { session, token: taken, runId, clock, parent: parentFence };
       runFence = ownFence;

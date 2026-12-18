@@ -1585,11 +1585,11 @@ export class Session {
    * took (holdsRunLease). The run reaper (G-391.5) bumps it to `{ token }`, so
    * a reaped run's next own write is refused.
    *
-   * While any other run's entry is unexpired the lease is LIVE: a turn
-   * taking it with `resume` (a resume or a new message) is refused with
-   * run_live, writing nothing, so it never runs beside that run; a runner
-   * start, which the start gate admitted, joins it (the same token, its own
-   * entry). Once every entry has lapsed (or
+   * While any other run's entry is unexpired the lease is LIVE, and every
+   * turn taking it (a resume, a new message, a subagent start) is refused
+   * with run_live, writing nothing: no turn ever runs beside another run on
+   * the same session. A resume (`resume`) counts its OWN run id too. Once
+   * every entry has lapsed (or
    * after a reaper's bump) the next run takes a NEW token, so every run still
    * holding the old one finds its writes refused.
    */
@@ -1601,10 +1601,10 @@ export class Session {
       // A resume counts its OWN run id too (G-472 F1): an unexpired entry for
       // it is another worker resuming the same parked run right now.
       const live = record === null ? {} : liveRuns(record.runs, now, resume ? null : runId);
-      if (resume && Object.keys(live).length > 0) throw HarnessError.runLive();
-      const token = record !== null && Object.keys(live).length > 0 ? record.token : randomBytes(16).toString('hex');
+      if (Object.keys(live).length > 0) throw HarnessError.runLive();
+      const token = randomBytes(16).toString('hex');
       await this.#mirrorLease(token);
-      return { record: leaseRecord(token, { ...live, [runId]: now + seconds }), value: token };
+      return { record: leaseRecord(token, { [runId]: now + seconds }), value: token };
     }));
     // A subagent child's lease is nested under its parent's (`parent`, the
     // fence of the run that started it): it is held only while every lease
