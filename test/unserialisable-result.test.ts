@@ -1,4 +1,4 @@
-import { createSecretKey } from 'node:crypto';
+import { createSecretKey, webcrypto } from 'node:crypto';
 import { runInNewContext } from 'node:vm';
 import { describe, expect, it } from 'vitest';
 import {
@@ -80,6 +80,8 @@ function sentResults(request: LlmRequest): Record<string, unknown>[] {
     .filter((message) => message.type === 'tool_result')
     .flatMap((message) => (message.tool_results as JsonObject[]).map((entry) => ({ id: entry.tool_call_id, result: entry.result })));
 }
+
+const endless = (): object => new Proxy({}, { getPrototypeOf: () => endless() });
 
 const cyclic = (): unknown => { const value: Record<string, unknown> = { a: 1 }; value.self = value; return value; };
 
@@ -168,7 +170,15 @@ describe('a result whose JSON form drops or nulls part of it', () => {
     ['a Symbol object from another realm with its Symbol.toStringTag overridden', () => ({ s: runInNewContext("Object.defineProperty(Object(Symbol('s')), Symbol.toStringTag, { value: 'Object' })") })],
     ['a Date from another realm with its Symbol.toStringTag and toJSON overridden', () => ({ d: runInNewContext("Object.defineProperties(new Date(0), { [Symbol.toStringTag]: { value: 'Object' }, toJSON: { value: undefined } })") })],
     ['a DataView from another realm with its Symbol.toStringTag overridden', () => ({ v: runInNewContext("Object.defineProperty(new DataView(new ArrayBuffer(2)), Symbol.toStringTag, { value: 'Object' })") })],
+    ['an ArrayBuffer from another realm with its Symbol.toStringTag overridden', () => ({ v: runInNewContext("Object.defineProperty(new ArrayBuffer(2), Symbol.toStringTag, { value: 'Object' })") })],
+    ['a Set from another realm with its Symbol.toStringTag overridden', () => ({ v: runInNewContext("Object.defineProperty(new Set([1]), Symbol.toStringTag, { value: 'Object' })") })],
+    ['a WeakMap from another realm with its Symbol.toStringTag overridden', () => ({ v: runInNewContext("Object.defineProperty(new WeakMap(), Symbol.toStringTag, { value: 'Object' })") })],
+    ['a WeakSet from another realm with its Symbol.toStringTag overridden', () => ({ v: runInNewContext("Object.defineProperty(new WeakSet(), Symbol.toStringTag, { value: 'Object' })") })],
+    ['a Promise from another realm with its Symbol.toStringTag overridden', () => ({ v: runInNewContext("Object.defineProperty(Promise.resolve(1), Symbol.toStringTag, { value: 'Object' })") })],
+    ['a RegExp from another realm with its Symbol.toStringTag overridden', () => ({ v: runInNewContext("Object.defineProperty(/x/, Symbol.toStringTag, { value: 'Object' })") })],
+    ['a CryptoKey with its Symbol.toStringTag overridden', async () => ({ k: Object.defineProperty(await webcrypto.subtle.importKey('raw', new Uint8Array([1, 2]), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']), Symbol.toStringTag, { value: 'Object' }) })],
     ['a KeyObject with its Symbol.toStringTag overridden', () => ({ k: Object.defineProperty(createSecretKey(Buffer.from('ab')), Symbol.toStringTag, { value: 'Object' }) })],
+    ['a Proxy whose prototype chain never ends', () => ({ p: endless() })],
     ['an object inheriting from Number.prototype', () => ({ n: Object.create(Number.prototype) as object })],
     // An array is written by its indices alone: a named property is left out.
     ['an array with a named property', () => ({ a: Object.assign([1, 2], { extra: 3 }) })],
