@@ -6,6 +6,7 @@ import type { HarnessTool, ToolAuthorizer, ToolFactory } from './tools.js';
 import { isTerminalState } from './tasks.js';
 import { activeRunFence } from './runtime.js';
 import { StoreTaskSource } from './store-task-source.js';
+import { underAncestors } from './lease-write.js';
 import type { AgentTask, AgentTaskSource, LeasedAgentTask, TaskOutcome } from './tasks.js';
 
 export interface CompletionToolOptions {
@@ -165,13 +166,18 @@ export function agentCompletionTool(options: CompletionToolOptions): ToolFactory
     }
 
     // The run's own write, fenced by the lease of the turn calling the tool:
-    // a run that lost it closes nothing. A source of another kind cannot
-    // condition its write on the lease, so the lease is checked just before.
+    // a run that lost it closes nothing. The store source conditions its
+    // write on the lease. A source of another kind, or a store source whose
+    // release() a subclass overrides (so the host's own checks there still
+    // apply), cannot: its release() runs while the run's lease, and every
+    // ancestor's, is held and found unexpired under its lock.
     const fence = activeRunFence();
-    if (source instanceof StoreTaskSource) await source.releaseAsRun(task, worker, outcome, fence);
-    else {
-      if (fence !== null && !(await fence.session.holdsRunLease(fence.token, fence.runId, fence.clock()))) throw HarnessError.sessionLockLost();
+    if (source instanceof StoreTaskSource && source.release === StoreTaskSource.prototype.release) {
+      await source.releaseAsRun(task, worker, outcome, fence);
+    } else if (fence === null) {
       await source.release(task, worker, outcome);
+    } else {
+      await underAncestors(fence, () => fence.session.holdingRunLease(fence.token, fence.runId, fence.clock, () => source.release(task, worker, outcome)));
     }
 
     return { id: task.id(), state: outcome };
