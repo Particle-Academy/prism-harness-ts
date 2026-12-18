@@ -196,6 +196,7 @@ describe('a result whose JSON form drops or nulls part of it', () => {
     ['a String iterator with its Symbol.toStringTag overridden', () => ({ i: asObject('ab'[Symbol.iterator]()) })],
     ['a RegExp String iterator with its Symbol.toStringTag overridden', () => ({ i: asObject('aa'.matchAll(/a/g)) })],
     ...(hasIteratorHelpers ? [['an iterator helper with its Symbol.toStringTag overridden', () => ({ i: asObject(iteratorHelper()) })]] : []),
+    ['the segments of an Intl.Segmenter', () => ({ s: new Intl.Segmenter('en').segment('abc') as object })],
     ['an object inheriting from Number.prototype', () => ({ n: Object.create(Number.prototype) as object })],
     // An array is written by its indices alone: a named property is left out.
     ['an array with a named property', () => ({ a: Object.assign([1, 2], { extra: 3 }) })],
