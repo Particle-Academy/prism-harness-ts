@@ -748,3 +748,76 @@ describe('a step stopped after the run lost its session lease', () => {
     expect((await session.run())?.status).toBe('failed');
   });
 });
+
+/*
+ * Only the harness's OWN lease loss turns a refused end into a lease loss. A
+ * store (or anything under failRun) that throws a HarnessError it built with
+ * the same code is an ordinary write failure: the run still announces
+ * run.failed, and the caller still gets the step's own failure. The lookalike
+ * is built from the public API, as a host's store could build it.
+ */
+describe('a failed run whose end write throws a lookalike lease loss', () => {
+  /** A memory store whose write of a failed run row throws HarnessError('session_lock_lost'), not the harness's own. */
+  class LookalikeOnFailedRow extends MemorySessionStore {
+    thrown: unknown = null;
+
+    override async putIfLease(key: string, payload: Parameters<MemorySessionStore['putIfLease']>[1], leaseKey: string, token: string, ttlSeconds: number | null = null): Promise<boolean> {
+      const run = (payload as { run?: { status?: unknown } }).run;
+      if (run?.status === 'failed') {
+        this.thrown = new HarnessError('session_lock_lost', 'session_lock_lost: the harness run no longer owns the session lock.');
+        throw this.thrown;
+      }
+
+      return await super.putIfLease(key, payload, leaseKey, token, ttlSeconds);
+    }
+  }
+
+  async function lookalikeSession(): Promise<{ session: Session; store: LookalikeOnFailedRow }> {
+    const directory = await mkdtemp(join(tmpdir(), 'prism-harness-deadline-lookalike-'));
+    const store = new LookalikeOnFailedRow();
+    const harness = new PrismHarness({
+      drivers: { memory: () => store, files: () => new FileSessionStore(directory) },
+      stores: { ephemeral: 'memory', durable: 'files' },
+    });
+    const session = harness.for({ type: 'User', id: 1 }).session('deadline');
+    await session.usingMode('chat');
+    await session.usingProvider('anthropic');
+    await session.usingModel('claude-sonnet-5-5');
+
+    return { session, store };
+  }
+
+  function listening(): { bus: HarnessEvents; names: () => string[] } {
+    const events: HarnessEvent[] = [];
+    const bus = new HarnessEvents();
+    bus.listen((event) => events.push(event));
+    return { bus, names: () => events.map((event) => event.type) };
+  }
+
+  it('announces run.failed and rethrows step_deadline_exceeded for a deadline stop', async () => {
+    const { session, store } = await lookalikeSession();
+    const { bus, names } = listening();
+    const failure = await runtime(hanging, {}, undefined, bus)
+      .send(session.withStepDeadline(0.05), 'go', undefined, RunContext.root('lookalike-deadline', new RunBudget(10, null, 3600)))
+      .catch((error: unknown) => error);
+
+    expect(store.thrown).not.toBeNull();
+    expect(HarnessError.isLeaseLost(store.thrown)).toBe(false);
+    expect(failure).not.toBe(store.thrown);
+    expect((failure as HarnessError).code).toBe('step_deadline_exceeded');
+    expect(names()).toContain('run.failed');
+  });
+
+  it('announces run.failed and rethrows the client\'s own error for an ordinary client failure', async () => {
+    const { session, store } = await lookalikeSession();
+    const { bus, names } = listening();
+    const failure = await runtime(async () => { throw new Error('provider down'); }, {}, undefined, bus)
+      .send(session, 'go')
+      .catch((error: unknown) => error);
+
+    expect(store.thrown).not.toBeNull();
+    expect(failure).not.toBe(store.thrown);
+    expect((failure as Error).message).toBe('provider down');
+    expect(names()).toContain('run.failed');
+  });
+});
