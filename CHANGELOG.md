@@ -41,6 +41,11 @@
   it with an empty-prompt send. `RunResumeLeftForHost` is exported.
 - `fallback_backoff_ms` is capped at 5000. `thread().clear()` is refused while a
   call is pending.
+- A run that loses its session lease after its pending tool started, but
+  before its step was held, no longer blocks the session: the next turn or
+  decision drops its record and proceeds, and that call's
+  `completeTool()` reads `unknown`. A run still holding its lease keeps its
+  record, and new turns are refused `awaiting_tool` as before.
 
 ### Added: sequential provider fallback
 

@@ -1740,5 +1740,77 @@ describe('a pending call written by a run that lost its lease', () => {
     r.clock += 301;
     expect(await tasks.claim('w-2', 300)).toBeNull();
   });
+
+  /** Lose the run's lease right before its step's hold: the second lock on the pending record. */
+  const loseAtHold = (r: Rig, lose: (r: Rig) => Promise<void>): void => {
+    const pendingKey = `${r.session().key()}:pending-tools`;
+    let locks = 0;
+    r.durable.beforeLock = async (key) => {
+      if (key !== pendingKey) return;
+      locks += 1;
+      if (locks === 2) await lose(r);
+    };
+  };
+
+  /** The run's own lease entry runs out, the token unchanged: a lapse nobody has taken over yet. */
+  const lapse = async (r: Rig): Promise<void> => {
+    const key = r.session().key();
+    for (const store of [r.durable, r.ephemeral]) {
+      const lease = await store.get(`${key}:lease`);
+      if (lease === null || typeof lease.runs !== 'object' || lease.runs === null) continue;
+      const runs = Object.fromEntries(Object.keys(lease.runs).map((id) => [id, 1]));
+      await store.put(`${key}:lease`, { ...lease, until: 1, runs });
+    }
+  };
+
+  for (const [name, lose] of [['another worker took its lease', takeOver], ['its lease ran out', lapse]] as const) {
+    it(`a started call whose run lost its lease before holding (${name}) does not block the next turn, and its job completes nothing`, async () => {
+      const r = new Rig();
+      r.queue.push(r.calls(['write_doc', 'call_w']));
+      loseAtHold(r, lose);
+
+      expect(await code(r.runtime.send(r.session(), 'Write the report'))).toBe('session_lock_lost');
+      r.durable.beforeLock = null;
+      expect(r.starts).toBe(1);
+      const pendingKey = `${r.session().key()}:pending-tools`;
+      expect((await r.durable.get(pendingKey))?.step_position).toBeUndefined();
+
+      // Well before the call's deadline, the next turn runs, and the dead record is gone.
+      r.queue.length = 0;
+      expect((await r.runtime.send(r.session(), 'Next')).finishReason).toBe('stop');
+      expect(await r.durable.get(pendingKey)).toBeNull();
+      expect(await r.session().pendingTools()).toEqual([]);
+
+      // The outside job reports back: refused, and nothing resumes.
+      const requests = r.requests.length;
+      const started = r.of('run.started').length;
+      expect(await r.session().completeTool(r.capabilities[0]!, 'doc-42 written')).toBe('unknown');
+      expect(r.requests).toHaveLength(requests);
+      expect(r.of('run.started')).toHaveLength(started);
+      expect(await r.storedResults('call_w')).toEqual([]);
+    });
+  }
+
+  it('a started call whose run still holds its lease, slow between start and hold, keeps blocking new turns', async () => {
+    const r = new Rig();
+    r.queue.push(r.calls(['write_doc', 'call_w']));
+    const pendingKey = `${r.session().key()}:pending-tools`;
+    let during: string | null = null;
+    let recordDuring: JsonObject | null = null;
+    loseAtHold(r, async () => {
+      r.durable.beforeLock = null;
+      // Another request arrives while the run is between its job's start and its hold.
+      during = await code(r.runtime.send(r.session(), 'Meanwhile'));
+      recordDuring = await r.durable.get(pendingKey);
+    });
+
+    const response = await r.runtime.send(r.session(), 'Write the report');
+
+    expect(during).toBe('awaiting_tool');
+    expect(recordDuring).not.toBeNull();
+    expect(response.finishReason).toBe('awaiting_tool');
+    expect(await r.session().pendingTools()).toEqual([{ toolCallId: 'call_w', toolName: 'write_doc', deadlineAt: r.clock + 900, handle: 'job-1', status: 'pending' }]);
+    expect(await code(r.runtime.send(r.session(), 'Next'))).toBe('awaiting_tool');
+  });
 });
 

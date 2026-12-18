@@ -569,6 +569,11 @@ export class AgentRuntime {
     return Math.floor(this.#now());
   }
 
+  /** @internal The clock run leases are written and judged on, whole unix seconds. */
+  leaseNow(): number {
+    return this.#clock();
+  }
+
   /**
    * Complete a pending call; see `Session.completeTool()`.
    * Under the session lock. When every call of the held step has settled,
@@ -1658,7 +1663,7 @@ export class AgentRuntime {
     const resumedFrom = prompt === '' ? (await session.run())?.id ?? null : null;
     // No turn while the last one waits on a tool, before any run
     // row. Calls whose deadlines have all passed settle as expired first.
-    await assertNotAwaitingTool(session, () => this.pendingNow(), this.pendingCancelled(session));
+    await assertNotAwaitingTool(session, () => this.pendingNow(), () => this.leaseNow(), this.pendingCancelled(session));
     // A runner start runs in the mode the runner names; it is written on the
     // child only once the start has committed (G-387 round 7).
     const start = context != null && RunTrees.contextKind(context) === 'runner' ? RunStarts.startOf(context) : null;
@@ -3468,7 +3473,9 @@ export class AgentRuntime {
       if (live !== null && live.run_id !== runId) return { record: undefined, value: false };
       // Cancelled since the handler returned: nothing is written.
       if (inStep.ledger.cancelled) return { record: undefined, value: 'cancelled' as const };
-      const next: JsonObject = live ?? { run_id: runId, parent_run_id: inStep.parentRunId, root_run_id: inStep.ledger.rootRunId, held: [], calls: [] };
+      // The lease the record was opened under: until its step is held, the
+      // record stands only while its run still holds that lease.
+      const next: JsonObject = live ?? { run_id: runId, parent_run_id: inStep.parentRunId, root_run_id: inStep.ledger.rootRunId, lease_token: session.runFence(runId)?.token ?? null, held: [], calls: [] };
       next.calls = [...recordCalls(next), entry];
 
       return { record: next, value: true };
@@ -3628,8 +3635,14 @@ function validateRuntimeConfig(config: RuntimeConfig): void {
  * ahead. When every unsettled call's deadline has passed, they settle as
  * expired first (their step's results written, held tasks returned) and the
  * caller proceeds: its own turn is the continuation.
+ *
+ * A record whose step was never held, and whose run no longer holds the
+ * lease it was opened under (taken over, or run out), waits on nothing: that
+ * run can never hold the step, so the record is dropped and the caller
+ * proceeds. Judged under the record's lock, which the run's own hold also
+ * takes, so a run still holding its lease keeps its record.
  */
-async function assertNotAwaitingTool(session: Session, now: () => number, cancelled?: CancelledListener): Promise<void> {
+async function assertNotAwaitingTool(session: Session, now: () => number, leaseNow: () => number, cancelled?: CancelledListener): Promise<void> {
   if ((await session.pendingToolRecord()) === null) return;
   const refused = await session.changePendingTools(async (record): Promise<{ record: JsonObject | null | undefined; value: 'refused' | null }> => {
     if (record === null) return { record: undefined, value: null };
@@ -3641,6 +3654,7 @@ async function assertNotAwaitingTool(session: Session, now: () => number, cancel
 
       return { record: null, value: null };
     }
+    if (await neverHeldAndDead(session, record, leaseNow())) return { record: null, value: null };
     const due = dueCalls(record, now(), await callsCancelled(session, record));
     // Anything still pending refuses; what settled is saved.
     if (!recordCalls(record).every(callSettled)) return { record: due > 0 ? record : undefined, value: 'refused' as const };
@@ -3654,6 +3668,19 @@ async function assertNotAwaitingTool(session: Session, now: () => number, cancel
     return { record: (await settleIfDone(session, record, now, cancelled)).record, value: null };
   });
   if (refused === 'refused') throw HarnessError.awaitingTool();
+}
+
+/**
+ * Whether a pending record was opened by a run that never held its step and
+ * no longer holds the lease it opened the record under. Such a run's own
+ * writes are all refused from here on (a lapsed or replaced lease is never
+ * held again), so its step is never held and its calls never complete. A
+ * record without the lease it was opened under is not judged here.
+ */
+async function neverHeldAndDead(session: Session, record: JsonObject, now: number): Promise<boolean> {
+  if (typeof record.step_position === 'number' || typeof record.run_id !== 'string' || typeof record.lease_token !== 'string') return false;
+
+  return !(await session.holdsRunLease(record.lease_token, record.run_id, now));
 }
 
 /** The longest wait between two fallback attempts. */
@@ -4149,7 +4176,7 @@ async function writeDecisionsIn(session: Session, given: readonly ApprovalDecisi
   const fence = await session.takeWriteFence();
   // No decision while the turn waits on a tool, before anything is written.
   const runtime = session.planRuntime();
-  await assertNotAwaitingTool(session, () => runtime?.pendingNow() ?? Math.floor(Date.now() / 1000), runtime?.pendingCancelled(session));
+  await assertNotAwaitingTool(session, () => runtime?.pendingNow() ?? Math.floor(Date.now() / 1000), () => runtime?.leaseNow() ?? Math.floor(Date.now() / 1000), runtime?.pendingCancelled(session));
   const rows = (await session.thread().readerRows());
   assertPending(rows, given);
   // Settled-cancelled, never pending: a cancelled run never resumes (G-285).
