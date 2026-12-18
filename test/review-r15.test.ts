@@ -771,6 +771,10 @@ describe('added: an approval binds to the exact call the person was shown', () =
   async function stored(r: Rig, request: JsonObject): Promise<void> {
     const thread = r.session().thread() as unknown as { store: MemorySessionStore; key: string };
     const rows: [JsonObject, string | null][] = [[{ type: 'user', content: 'Go' }, null], [{ ...copy([call('c1', 1)], 'apr_s'), tool_approval_requests: [request] }, 'run-x']];
+    // A run the run record holds, begun before any row names it, as any run
+    // of a release that keeps the record.
+    await r.session().beginRun('run-x', 'chat', 'synthetic', 'offline', 'none', 0);
+    await r.session().completeRun('run-x', 'awaiting_approval');
     await thread.store.put(thread.key, { messages: rows.map(([message, runId], index) => ({ position: index + 1, message, run_id: runId, recorded_at: '2026-11-01T00:00:00.000Z', ...(runId === null ? {} : { harness: true }) })) as never });
   }
 

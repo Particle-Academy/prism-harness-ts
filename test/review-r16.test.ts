@@ -353,7 +353,10 @@ describe('item 3: ungated calls and the interrupted replay', () => {
     expect(pending).toHaveLength(1);
     await recordApproval(r.session(), pending[0]!, true);
     await r.runtime.send(r.session(), '');
-    expect(r.echoed).toEqual([1]);
+    // The run that ASKED the approval ended failed, so the approval ends with
+    // it and the gated call never runs (G-500, the reference's rule: fail
+    // closed for a top-level run too). Before G-500 it ran here.
+    expect(r.echoed).toEqual([]);
     expect(r.freed).toEqual([7]);
     for (const request of r.requests.slice(1)) expect(everyCallAnswered(request)).toEqual([]);
     await r.runtime.send(r.session(), 'Next.');
@@ -608,7 +611,10 @@ describe('item 4: a binding on a row the runtime did not write is read as absent
     await r.runtime.send(r.session(), 'Hello');
     const { callArgsDigest } = await import('../src/thread-rows.js');
     await r.durable.raw(r.threadKey(), [{ type: 'assistant', content: '', tool_calls: [{ id: 'h1', name: 'echo', arguments: { n: 4 } }], additional_content: {}, harness_tool_names: ['echo', 'free'],
-      tool_approval_requests: [{ approval_id: 'apr_h', tool_call_id: 'h1', arguments_format: 1, harness_call: { tool_name: 'echo', args_digest: callArgsDigest({ n: 99 }) } }] }], 'other-run');
+      tool_approval_requests: [{ approval_id: 'apr_h', tool_call_id: 'h1', arguments_format: 1, harness_call: { tool_name: 'echo', args_digest: callArgsDigest({ n: 99 }) } }] }]);
+    // Written with no run id: a step naming a run the run record does not
+    // hold is refused whatever its binding (G-500 backstop), which
+    // child-call-revocation-store-fault pins.
     const rows = await r.rows();
     expect(pendingApprovalIds(rows)).toEqual(['apr_h']);
     expect(JSON.stringify(rows)).not.toContain('harness_call');

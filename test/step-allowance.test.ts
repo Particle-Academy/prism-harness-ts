@@ -406,6 +406,10 @@ describe('the steps a parked run used, as its row records them', () => {
     const owner = r.session();
     const thread = owner.thread();
     await r.session().usingMode('lead');
+    // The run the forged rows name is one the run record holds, as for any
+    // run of a release that keeps it: a step naming a run the record does not
+    // hold is refused outright (G-500 backstop), before any step count.
+    await r.session().beginRun('run_forged', 'lead', 'synthetic', 'offline', 'none', 0);
     await thread.record([{ type: 'user', content: 'Go' }], 'run_forged');
     for (let index = 1; index < assistants; index += 1) {
       await thread.record([assistantRow('', [{ id: `l${index}`, name: 'lookup', arguments: {} }]) as unknown as JsonObject], 'run_forged');
@@ -419,6 +423,7 @@ describe('the steps a parked run used, as its row records them', () => {
     // absent, see below), so the value read is the one given.
     if (asHost) await thread.record([row], 'run_forged');
     else await recordingInRunLeased(owner, 'run_forged', () => thread.record([row], 'run_forged'));
+    await r.session().completeRun('run_forged', 'awaiting_approval');
 
     return 'apr_forged';
   }
