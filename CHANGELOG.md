@@ -25,6 +25,11 @@
   (never a run-row write), `run.held_tools_cancelled`; decided under the
   session lock (a busy lock throws `session_locked`, nothing written; a
   completion that came first wins). A `start` that throws reads as interrupted.
+- A waiting run cancelled through its run tree ends `cancelled` when its tool
+  completes, expires or the next request settles it, and every waiting run
+  announces `run.cancelled` exactly once (claimed with its end under the
+  cancel lock, kept in `<sessionKey>:cancel-announced`, newest 20), after its
+  settled calls and whatever fails after the end.
 - `completeTool(capability, output, context)` and `expirePendingTools(context)`
   attribute each call to the actor a metadata `RunContext` names, or `host`;
   `run.pending_tool_settled` names it as `completedBy`, and a turn that

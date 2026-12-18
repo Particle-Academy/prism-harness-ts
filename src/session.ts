@@ -1189,7 +1189,9 @@ export class Session {
         awaiting = true;
         const at = new Date().toISOString();
         events.push({ type: 'run.cancel_requested', ...tags, state: 'awaiting_tool', at });
-        events.push({ type: 'run.cancelled', ...tags, at });
+        // Its one run.cancelled is announced here: the claim stops the
+        // settle that ends it from announcing a second.
+        if (await this.#claimCancelAnnouncement(runId)) events.push({ type: 'run.cancelled', ...tags, at });
 
         return 'ok';
       }
@@ -1714,6 +1716,18 @@ export class Session {
     }, 10, 5);
   }
 
+  /**
+   * Store the pending-tools record now, inside a `changePendingTools()`
+   * change that is still running: the CALLER holds that record's lock. For
+   * a write that must stand even when what follows it in the change throws.
+   *
+   * @internal The runtime.
+   */
+  async putPendingToolRecord(record: JsonObject): Promise<void> {
+    this.#assertWritable();
+    await this.#durable.put(this.#pendingToolsKey(), record);
+  }
+
   #pendingToolsKey(): string {
     return `${this.key()}:pending-tools`;
   }
@@ -2050,8 +2064,8 @@ export class Session {
     return this;
   }
 
-  async #finishRun(id: string, status: 'completed' | 'failed' | 'awaiting_tool' | 'cancelled', extra: JsonObject): Promise<this> {
-    this.#assertWritable();
+  async #finishRun(id: string, status: RunEnd, extra: JsonObject): Promise<this> {
+    this.#runToFinish();
     // Under the cancel lock (G-285): a cancel that set the flag before this
     // point ends the run cancelled, even when its last step had already
     // finished, so a cancel that returned `ok` is never followed by a run
@@ -2061,41 +2075,123 @@ export class Session {
     //
     // The run reaper (G-391.5) ends a run under this same cancel lock, so a
     // run is ended exactly once, by its worker or by the reaper, never both.
-    //
-    // Decided from the STORED state, under its lock, and written only while
-    // the run still holds its lease (G-472 W2b F2): a run that lost its lease
-    // writes nothing, so it never ends the run another worker began, and a
-    // cancelled end is no exception.
-    let written = false;
-    await this.#underCancelLock(async (): Promise<void> => {
-      const requested = status !== 'cancelled' && await this.cancelRequestedFor(id);
-      await this.#changeState(async (state) => {
-        const current = await this.#runIn(state);
-        // A run that is not the one in flight does not overwrite it. A late worker
-        // reporting on a superseded run would otherwise mark the live one finished.
-        if (current !== null && current.id !== id) return null;
-        // Nor does a runner start that never recorded its task row (G-387
-        // round 9): it stays absent, and the run before it stays current.
-        if (current === null && isJsonObject(state.run) && state.run.id === id && Object.hasOwn(state.run, 'provisional')) return null;
-        // A run the reaper ended (G-391.5) is never overwritten: a worker that
-        // wakes after it was reaped no longer owns its run.
-        if (current !== null && isJsonObject(current.reaped)) throw HarnessError.sessionLockLost();
-        const details = requested ? { failure: 'cancelled', ended_as: status } : extra;
-        written = true;
+    const written = await this.#underCancelLock(() => this.#writeRunEnd(id, status, extra));
+    if (written) await this.#afterRunEnd(id);
 
-        return { ...state, run: { ...(current ?? { id }), ...details, id, status: requested ? 'cancelled' : status, finished_at: new Date().toISOString() } };
-      }, id);
-    });
-    if (!written) return this;
+    return this;
+  }
+
+  /** What every run end checks before it is written. */
+  #runToFinish(): void {
+    this.#assertWritable();
+  }
+
+  /**
+   * Write a run's end; whether it was written. The CALLER holds the cancel
+   * lock: `#finishRun()` takes it for this alone, `closeCancelledAwaiting()`
+   * for this and its claim together, so neither takes it twice (the cancel
+   * lock is not re-entrant).
+   *
+   * Decided from the STORED state, under its lock, and written only while
+   * the run still holds its lease (G-472 W2b F2): a run that lost its lease
+   * writes nothing, so it never ends the run another worker began, and a
+   * cancelled end is no exception.
+   */
+  async #writeRunEnd(id: string, status: RunEnd, extra: JsonObject): Promise<boolean> {
+    const requested = status !== 'cancelled' && await this.cancelRequestedFor(id);
+    let written = false;
+    await this.#changeState(async (state) => {
+      const current = await this.#runIn(state);
+      // A run that is not the one in flight does not overwrite it. A late worker
+      // reporting on a superseded run would otherwise mark the live one finished.
+      if (current !== null && current.id !== id) return null;
+      // Nor does a runner start that never recorded its task row (G-387
+      // round 9): it stays absent, and the run before it stays current.
+      if (current === null && isJsonObject(state.run) && state.run.id === id && Object.hasOwn(state.run, 'provisional')) return null;
+      // A run the reaper ended (G-391.5) is never overwritten: a worker that
+      // wakes after it was reaped no longer owns its run.
+      if (current !== null && isJsonObject(current.reaped)) throw HarnessError.sessionLockLost();
+      const details = requested ? { failure: 'cancelled', ended_as: status } : extra;
+      written = true;
+
+      return { ...state, run: { ...(current ?? { id }), ...details, id, status: requested ? 'cancelled' : status, finished_at: new Date().toISOString() } };
+    }, id);
+
+    return written;
+  }
+
+  /** What follows a run's end, outside the cancel lock. */
+  async #afterRunEnd(id: string): Promise<void> {
+    // No longer a candidate for the reaper (G-391.5).
     if (this.#runOwners.enabled()) await RunIndex.remove(this.#rawDurable, this.key(), id);
 
     // G-360: when the run is over, the plan reads the thread it left: the
     // approvals the run staged, and the ones a new message ended.
     await this.#plans?.afterTurn(this);
-
-    return this;
   }
+
+  /**
+   * End run `id`, waiting on tools that outlast its turn, as `cancelled`,
+   * when a cancel reached it: its own, or its run tree's.
+   *
+   * Under the cancel lock, the STORED status moves from `awaiting_tool` to
+   * `cancelled` here at most once, and the run's one `run.cancelled` is
+   * claimed with it. Whoever settles it (a completion, an expiry, a new
+   * request) and however they race, exactly one of them is told to announce
+   * it, and none is when its own cancel already did.
+   *
+   * One acquisition: the status check, the end and the claim are one
+   * section, and nothing in it takes the cancel lock again.
+   *
+   * @internal Called by the runtime when it settles a waiting run's tools.
+   * When it returns non-null the caller runs `afterCancelledAwaiting()`
+   * next, and announces `run.cancelled` (when told to) whatever that throws.
+   *
+   * @returns null when nothing was ended; otherwise whether the caller announces `run.cancelled`.
+   */
+  async closeCancelledAwaiting(runId: string): Promise<boolean | null> {
+    this.#runToFinish();
+
+    return this.#underCancelLock(async (): Promise<boolean | null> => {
+      if (await this.runStatus(runId) !== 'awaiting_tool' || !(await this.cancelRequestedFor(runId))) return null;
+      if (!(await this.#writeRunEnd(runId, 'cancelled', { failure: 'cancelled' }))) return null;
+
+      return this.#claimCancelAnnouncement(runId);
+    });
+  }
+
+  /**
+   * What follows the end `closeCancelledAwaiting()` wrote, outside the
+   * cancel lock: the reaper's index and the plan's reconcile. Kept apart so
+   * a failure here never costs the run the announcement its claim took.
+   *
+   * @internal Called by the runtime right after `closeCancelledAwaiting()`.
+   */
+  async afterCancelledAwaiting(runId: string): Promise<void> {
+    await this.#afterRunEnd(runId);
+  }
+
+  /**
+   * Claim a cancelled run's one `run.cancelled`: true the first time for a
+   * run, false ever after. Durable, beside the cancel flags under a key of
+   * its own (`<sessionKey>:cancel-announced`, `{"runs": {"<runId>":
+   * "<iso8601>"}}`), and bounded like them. Called under the cancel lock.
+   */
+  async #claimCancelAnnouncement(runId: string): Promise<boolean> {
+    const key = `${this.key()}:cancel-announced`;
+    const record = await this.#durable.get(key);
+    const runs: JsonObject = isJsonObject(record?.runs) ? { ...record.runs } : {};
+    if (Object.hasOwn(runs, runId)) return false;
+    runs[runId] = new Date().toISOString();
+    await this.#durable.put(key, { runs: Object.fromEntries(Object.entries(runs).slice(-RUN_HISTORY)) });
+
+    return true;
+  }
+
 }
+
+/** The statuses a run's end writes. */
+type RunEnd = 'completed' | 'failed' | 'awaiting_tool' | 'cancelled';
 
 interface ChildCount {
   steps: number;

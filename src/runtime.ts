@@ -584,6 +584,9 @@ export class AgentRuntime {
     if (!wellFormed(capability)) return 'unknown';
     const text = outputText(output);
     const result = await this.#pendingLocked(session, (live) => live.changePendingTools<{ outcome: CompleteOutcome; resume: Resumption | null }>(async (record) => {
+      // A cancelled run's settled record: its run is ended first, if a
+      // settle before this one could not end it.
+      if (record !== null) await endCancelledWaiting(live, record);
       const index = record === null ? null : callFor(record, capability);
       if (record === null || index === null) return { record: undefined, value: { outcome: 'unknown' as CompleteOutcome, resume: null } };
       const calls = recordCalls(record);
@@ -636,6 +639,11 @@ export class AgentRuntime {
   async expirePendingTools(session: Session, actor: string | null = null): Promise<number> {
     const result = await this.#pendingLocked(session, (live) => live.changePendingTools<{ count: number; resume: Resumption | null }>(async (record) => {
       if (record === null) return { record: undefined, value: { count: 0, resume: null } };
+      if (record.cancelled === true) {
+        await endCancelledWaiting(live, record);
+
+        return { record: undefined, value: { count: 0, resume: null } };
+      }
       const cancelled = await callsCancelled(live, record);
       const count = dueCalls(record, this.pendingNow(), cancelled, actor ?? HOST_ACTOR);
       if (count === 0) return { record: undefined, value: { count, resume: null } };
@@ -660,7 +668,12 @@ export class AgentRuntime {
    */
   async settleCancelledTools(session: Session, runId: string): Promise<void> {
     await this.#pendingLocked(session, (live) => live.changePendingTools(async (record) => {
-      if (record === null || record.cancelled === true || record.run_id !== runId) return { record: undefined, value: null };
+      if (record === null || record.run_id !== runId) return { record: undefined, value: null };
+      if (record.cancelled === true) {
+        await endCancelledWaiting(live, record);
+
+        return { record: undefined, value: null };
+      }
       const cancelled = await callsCancelled(live, record);
       if (dueCalls(record, this.pendingNow(), cancelled) === 0 && !recordCalls(record).every(callSettled)) return { record: undefined, value: null };
       const settledNow = await settleIfDone(live, record, () => this.pendingNow(), this.pendingCancelled(live));
@@ -3512,8 +3525,13 @@ async function assertNotAwaitingTool(session: Session, now: () => number, cancel
   const refused = await session.changePendingTools(async (record): Promise<{ record: JsonObject | null | undefined; value: 'refused' | null }> => {
     if (record === null) return { record: undefined, value: null };
     // A cancelled run's record answered late completions until now: nothing
-    // waits on it, and the next request drops it (READY R2).
-    if (record.cancelled === true) return { record: null, value: null };
+    // waits on it, and the next request drops it (READY R2), once its run is
+    // ended, if a settle before this one could not end it.
+    if (record.cancelled === true) {
+      await endCancelledWaiting(session, record);
+
+      return { record: null, value: null };
+    }
     const due = dueCalls(record, now(), await callsCancelled(session, record));
     // Anything still pending refuses; what settled is saved.
     if (!recordCalls(record).every(callSettled)) return { record: due > 0 ? record : undefined, value: 'refused' as const };
@@ -3648,12 +3666,42 @@ async function settleHeldStep(session: Session, record: JsonObject, now: () => n
 
     return { record: null, resume: resumes ? resumeTarget(record) : null };
   }
+  const closed = cancelledRecord(record);
   if (runCancel) {
     // A run cancelled while it waited ends `cancelled`, and never resumes.
     // The STORED status: run() already reports a requested cancel as
     // cancelled, so it never reads awaiting_tool here.
-    if (await session.runStatus(runId) === 'awaiting_tool') await session.cancelRun(runId);
-    await announceSettled(session, record, runId);
+    if (await session.runStatus(runId) !== 'awaiting_tool') {
+      await announceSettled(session, record, runId);
+
+      return { record: closed, resume: null };
+    }
+    // The calls are settled: their record is stored before the run's end,
+    // so an end refused (another holder has the cancel lock) leaves them
+    // settled and cancelled, and the next completion, expiry or request
+    // ends the run (endCancelledWaiting). A run tree's cancel announced
+    // nothing for this run, so its end is announced here, once: the claim
+    // is taken with the end, under the cancel lock. Its settled calls are
+    // announced whatever happens to the end, and run.cancelled, last,
+    // whenever this settle took the claim.
+    await session.putPendingToolRecord(closed);
+    let claimed: boolean | null = null;
+    let tag = cancelTag(record, runId);
+    try {
+      claimed = await session.closeCancelledAwaiting(runId);
+      if (claimed !== null) {
+        tag = await endTag(session, record, runId);
+        await session.afterCancelledAwaiting(runId);
+      }
+    } finally {
+      try {
+        await announceSettled(session, record, runId);
+      } finally {
+        if (claimed === true) announceRunCancelled(session, tag);
+      }
+    }
+
+    return { record: closed, resume: null };
   } else {
     // A run that had already ended (failed, completed) while holding: its
     // end stands, and was announced. What is cancelled is its HELD TOOLS:
@@ -3670,15 +3718,75 @@ async function settleHeldStep(session: Session, record: JsonObject, now: () => n
     cancelled?.(cancelTag(record, runId), ids);
   }
 
+  return { record: closed, resume: null };
+}
+
+/**
+ * What a cancelled run's held record becomes once its calls settle: their
+ * hashes only, so a late completion reads `already_done`.
+ */
+function cancelledRecord(record: JsonObject): JsonObject {
   return {
-    record: {
-      run_id: record.run_id ?? null,
-      cancelled: true,
-      held: [],
-      calls: recordCalls(record).map((call) => ({ id: call.id ?? null, hash: call.hash ?? null, status: 'cancelled' })),
-    },
-    resume: null,
+    run_id: record.run_id ?? null,
+    cancelled: true,
+    held: [],
+    calls: recordCalls(record).map((call) => ({ id: call.id ?? null, hash: call.hash ?? null, status: 'cancelled' })),
   };
+}
+
+/**
+ * A cancelled waiting run whose calls were settled but whose end was not
+ * written: its settle was refused while another holder had the cancel
+ * lock. Whoever next finds its settled, cancelled record (a completion, an
+ * expiry, a request) ends it here, under the session lock and as the run's
+ * own fenced write, and announces its one `run.cancelled` if it claims it.
+ * A run already ended, or never cancelled, is left alone and announced by
+ * no one.
+ */
+async function endCancelledWaiting(session: Session, record: JsonObject): Promise<void> {
+  const runId = record.run_id;
+  if (record.cancelled !== true || typeof runId !== 'string' || await session.runStatus(runId) !== 'awaiting_tool') return;
+  const end = async (): Promise<void> => {
+    const claimed = await session.closeCancelledAwaiting(runId);
+    if (claimed === null) return;
+    // The tags as the end left them, read before anything after it can fail.
+    const tag = await endTag(session, record, runId);
+    try {
+      await session.afterCancelledAwaiting(runId);
+    } finally {
+      // The claim is taken: announced whatever the steps after the end throw.
+      if (claimed) announceRunCancelled(session, tag);
+    }
+  };
+  const runtime = session.planRuntime();
+
+  await (runtime === null ? end() : runtime.asHeldRun(session, runId, end));
+}
+
+/** The tags of run `runId` as its stored run says, or as its held record does. */
+async function endTag(session: Session, record: JsonObject, runId: string): Promise<CancelTag> {
+  const run = await session.run();
+  const fallback = cancelTag(record, runId);
+  if (run === null || run.id !== runId) return fallback;
+  const tag = (value: JsonValue | undefined, otherwise: string | null): string | null => (typeof value === 'string' ? value : otherwise);
+
+  return {
+    runId,
+    parentRunId: tag(run.parent_run_id, fallback.parentRunId),
+    rootRunId: tag(run.root_run_id, fallback.rootRunId),
+    turnId: tag(run.turn_id, fallback.turnId),
+  };
+}
+
+/** `run.cancelled` for a waiting run whose end this settle claimed. */
+function announceRunCancelled(session: Session, tag: CancelTag): void {
+  session.planRuntime()?.announce({
+    type: 'run.cancelled',
+    sessionKey: session.key(),
+    ...tag,
+    at: new Date().toISOString(),
+    ...(session.agent === null ? {} : { harnessAgent: session.agent }),
+  });
 }
 
 /**

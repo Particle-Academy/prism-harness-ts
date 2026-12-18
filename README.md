@@ -894,6 +894,15 @@ await session.completeTool(capability, reportText, RunContext.metadata(null, wor
   settle as cancelled at once and the turn throws `run_cancelled` with
   `run.cancelled`, never `run.awaiting_tool`. A pending tool whose run is
   already cancelled never starts: it reads `Not run: the run was cancelled.`
+  A waiting run cancelled through its RUN TREE (a cancel of another run in
+  it) ends `cancelled` when its tool completes, expires or the next request
+  settles it, with its calls' `run.pending_tool_settled` first and
+  `run.cancelled` last. Each waiting run announces `run.cancelled` exactly
+  once, whichever settles it and however they race: the end and the claim
+  to announce it are one section under the cancel lock, the claim kept in
+  `<sessionKey>:cancel-announced` (newest 20). An end refused while another
+  holder keeps the cancel lock throws `session_locked` with the calls
+  settled and announced; the next completion, expiry or request ends it.
 - **A run that had already ended** (failed or completed) while its step was
   held: `cancel(runId)` cancels its HELD TOOLS, not the run. Its status stays
   what it was (it is what billing and UX read), `session.run()` reads
