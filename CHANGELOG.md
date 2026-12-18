@@ -22,13 +22,27 @@
   name under a repeated id, one whose id no call of the step has, or one
   more than its calls with that id and name leaves the whole step in its
   stored order. Arguments never decide the order. A step whose call ids
-  are all distinct keeps its stored order.
+  are all distinct keeps its stored order. A step's results are placed
+  together across all of its tool-result rows (every one up to the next
+  assistant row with calls), then given back to those rows in the places
+  they held, each row keeping its number of results.
 - A request whose results cannot be paired with exactly one call each is
   refused with the new code `duplicate_tool_call_id`, before anything is
   sent: fewer or more results than calls with an id, a result for an
   earlier step's call, or a result whose tool name or arguments are not
   those of the call it answers in order. A result stored without arguments,
   or with empty ones, is not compared by them.
+- That comparison covers the whole request: wherever a call's id (or its
+  Responses call id) is carried by more than one call of the request, in
+  another step as well as in its own, a result whose tool name or arguments
+  contradict the call it answers is refused with `duplicate_tool_call_id`.
+  Only a call whose ids appear once in the request leaves its result
+  uncompared. Replayed provider content (a `tool_use` block or
+  `function_call` item) that holds no call of its row counts by its id and
+  call id, is named as a call is, and a result it takes is compared with its
+  stored name and arguments.
+- A resume whose stored rows hold such a contradicting result is refused
+  with `duplicate_tool_call_id` before any approved call of it runs.
 - Only the request changes: the rows as stored keep the original ids, and an
   approval stays bound to the stored call. A wire id depends only on earlier
   rows, so each request is sent again unchanged at the start of the next.
