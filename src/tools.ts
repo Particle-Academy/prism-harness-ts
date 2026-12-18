@@ -163,10 +163,10 @@ export class ToolRegistry {
   /**
    * Resolve the named tools for a session.
    *
-   * `'*'` means every tool this registry can produce. A name that resolves to
-   * nothing is an ERROR rather than a silent omission: a mode that lists a tool
-   * it cannot get is a misconfiguration, and dropping it quietly would leave a
-   * run wondering why the model never called it.
+   * `'*'` means every tool this registry can produce. A name nothing
+   * supplies is left out of the result, never granted (the PHP reference's
+   * default). An agent namespace's registry refuses a name it does not
+   * register (`tool_not_available`), as the reference's namespace does.
    */
   async resolve(names: readonly string[], session?: Session): Promise<Map<string, HarnessTool>> {
     const detailed = await this.resolveDetailed(names, session);
@@ -209,7 +209,8 @@ export class ToolRegistry {
       const factory = this.#factories.get(name);
 
       if (factory === undefined) {
-        throw HarnessError.toolNotAvailable(name, available);
+        if (this.namespace !== null) throw HarnessError.toolNotAvailable(name, available);
+        continue;
       }
 
       if (session === undefined) {

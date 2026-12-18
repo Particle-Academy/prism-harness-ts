@@ -27,7 +27,7 @@ import {
   type SessionStore,
 } from '../src/index.js';
 import { RunTrees } from '../src/run-trees.js';
-import { recordingInRun } from '../src/thread.js';
+import { recordingInRunLeased } from './support/run-own-rows.js';
 
 // G-387: a run's step allowance has ONE authority, decided when the run
 // begins. Driven through the public seams only (send, streamDecision,
@@ -403,7 +403,8 @@ describe('a run spent on its last step', () => {
 describe('the steps a parked run used, as its row records them', () => {
   /** A root session parked on one echo call, by hand: `assistants` model rows since the user row, the last asking. */
   async function forged(r: Rig, used: unknown, assistants = 1, asHost = false): Promise<string> {
-    const thread = r.session().thread();
+    const owner = r.session();
+    const thread = owner.thread();
     await r.session().usingMode('lead');
     await thread.record([{ type: 'user', content: 'Go' }], 'run_forged');
     for (let index = 1; index < assistants; index += 1) {
@@ -417,7 +418,7 @@ describe('the steps a parked run used, as its row records them', () => {
     // honoured only on a row the runtime wrote; on a host row it reads as
     // absent, see below), so the value read is the one given.
     if (asHost) await thread.record([row], 'run_forged');
-    else await recordingInRun('run_forged', () => thread.record([row], 'run_forged'));
+    else await recordingInRunLeased(owner, 'run_forged', () => thread.record([row], 'run_forged'));
 
     return 'apr_forged';
   }
