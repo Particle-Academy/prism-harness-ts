@@ -65,7 +65,7 @@ describe('one call in several lists, and identity before the label (G-472, G-494
     ]);
   });
 
-  it('an item naming a refused call is sealed whatever its label; one whose type is not exactly a call type (case-varied, unknown, a custom tool\'s, not text) keeps only its identity keys; a custom tool item naming no call is kept', async () => {
+  it('an item naming a refused call is sealed whatever its label; one whose type is not exactly a call type (case-varied, unknown, a custom tool\'s, not text) keeps only its identity keys, each only as text; a custom tool item naming no call is kept', async () => {
     const content = await stored([call('c1', 'call_c1', RAW)], { output_items: [
       { type: 'Function_Call', id: 'c1', arguments: RAW },
       { type: 'mystery', call_id: 'call_c1', input: RAW },
@@ -77,7 +77,7 @@ describe('one call in several lists, and identity before the label (G-472, G-494
       { type: 'Function_Call', id: 'c1' },
       { type: 'mystery', call_id: 'call_c1' },
       { type: 'custom_tool_call', call_id: 'call_c1', name: 'shell' },
-      { type: 7, id: 'c1' },
+      { id: 'c1' },
       { type: 'custom_tool_call', id: 'ctc_9', call_id: 'call_9', name: 'shell', input: FREE },
     ]);
   });
