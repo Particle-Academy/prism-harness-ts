@@ -297,7 +297,7 @@ export function sealedCalls<T extends SealCall>(calls: readonly T[], content: Js
       slots.push({ list, at, path: ['function', 'arguments'], owner: null, value: item.function.arguments!, usable: null, names });
     }
   }
-  if (slots.length === 0) return { refused, content };
+  if (slots.length === 0) return { refused, content: sealedInFull(content, calls, refused) };
 
   const out: JsonObject = { ...content };
   for (const list of ITEM_LISTS) if (Array.isArray(content[list])) out[list] = [...(content[list] as JsonValue[])];
@@ -313,7 +313,103 @@ export function sealedCalls<T extends SealCall>(calls: readonly T[], content: Js
     const item = items[at] as JsonObject;
     items[at] = path.length === 1 ? { ...item, [path[0]!]: form } : { ...item, function: { ...(item.function as JsonObject), arguments: form } };
   }
-  return { refused, content: out };
+  return { refused, content: sealedInFull(out, calls, refused) };
+}
+
+/**
+ * Every field an item can carry arguments in, at any depth, as the shared
+ * thread-rows contract reads a refused call's items.
+ */
+const SEALED_FIELDS: ReadonlySet<string> = new Set(['arguments', 'input', 'partial_json', 'args', 'parameters']);
+
+/**
+ * The deepest nesting walked when sealing, the same ceiling as the PHP
+ * reference's JSON encoder. A value nested deeper inside content that holds a
+ * refused call is sealed whole rather than walked.
+ */
+const SEAL_DEPTH = 512;
+
+/** An object with an id of its own and an argument field: an item, judged by itself. */
+function isOwnItem(value: JsonObject): boolean {
+  if (!Object.hasOwn(value, 'id') && !Object.hasOwn(value, 'toolUseId')) return false;
+  for (const key of SEALED_FIELDS) if (Object.hasOwn(value, key)) return true;
+  return isObject(value.function) && [...SEALED_FIELDS].some((key) => Object.hasOwn(value.function as JsonObject, key));
+}
+
+/**
+ * Whether an object names one of the identities: any string value in it, at
+ * any depth and outside its argument fields (and a nested function's
+ * arguments), not looking into a nested item of its own. Past the depth
+ * ceiling it is taken to name one.
+ */
+function namesIdentity(value: JsonObject, identities: ReadonlySet<string>, depth: number): boolean {
+  const strings = (inner: JsonValue | undefined, at: number): boolean => {
+    if (typeof inner === 'string') return identities.has(inner);
+    if (at >= SEAL_DEPTH) return Array.isArray(inner) || isObject(inner);
+    if (Array.isArray(inner)) return inner.some((entry) => strings(entry, at + 1));
+    if (isObject(inner)) return !isOwnItem(inner) && Object.values(inner).some((entry) => strings(entry, at + 1));
+    return false;
+  };
+  for (const [key, inner] of Object.entries(value)) {
+    if (SEALED_FIELDS.has(key)) continue;
+    if (key === 'function' && isObject(inner)) {
+      if (Object.entries(inner).some(([name, entry]) => name !== 'arguments' && strings(entry, depth + 2))) return true;
+      continue;
+    }
+    if (strings(inner, depth + 1)) return true;
+  }
+  return false;
+}
+
+/**
+ * A value with every object that names a refused call sealed in full: each
+ * argument field at any depth inside it is UNUSABLE_ARGUMENTS_RECORD, nested
+ * items included, and everything else is kept as written. An object naming
+ * no refused call is walked for one that does (a call item inside a wrapper),
+ * its own argument fields left as they are. Unchanged values keep their
+ * identity.
+ */
+function sealValue(value: JsonValue, identities: ReadonlySet<string>, sealed: boolean, depth: number): JsonValue {
+  if (Array.isArray(value)) {
+    if (depth >= SEAL_DEPTH) return UNUSABLE_ARGUMENTS_RECORD;
+    let changed = false;
+    const out = value.map((entry) => { const next = sealValue(entry, identities, sealed, depth + 1); changed ||= next !== entry; return next; });
+    return changed ? out : value;
+  }
+  if (!isObject(value)) return value;
+  if (depth >= SEAL_DEPTH) return UNUSABLE_ARGUMENTS_RECORD;
+  const seals = sealed || namesIdentity(value, identities, depth);
+  let changed = false;
+  const out: JsonObject = {};
+  for (const [key, inner] of Object.entries(value)) {
+    let next: JsonValue = inner!;
+    if (SEALED_FIELDS.has(key)) { if (seals) next = UNUSABLE_ARGUMENTS_RECORD; }
+    else next = sealValue(inner!, identities, seals, depth + 1);
+    changed ||= next !== inner;
+    out[key] = next;
+  }
+  return changed ? out : value;
+}
+
+/**
+ * The content with every item in the three item lists that names a refused
+ * call (by its id or result id), or holds one that does, sealed in full. Any
+ * other additional_content key is kept as written.
+ */
+function sealedInFull(content: JsonObject, calls: readonly SealCall[], refused: ReadonlySet<number>): JsonObject {
+  const identities = new Set<string>();
+  refused.forEach((k) => {
+    for (const name of [calls[k]?.id, calls[k]?.result_id]) if (typeof name === 'string' && name !== '') identities.add(name);
+  });
+  if (identities.size === 0) return content;
+  let out: JsonObject | null = null;
+  for (const list of ITEM_LISTS) {
+    const items = content[list];
+    if (!Array.isArray(items)) continue;
+    const next = sealValue(items, identities, false, 1);
+    if (next !== items) (out ??= { ...content })[list] = next;
+  }
+  return out ?? content;
 }
 
 /**

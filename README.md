@@ -480,7 +480,11 @@ A step's provider items (`output_items`, `content_blocks` and `tool_calls` in
 `additional_content`) are stored sealed the same way. Every argument field of
 an item that belongs to a refused call holds `"]"`, matched by the call's
 identity (its id or its result id), whatever the item's type, so two items
-with one label never share a fate. A usable call's string arguments are stored
+with one label never share a fate. The item is sealed in full: every argument
+field (`arguments`, `input`, `partial_json`, `args`, `parameters`) at any
+depth inside it is `"]"`, in nested items and under other keys too, and the
+rest of it is stored as written. An item that names the call from inside a
+wrapper is found and sealed the same way. A usable call's string arguments are stored
 as the PHP reference writes them with `json_encode`: `\/` for a slash,
 non-ASCII as lowercase `\uXXXX`, whole floats without `.0`. An integer up to
 the 64-bit range keeps every digit when it arrives as text; a number the

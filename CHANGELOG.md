@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Changed: a refused call's provider items are sealed in full
+
+- A refused call's provider items in `output_items`, `content_blocks` and
+  `tool_calls` are sealed in full: every argument field (`arguments`, `input`,
+  `partial_json`, `args`, `parameters`) at any depth inside an item that names
+  the call is stored as `"]"`, nested items and fields under other keys
+  included, and an item naming the call from inside a wrapper item is sealed
+  the same way. Items naming no refused call are stored as written.
+
 ### Changed: a run's own durable writes are fenced by its lease
 
 - Every durable write a run makes for itself lands only while it still holds
