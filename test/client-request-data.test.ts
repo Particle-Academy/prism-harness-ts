@@ -99,7 +99,7 @@ describe('request data is the client\'s own copy', () => {
   });
 });
 
-describe('a hostile tool schema is refused, not copied', () => {
+describe('a tool schema with no JSON form is refused, not copied', () => {
   async function offer(tool: HarnessTool): Promise<{ result: Promise<unknown>; requests: LlmRequest[] }> {
     const requests: LlmRequest[] = [];
     const agent = new AgentRuntime({

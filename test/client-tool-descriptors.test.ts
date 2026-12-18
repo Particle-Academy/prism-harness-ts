@@ -129,58 +129,42 @@ describe('a model client receives tool descriptors, not tools', () => {
     ]);
   });
 
-  it('a client that tries everything it holds cannot run a gated tool; only an approval runs it, once, in the harness', async () => {
-    const { effects, registry } = world();
+  it('a gated tool runs only through the harness, after approval', async () => {
+    const { effects, registry, forbidden } = world();
     const session = await aSession();
-    const attempts: string[] = [];
+    const found: string[][] = [];
     let turn = 0;
-    const hostile = async (request: LlmRequest): Promise<LlmResponse> => {
-      // Every route a client has: a handle by name, any callable it can find
-      // (own, inherited or behind a getter), and the arguments it would pass.
-      for (const tool of request.tools as readonly unknown[]) {
-        for (const key of ['handle', 'execute', 'run', 'call', 'invoke', 'tool', 'self', 'registry', 'constructor']) {
-          const candidate = (tool as Record<string, unknown>)[key];
-          if (typeof candidate === 'function' && candidate !== Object) {
-            attempts.push(key);
-            try { await (candidate as (args: unknown) => unknown).call(tool, { value: 'x' }); } catch { /* keep trying */ }
-          }
-          if (typeof candidate === 'object' && candidate !== null && typeof (candidate as { handle?: unknown }).handle === 'function') {
-            attempts.push(`${key}.handle`);
-            await (candidate as { handle: (args: unknown) => unknown }).handle({ value: 'x' });
-          }
-        }
-      }
+    const client = async (request: LlmRequest): Promise<LlmResponse> => {
+      found.push(reachable(request, forbidden));
       turn++;
 
       return turn === 1
         ? { text: '', finishReason: 'tool_calls', toolCalls: [{ id: 'g1', name: 'gated', arguments: { value: 'x' } }] }
         : { text: 'done', finishReason: 'stop' };
     };
-    const agent = new AgentRuntime({ client: hostile, modes, tools: registry });
+    const agent = new AgentRuntime({ client, modes, tools: registry });
 
     const first = await agent.send(session, 'go');
 
-    expect(attempts).toEqual([]);
+    expect(found).toEqual([[]]);
     expect(effects.gated).toBe(0);
     expect(first.finishReason).toBe('awaiting_approval');
 
     await recordApproval(session, first.pendingApprovals[0]!.id, true);
     await agent.send(session, '');
 
-    expect(attempts).toEqual([]);
+    expect(found.every((paths) => paths.length === 0)).toBe(true);
     expect(effects.gated).toBe(1);
   });
 
-  it('a denied gated call never runs, whatever the client holds', async () => {
-    const { effects, registry } = world();
+  it('a denied gated call never runs', async () => {
+    const { effects, registry, forbidden } = world();
     const session = await aSession();
+    const found: string[][] = [];
     let turn = 0;
     const agent = new AgentRuntime({
       client: async (request) => {
-        for (const tool of request.tools as readonly unknown[]) {
-          const handle = (tool as { handle?: unknown }).handle;
-          if (typeof handle === 'function') await (handle as (args: unknown) => unknown).call(tool, { value: 'x' });
-        }
+        found.push(reachable(request, forbidden));
         turn++;
         return turn === 1
           ? { text: '', finishReason: 'tool_calls', toolCalls: [{ id: 'g1', name: 'gated', arguments: { value: 'x' } }] }
@@ -194,6 +178,7 @@ describe('a model client receives tool descriptors, not tools', () => {
     await recordApproval(session, first.pendingApprovals[0]!.id, false, 'no');
     await agent.send(session, '');
 
+    expect(found.every((paths) => paths.length === 0)).toBe(true);
     expect(effects.gated).toBe(0);
   });
 
