@@ -298,3 +298,61 @@ describe('one turn per run of call rows', () => {
     expect(r.requests).toEqual([]);
   });
 });
+
+describe('a call id repeated anywhere in the request: its results are checked against their calls', () => {
+  const step = (calls: [string, string][]): JsonObject => ({ type: 'assistant', content: '', tool_calls: calls.map(([id, city]) => ({ id, name: 'weather', arguments: { city }, result_id: null, reasoning_id: null, reasoning_summary: null })), additional_content: {}, tool_approval_requests: [] });
+  const results = (entries: [string, string][]): JsonObject => ({ type: 'tool_result', tool_results: entries.map(([id, city]) => ({ tool_call_id: id, tool_name: 'weather', args: { city }, result: city, tool_call_result_id: null, artifacts: [] })), tool_approval_responses: [] });
+
+  async function sendAfter(rows: JsonObject[]) {
+    const r = rig([]);
+    await r.session.thread().record([{ type: 'user', content: 'Paris, then Rome?' }, ...rows]);
+    const sent = r.agent.send(r.session, 'next');
+    return { r, sent };
+  }
+
+  it('a later step reuses an earlier step\u2019s id and its result states the earlier call\u2019s arguments: refused, nothing sent, nothing run', async () => {
+    const { r, sent } = await sendAfter([step([['c1', 'Paris']]), results([['c1', 'Paris']]), step([['c1', 'Rome']]), results([['c1', 'Paris']])]);
+    await expect(sent).rejects.toMatchObject({ code: 'duplicate_tool_call_id' });
+    expect(r.requests).toEqual([]);
+    expect(r.ran).toEqual([]);
+  });
+
+  it('a later step\u2019s result naming another tool than its call, under an id an earlier step used: refused, nothing sent', async () => {
+    const later = results([['c1', 'Rome']]);
+    (later.tool_results as JsonObject[])[0]!.tool_name = 'forecast';
+    const { r, sent } = await sendAfter([step([['c1', 'Paris']]), results([['c1', 'Paris']]), step([['c1', 'Rome']]), later]);
+    await expect(sent).rejects.toMatchObject({ code: 'duplicate_tool_call_id' });
+    expect(r.requests).toEqual([]);
+  });
+
+  it('an earlier step\u2019s result contradicting its call, under an id a later step reuses: refused, nothing sent', async () => {
+    const { r, sent } = await sendAfter([step([['c1', 'Paris']]), results([['c1', 'Rome']]), step([['c1', 'Rome']]), results([['c1', 'Rome']])]);
+    await expect(sent).rejects.toMatchObject({ code: 'duplicate_tool_call_id' });
+    expect(r.requests).toEqual([]);
+  });
+
+  it('control: the same id in two steps, each result stating its own call: sent, each under its own wire id', async () => {
+    const { r, sent } = await sendAfter([step([['c1', 'Paris']]), results([['c1', 'Paris']]), step([['c1', 'Rome']]), results([['c1', 'Rome']])]);
+    await sent;
+    expect(r.requests).toHaveLength(1);
+    expect(wire(r.requests[0]!).ids).toEqual(['c1', 'c1_1']);
+    expectClean(r.requests);
+  });
+
+  it('control: a result with absent or empty arguments makes no claim, wherever its id repeats', async () => {
+    const bare = results([['c1', 'Rome']]);
+    delete (bare.tool_results as JsonObject[])[0]!.args;
+    const empty = results([['c1', 'Paris']]);
+    (empty.tool_results as JsonObject[])[0]!.args = {};
+    const { r, sent } = await sendAfter([step([['c1', 'Paris']]), empty, step([['c1', 'Rome']]), bare]);
+    await sent;
+    expect(wire(r.requests[0]!).ids).toEqual(['c1', 'c1_1']);
+  });
+
+  it('control: an id that appears once in the whole request leaves its result\u2019s arguments uncompared', async () => {
+    const { r, sent } = await sendAfter([step([['c1', 'Paris']]), results([['c1', 'Paris']]), step([['c2', 'Rome']]), results([['c2', 'Madrid']])]);
+    await sent;
+    expect(r.requests).toHaveLength(1);
+    expect(wire(r.requests[0]!).ids).toEqual(['c1', 'c2']);
+  });
+});

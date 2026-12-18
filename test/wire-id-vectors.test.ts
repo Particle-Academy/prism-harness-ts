@@ -16,21 +16,36 @@ const sentRows = (rows: JsonObject[]): JsonObject[] => withWireIds(resultsInCall
  */
 
 const FILE = new URL('./fixtures/harness-wire-id-vectors.json', import.meta.url);
-// prism-parity 8c8f59d, line endings as LF. The `responses`
+// prism-parity 9c6664c, line endings as LF. The `responses`
 // and `mistral` sections are core's (raw provider items), not the request view's.
-const PINNED = '0bb39adadce8165a9e912409d0282e331a094d46a82e46f38930709ec52bf371';
+const PINNED = '45d166adde4b552a7debfa476819a384b8ef2641e3cf3f75919b4ff135342f82';
 
 interface Call { id: string; name?: string; arguments?: JsonObject; call_id?: string }
-interface Message { role: 'assistant' | 'tool_results'; tool_calls?: Call[]; content_blocks?: JsonObject[]; results?: { id: string; name?: string; arguments?: JsonObject; content: string }[] }
+interface Message { role: 'user' | 'assistant' | 'tool_results'; content?: string; tool_calls?: Call[]; content_blocks?: JsonObject[]; results?: { id: string; name?: string; arguments?: JsonObject; content: string }[] }
 interface Vector { id: string; messages: Message[]; expected: { sent?: JsonObject[]; refused?: string } }
 
 const text = readFileSync(FILE, 'utf8');
-const vectors = JSON.parse(text) as { rule: string; vectors: Vector[] };
+const vectors = JSON.parse(text) as { rule: string; vectors: Vector[]; core: { vectors: CoreVector[] } };
+
+interface CoreVector { id: string; provider: string; messages: Message[]; expected: { refused?: string; messages?: { role: string; content: JsonObject[] }[] } }
+
+/**
+ * The core vectors the request view can hold: Anthropic and OpenAI chat
+ * messages of plain tool calls and results (no stored provider blocks or
+ * items, no call_id, every id given and every argument a map). Their
+ * expected body is read back as its tool call and tool result ids, in order.
+ */
+const viewable = vectors.core.vectors.filter((vector) => ['anthropic', 'openai-chat'].includes(vector.provider)
+  && vector.messages.every((message) => ['user', 'assistant', 'tool_results'].includes(message.role)
+    && message.content_blocks === undefined
+    && (message.tool_calls ?? []).every((call) => typeof call.id === 'string' && call.id !== '' && call.call_id === undefined && (call.arguments === undefined || (typeof call.arguments === 'object' && !Array.isArray(call.arguments))))
+    && (message.results ?? []).every((result) => typeof result.id === 'string' && result.id !== '')));
 
 /** Vector messages as the rows the request view holds. A Responses result names its call by call_id. */
 function rowsOf(messages: readonly Message[]): JsonObject[] {
   let latest: Call[] = [];
   return messages.map((message) => {
+    if (message.role === 'user') return { type: 'user', content: message.content ?? '' } as JsonObject;
     if (message.role === 'assistant') {
       const calls = message.tool_calls ?? [];
       if (calls.length > 0) latest = calls;
@@ -87,6 +102,48 @@ describe('the shared wire-id vectors', () => {
     const before = JSON.stringify(rows);
     expect(sentOf(sentRows(rows), vector.messages)).toEqual(vector.expected.sent);
     // The rows the pass was given are never changed.
+    expect(JSON.stringify(rows)).toBe(before);
+  });
+});
+
+/** What a request sends, as its tool call ids and its results' ids and text, in order. */
+function idsSent(rows: readonly JsonObject[]): string[][] {
+  return rows.flatMap((row) => {
+    if (row.type === 'assistant') return (row.tool_calls as JsonObject[]).map((call) => ['call', call.id as string]);
+    if (row.type === 'tool_result') return (row.tool_results as JsonObject[]).map((result) => ['result', result.tool_call_id as string, result.result as string]);
+    return [];
+  });
+}
+
+/** The same, read from a core vector's expected Anthropic or OpenAI chat body. */
+function idsExpected(vector: CoreVector): string[][] {
+  if (vector.provider !== 'anthropic') throw new Error(`no reader for a ${vector.provider} body`);
+  return (vector.expected.messages ?? []).flatMap((message) => {
+    if (!Array.isArray(message.content)) return [];
+    return message.content.flatMap((block): string[][] => {
+      if (block.type === 'tool_use') return [['call', block.id as string]];
+      if (block.type === 'tool_result') return [['result', block.tool_use_id as string, block.content as string]];
+      return [];
+    });
+  });
+}
+
+describe('the shared core vectors the request view can hold', () => {
+  it('include the whole-request contradiction vectors', () => {
+    expect(viewable.map((vector) => vector.id)).toEqual(expect.arrayContaining([
+      'core-repeated-id-across-steps-contradiction-anthropic',
+      'core-repeated-id-across-steps-contradiction-openai-chat',
+    ]));
+  });
+
+  it.each(viewable.map((vector) => [vector.id, vector] as const))('%s', (_id, vector) => {
+    const rows = rowsOf(vector.messages);
+    if (vector.expected.refused !== undefined) {
+      expect(() => sentRows(rows)).toThrow(expect.objectContaining({ code: vector.expected.refused }));
+      return;
+    }
+    const before = JSON.stringify(rows);
+    expect(idsSent(sentRows(rows))).toEqual(idsExpected(vector));
     expect(JSON.stringify(rows)).toBe(before);
   });
 });
