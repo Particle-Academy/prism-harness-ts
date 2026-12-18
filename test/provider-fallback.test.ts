@@ -23,7 +23,7 @@ import {
   type RuntimeConfig,
 } from '../src/index.js';
 
-// G-391.6 B: sequential provider fallback, at the public seams a host enters
+// Sequential provider fallback, at the public seams a host enters
 // (runtime.send / sendStructured / streamSteps). The "provider" is a scripted
 // fake LlmClient keyed by model; nothing leaves the process. Every key below
 // is a FAKE value the test sets itself; no real credential is read.
@@ -161,7 +161,7 @@ const primary = { provider: 'anthropic', model: 'claude-a' };
 const withChain = (fallback: unknown[], extra: ModeConfig = {}): ModeConfig => ({ ...primary, fallback, ...extra } as ModeConfig);
 const capped = (steps = 8): RunContext => RunContext.root('host_run', new RunBudget(steps, 1.0));
 
-describe('G-391.6 B: sequential provider fallback', () => {
+describe('sequential provider fallback', () => {
   it('falls back on a 529 to the listed secondary, counting and charging both attempts on the one ledger', async () => {
     const r = new Rig(withChain([{ provider: 'openai', model: 'gpt-a' }]));
     r.wire.reply('claude-a', overloaded()).reply('gpt-a', text('from the secondary'));
@@ -226,7 +226,7 @@ describe('G-391.6 B: sequential provider fallback', () => {
     expect(classifyAvailability(new Error('wrap', { cause: Object.assign(new Error('x'), { status: 503 }) }))).toBe('server_error');
     // The harness's own refusals (cancel, budget, lock) are never triggers.
     expect(classifyAvailability(new Error('w', { cause: new (class extends Error {})('x') }))).toBeNull();
-    // A deadline is never a trigger (G-430 composes): by code, by name, by a transport timeout.
+    // A deadline is never a trigger: by code, by name, by a transport timeout.
     expect(classifyAvailability(Object.assign(new Error('d'), { code: 'step_deadline_exceeded', status: 503 }))).toBeNull();
     expect(classifyAvailability(Object.assign(new Error('d'), { code: 'stream_deadline_exceeded' }))).toBeNull();
     expect(classifyAvailability(new ProviderUnavailable('connection', { message: 'cURL error 28: Operation timed out' }))).toBeNull();
@@ -237,7 +237,7 @@ describe('G-391.6 B: sequential provider fallback', () => {
     expect(classifyAvailability(Object.assign(new Error('c'), { code: 'ETIMEDOUT' }))).toBeNull();
     expect(classifyAvailability(Object.assign(new Error('c'), { code: 'ECONNREFUSED' }))).toBe('connection');
     expect(classifyAvailability(new TypeError('fetch failed', { cause: Object.assign(new Error('c'), { code: 'ECONNRESET' }) }))).toBe('connection');
-    // "stalled" is reserved for G-391.5: nothing produces it.
+    // "stalled" is reserved for a later stall detector: nothing produces it.
     expect(() => new ProviderUnavailable('stalled' as never)).toThrow(TypeError);
   });
 
@@ -535,7 +535,7 @@ describe('G-391.6 B: sequential provider fallback', () => {
     expect(r.waits).toEqual([250]);
   });
 
-  it('caps the wait between attempts at 5000 ms (READY R8)', async () => {
+  it('caps the wait between attempts at 5000 ms ', async () => {
     const r = new Rig(withChain([{ provider: 'openai', model: 'gpt-a' }]), { fallback_backoff_ms: 600_000 });
     r.wire.reply('claude-a', overloaded()).reply('gpt-a', text('ok'));
 
@@ -663,9 +663,9 @@ describe('G-391.6 B: sequential provider fallback', () => {
     await expect(r.runtime.send(r.session(), 'go')).rejects.toBeInstanceOf(ProviderUnavailable);
     expect(r.wire.models()).toEqual(['claude-a', 'gpt-a']);
   });
-  // -- the round-1 review of the reference (F4, F6, F7, F10) ----------------
+  // -- triggers, history stripping and limit windows ------------------------
 
-  it('F4: a tool that ran and then threw a connection error is never a fallback trigger', async () => {
+  it('a tool that ran and then threw a connection error is never a fallback trigger', async () => {
     const r = new Rig(withChain([{ provider: 'openai', model: 'gpt-a' }]));
     r.tickError = Object.assign(new Error('socket reset'), { code: 'ECONNRESET', status: 503 });
     r.wire.reply('claude-a', tick('call_1')).reply('claude-a', text('after the tool'));
@@ -678,7 +678,7 @@ describe('G-391.6 B: sequential provider fallback', () => {
     expect(r.of('run.fell_back')).toHaveLength(0);
   });
 
-  it('F6/F7: history another binding answered is stripped for the next binding even when the run has no fallback plan', async () => {
+  it('history another binding answered is stripped for the next binding even when the run has no fallback plan', async () => {
     const r = new Rig({ provider: 'openai', model: 'gpt-a', fallback: [{ provider: 'openai', model: 'gpt-b' }] } as ModeConfig);
     r.wire.reply('gpt-a', new ProviderUnavailable('server_error', { status: 500 }))
       .reply('gpt-b', {
@@ -700,7 +700,7 @@ describe('G-391.6 B: sequential provider fallback', () => {
     expect(pairs(r.wire.sent[last]!.request)).toEqual([{ call: { id: 'call_1', result_id: 'fc_B' }, result: { tool_call_id: 'call_1', tool_call_result_id: 'fc_B', result: 'ticked' } }]);
   });
 
-  it('F6: a stored mark naming another binding strips a plain mode\'s history too', async () => {
+  it('a stored mark naming another binding strips a plain mode\'s history too', async () => {
     const r = new Rig({ provider: 'openai', model: 'gpt-a' } as ModeConfig);
     await r.session().thread().record([{ type: 'user', content: 'hi' }, {
       type: 'assistant', content: 'earlier', tool_calls: [],
@@ -714,7 +714,7 @@ describe('G-391.6 B: sequential provider fallback', () => {
     expect(r.wire.body(0)).toContain('earlier');
   });
 
-  it('F10: an empty window that names no reset holds for the default retry time, then reads unknown', () => {
+  it('an empty window that names no reset holds for the default retry time, then reads unknown', () => {
     let now = 1_000;
     const windows = new LimitWindows(() => now);
     const binding = new FallbackBinding('openai', 'gpt-a');
@@ -726,7 +726,7 @@ describe('G-391.6 B: sequential provider fallback', () => {
     expect(windows.state(binding)).toBe('unknown');
   });
 
-  it('F10: windows are kept per account AND per provider base URL', async () => {
+  it('windows are kept per account AND per provider base URL', async () => {
     const r = new Rig({ provider: 'openai', model: 'gpt-a', fallback: [{ provider: 'anthropic', model: 'claude-a' }] } as ModeConfig, {},
       (provider) => (provider === 'openai' ? 'https://tenant-a.example/v1' : null));
     r.wire.reply('gpt-a', new ProviderUnavailable('rate_limited', { status: 429, retryAfter: 120 })).reply('claude-a', text('ok'));
@@ -738,7 +738,7 @@ describe('G-391.6 B: sequential provider fallback', () => {
     expect(r.windows.state(gptA, 'https://tenant-b.example/v1')).toBe('unknown');
     expect(r.windows.state(gptA)).toBe('unknown');
   });
-  it('F7 (corrected): a call recorded under one binding and replayed to another keeps its pairing ids, call and result alike, and nothing else of its binding', async () => {
+  it('a call recorded under one binding and replayed to another keeps its pairing ids, call and result alike, and nothing else of its binding', async () => {
     const r = new Rig({ provider: 'openai', model: 'gpt-a', fallback: [{ provider: 'openai', model: 'gpt-b' }] } as ModeConfig);
     // OpenAI's shapes: the item id `fc_…` as the call's id, its `call_…` as the result id.
     r.wire.reply('gpt-a', {
@@ -765,9 +765,8 @@ describe('G-391.6 B: sequential provider fallback', () => {
       expect(r.wire.body(2)).not.toContain(own);
     }
   });
-  // G-470: a model client receives descriptors only, so it can dispatch
-  // nothing. Skipped until G-470 lands on main (this branch's base still
-  // hands the client the tools); then rebased and unskipped.
+  // A model client receives descriptors only, so it can dispatch nothing.
+  // Skipped until model clients are handed descriptors instead of tools.
   it.skip('contract (awaits descriptor-only client tools): nothing callable is reachable from request.tools', async () => {
     const r = new Rig(withChain([{ provider: 'openai', model: 'gpt-a' }]));
     const seen: unknown[] = [];
@@ -789,7 +788,7 @@ describe('G-391.6 B: sequential provider fallback', () => {
     expect(callables).toEqual([]);
   });
 
-  it('F5: a plain provider 429 still falls back', async () => {
+  it('a plain provider 429 still falls back', async () => {
     const r = new Rig(withChain([{ provider: 'openai', model: 'gpt-a' }]));
     r.wire.reply('claude-a', new ProviderUnavailable('rate_limited', { status: 429, retryAfter: 30 })).reply('gpt-a', text('fell back'));
 

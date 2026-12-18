@@ -254,7 +254,7 @@ function ticking(start: number): { now: () => number; set: (value: number) => vo
 describe('the five states', () => {
   it('has exactly five, and they are these five', () => {
     // A sixth state is not an extension, it is a value another language cannot
-    // map. Pinned as a list rather than described in prose. `held` (G-391.6 A)
+    // map. Pinned as a list rather than described in prose. `held` (tools that outlast their turn)
     // is the reference's, in its order.
     expect(TASK_STATES).toEqual(['todo', 'claimed', 'held', 'done', 'failed']);
   });

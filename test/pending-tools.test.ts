@@ -26,7 +26,7 @@ import {
 } from '../src/index.js';
 import { pendingApprovalIds } from '../src/thread-rows.js';
 
-// G-391.6 A: tools that outlast their turn, at the public seams (runtime.send /
+// Tools that outlast their turn, at the public seams (runtime.send /
 // streamSteps / decide, session.completeTool / expirePendingTools /
 // pendingTools, the session's task list). A scripted fake client; the clock is
 // injected; nothing leaves the process.
@@ -40,9 +40,9 @@ const EXPIRED_TEXT = 'Error: the tool did not complete before its deadline.';
 const NOT_HERE = 'Not run: this tool can go pending only inside a harness model step.';
 const BAD_DEADLINE = "Not run: a pending tool's deadline must be between 1 and 86400 seconds.";
 const BAD_HANDLE = "Not run: a pending tool's handle is malformed.";
-// A start that threw may have dispatched first: the standard interrupted text (round 3, F4).
+// A start that threw may have dispatched first: the standard interrupted text.
 const NOT_STARTED = 'Tool call was interrupted, it may have run';
-// The standard interrupted text: every held call has started, so it may have run (READY R2, round 3).
+// The standard interrupted text: every held call has started, so it may have run.
 const CANCELLED_TEXT = 'Tool call was interrupted, it may have run';
 
 /** A store that keeps every payload ever written, for the leak test. */
@@ -192,7 +192,7 @@ const code = async (promise: Promise<unknown>): Promise<string> => {
   }
 };
 
-describe('G-391.6 A: tools that outlast their turn', () => {
+describe('tools that outlast their turn', () => {
   it('a 15-minute writer completes exactly once: started once, result recorded once, resumed once', async () => {
     const r = new Rig();
     r.queue.push(r.calls(['write_doc', 'call_w']), { text: 'Report written.', finishReason: 'stop' });
@@ -534,9 +534,9 @@ describe('G-391.6 A: tools that outlast their turn', () => {
     expect((await tasks.find('plan-1'))!.state()).toBe('todo');
   });
 
-  // -- the round-1 review of the reference (F1..F11) ------------------------
+  // -- carried context, capability secrecy, cancel, clear and task holds ----
 
-  it('F1: a resume offers only the tools the turn was narrowed to', async () => {
+  it('a resume offers only the tools the turn was narrowed to', async () => {
     const r = new Rig();
     r.queue.push(r.calls(['write_doc', 'call_w']), { text: 'Done.', finishReason: 'stop' });
     // No cost cap here: this fake client reports no cost, and an unmetered
@@ -551,7 +551,7 @@ describe('G-391.6 A: tools that outlast their turn', () => {
     expect(r.requests[1]!.tools.map((tool) => tool.name)).toEqual(['write_doc']);
   });
 
-  it('F1: a resume spends against the turn\'s original step cap, not a fresh one', async () => {
+  it('a resume spends against the turn\'s original step cap, not a fresh one', async () => {
     const r = new Rig();
     r.queue.push(r.calls(['write_doc', 'call_w']), { text: 'Over budget.', finishReason: 'stop' });
     const context = new RunContext(RunLedger.start('host-root'), new RunBudget(1, null));
@@ -564,7 +564,7 @@ describe('G-391.6 A: tools that outlast their turn', () => {
     expect(await r.storedResults('call_w')).toEqual(['written']);
   });
 
-  it('F1: a resume spends against the turn\'s original cost cap', async () => {
+  it('a resume spends against the turn\'s original cost cap', async () => {
     const r = new Rig();
     r.queue.push({ ...r.calls(['write_doc', 'call_w']), costUsd: 0.5 }, { text: 'Over budget.', finishReason: 'stop', costUsd: 0.5 });
     const context = new RunContext(RunLedger.start('host-root'), new RunBudget(5, 0.5));
@@ -576,7 +576,7 @@ describe('G-391.6 A: tools that outlast their turn', () => {
     expect((await r.session().run())?.finish_reason).toBe('budget_exhausted');
   });
 
-  it('F1: with no context, a resume continues the mode\'s step budget from what the turn used', async () => {
+  it('with no context, a resume continues the mode\'s step budget from what the turn used', async () => {
     const r = new Rig({ max_steps: 1 });
     r.queue.push(r.calls(['write_doc', 'call_w']), { text: 'Over budget.', finishReason: 'stop' });
 
@@ -586,7 +586,7 @@ describe('G-391.6 A: tools that outlast their turn', () => {
     expect(r.requests).toHaveLength(1);
   });
 
-  it('F1: a turn whose context cannot be carried (a structured turn) settles and leaves the resume to the host', async () => {
+  it('a turn whose context cannot be carried (a structured turn) settles and leaves the resume to the host', async () => {
     const r = new Rig();
     r.queue.push(r.calls(['write_doc', 'call_w']), { text: '{"ok":true}', finishReason: 'stop', structured: { ok: true } });
     const schema = { name: 'doc', type: 'object', properties: { ok: { type: 'boolean' } }, required: ['ok'] };
@@ -600,7 +600,7 @@ describe('G-391.6 A: tools that outlast their turn', () => {
     expect((await r.runtime.sendStructured(r.session(), '', schema)).structured).toEqual({ ok: true });
   });
 
-  it('F2: the capability is in no error, stack or inspect output, even when start throws with it in scope', async () => {
+  it('the capability is in no error, stack or inspect output, even when start throws with it in scope', async () => {
     const r = new Rig();
     let raw = '';
     const thrown: unknown[] = [];
@@ -634,12 +634,12 @@ describe('G-391.6 A: tools that outlast their turn', () => {
     expect(JSON.stringify(await session.thread().messages())).not.toContain(bare);
   });
 
-  it('F2: a PendingTool shows no start function or capability when inspected', () => {
+  it('a PendingTool shows no start function or capability when inspected', () => {
     const pending = pendingTool({ start: () => undefined, deadlineSeconds: 60, handle: 'job-1' });
     expect(inspect(pending, { showHidden: true, depth: 5 })).not.toMatch(/start|phc_/);
   });
 
-  it('F3: cancelling an awaiting_tool run settles every pending call cancelled, records the step, returns held tasks and never resumes', async () => {
+  it('cancelling an awaiting_tool run settles every pending call cancelled, records the step, returns held tasks and never resumes', async () => {
     const r = new Rig();
     const tasks = r.session().tasks({ now: () => r.clock });
     await tasks.add('Write', 'plan-1');
@@ -656,7 +656,7 @@ describe('G-391.6 A: tools that outlast their turn', () => {
     expect(r.requests).toHaveLength(1);
     expect((await r.session().run())).toMatchObject({ id: response.runId, status: 'cancelled' });
     expect((await tasks.find('plan-1'))!.state()).toBe('claimed');
-    // The record keeps hashes only (READY R2), and lists nothing pending.
+    // The record keeps hashes only, and lists nothing pending.
     expect(await r.session().pendingTools()).toEqual([]);
     const tombstone = (await r.session().pendingToolRecord())!;
     expect(tombstone).toEqual({ run_id: response.runId, held: [], cancelled: true, calls: [expect.any(Object), expect.any(Object)] });
@@ -669,7 +669,7 @@ describe('G-391.6 A: tools that outlast their turn', () => {
     expect(await r.session().completeTool(r.capabilities[1]!, 'late')).toBe('already_done');
     // Nothing to cancel twice.
     expect(await cancelCurrent(r.session())).toBe('not-running');
-    // The session is free: a new turn proceeds, and drops the record (READY R2).
+    // The session is free: a new turn proceeds, and drops the record.
     expect((await r.runtime.send(r.session(), 'next')).text).toBe('never');
     expect(await r.session().pendingToolRecord()).toBeNull();
     expect(await r.session().completeTool(r.capabilities[1]!, 'late')).toBe('unknown');
@@ -700,7 +700,7 @@ describe('G-391.6 A: tools that outlast their turn', () => {
     expect(r.requests).toHaveLength(1);
   });
 
-  it('F8: the conversation cannot be cleared while a call is pending', async () => {
+  it('the conversation cannot be cleared while a call is pending', async () => {
     const r = new Rig();
     r.queue.push(r.calls(['write_doc', 'call_w']));
     await r.runtime.send(r.session(), 'go');
@@ -709,7 +709,7 @@ describe('G-391.6 A: tools that outlast their turn', () => {
     expect((await r.session().thread().messages()).length).toBeGreaterThan(0);
   });
 
-  it('F11: only claims made in the run are held, until the latest deadline of its pending calls', async () => {
+  it('only claims made in the run are held, until the latest deadline of its pending calls', async () => {
     const r = new Rig();
     r.writer.deadlines = [900, 1800];
     const tasks = r.session().tasks({ now: () => r.clock });
@@ -835,7 +835,7 @@ describe('G-391.6 A: tools that outlast their turn', () => {
     expect(requests).toHaveLength(2);
   });
 
-  // -- the reference's third review (F1, F3) ----------------------------------
+  // -- cancels inside the handler and carried context ------------------------
 
   it('a cancel fired inside the pending tool\'s own handler: start is never called, no record, the cancel refusal', async () => {
     const r = new Rig();
@@ -917,7 +917,7 @@ describe('G-391.6 A: tools that outlast their turn', () => {
     expect(await r.storedResults('call_b')).toEqual(['Tool call was interrupted, it may have run']);
   });
 
-  describe('round 4: the ended_holding cancel is decided under the session lock', () => {
+  describe('the ended_holding cancel is decided under the session lock', () => {
     const closing = new Set(['run.cancel_requested', 'run.cancelled', 'run.held_tools_cancelled']);
 
     it('lost update: another process clears the record and begins run Y right after the cancel first reads it; Y stays the stored run', async () => {
