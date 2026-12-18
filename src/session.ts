@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomBytes } from 'node:crypto';
+import { stepDeadlineSeconds } from './step-deadline.js';
 import { ParticipantRef, SessionAddress } from './address.js';
 import { indexedStore, storeLockRank, StoreAddressIndex, underlyingStore } from './address-index.js';
 import { writeAsRun, type RunWriteFence } from './lease-write.js';
@@ -180,6 +181,8 @@ export interface SessionOptions {
  *  - the thread and stored capabilities are DURABLE.
  */
 export class Session {
+  /** This object's step deadline; never stored. */
+  #stepDeadline: number | null = null;
   readonly address: SessionAddress;
   readonly actor: object;
   readonly #addressIndex: StoreAddressIndex | undefined;
@@ -294,6 +297,26 @@ export class Session {
 
   async model(): Promise<string | null> {
     return this.#readString('model');
+  }
+
+  /**
+   * Hold every model step of the calls made through THIS object to `seconds`,
+   * from 0.001 to 86400, or null to clear it. It outranks the mode's
+   * and the app's `step_deadline`, and never the run's remaining `maxSeconds`.
+   *
+   * Not written to the session's state: another worker, another Session object
+   * for the same conversation, and a subagent's child never see it. A value
+   * outside the bounds, zero included, is refused here, before anything is sent.
+   */
+  withStepDeadline(seconds: number | null): this {
+    this.#stepDeadline = stepDeadlineSeconds(seconds, 'withStepDeadline()');
+
+    return this;
+  }
+
+  /** The step deadline set on this object, if one was. */
+  stepDeadline(): number | null {
+    return this.#stepDeadline;
   }
 
   async usingModel(model: string): Promise<this> {
@@ -1573,16 +1596,18 @@ export class Session {
    * second time here, ungated, would quietly undo that decision for everyone
    * who installed both.
    */
-  async completeRun(id: string, finishReason: string, toolCalls: readonly string[] = []): Promise<this> {
+  async completeRun(id: string, finishReason: string, toolCalls: readonly string[] = [], deadlineFailure: string | null = null): Promise<this> {
     return this.#finishRun(id, 'completed', {
       finish_reason: finishReason,
       tool_calls: [...toolCalls],
+      // The CLASS label of a client error a step deadline replaced, never its message.
+      ...(deadlineFailure === null ? {} : { deadline_failure: deadlineFailure }),
     });
   }
 
-  async failRun(id: string, failure: string): Promise<this> {
+  async failRun(id: string, failure: string, deadlineFailure: string | null = null): Promise<this> {
     try {
-      await this.#finishRun(id, 'failed', { failure });
+      await this.#finishRun(id, 'failed', { failure, ...(deadlineFailure === null ? {} : { deadline_failure: deadlineFailure }) });
     } finally {
       // Kept DURABLY by run id beside its run tree: an approval
       // decided into this run never runs on a later resume, whatever the

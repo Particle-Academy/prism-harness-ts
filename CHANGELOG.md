@@ -2,6 +2,36 @@
 
 ## Unreleased
 
+### Added: a per-step deadline
+
+- `step_deadline` in the runtime config, an agent's config or a mode, and
+  `session.withStepDeadline(seconds)` for the calls made through that Session
+  object (never stored). Precedence: the session object, the mode, the agent,
+  the runtime. From 0.001 to 86400 seconds; anything else, zero included, is
+  refused before anything is sent.
+- Each step is cut to the run tree's remaining `maxSeconds`, which is also the
+  deadline when none is set. The client receives `stepDeadline` and an aborting
+  `signal`; the harness holds the step to it whether or not the client does.
+- A step's own deadline ends the run with `step_deadline_exceeded`. A step cut
+  to the run's remaining time ends it as a spent time budget does between steps
+  (`budget_exhausted`). Text a streaming client reports on abort
+  (`partialText`) is on the error or response, never in the thread. Such a
+  run's stop code is always `time`.
+- A step stopped by its deadline is counted and charged as unmetered, so a
+  `maxCostUsd` or spend ceiling fails closed on it; an answer that arrives just
+  after the abort is refused and charged the cost it reports.
+- Only a rejection that says it was the deadline (the abort reason, a
+  `TimeoutError` or `AbortError`, one along `cause`, or one carrying
+  `partialText`) is relabelled; a late 401 still fails the run. A relabelled
+  error's class is warned and written on the run row as `deadline_failure`,
+  never its message, and only on the row of the run that stopped.
+- An answer's cost that is not a finite number (NaN, Infinity, a bigint, a
+  bool, a string, a getter that throws) is charged as unmetered, on time as
+  well as late, so a cost cap fails closed on it rather than staying open; the
+  ledger itself refuses such a value.
+- A run whose session lease another worker took while a step was in flight,
+  and whose step then failed (a deadline stop or a client error), reports
+  `session_lock_lost` and announces no failure; nothing of its end is written.
 ### Changed: a run's own durable writes are fenced by its lease
 
 - Every durable write a run makes for itself lands only while it still holds

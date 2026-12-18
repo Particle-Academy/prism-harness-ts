@@ -48,6 +48,25 @@ export function failureName(error: unknown, code: string | null = errorCode(erro
 }
 
 /**
+ * The class name of `error` alone, never its code: what a step deadline
+ * records as `deadline_failure`, as Python's `class_label` does. A
+ * code is the harness's word, and a client's error is not to choose one.
+ *
+ * @internal
+ */
+export function className(error: unknown): string {
+  try {
+    if (error instanceof HarnessError) return 'HarnessError';
+    if (!(error instanceof Error)) return 'Error';
+    const name: unknown = (Object.getPrototypeOf(error) as { constructor?: { name?: unknown } } | null)?.constructor?.name;
+
+    return typeof name === 'string' && CLASS_NAME.test(name) ? name : 'Error';
+  } catch {
+    return 'Error';
+  }
+}
+
+/**
  * What a failed run records (its run row, run state and `run.failed`
  * event): a fixed description with the class name and harness code. This
  * harness has no content-capture setting, so exception text is never
