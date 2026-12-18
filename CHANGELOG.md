@@ -33,16 +33,19 @@
   those of the call it answers in order. A result stored without arguments,
   or with empty ones, is not compared by them.
 - That comparison covers the whole request: wherever a call's id (or its
-  Responses call id) is carried by more than one call of the request, in
-  another step as well as in its own, a result whose tool name or arguments
-  contradict the call it answers is refused with `duplicate_tool_call_id`.
-  Only a call whose ids appear once in the request leaves its result
-  uncompared. Replayed provider content (a `tool_use` block or
-  `function_call` item) that holds no call of its row counts by its id and
-  call id, is named as a call is, and a result it takes is compared with its
-  stored name and arguments.
+  Responses call id, which is the call's own id when it has none) is
+  carried by more than one call of the request, in another step as well as
+  in its own, a result whose tool name or arguments contradict the call it
+  answers is refused with `duplicate_tool_call_id`. Only a call whose ids
+  appear once in the request leaves its result uncompared. A result is
+  compared by the tool name it was stored with; an empty name makes no
+  claim. Replayed provider content (a `tool_use` block or `function_call`
+  item) that holds no call of its row counts by its id and call id, is
+  named as a call is, and a result it takes is compared with its stored
+  name and arguments; content that holds a call is compared with that call.
 - A resume whose stored rows hold such a contradicting result is refused
-  with `duplicate_tool_call_id` before any approved call of it runs.
+  with `duplicate_tool_call_id` before an approved call of it runs; the
+  rows are read again before each approved call.
 - Only the request changes: the rows as stored keep the original ids, and an
   approval stays bound to the stored call. A wire id depends only on earlier
   rows, so each request is sent again unchanged at the start of the next.
