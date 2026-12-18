@@ -10,6 +10,12 @@
 export type HarnessErrorCode =
   /** A lock on a session key could not be acquired before the wait expired. */
   | 'session_locked'
+  /**
+   * The run no longer owns its session (G-387 round 18 / G-391.5): its lease
+   * lapsed and another worker, or the run reaper, took the session. The write
+   * that found it stored nothing.
+   */
+  | 'session_lock_lost'
   /** A store that reports itself volatile was configured for durable state. */
   | 'unsafe_state_configuration'
   /** A store slot names a driver nothing is registered under. */
@@ -19,11 +25,36 @@ export type HarnessErrorCode =
   /** A run was refused — by budget, by depth, or by a cancelled ledger. */
   | 'run_not_permitted'
   /**
+   * A person cancelled this run, or the run tree it belongs to (G-285). Its
+   * own code: a stop someone asked for is not a spent budget, and a caller
+   * must never report it as one. The same code in the PHP reference.
+   */
+  | 'run_cancelled'
+  /**
    * A run may not take another model step: a NEWER step on its session, which
    * another run or a host wrote while it ran, is waiting on approval (G-387
    * round 16, a nested park). The same code in the PHP reference.
    */
   | 'parked_elsewhere'
+  /**
+   * The run no longer holds its session lease (G-414, G-387 round 18 A1): a
+   * call outlived `lock_ttl` and another worker took the session, or the run
+   * reaper ended the run. Nothing of the write that found it was stored. The
+   * same code and text in the PHP reference.
+   */
+  | 'session_lock_lost'
+  /**
+   * A step that parks (asks for approval) was recorded through a thread with
+   * no runtime to ask which of its calls' tools are offered (G-493). Nothing
+   * was written. Register the runtime: new PrismHarness({ ..., runtime }).
+   */
+  | 'offer_probe_required'
+  /**
+   * A resume was refused because another run on the session still holds an
+   * unexpired run lease (G-387 round 18 A10). Nothing was written; resume
+   * again once that run has ended or its lease has lapsed.
+   */
+  | 'run_live'
   /**
    * A subagent child session has no saved provider and model binding, so it
    * may not run outside the subagent runner. The same code in the PHP reference.
@@ -117,7 +148,7 @@ export type HarnessErrorCode =
  * refusal codes are added where they are defined (failures.ts).
  */
 export const HARNESS_ERROR_CODES = [
-  'session_locked', 'unsafe_state_configuration', 'unknown_store_driver', 'tool_not_available', 'run_not_permitted', 'parked_elsewhere',
+  'session_locked', 'session_lock_lost', 'offer_probe_required', 'run_live', 'unsafe_state_configuration', 'unknown_store_driver', 'tool_not_available', 'run_not_permitted', 'run_cancelled', 'parked_elsewhere',
   'child_binding_missing', 'plan_budget_exhausted', 'model_step_failed', 'unmappable_content', 'no_agent_runtime',
   'mode_not_configured', 'mode_malformed', 'unsafe_authorization_configuration', 'call_not_authorized',
   'tool_policy_refused', 'skill_path_refused', 'approval_not_pending', 'duplicate_task_id', 'task_identifier_blank',
@@ -141,6 +172,9 @@ export interface HarnessErrorOptions {
   /** Every way a document missed its schema, on a structured failure. */
   problems?: readonly string[];
 }
+
+/** The lease-loss errors the harness itself raised (HarnessError.isLeaseLost). */
+const LEASE_LOST = new WeakSet<object>();
 
 export class HarnessError extends Error {
   readonly code: HarnessErrorCode;
@@ -213,8 +247,41 @@ export class HarnessError extends Error {
     );
   }
 
+  /** A person cancelled this run, or its run tree (G-285). The reference's exact words. */
+  static runCancelled(): HarnessError {
+    return new HarnessError('run_cancelled', 'This run may not proceed (run_cancelled): it was cancelled.');
+  }
+
   static runNotPermitted(reason: string): HarnessError {
     return new HarnessError('run_not_permitted', reason);
+  }
+
+  /** A parking step recorded with no runtime to ask what is offered (G-493): nothing was written. */
+  static offerProbeRequired(): HarnessError {
+    return new HarnessError('offer_probe_required',
+      'offer_probe_required: a step that asks for approval needs the runtime to record which of its tools are offered. Register it: new PrismHarness({ ..., runtime }). Nothing was written.');
+  }
+
+  /** The reference's text, exactly. */
+  static sessionLockLost(): HarnessError {
+    const error = new HarnessError('session_lock_lost', 'session_lock_lost: the harness run no longer owns the session lock.');
+    LEASE_LOST.add(error);
+    return error;
+  }
+
+  /**
+   * Whether `error` is the harness's OWN lease loss (sessionLockLost()), the
+   * one failure that skips failure cleanup. A HarnessError a host, a store or
+   * a listener builds with the same code is not: it fails the run as any
+   * failure does. @internal
+   */
+  static isLeaseLost(error: unknown): boolean {
+    return typeof error === 'object' && error !== null && LEASE_LOST.has(error);
+  }
+
+  /** Names no session, run or thread key: a tool can put an error's text in front of the model. */
+  static runLive(): HarnessError {
+    return new HarnessError('run_live', 'This run may not resume (run_live): another run on its session is still live.');
   }
 
   /** A newer step on the run's session waits on approval: the run takes no further model step (G-387 round 16). */
@@ -464,6 +531,14 @@ export class HarnessError extends Error {
     return new HarnessError(
       'approval_not_pending',
       `No pending approval has the id [${approvalId}]. It was never issued, or it has already been answered.`,
+    );
+  }
+
+  /** The approval belongs to a run a person cancelled: it is settled, and the run never resumes (G-285). */
+  static approvalCancelled(approvalId: string): HarnessError {
+    return new HarnessError(
+      'approval_not_pending',
+      `The approval [${approvalId}] is settled: the run that asked for it was cancelled.`,
     );
   }
 
