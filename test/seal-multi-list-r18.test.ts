@@ -46,7 +46,7 @@ describe('one call in several lists, and identity before the label (G-472, G-494
     expect(content).toEqual({
       output_items: [{ type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'echo', arguments: ']' }],
       content_blocks: [{ type: 'tool_use', id: 'fc_1', name: 'echo', input: ']' }],
-      tool_calls: [{ id: 'fc_1', type: 'function', function: { name: 'echo', arguments: ']' } }],
+      tool_calls: [{ id: 'fc_1', type: 'function' }],
     });
   });
 
@@ -58,14 +58,14 @@ describe('one call in several lists, and identity before the label (G-472, G-494
       { type: 'tool_use', id: 't2', name: 'echo', input: { city: 'Paris' } },
     ] });
     expect(content.content_blocks).toEqual([
-      { type: 'tool_use', id: 't1', name: 'echo', partial_json: ']' },
+      { type: 'tool_use', id: 't1', name: 'echo' },
       { type: 'tool_use', id: 't1', name: 'echo', input: ']' },
       { type: 'tool_use', id: 't2', name: 'echo', partial_json: '{"city":"Paris"}' },
       { type: 'tool_use', id: 't2', name: 'echo', input: { city: 'Paris' } },
     ]);
   });
 
-  it('an item naming a refused call is sealed whatever its label (case-varied, unknown, a custom tool\'s, not text); a custom tool item naming no call is kept', async () => {
+  it('an item naming a refused call is sealed whatever its label; one whose type is not exactly a call type (case-varied, unknown, a custom tool\'s, not text) keeps only its identity keys; a custom tool item naming no call is kept', async () => {
     const content = await stored([call('c1', 'call_c1', RAW)], { output_items: [
       { type: 'Function_Call', id: 'c1', arguments: RAW },
       { type: 'mystery', call_id: 'call_c1', input: RAW },
@@ -74,24 +74,24 @@ describe('one call in several lists, and identity before the label (G-472, G-494
       { type: 'custom_tool_call', id: 'ctc_9', call_id: 'call_9', name: 'shell', input: FREE },
     ] });
     expect(content.output_items).toEqual([
-      { type: 'Function_Call', id: 'c1', arguments: ']' },
-      { type: 'mystery', call_id: 'call_c1', input: ']' },
-      { type: 'custom_tool_call', call_id: 'call_c1', name: 'shell', input: ']' },
-      { type: 7, id: 'c1', arguments: ']', function: { arguments: ']' } },
+      { type: 'Function_Call', id: 'c1' },
+      { type: 'mystery', call_id: 'call_c1' },
+      { type: 'custom_tool_call', call_id: 'call_c1', name: 'shell' },
+      { type: 7, id: 'c1' },
       { type: 'custom_tool_call', id: 'ctc_9', call_id: 'call_9', name: 'shell', input: FREE },
     ]);
   });
 
-  it('a call item has every argument field sealed (arguments, input, partial_json, function.arguments); a null field is skipped', async () => {
+  it('a refused call item keeps only the argument field its exact type carries, as "]"; a usable one has each sealed on its own value, a null field skipped', async () => {
     const content = await stored([call('c1', 'call_c1', RAW), call('c2', null, USABLE)], {
       output_items: [{ type: 'function_call', id: 'c1', call_id: 'call_c1', arguments: RAW, input: RAW, partial_json: RAW, function: { arguments: RAW } }],
       content_blocks: [{ type: 'tool_use', id: 'c2', input: null, partial_json: USABLE, arguments: `${USABLE} ` }],
     });
-    expect(content.output_items).toEqual([{ type: 'function_call', id: 'c1', call_id: 'call_c1', arguments: ']', input: ']', partial_json: ']', function: { arguments: ']' } }]);
+    expect(content.output_items).toEqual([{ type: 'function_call', id: 'c1', call_id: 'call_c1', arguments: ']' }]);
     expect(content.content_blocks).toEqual([{ type: 'tool_use', id: 'c2', input: null, partial_json: '{"city":"Paris"}', arguments: '{"city":"Paris"}' }]);
   });
 
-  it('a refused call is sealed under EITHER of its identities, crossed too, whatever the label; only the three lists are read', async () => {
+  it('a refused call is sealed under EITHER of its identities, crossed too, whatever the label, and under any other key of the content', async () => {
     // G-503 (Py review): any item whose call_id or id equals a refused call's
     // id or result id is sealed. (This row first pinned the crossed items as
     // kept; a crossed name still names the refused call, so they are sealed.)
@@ -103,8 +103,8 @@ describe('one call in several lists, and identity before the label (G-472, G-494
       other_items: [{ type: 'function_call', id: 'x1', call_id: 'r1', arguments: FREE }],
     });
     expect(content).toEqual({
-      output_items: [{ type: 'mystery', id: 'r1', input: ']' }, { type: 'mystery', call_id: 'x1', input: ']' }],
-      other_items: [{ type: 'function_call', id: 'x1', call_id: 'r1', arguments: FREE }],
+      output_items: [{ type: 'mystery', id: 'r1' }, { type: 'mystery', call_id: 'x1' }],
+      other_items: [{ type: 'function_call', id: 'x1', call_id: 'r1', arguments: ']' }],
     });
   });
 
@@ -116,7 +116,7 @@ describe('one call in several lists, and identity before the label (G-472, G-494
     });
     expect(content).toEqual({
       content_blocks: [{ type: 'tool_use', id: 'r1', name: 'echo', input: ']' }],
-      tool_calls: [{ id: 'r1', type: 'function', function: { name: 'echo', arguments: ']' } }],
+      tool_calls: [{ id: 'r1', type: 'function' }],
       output_items: [{ type: 'function_call', id: 'fc_other', call_id: 'x1', name: 'echo', arguments: ']' }],
     });
   });

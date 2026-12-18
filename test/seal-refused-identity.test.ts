@@ -15,13 +15,14 @@ import {
   type Session,
 } from '../src/index.js';
 
-// An item that names a refused call is stored with its identity keys and its
-// argument fields only. The identity keys (type, id, call_id, name, status,
-// tool_use_id: the keys core reads to replay or pair a stored entry) are
-// written out here by hand (an oracle on the stored bytes, not a copy of the
-// rule): every one of them is
-// kept as given, each argument field is the STRING "]" (never an object), and
-// every other key is dropped at every depth. A row stored that way is then
+// An item that names a refused call is stored with its identity keys and the
+// one argument field its exact type carries. The identity keys (type, id,
+// call_id, name, status, tool_use_id: the keys core reads to replay or pair a
+// stored entry) are written out here by hand (an oracle on the stored bytes,
+// not a copy of the rule): every one of them is kept as given; `input` on a
+// tool_use, server_tool_use or mcp_tool_use and `arguments` on a
+// function_call are the STRING "]" (never an object); every other key is
+// dropped at every depth. A row stored that way is then
 // sent again through the real prism-ts request maps (Anthropic, OpenAI
 // Responses, OpenAI chat completions, Mistral), which must not refuse it.
 // Offline: no request leaves the process.
@@ -72,7 +73,7 @@ describe('an item naming a refused call keeps only its identity and its sealed a
       const { row, held } = await recorded([call('fc_1', 'call_1', RAW)], {
         output_items: [{ id: 'fc_1', [key]: value, input: RAW, raw_text: RAW, meta: { note: RAW } }],
       });
-      expect((row.additional_content as JsonObject).output_items).toEqual([{ id: 'fc_1', [key]: value, input: ']' }]);
+      expect((row.additional_content as JsonObject).output_items).toEqual([{ id: 'fc_1', [key]: value }]);
       expect(withMark(held)).toEqual([]);
     });
   }
@@ -84,7 +85,7 @@ describe('an item naming a refused call keeps only its identity and its sealed a
     });
     expect(row.additional_content).toEqual({
       output_items: [{ type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'echo', status: 'completed', tool_use_id: 'fc_1', arguments: ']' }],
-      content_blocks: [{ toolUse: { name: 'echo', input: ']' } }],
+      content_blocks: [{ toolUse: { name: 'echo' } }],
     });
     expect(withMark(held)).toEqual([]);
   });
@@ -104,11 +105,11 @@ describe('an item naming a refused call keeps only its identity and its sealed a
       message: { type: 'message', content: [{ type: 'function', id: 'fc_1', function: { name: 'echo', arguments: RAW, strict: true }, raw_text: RAW }] },
     });
     expect(row.additional_content).toEqual({
-      output_items: [{ type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'echo', arguments: ']', function: { name: 'echo', arguments: ']' } }],
-      tool_calls: [{ id: 'fc_1', type: 'function', function: { name: 'echo', arguments: ']' } }],
+      output_items: [{ type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'echo', arguments: ']' }],
+      tool_calls: [{ id: 'fc_1', type: 'function' }],
       content_blocks: [{ type: 'tool_use', id: 'call_1', name: 'echo', input: ']' }],
       raw_response: { id: 'resp_1', output: [{ type: 'function_call', id: 'fc_1', call_id: 'call_1', arguments: ']' }] },
-      message: { type: 'message', content: [{ type: 'function', id: 'fc_1', function: { name: 'echo', arguments: ']' } }] },
+      message: { type: 'message', content: [{ type: 'function', id: 'fc_1' }] },
     });
     expect(row.tool_calls).toMatchObject([{ id: 'fc_1', arguments: ']', arguments_malformed: true }]);
     expect(withMark(held)).toEqual([]);
@@ -133,6 +134,18 @@ describe('an item naming a refused call keeps only its identity and its sealed a
     const again = await recorded(first.row.tool_calls as JsonObject[], content);
     expect(again.row.additional_content).toEqual(content);
     expect(again.row.tool_calls).toEqual(first.row.tool_calls);
+  });
+
+  it('the type is matched exactly: a relabelled Function_Call naming a refused call keeps its identity keys only, no argument field (stored bytes)', async () => {
+    const raw = 'RAW-TEXT not json {';
+    const { row, held } = await recorded([{ id: 'fc_1', name: 'clock', arguments: raw as unknown as JsonObject, result_id: 'call_1' }], {
+      output_items: [
+        { id: 'fc_1', type: 'Function_Call', status: 'completed', call_id: 'call_1', name: 'clock', arguments: raw, input: raw },
+        { id: 'ctc_other', type: 'custom_tool_call', call_id: 'call_other', name: 'grammar', input: 'free text kept { [ as written' },
+      ],
+    });
+    expect(JSON.stringify(row.additional_content)).toBe('{"output_items":[{"id":"fc_1","type":"Function_Call","status":"completed","call_id":"call_1","name":"clock"},{"id":"ctc_other","type":"custom_tool_call","call_id":"call_other","name":"grammar","input":"free text kept { [ as written"}]}');
+    expect(held.filter((entry) => entry.includes('RAW-TEXT'))).toEqual([]);
   });
 
   it('a row whose calls all run is stored exactly as written, identity-like keys and all', async () => {
@@ -176,7 +189,7 @@ async function core(): Promise<Core> {
 
 /** A refused call as each provider returned it, with keys beyond its identity, and as it is stored. */
 const CHAT_RETURNED = { id: 'call_1', type: 'function', index: 0, function: { name: 'echo', arguments: RAW, strict: true }, raw_text: RAW };
-const CHAT_STORED = { id: 'call_1', type: 'function', function: { name: 'echo', arguments: ']' } };
+const CHAT_STORED = { id: 'call_1', type: 'function' };
 const REPLAYED: Record<string, { list: string; resultId: string | null; id: string; returned: JsonObject; stored: JsonObject; send: (c: Core, messages: unknown[], system: unknown[]) => JsonValue }> = {
   anthropic: {
     list: 'content_blocks', id: 'toolu_1', resultId: null,
@@ -233,6 +246,55 @@ describe('a sealed row is sent again through core under its own id', () => {
       const body = shape.send(c, messages.filter((m) => m.type !== 'system'), messages.filter((m) => m.type === 'system'));
       const text = JSON.stringify(body);
       expect(text).toContain(JSON.stringify(shape.id));
+      expect(text).not.toContain(MARK);
+    });
+  }
+
+  // A call refused with the one beside it (an item of it names the refused
+  // call) carries real, readable arguments; they must never reach the wire.
+  const SECRET = 'SECRETCITY';
+  const BESIDE: Record<string, { list: string; first: JsonObject; second: JsonObject }> = {
+    anthropic: { list: 'content_blocks', first: { type: 'tool_use', id: 'toolu_1', name: 'echo', input: RAW }, second: { type: 'tool_use', id: 'toolu_2', name: 'echo', input: { city: SECRET }, related: 'toolu_1' } },
+    'openai responses': { list: 'output_items', first: { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'echo', arguments: RAW }, second: { type: 'function_call', id: 'fc_2', call_id: 'call_2', name: 'echo', arguments: `{"city":"${SECRET}"}`, related: 'call_1' } },
+    'openai chat completions': { list: 'tool_calls', first: { id: 'call_1', type: 'function', function: { name: 'echo', arguments: RAW } }, second: { id: 'call_2', type: 'function', function: { name: 'echo', arguments: `{"city":"${SECRET}"}` }, related: 'call_1' } },
+    mistral: { list: 'tool_calls', first: { id: 'call_1', type: 'function', function: { name: 'echo', arguments: RAW } }, second: { id: 'call_2', type: 'function', function: { name: 'echo', arguments: `{"city":"${SECRET}"}` }, related: 'call_1' } },
+  };
+  for (const [provider, shape] of Object.entries(BESIDE)) {
+    it(`${provider}: a call refused beside it never sends its real arguments`, async () => {
+      const c = await core();
+      const first = shape.list === 'output_items' ? { id: 'fc_1', resultId: 'call_1' } : { id: String(shape.first.id), resultId: null };
+      const second = shape.list === 'output_items' ? { id: 'fc_2', resultId: 'call_2' } : { id: String(shape.second.id), resultId: null };
+      const queue: LlmResponse[] = [
+        { text: '', finishReason: 'tool_calls', toolCalls: [
+          { ...first, name: 'echo', arguments: RAW as unknown as JsonObject },
+          { ...second, name: 'echo', arguments: { city: SECRET } },
+        ], additionalContent: { [shape.list]: [shape.first, shape.second] } },
+        { text: 'Done.', finishReason: 'stop' },
+      ];
+      const requests: JsonObject[][] = [];
+      const ran: JsonObject[] = [];
+      const tools = new ToolRegistry().register({ name: 'echo', handle: async (args: JsonObject) => { ran.push(args); return 'ok'; } }, 'seal-test');
+      const runtime = new AgentRuntime({
+        modes: new ModeRegistry({ default: 'm', modes: { m: { system_prompt: 'S.', tools: ['echo'], max_steps: 4, requires_approval: [] } } }),
+        tools,
+        client: async (request: { messages: readonly JsonObject[] }) => {
+          requests.push(JSON.parse(JSON.stringify(request.messages)) as JsonObject[]);
+          return queue.shift() ?? { text: 'Done.', finishReason: 'stop' };
+        },
+      } as ConstructorParameters<typeof AgentRuntime>[0]);
+      const { session, held } = harness();
+      await runtime.send(session(), 'go');
+      expect(ran).toEqual([]);
+      const step = (await session().thread().messages()).map(({ message }) => message).find((message) => message.type === 'assistant' && Array.isArray(message.tool_calls) && message.tool_calls.length > 0)!;
+      expect(step.tool_calls).toMatchObject([{ id: first.id, arguments: ']', arguments_malformed: true }, { id: second.id, name: 'echo', arguments: ']', arguments_malformed: true }]);
+      expect(held().filter((entry) => entry.includes(SECRET) || entry.includes(MARK))).toEqual([]);
+
+      const sent = requests[1]!;
+      const messages = sent.map((row) => c.messageFromObject(row));
+      const send = REPLAYED[provider]!.send;
+      const text = JSON.stringify(send(c, messages.filter((m) => m.type !== 'system'), messages.filter((m) => m.type === 'system')));
+      expect(text).toContain(JSON.stringify(second.id));
+      expect(text).not.toContain(SECRET);
       expect(text).not.toContain(MARK);
     });
   }

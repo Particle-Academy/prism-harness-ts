@@ -18,10 +18,9 @@ import {
 
 // A refused call's provider items are sealed IN FULL, through the real store
 // path: an item that names the refused call keeps only its identity keys
-// (type, id, call_id, name, status, tool_use_id) and its argument fields
-// (`arguments`, `input`, `partial_json`, `args`, `parameters`, and a nested
-// `function`'s `name` and `arguments`), each argument field as the string
-// "]". Every other key of it, at any depth, is dropped. An item that names it
+// (type, id, call_id, name, status, tool_use_id) and the argument field its
+// exact type carries (`input` on a tool_use, `arguments` on a function_call)
+// as the string "]". Every other key of it, at any depth, is dropped. An item that names it
 // from inside a wrapper is found and sealed the same way, under any key of
 // the row's additional content. Items naming no refused call are kept byte
 // for byte. Checked in the stored rows, the rows read back, and the next
@@ -134,7 +133,7 @@ describe('a refused call\'s provider items are sealed in full', () => {
       }, (stored, sent, held, ran) => {
         expect(ran).toEqual([['ping', { x: 1 }]]);
         const expected = [
-          { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'echo', arguments: ']', function: { name: 'echo', arguments: ']' } },
+          { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'echo', arguments: ']' },
           usableItem,
           reasoning,
         ];
@@ -161,7 +160,7 @@ describe('a refused call\'s provider items are sealed in full', () => {
       }, (stored, sent, held, ran) => {
         expect(ran).toEqual([['ping', { x: 1 }]]);
         const expected = [
-          { type: 'wrapper', id: 'blk', content: [{ type: 'tool_use', id: 'toolu_1', name: 'echo', input: ']', partial_json: ']' }] },
+          { type: 'wrapper', id: 'blk', content: [{ type: 'tool_use', id: 'toolu_1', name: 'echo', input: ']' }] },
           usableWrapper,
           { type: 'group', id: 'g', items: [[{ type: 'wrapper', inner: { type: 'tool_use', id: 'toolu_1', input: ']' } }]] },
         ];
@@ -192,8 +191,8 @@ describe('a refused call\'s provider items are sealed in full', () => {
         for (const content of [stored.additional_content as JsonObject, sent.additional_content as JsonObject]) {
           expect(content.output_items).toEqual([
             { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'echo', arguments: ']' },
-            { type: 'note', id: 'n1', input: ']' },
-            { id: 'x1', type: 'preview', arguments: ']' },
+            { type: 'note', id: 'n1' },
+            { id: 'x1', type: 'preview' },
             accepted,
           ]);
           expect(content.notes).toBe('call_1');
