@@ -48,8 +48,14 @@ class Store extends MemorySessionStore {
   constructor(private readonly kind: Durability) { super(); }
   override durability(): Durability { return this.kind; }
   hook(match: (key: string) => boolean, run: (key: string) => Promise<void>, skip = 0): void { this.hooks.push({ match, skip, run }); }
+  /**
+   * Session keys whose lock has lapsed on the clock: the next lock on one is
+   * granted at once, as a store whose locks expire after lock_ttl grants it.
+   */
+  readonly lapsed = new Set<string>();
   override async withLock<T>(key: string, callback: () => T | Promise<T>, ttlSeconds = 10, waitSeconds = 5): Promise<T> {
     await fire(this.hooks, key);
+    if (this.lapsed.delete(key)) return await callback();
     return super.withLock(key, callback, ttlSeconds, waitSeconds);
   }
   override async putIfLease(key: string, payload: JsonObject, leaseKey: string, token: string, ttlSeconds: number | null = null): Promise<boolean> {
@@ -121,6 +127,9 @@ const types = (worker: Worker, sessionKey?: string): string[] => worker.events
 /** B takes the session and finishes a turn of its own. */
 async function takeover(w: ReturnType<typeof rig>, b: Worker, scope = 'chat'): Promise<void> {
   w.clock.now += TTL + 5;
+  // A's session lock (lock_ttl TTL) lapsed with its lease: B's new message,
+  // which takes the session lock for its turn, gets it.
+  w.ephemeral.lapsed.add(b.session(scope).key());
   await b.runtime.send(b.session(scope), 'from B');
 }
 

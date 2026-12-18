@@ -955,27 +955,37 @@ export class AgentRuntime {
     context?: RunContext,
     additionalContent: readonly unknown[] = [],
   ): Promise<AgentResponse> {
-    return await this.#resumeLocked(session, prompt, context, (live, stepping) =>
+    return await this.#sessionLocked(session, prompt, context, (live, stepping) =>
       this.#turn(live, prompt, toolNames, context, additionalContent, undefined, stepping));
   }
 
   /**
-   * A turn that resumes a parked root (an empty prompt, no run tree handed
-   * in, and a run tree the parked run began in) runs under the session lock,
-   * as a decision stream does: two resumes of one parked root never overlap,
-   * so the second is held to the tree record the first opened (G-381). Any
-   * other turn runs as before.
+   * A turn of `send()` or `sendStructured()` under the session lock where it
+   * needs one. A new message runs under it for its whole turn, so it waits
+   * for a resume (or a resume for it) instead of running beside it. A turn
+   * that resumes a parked root (an empty prompt, no run tree handed in, and a
+   * run tree the parked run began in) runs under it too, as a decision stream
+   * does: two resumes of one parked root never overlap, so the second is held
+   * to the tree record the first opened (G-381).
    */
-  async #resumeLocked<T>(session: Session, prompt: string, context: RunContext | undefined, turn: (live: Session, stepping: Stepping | undefined) => Promise<T>): Promise<T> {
+  async #sessionLocked<T>(session: Session, prompt: string, context: RunContext | undefined, turn: (live: Session, stepping: Stepping | undefined) => Promise<T>): Promise<T> {
     const observer = this.#observerStepping(context);
-    // The same test the turn uses for a bare context: none (null included) or metadata only.
     const kind = RunTrees.contextKind(context);
-    if (prompt !== '' || (kind !== 'none' && kind !== 'metadata')) return turn(session, observer);
+    // A new message holds the session lock for the whole turn, as a stream
+    // does: it waits up to lock_wait for a turn that holds the session, then
+    // is refused session_locked having called nothing and recorded nothing.
+    // A child the subagent runner starts is admitted by the start gate's own
+    // checks first, so a refused start writes nothing on its session.
+    if (prompt !== '') return kind === 'runner' ? turn(session, observer) : this.#holdingTurnLock(session, (live) => turn(live, { ...observer, locked: true }));
+    // The same test the turn uses for a bare context: none (null included) or metadata only.
+    if (kind !== 'none' && kind !== 'metadata') return turn(session, observer);
 
     // One read of the thread (round 18, A10): the turn's snapshot starts
     // here, so an unlocked resume's turn reuses the read that decided it needs
     // no lock instead of reading the whole thread again. Taking the session
     // lock ends the snapshot (Session.lock), so a locked turn reads afresh.
+    // A resume that takes no lock still never runs beside a new message: each
+    // is refused run_live while the other's run lease is live (takeRunLease).
     return withThreadSnapshots(async () => ((await session.resumedRunTree()) === null
       ? turn(session, observer)
       : this.#holdingTurnLock(session, (live) => turn(live, { ...observer, locked: true }))));
@@ -1231,7 +1241,7 @@ export class AgentRuntime {
     context?: RunContext,
     additionalContent: readonly unknown[] = [],
   ): Promise<StructuredAgentResponse> {
-    const response = await this.#resumeLocked(session, prompt, context, (live, stepping) =>
+    const response = await this.#sessionLocked(session, prompt, context, (live, stepping) =>
       this.#turn(live, prompt, toolNames, context, additionalContent, schema, stepping));
 
     // A run that ended with a document carries it (#loop, checked against the
@@ -1400,6 +1410,8 @@ export class AgentRuntime {
       // A runner start's child lease is nested under the lease of the run
       // that started it (and so on to the root).
       const parentFence = start?.fence ?? null;
+      // Refused run_live while another run on the session holds an unexpired
+      // entry, whatever kind of turn this is (Session.takeRunLease).
       const taken = await session.takeRunLease(runId, holdTtl, clock(), prompt === '' && started === null, clock, parentFence);
       lease = taken;
       const ownFence: RunWriteFence = { session, token: taken, runId, clock, parent: parentFence };

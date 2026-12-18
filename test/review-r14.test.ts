@@ -285,7 +285,7 @@ describe('item 1: a new message and a decision (W1, W2)', () => {
 });
 
 describe('item 1: a supersede while an approved call is running (PR1, PR2)', () => {
-  it('PR2 (round 15): a new message sent while the resolver runs an approved call does NOT wait for it: the call has exactly ONE outcome, its real result, and is never read as replaced', async () => {
+  it('PR2: a new message sent while the resolver runs an approved call WAITS for the resume that holds the session, then runs: the call has exactly ONE outcome, its real result, and is never read as replaced', async () => {
     const r = new Rig();
     const signals = new Signals();
     signals.install();
@@ -305,14 +305,14 @@ describe('item 1: a supersede while an approved call is running (PR1, PR2)', () 
     expect(echoOutcomes(rows, 1)).toEqual(['ran:1']);
     expect(supersededApprovals(rows).has(id!)).toBe(false);
     expect(approvalDecisions(rows).get(id!)).toBe(true);
-    // The new message landed while the call ran (after its started row), and
-    // the real result after it, naming its step.
+    // The new message waited for the resume: its row lands after the call's
+    // started row AND its real result, which names its step.
     const result = rows.findIndex((row) => row.type === 'tool_result' && ((row.tool_results ?? []) as JsonObject[]).some((entry) => entry.result === 'ran:1'));
     const message = rows.findIndex((row) => row.type === 'user' && row.content === NEW_MESSAGE);
     const started = rows.findIndex((row) => Object.hasOwn(row, 'harness_started'));
     expect(started).toBeGreaterThan(-1);
-    expect(started).toBeLessThan(message);
-    expect(result).toBeGreaterThan(message);
+    expect(started).toBeLessThan(result);
+    expect(message).toBeGreaterThan(result);
     expect(rows[result]!.harness_answers_step).toEqual({ position: rows.findIndex((row) => row.type === 'assistant') + 1 });
   });
 
@@ -400,13 +400,13 @@ describe('item 1: new channels', () => {
     expect((await r.rows()).filter((row) => Object.hasOwn(row, 'harness_started'))).toHaveLength(1);
   });
 
-  it('a new message on a session with nothing open takes no session lock (a stream holding it does not block it)', async () => {
+  it('a new message on a session with nothing open takes the session lock once, for its whole turn (a turn holding it makes it wait)', async () => {
     const r = new Rig();
     r.queue.push({ text: 'Hi.', finishReason: 'stop' });
     await r.runtime.send(r.session(), 'Hello');
     const lock = vi.spyOn(Session.prototype, 'lock');
     await r.runtime.send(r.session(), 'Again');
-    expect(lock).not.toHaveBeenCalled();
+    expect(lock).toHaveBeenCalledTimes(1);
   });
 });
 

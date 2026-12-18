@@ -48,6 +48,16 @@ class Store extends MemorySessionStore {
   onRead: (() => Promise<void>) | null = null;
   constructor(private readonly kind: Durability) { super(); }
   override durability(): Durability { return this.kind; }
+  /**
+   * The next lock on this key is granted at once, as a store whose locks
+   * expire grants it once the holder's ttl has run out: a dead worker's
+   * session lock does not keep the reaper out for ever.
+   */
+  lapsed: string | null = null;
+  override async withLock<T>(key: string, callback: () => T | Promise<T>, ttlSeconds?: number, waitSeconds?: number): Promise<T> {
+    if (this.lapsed === key) { this.lapsed = null; return await callback(); }
+    return super.withLock(key, callback, ttlSeconds, waitSeconds);
+  }
   override async get(key: string): Promise<JsonObject | null> {
     const value = await super.get(key);
     const hook = key.endsWith(':ephemeral') ? this.onRead : null;
@@ -244,7 +254,11 @@ describe('G-391.5 the run reaper', () => {
   it('a worker that wakes after it was reaped never overwrites the reaper’s end', async () => {
     const r = new Rig();
     let reaped: string[] = [];
-    r.during = async () => { reaped = verdicts(await r.reaper(LATE, registryOf('expired')).sweep()); };
+    r.during = async () => {
+      // The worker's turn holds the session lock; a dead worker's lapses.
+      r.ephemeral.lapsed = r.session().key();
+      reaped = verdicts(await r.reaper(LATE, registryOf('expired')).sweep());
+    };
     r.queue.push(r.calls('search'), { text: 'Never kept.', finishReason: 'stop' });
     const outcome = await r.runtime.send(r.session(), 'go').then((response) => response.finishReason, code);
 

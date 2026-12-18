@@ -253,14 +253,15 @@ describe('item 1: a superseding write while an approved call runs', () => {
     expect(echoOutcomes(await r.rows(), 3)).toEqual(['ran:3']);
   });
 
-  it('a new message from another run while the call runs: it does not wait on the session lock, writes no replaced denial for the running call, and the call keeps its one result', async () => {
+  it('a new message from another run while the call runs: it waits on the session lock the resume holds and is refused session_locked, writes nothing (no replaced denial for the running call), and the call keeps its one result', async () => {
     const r = new Rig(8, { lock_wait: 1 });
     const [id] = await r.parked();
     await recordApproval(r.session(), id!, true);
     r.duringEcho = async () => { r.during.push(await r.runtime.send(r.session(), NEW_MESSAGE).then(() => 'ran', code)); };
     await r.runtime.send(r.session(), '');
-    expect(r.during).toEqual(['ran']);
+    expect(r.during).toEqual(['session_locked']);
     const rows = await r.rows();
+    expect(rows.some((row) => row.type === 'user' && row.content === NEW_MESSAGE)).toBe(false);
     expect(r.echoed).toEqual([1]);
     expect(echoOutcomes(rows, 1)).toEqual(['ran:1']);
     expect(supersededApprovals(rows).has(id!)).toBe(false);
@@ -301,14 +302,15 @@ describe('item 1: a tool that writes to its OWN session while it runs', () => {
     });
   }
 
-  it('awaits a new message on its own session: it completes (no lock_wait stall, no session_locked)', async () => {
+  it('a turn\'s own session accepts no second turn while it runs: refused session_locked after lock_wait, writing nothing; the call keeps its one result', async () => {
     const r = new Rig(8, { lock_wait: 1 });
     const [id] = await r.parked();
     await recordApproval(r.session(), id!, true);
     r.duringEcho = async () => { r.during.push(await r.runtime.send(r.session(), 'From the tool').then((response) => response.finishReason, code)); };
     await r.runtime.send(r.session(), '');
-    expect(r.during).toEqual(['stop']);
+    expect(r.during).toEqual(['session_locked']);
     expect(echoOutcomes(await r.rows(), 1)).toEqual(['ran:1']);
+    expect((await r.rows()).some((row) => row.type === 'user' && row.content === 'From the tool')).toBe(false);
   });
 
   it('a lock error thrown inside a tool never reaches the model with its text (no internal key)', async () => {

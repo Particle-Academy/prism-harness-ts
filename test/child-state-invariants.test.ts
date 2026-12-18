@@ -226,7 +226,7 @@ class Rig {
   slowed = 0;
   #call = 0;
 
-  constructor() {
+  constructor(config: { lock_wait?: number } = {}) {
     this.modes = new ModeRegistry({
       default: 'lead',
       modes: {
@@ -274,7 +274,7 @@ class Rig {
     }, 'host', 'host_probe');
     this.plans = new Plans({ modes: this.modes, config: { enabled: true }, events: this.events });
     this.runtime = new AgentRuntime({
-      modes: this.modes, tools: this.registry, events: this.events,
+      modes: this.modes, tools: this.registry, events: this.events, config,
       client: async (request: LlmRequest) => {
         if (measuring.getStore() !== true) {
           await this.#wait();
@@ -860,10 +860,12 @@ describe('G-387 round 13: the matrix, extended (item 6) and the mixed repeated r
 // Round 15 (option (i), the write-ahead started row): the host's superseding
 // write is ACCEPTED while the call runs (never refused `session_locked`),
 // and the running call is never denied: it keeps its one real result.
+// A new message takes the session lock for its whole turn: it WAITS for the
+// resume that holds it, then runs after it (never beside it).
 export const EXPECTED_R14: Record<string, Record<string, string>> = {
-  user: { host_record: 'recorded', new_message: 'run_not_permitted', approval: ENDED, outcomes: 'ok', echoed: '1', superseded: 'no', decided: 'approved' },
-  assistant_text: { host_record: 'recorded', new_message: 'run_not_permitted', approval: ENDED, outcomes: 'ok', echoed: '1', superseded: 'no', decided: 'approved' },
-  assistant_tool_step: { host_record: 'recorded', resume: 'parked_elsewhere', new_message: 'run_not_permitted', approval: ENDED, outcomes: 'ok', echoed: '1', superseded: 'no', decided: 'approved' },
+  user: { host_record: 'recorded', new_message: 'waited+ran', approval: ENDED, outcomes: 'ok', echoed: '1', superseded: 'no', decided: 'approved' },
+  assistant_text: { host_record: 'recorded', new_message: 'waited+ran', approval: ENDED, outcomes: 'ok', echoed: '1', superseded: 'no', decided: 'approved' },
+  assistant_tool_step: { host_record: 'recorded', resume: 'parked_elsewhere', new_message: 'waited+ran', approval: ENDED, outcomes: 'ok', echoed: '1', superseded: 'no', decided: 'approved' },
 };
 
 /**
@@ -971,10 +973,10 @@ const acting = new AsyncLocalStorage<string>();
  *                      objects, its requests kept (G-408, P24)
  *   no_session         a user row through a bare Thread on the child's
  *                      store and key: a thread with no session (PHP #2, Z3)
- *   own_session_send   the tool awaits a new message on its own session: refused
- *                      run_not_permitted by the run TREE (the resumed turn
- *                      holds it), never by a lock; the root case is
- *                      review-r15's own-session test
+ *   own_session_send   the tool awaits a new message on its own session:
+ *                      refused session_locked (the resumed turn holds the
+ *                      session lock; lock_wait 0 here), writing nothing; the
+ *                      root case is review-r15's own-session test
  * Measured after, COUNTED: the parked call's outcomes (exactly one, its real
  * result), how often it ran, the host write's answer, and every reader.
  */
@@ -994,13 +996,13 @@ export const EXPECTED_R15: Record<string, Record<string, string>> = {
   forged_ended: { write: 'recorded', outcomes: 'ok', echoed: '1', superseded: 'no', ended: 'no', decided: 'approved', pending: '' },
   junk_copy: { write: 'recorded', outcomes: 'ok', echoed: '1', superseded: 'no', ended: 'no', decided: 'approved', pending: '' },
   no_session: { write: 'recorded', outcomes: 'ok', echoed: '1', superseded: 'no', ended: 'no', decided: 'approved', pending: '' },
-  own_session_send: { write: 'run_not_permitted', outcomes: 'ok', echoed: '1', superseded: 'no', ended: 'no', decided: 'approved', pending: '' },
+  own_session_send: { write: 'session_locked', outcomes: 'ok', echoed: '1', superseded: 'no', ended: 'no', decided: 'approved', pending: '' },
 };
 
 describe('G-387 round 15: the matrix, every superseding write while an approved call runs (the started row)', () => {
   for (const kind of Object.keys(EXPECTED_R15)) {
     it(`a host resumes an approved child; while its call runs: ${kind}`, async () => {
-      const r = new Rig();
+      const r = new Rig({ lock_wait: 0 });
       await r.session().usingMode('lead');
       await r.delegate('First task', () => r.calls([['echo', { n: 1 }]]));
       const parked = (await r.approvals()).pop()!;
@@ -1152,8 +1154,9 @@ describe('G-387 round 16: the matrix, raw denials, forged run ids, forged bindin
  *   user             a host user row
  *   text             a host assistant text row
  *   user_text        a user row and an assistant text row
- *   nested_text      the tool's own send on its session, answered with text
- *   nested_park      the tool's own send, which parks a NEW gated step
+ *   nested_text      the tool's own send on its session: refused session_locked
+ *                    (the turn holds the session lock; lock_wait 0 here)
+ *   nested_park      the same, a send that would park a NEW gated step
  *   forged_run_park  a gated step the tool records under the OUTER run's own
  *                    id: the nested-park stop never trusts a run id
  * Measured: the call ran once with ONE outcome, its real result; EVERY
@@ -1163,7 +1166,7 @@ describe('G-387 round 16: the matrix, raw denials, forged run ids, forged bindin
  */
 export const EXPECTED_R17: Record<string, Record<string, string>> = Object.fromEntries(
   ['user', 'text', 'user_text', 'nested_text', 'nested_park', 'forged_run_park'].flatMap((action) => ['approved', 'ungated'].map((mode) => [`${action}/${mode}`, {
-    write: 'recorded', turn: action === 'nested_park' || action === 'forged_run_park' ? 'parked_elsewhere' : 'stop', ran: '1', outcomes: 'ok', requests: 'valid', replay: 'valid',
+    write: action === 'nested_text' || action === 'nested_park' ? 'session_locked' : 'recorded', turn: action === 'forged_run_park' ? 'parked_elsewhere' : 'stop', ran: '1', outcomes: 'ok', requests: 'valid', replay: 'valid',
   }])),
 );
 
@@ -1188,7 +1191,7 @@ describe('G-387 round 17: the matrix, every concurrent action while a call runs,
   for (const kind of Object.keys(EXPECTED_R17)) {
     it(`root session, ${kind}`, async () => {
       const [action, mode] = kind.split('/') as [string, 'approved' | 'ungated'];
-      const r = new Rig();
+      const r = new Rig({ lock_wait: 0 });
       const session = r.session('r17');
       await session.usingMode('r17');
       const tool = mode === 'approved' ? 'echo' : 'slow';
@@ -1200,11 +1203,9 @@ describe('G-387 round 17: the matrix, every concurrent action while a call runs,
         if (action === 'text') got.write = await thread.record([{ type: 'assistant', content: 'Host note.', tool_calls: [], tool_approval_requests: [] }]).then(() => 'recorded', code);
         if (action === 'user_text') got.write = await thread.record([{ type: 'user', content: 'Host row.' }, { type: 'assistant', content: 'Host answer.', tool_calls: [], tool_approval_requests: [] }]).then(() => 'recorded', code);
         if (action === 'nested_text') {
-          r.queue.unshift({ text: 'Inner answer.', finishReason: 'stop' });
           got.write = await r.runtime.send(r.session('r17'), 'Inner.').then(() => 'recorded', code);
         }
         if (action === 'nested_park') {
-          r.queue.unshift({ text: '', finishReason: 'tool_calls', toolCalls: [{ id: 'inner', name: 'echo', arguments: { n: 9 } }] });
           got.write = await r.runtime.send(r.session('r17'), 'Inner.').then((response) => (response.finishReason === 'awaiting_approval' ? 'recorded' : response.finishReason), code);
         }
         if (action === 'forged_run_park') {

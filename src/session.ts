@@ -938,8 +938,9 @@ export class Session {
    * Keep a run's tree under its OWN durable key (G-381), so starting a run
    * never rewrites the session's durable record (child refs, binding,
    * capabilities a host may change from another process). Written in
-   * beginRun under a store lock on its own key, since send() holds no
-   * session lock and two turns may begin on one session at once. The newest
+   * beginRun under a store lock on its own key, since not every turn holds
+   * the session lock (a runner start, a resume with no tree, a turn whose lock
+   * lapsed) and two turns may begin on one session at once. The newest
    * RUN_HISTORY runs are kept, by an explicit sequence rather than key
    * order, and a run whose approvals the thread is still parked on is never
    * dropped: a resume that keeps failing must not forget the tree it resumes.
@@ -950,8 +951,8 @@ export class Session {
     // pinning a run that parked a moment ago, which has the newest seq.
     const parked = new Set(await this.#parkedRunIds());
     const name = this.#runTreesKey();
-    // Under a lock on that key: send() holds no session lock, and two turns
-    // beginning together on one session must both be kept.
+    // Under a lock on that key: not every turn holds the session lock, and
+    // two turns beginning together on one session must both be kept.
     await this.#durable.withLock(name, async () => {
       const stored = (await this.#durable.get(name)) ?? {};
       const runs: JsonObject = isJsonObject(stored.runs) ? { ...stored.runs } : {};
@@ -1810,9 +1811,11 @@ export class Session {
    * took (holdsRunLease). The run reaper (G-391.5) bumps it to `{ token }`, so
    * a reaped run's next own write is refused.
    *
-   * While any other run's entry is unexpired the lease is LIVE: a new message
-   * joins it (the same token, its own entry), and a resume (`resume`) is
-   * refused with run_live, writing nothing. Once every entry has lapsed (or
+   * While any other run's entry is unexpired the lease is LIVE, and every
+   * turn taking it (a resume, a new message, a subagent start) is refused
+   * with run_live, writing nothing: no turn ever runs beside another run on
+   * the same session. A resume (`resume`) counts its OWN run id too. Once
+   * every entry has lapsed (or
    * after a reaper's bump) the next run takes a NEW token, so every run still
    * holding the old one finds its writes refused.
    */
@@ -1824,10 +1827,10 @@ export class Session {
       // A resume counts its OWN run id too (G-472 F1): an unexpired entry for
       // it is another worker resuming the same parked run right now.
       const live = record === null ? {} : liveRuns(record.runs, now, resume ? null : runId);
-      if (resume && Object.keys(live).length > 0) throw HarnessError.runLive();
-      const token = record !== null && Object.keys(live).length > 0 ? record.token : randomBytes(16).toString('hex');
+      if (Object.keys(live).length > 0) throw HarnessError.runLive();
+      const token = randomBytes(16).toString('hex');
       await this.#mirrorLease(token);
-      return { record: leaseRecord(token, { ...live, [runId]: now + seconds }), value: token };
+      return { record: leaseRecord(token, { [runId]: now + seconds }), value: token };
     }));
     // A subagent child's lease is nested under its parent's (`parent`, the
     // fence of the run that started it): it is held only while every lease

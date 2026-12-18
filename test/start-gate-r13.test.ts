@@ -451,11 +451,13 @@ describe('item 5: a completed start is never undone by its cleanup', () => {
           // One failed read: the settle is retried, nothing is over-charged.
           expect((await next).text).toBe('Next done.');
         } else {
-          // The store failed for the whole cleanup: the start's count hold
-          // could not be settled, so the delegation is over-charged (fail
-          // closed: a budget refusal, never a lost binding), and a new
-          // delegation, once that hold has expired, starts it again.
-          await expect(next).rejects.toMatchObject({ code: 'run_not_permitted' });
+          // The store failed for the whole cleanup: neither the start's run
+          // lease entry nor its count hold could be released, so the next
+          // turn is refused while that entry is live (fail closed: a new
+          // message never runs beside a run the session still holds as live,
+          // never a lost binding), and a new delegation, once the entry and
+          // the hold have expired, starts it again.
+          await expect(next).rejects.toMatchObject({ code: 'run_live' });
           r.queue.length = 0;
           vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 301_000);
           expect(await start(r, via, 'Again')).toBe('completed');

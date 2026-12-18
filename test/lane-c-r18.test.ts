@@ -16,6 +16,7 @@ import {
 } from '../src/index.js';
 import { pendingApprovalIds, unresolvedApprovalIds } from '../src/thread-rows.js';
 import { body, unanswered } from './support/sent-requests.js';
+import { hostDecides } from './support/host-decision.js';
 
 // G-387 round 18, Lane C (BRIEF-R18 A15, A16, A18): the turn's verdict when a
 // NEWER step waits, and the runtime's own step read by identity. Ported from
@@ -42,14 +43,14 @@ class Rig {
   /** Runs inside the model request with this index (0-based), before it answers. */
   duringRequest: Map<number, () => Promise<void>> = new Map();
 
-  constructor() {
+  constructor(config: { lock_wait?: number } = {}) {
     const modes = new ModeRegistry({ default: 'work', modes: { work: { system_prompt: 'Work.', tools: ['echo', 'free'], max_steps: 8, requires_approval: ['echo'] } } });
     const hooked = async (tool: 'echo' | 'free'): Promise<void> => { const hook = this.during[tool]; this.during[tool] = null; if (hook !== null) await hook(); };
     const tools = new ToolRegistry()
       .register({ name: 'echo', handle: async (args: JsonObject) => { this.echoed.push(Number(args.n)); await hooked('echo'); return `ran:${String(args.n)}`; } })
       .register({ name: 'free', handle: async (args: JsonObject) => { this.freed.push(Number(args.n)); await hooked('free'); return `free:${String(args.n)}`; } });
     this.runtime = new AgentRuntime({
-      modes, tools,
+      modes, tools, config,
       client: async (request) => {
         const index = this.requests.length;
         this.requests.push(request);
@@ -86,7 +87,7 @@ describe('A15 / A17: the turn\'s verdict when a NEWER step was approved while it
     r.queue.push(r.calls([['free', { n: 1 }, 'u1'], ['echo', { n: 2 }, 'c2']]));
     r.during.free = async () => {
       await r.session().thread().record([r.hostStep('h9', 'echo', 9, 'apr_h9')]);
-      await recordApproval(r.session(), 'apr_h9', true);
+      await hostDecides(r.session(), 'apr_h9', true);
     };
     const outer = await r.runtime.send(r.session(), 'Go');
     const rows = await r.rows();
@@ -124,7 +125,7 @@ describe('A16 / A18: a newer step with an OPEN call or a DECIDED approval stops 
     r.queue.push(r.calls([['free', { n: 1 }, 'u1']]));
     r.during.free = async () => {
       await r.session().thread().record([r.hostStep('h7', 'echo', 7, 'apr_h7')]);
-      await recordApproval(r.session(), 'apr_h7', true);
+      await hostDecides(r.session(), 'apr_h7', true);
     };
     r.queue.push(r.calls([['free', { n: 2 }, 'u2']]));
     const outcome = await r.runtime.send(r.session(), 'Go').then((response) => response.finishReason, code);
@@ -181,7 +182,7 @@ describe('A20: decidedAwaitingResume, the decided-but-not-resumed state (the ref
     const r = new Rig();
     r.queue.push(r.calls([['free', { n: 1 }, 'u1'], ['echo', { n: 2 }, 'c2']]));
     r.during.free = async () => {
-      for (const id of pendingApprovalIds(await r.rows())) await recordApproval(r.session(), id, true);
+      for (const id of pendingApprovalIds(await r.rows())) await hostDecides(r.session(), id, true);
     };
     const turn = await r.runtime.send(r.session(), 'Go');
 
@@ -323,7 +324,7 @@ describe('A14: a decision, or a concurrent resume, in the window while the turn\
   it('a DENIAL recorded in the window leaves the turn awaiting approval (decided), and the resume records exactly one denial', async () => {
     const r = new Rig();
     r.queue.push(r.calls([['free', { n: 1 }, 'u1'], ['echo', { n: 2 }, 'c2']]));
-    r.during.free = async () => { await recordApproval(r.session(), await ownApproval(r, 'c2'), false, 'not now'); };
+    r.during.free = async () => { await hostDecides(r.session(), await ownApproval(r, 'c2'), false, 'not now'); };
     const turn = await r.runtime.send(r.session(), 'Go');
 
     expect(turn.finishReason).toBe('awaiting_approval');
@@ -338,17 +339,19 @@ describe('A14: a decision, or a concurrent resume, in the window while the turn\
     everyCallAnswered(r);
   });
 
-  it('a concurrent resume in the window is refused run_live while the turn is live; the step stays the turn\'s, and the next resume runs the approved call once', async () => {
-    const r = new Rig();
+  it('a concurrent resume in the window is refused while the turn holds the session (session_locked); the step stays the turn\'s, and the next resume runs the approved call once', async () => {
+    const r = new Rig({ lock_wait: 0 });
     r.queue.push(r.calls([['free', { n: 1 }, 'u1'], ['echo', { n: 2 }, 'c2']]));
     let concurrent = '';
     r.during.free = async () => {
-      await recordApproval(r.session(), await ownApproval(r, 'c2'), true);
+      await hostDecides(r.session(), await ownApproval(r, 'c2'), true);
       concurrent = await r.runtime.send(r.session(), '').then((response) => response.finishReason, code);
     };
     const turn = await r.runtime.send(r.session(), 'Go');
 
-    expect(concurrent).toBe('run_live');
+    // The turn holds the session lock for its whole turn (a new message
+    // does), so the resume is refused at the lock, before the run lease.
+    expect(concurrent).toBe('session_locked');
     expect(r.echoed).toEqual([]);
     expect(turn.finishReason).toBe('awaiting_approval');
     expect(turn.decidedAwaitingResume).toBe(true);
