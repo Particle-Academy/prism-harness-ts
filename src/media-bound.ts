@@ -18,15 +18,15 @@ import { HarnessError } from './errors.js';
  * context window is not a bound when the request carries server tools.
  *
  * The same function, with the same inputs, outputs and refusal codes, as the
- * PHP reference's `MediaInputBound::compute` and the Python port's
- * `media_input_bound`; the `harness-media-bound` corpus pins all three.
+ * PHP reference's `MediaInputBound::compute`, pinned by the
+ * `harness-media-bound` corpus recorded from it.
  *
  * JavaScript has no int/float split, so "an integer" here means a finite
  * number with an integral value; booleans, strings and bigints are refused
  * wherever PHP would refuse a non-number.
  */
 
-/** 2^53 - 1: every product and sum saturates here, identically in all three languages. */
+/** 2^53 - 1: every product and sum saturates here, as in the PHP reference. */
 export const MAX_TOKENS = 9007199254740991;
 
 /** The margin a host count is raised by before it may lower a bound. */
@@ -59,9 +59,9 @@ export interface MediaInputBoundOptions {
   provider: string;
   baseTokens: number;
   serverTools?: boolean;
-  /** Returns MediaUnits or null; anything else, or a throw, is ignored with `media_inspector_failed`. */
+  /** Returns MediaUnits or null, synchronously; anything else (a promise included), or a throw, is ignored with `media_inspector_failed`. */
   inspector?: (part: MediaPart) => unknown;
-  /** Returns a token count or null; anything else, or a throw, is ignored with `input_counter_failed`. */
+  /** Returns a token count or null, synchronously; anything else (a promise included), or a throw, is ignored with `input_counter_failed`. */
   counter?: (part: MediaPart) => unknown;
 }
 
@@ -206,6 +206,22 @@ function positiveUnits(value: unknown): number | null {
   return units >= MAX_TOKENS ? MAX_TOKENS : units;
 }
 
+/**
+ * A promise-like answer from a synchronous hook. It is never awaited, so a
+ * no-op handler is attached: a rejection must not surface as unhandled.
+ */
+function isThenable(value: unknown): boolean {
+  if ((typeof value !== 'object' && typeof value !== 'function') || value === null) return false;
+  const then = (value as { then?: unknown }).then;
+  if (typeof then !== 'function') return false;
+  try {
+    then.call(value, undefined, () => undefined);
+  } catch {
+    // A broken thenable is still not a count.
+  }
+  return true;
+}
+
 /** A count for a request holding a part is never zero: zero is a broken counter, not a free part. */
 function count(value: unknown): number | null {
   return isInteger(value) && value >= 1 && value <= MAX_TOKENS ? value : null;
@@ -264,31 +280,36 @@ export function mediaInputBound(
     } else {
       const candidates: [number, MediaBoundSource][] = [];
       if (inspector !== undefined && inspector !== null) {
-        let reported: unknown;
+        // Every read of what the inspector returned is inside the try: a
+        // throwing getter is a failed inspector, never an escaping error.
+        let measured: number | null = null;
         let failed = false;
         try {
-          reported = inspector(part);
+          const reported = inspector(part);
+          if (isThenable(reported)) {
+            // An answer that has not arrived measures nothing.
+            failed = true;
+          } else if (typeof reported === 'object' && reported !== null && !Array.isArray(reported)) {
+            const value = (reported as MediaUnits)[kind === 'document' ? 'pages' : 'seconds'];
+            if (value !== null && value !== undefined) {
+              measured = positiveUnits(value);
+              if (measured === null) failed = true;
+            }
+          } else if (reported !== null) {
+            failed = true;
+          }
         } catch {
           failed = true;
         }
-        if (failed) {
-          diagnostics.push('media_inspector_failed');
-        } else if (typeof reported === 'object' && reported !== null && !Array.isArray(reported)) {
-          const value = (reported as MediaUnits)[kind === 'document' ? 'pages' : 'seconds'];
-          if (value !== null && value !== undefined) {
-            const measured = positiveUnits(value);
-            if (measured === null) diagnostics.push('media_inspector_failed');
-            else candidates.push([measured, 'inspector']);
-          }
-        } else if (reported !== null) {
-          diagnostics.push('media_inspector_failed');
-        }
+        if (failed) diagnostics.push('media_inspector_failed');
+        else if (measured !== null) candidates.push([measured, 'inspector']);
       }
       const byteKey = BYTE_KEYS[kind];
       const rate = byteKey === undefined ? null : settings.ints[byteKey];
       if (rate !== null && part.transport === 'inline' && isInteger(part.bytes) && part.bytes >= 0) {
         // Never zero: a provider may still bill a part we measured as empty.
-        candidates.push([Math.max(1, ceilDiv(part.bytes, rate)), 'bytes']);
+        const fromBytes = Math.max(1, ceilDiv(part.bytes, rate));
+        candidates.push([fromBytes >= MAX_TOKENS ? MAX_TOKENS : fromBytes, 'bytes']);
       }
       const cap = settings.ints[CAP_KEYS[kind]];
       if (cap !== null) candidates.push([cap, 'provider_cap']);
@@ -321,7 +342,8 @@ export function mediaInputBound(
     if (settings.countPolicy === 'provider' && counter !== undefined && counter !== null && !serverTools) {
       let counted: number | null;
       try {
-        counted = count(counter(part));
+        const answer = counter(part);
+        counted = isThenable(answer) ? null : count(answer);
       } catch {
         counted = null;
       }
