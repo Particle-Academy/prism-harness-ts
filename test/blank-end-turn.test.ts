@@ -311,8 +311,8 @@ describe('a blank end_turn is continued, bounded, and never read as success', ()
   });
 
   // Cancel is read FIRST, before the bound and the step budget, as G-391.4's
-  // continue step reads it. On this base the cancel is the run tree ledger's
-  // (a host's RunContext); the run ends as a cancelled ledger ends any step
+  // continue step reads it. Here the cancel is the run tree ledger's (a
+  // host's RunContext); the run ends as a cancelled ledger ends any step
   // today: budget_exhausted, stoppedBecause and stop code `cancelled`.
   it.each(['send', 'streamSteps'])('lets a cancel that lands during the blank step win: no continuation, and the end reads as the cancel (%s)', async (path) => {
     const { session } = await rig();
@@ -342,27 +342,57 @@ describe('a blank end_turn is continued, bounded, and never read as success', ()
   });
 
   // A person's durable cancel (G-285: session.cancel(runId), from another
-  // session object) is not on this base. Once prism-harness-ts#111 merges,
-  // the run's end reads it as run_cancelled with run.cancelled, and this test
-  // is unskipped.
-  it.skip('ends run_cancelled when a person cancels from another session during the blank step (SKIPPED: needs G-285 durable cancel, prism-harness-ts#111)', async () => {
-    const { session, harness } = await rig();
-    const script = queue([BLANK, text()], (index) => {
-      if (index === 1) {
-        void (async () => {
+  // session object): the run's end reads it as run_cancelled.
+  // Both paths: a structured turn takes no late-input step, so only the
+  // blank-step cancel read itself sees the durable flag there.
+  it.each(['send', 'sendStructured'])('ends run_cancelled when a person cancels from another session during the blank step (%s)', async (path) => {
+    const ephemeral = new MemorySessionStore();
+    const durable = new DurableMemoryStore();
+    const seen: HarnessEvent[] = [];
+    const events = new HarnessEvents();
+    events.listen((event) => { seen.push(event); });
+    const requests: LlmRequest[] = [];
+    let cancelled: string | null = null;
+    const replies = [BLANK, text()];
+    const runtime = new AgentRuntime({
+      modes: modes(),
+      tools: new ToolRegistry().register({ name: 'lookup', handle: () => 'Paris is 18C and sunny.' }),
+      events,
+      client: async (request) => {
+        requests.push(request);
+        if (requests.length === 1) {
+          // The person's cancel, from another Session object, lands while the
+          // blank step is in flight, before the step's end is read.
           const web = await sessionOf(harness);
           const run = await web.run();
-          await (web as unknown as { cancel(runId: string): Promise<string> }).cancel(run!.id);
-        })();
-      }
+          cancelled = await web.cancel(run!.id);
+        }
+        const reply = replies.shift();
+        if (reply === undefined) throw new Error(`No reply queued for request ${requests.length}`);
+
+        return reply;
+      },
     });
-    const { runtime, seen } = world(script);
+    const harness = new PrismHarness({
+      drivers: { memory: () => ephemeral, durable: () => durable },
+      stores: { ephemeral: 'memory', durable: 'durable' },
+      runtime,
+    });
+    const session = await sessionOf(harness);
 
-    const refused = await runtime.send(session, 'Hello?').catch((error: unknown) => error);
+    const schema: JsonObject = { name: 'answer', type: 'object', properties: { ok: { type: 'boolean' } }, required: ['ok'] };
+    const refused = await (path === 'send' ? runtime.send(session, 'Hello?') : runtime.sendStructured(session, 'Hello?', schema))
+      .catch((error: unknown) => error);
 
+    expect(cancelled).toBe('ok');
+    expect(refused).toBeInstanceOf(HarnessError);
     expect((refused as HarnessError).code).toBe('run_cancelled');
-    expect(script.requests).toHaveLength(1);
+    expect(requests).toHaveLength(1);
     expect(ofType(seen, 'run.continued')).toHaveLength(0);
+    expect(ofType(seen, 'run.cancelled')).toHaveLength(1);
+    expect(ofType(seen, 'run.finished')).toHaveLength(0);
+    const stored = await rows(session);
+    expect(stored.filter((row) => row[BlankTurns.ROW_ORIGIN] === 'harness')).toHaveLength(0);
   });
 
   it.each([
@@ -745,7 +775,11 @@ describe('the projection: a blank turn is sent as the fixed placeholder', () => 
 
     const sent = script.requests[0]!.messages;
     expect(sent[1]).toEqual({ type: 'assistant', content: 'my real words', tool_calls: [], additional_content: {}, tool_approval_requests: [] });
-    expect(sent[2]).toMatchObject({ type: 'assistant', content: '' });
+    // The empty host row with no call is read as no row and never sent, as
+    // the PHP reference reads it (main's copied-call reading): the next row
+    // sent is the user's. Either way it is never projected.
+    expect(sent[2]).toEqual({ type: 'user', content: 'Again?' });
+    expect(sent).toHaveLength(3);
     expect(JSON.stringify(sent)).not.toContain('(no reply)');
   });
 });
@@ -755,6 +789,60 @@ describe('the projection: a blank turn is sent as the fixed placeholder', () => 
 // in between (a host, a tool's own send, another run) is never superseded by
 // the harness's continuation: nothing is written, and the loop's own gate
 // (a newer paused step waits on approval) decides.
+// The continuation is one of the run's OWN rows: written through the run
+// lease's write fence, as every run-own row is. A run whose lease another
+// worker (or the run reaper) took between the blank row and the continuation
+// writes no continuation, sends nothing more and fails session_lock_lost.
+describe('the continuation is fenced by the run lease', () => {
+  it.each(['send', 'streamSteps'])('writes no continuation and sends nothing when the lease is taken over after the blank row (%s)', async (path) => {
+    const ephemeral = new MemorySessionStore();
+    let armed = true;
+    let session: Session | null = null;
+    const stores: MemorySessionStore[] = [ephemeral];
+    // Another worker taking the session: a new lease token, in the record and its mirror.
+    const takeOver = async (): Promise<void> => {
+      for (const store of stores) {
+        for (const name of [`${session!.key()}:lease`, `${session!.key()}:lease-mirror`]) {
+          const held = await store.get(name);
+          if (held !== null) await store.put(name, { ...held, token: 'f'.repeat(32) });
+        }
+      }
+    };
+    const durable = new (class extends DurableMemoryStore {
+      override async put(key: string, payload: JsonObject, ttl?: number | null): Promise<void> {
+        await super.put(key, payload, ttl);
+        // Right after the blank row is stored, before the continuation.
+        if (armed && key.endsWith(':thread') && JSON.stringify(payload).includes(`"${BlankTurns.ROW_BLANK}":true`)) {
+          armed = false;
+          await takeOver();
+        }
+      }
+    })();
+    stores.push(durable);
+    const harness = new PrismHarness({
+      drivers: { memory: () => ephemeral, durable: () => durable },
+      stores: { ephemeral: 'memory', durable: 'durable' },
+    });
+    session = await sessionOf(harness);
+    const script = queue([BLANK, text()]);
+    const { runtime, seen } = world(script);
+
+    const refused = await (path === 'send'
+      ? runtime.send(session, 'Hello?')
+      : drain(runtime.streamSteps(session, 'Hello?'))).catch((error: unknown) => error);
+
+    expect(armed).toBe(false);
+    expect(refused).toBeInstanceOf(HarnessError);
+    expect((refused as HarnessError).code).toBe('session_lock_lost');
+    expect(script.requests).toHaveLength(1);
+    expect(ofType(seen, 'run.continued')).toHaveLength(0);
+    const stored = await rows(session);
+    expect(stored.filter((row) => row[BlankTurns.ROW_BLANK] === true)).toHaveLength(1);
+    expect(stored.filter((row) => row[BlankTurns.ROW_ORIGIN] === 'harness')).toHaveLength(0);
+    expect(stored.some((row) => row.type === 'user' && row.content === BlankTurns.DEFAULT_TEXT)).toBe(false);
+  });
+});
+
 describe('a step parked between the blank row and the continuation', () => {
   it('is never superseded or denied by the continuation', async () => {
     const { session } = await rig();

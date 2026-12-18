@@ -16,6 +16,14 @@ const CONTROL_ESCAPES: Readonly<Record<string, string>> = {
 };
 
 /**
+ * What a record holds in place of unusable arguments (round 18, thr-0055; the
+ * reference's ToolCall::UNUSABLE_ARGUMENTS_RECORD, spelled the same): text
+ * that no repair or appended text can turn into valid JSON, so a record read
+ * back is refused, never run. The raw text the model sent is never stored.
+ */
+export const UNUSABLE_ARGUMENTS_RECORD = ']';
+
+/**
  * A tool call's arguments as a map of named values, or null when they are
  * unusable. This package has no dependency on prism core, so this is core's
  * classification, spelled the same way in each language.
@@ -131,7 +139,7 @@ function isIntegerKey(key: string): boolean {
  * left as it is, so that the decode refuses it: a control character outside a
  * string, or straight after a backslash, has no value it can be repaired to.
  */
-function escapeControlCharactersInStrings(json: string): string {
+export function escapeControlCharactersInStrings(json: string): string {
   let result = '';
   let inString = false;
   let escaped = false;
@@ -160,3 +168,6 @@ function escapeControlCharactersInStrings(json: string): string {
 
   return result;
 }
+
+/** @internal */
+export { phpArgumentsJson } from './php-json.js';

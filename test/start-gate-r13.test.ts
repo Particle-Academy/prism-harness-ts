@@ -22,7 +22,7 @@ import {
 } from '../src/index.js';
 import { endedByStart, REPEATED_CALL_ID, REPEATED_CALL_ID_RESULT } from '../src/thread-rows.js';
 import { approvalDecisions, pendingApprovalCalls } from '../src/plans/thread.js';
-import { recordingInRun } from '../src/thread.js';
+import { recordingInRunLeased } from './support/run-own-rows.js';
 
 // G-387 round 13: the round-12 review findings, at the public seams (the
 // subagent TOOL inside a parent turn, SubagentRunner.run, send,
@@ -883,13 +883,13 @@ describe('DECISION B: a superseded parked step denies its open calls once', () =
     const r = new Rig();
     const { root, approvals, runId } = await parkedOn(r, 'b-inrun');
     // As the runtime records its own rows for that run.
-    await recordingInRun(runId, () => root.thread().record([{ type: 'assistant', content: 'The own answer.', tool_calls: [], tool_approval_requests: [] }], runId));
+    await recordingInRunLeased(root, runId, () => root.thread().record([{ type: 'assistant', content: 'The own answer.', tool_calls: [], tool_approval_requests: [] }], runId));
     const rows = (await root.thread().messages()).map((entry) => entry.message);
     expect(rows.some((row) => Object.hasOwn(row, 'harness_superseded'))).toBe(false);
     expect(approvals).toHaveLength(2);
     // A row WITH tool calls supersedes it even inside the run (a fresh step).
     const other = await parkedOn(r, 'b-inrun-calls');
-    await recordingInRun(other.runId, () => other.root.thread().record([{ type: 'assistant', content: '', tool_calls: [{ id: 'x', name: 'free', arguments: {} }], tool_approval_requests: [] }], other.runId));
+    await recordingInRunLeased(other.root, other.runId, () => other.root.thread().record([{ type: 'assistant', content: '', tool_calls: [{ id: 'x', name: 'free', arguments: {} }], tool_approval_requests: [] }], other.runId));
     const marked = (await other.root.thread().messages()).map((entry) => entry.message).filter((row) => Object.hasOwn(row, 'harness_superseded'));
     expect(marked.map((row) => row.harness_superseded)).toEqual([{ approval_ids: other.approvals }]);
   });
@@ -897,7 +897,7 @@ describe('DECISION B: a superseded parked step denies its open calls once', () =
   it('the in-run scope is the RUNTIME’s: a run id inside another run’s scope is outside', async () => {
     const r = new Rig();
     const { root, approvals, runId } = await parkedOn(r, 'b-otherrun');
-    await recordingInRun('another-run', () => root.thread().record([{ type: 'assistant', content: 'Forged.', tool_calls: [], tool_approval_requests: [] }], runId));
+    await recordingInRunLeased(root, 'another-run', () => root.thread().record([{ type: 'assistant', content: 'Forged.', tool_calls: [], tool_approval_requests: [] }], runId));
     const marked = (await root.thread().messages()).map((entry) => entry.message).filter((row) => Object.hasOwn(row, 'harness_superseded'));
     expect(marked.map((row) => row.harness_superseded)).toEqual([{ approval_ids: approvals }]);
   });
@@ -945,9 +945,9 @@ describe('release-line alignment', () => {
       { type: 'assistant', content: '', tool_calls: [{ id: 'c1', name: 'echo', arguments: { n: 1 } }, { id: 'c2', name: 'echo', arguments: { n: 2 } }], additional_content: {}, tool_approval_requests: [{ approval_id: 'apr_1', tool_call_id: 'c1', arguments_format: 1 }, { approval_id: 'apr_2', tool_call_id: 'c2', arguments_format: 1 }] },
     ], 'run-step');
     // Run R2 records a result for c1 (as the runtime would, inside R2).
-    await recordingInRun('run-r2', () => root.thread().record([{ type: 'tool_result', tool_results: [{ tool_call_id: 'c1', tool_name: 'echo', args: { n: 1 }, result: 'ok', tool_call_result_id: null, artifacts: [] }], tool_approval_responses: [] }], 'run-r2'));
+    await recordingInRunLeased(root, 'run-r2', () => root.thread().record([{ type: 'tool_result', tool_results: [{ tool_call_id: 'c1', tool_name: 'echo', args: { n: 1 }, result: 'ok', tool_call_result_id: null, artifacts: [] }], tool_approval_responses: [] }], 'run-r2'));
     // R2's own text row: R2 owns the step, so nothing is denied.
-    await recordingInRun('run-r2', () => root.thread().record([{ type: 'assistant', content: 'R2 answers.', tool_calls: [], tool_approval_requests: [] }], 'run-r2'));
+    await recordingInRunLeased(root, 'run-r2', () => root.thread().record([{ type: 'assistant', content: 'R2 answers.', tool_calls: [], tool_approval_requests: [] }], 'run-r2'));
     expect((await root.thread().messages()).some((entry) => Object.hasOwn(entry.message, 'harness_superseded'))).toBe(false);
 
     // The same, but the text row comes from a run that owns nothing of it: c2 is denied once.
@@ -957,8 +957,8 @@ describe('release-line alignment', () => {
       { type: 'user', content: 'Go' },
       { type: 'assistant', content: '', tool_calls: [{ id: 'c1', name: 'echo', arguments: { n: 1 } }, { id: 'c2', name: 'echo', arguments: { n: 2 } }], additional_content: {}, tool_approval_requests: [{ approval_id: 'apr_1', tool_call_id: 'c1', arguments_format: 1 }, { approval_id: 'apr_2', tool_call_id: 'c2', arguments_format: 1 }] },
     ], 'run-step');
-    await recordingInRun('run-r2', () => other.thread().record([{ type: 'tool_result', tool_results: [{ tool_call_id: 'c1', tool_name: 'echo', args: { n: 1 }, result: 'ok', tool_call_result_id: null, artifacts: [] }], tool_approval_responses: [] }], 'run-r2'));
-    await recordingInRun('run-r3', () => other.thread().record([{ type: 'assistant', content: 'R3 answers.', tool_calls: [], tool_approval_requests: [] }], 'run-r3'));
+    await recordingInRunLeased(other, 'run-r2', () => other.thread().record([{ type: 'tool_result', tool_results: [{ tool_call_id: 'c1', tool_name: 'echo', args: { n: 1 }, result: 'ok', tool_call_result_id: null, artifacts: [] }], tool_approval_responses: [] }], 'run-r2'));
+    await recordingInRunLeased(other, 'run-r3', () => other.thread().record([{ type: 'assistant', content: 'R3 answers.', tool_calls: [], tool_approval_requests: [] }], 'run-r3'));
     const marked = (await other.thread().messages()).map((entry) => entry.message).filter((row) => Object.hasOwn(row, 'harness_superseded'));
     expect(marked.map((row) => [(row.tool_results as JsonObject[]).map((entry) => [entry.tool_call_id, entry.result]), row.harness_superseded])).toEqual([[[['c2', REPLACED]], { approval_ids: ['apr_2'] }]]);
   });
@@ -1012,7 +1012,8 @@ describe('DECISION B on an append-log thread (the file store)', () => {
     const directory = await mkdtemp(join(tmpdir(), 'prism-harness-decision-b-'));
     const store = new FileSessionStore(directory);
     const step: JsonObject = { type: 'assistant', content: '', tool_calls: [{ id: 'c1', name: 'echo', arguments: { n: 1 } }, { id: 'c2', name: 'free', arguments: {} }], additional_content: {}, tool_approval_requests: [{ approval_id: 'apr_1', tool_call_id: 'c1', arguments_format: 1 }] };
-    await new Thread(store, 'b:thread').record([{ type: 'user', content: 'Go' }, step], 'run-1');
+    // G-493: a parking step needs an offer to ask; this bare thread is given one that serves every tool.
+    await new Thread(store, 'b:thread', undefined, async (names) => new Set(names)).record([{ type: 'user', content: 'Go' }, step], 'run-1');
     await new Thread(store, 'b:thread').record([{ type: 'tool_result', tool_results: [{ tool_call_id: 'c2', tool_name: 'free', args: {}, result: 'free ok', tool_call_result_id: null, artifacts: [] }], tool_approval_responses: [] }], 'run-1');
     await new Thread(store, 'b:thread').record([{ type: 'system', content: 'Note.' }]);
     await new Thread(store, 'b:thread').record([{ type: 'user', content: 'Later.' }]);
