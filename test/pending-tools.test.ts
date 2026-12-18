@@ -1603,3 +1603,61 @@ describe('a resumed turn and the session lock', () => {
     expect(warned).not.toHaveBeenCalled();
   });
 });
+
+describe('a pending call written by a run that lost its lease', () => {
+  /** Another worker takes the session over, as the reaper does: every copy of the lease's token changes. */
+  const takeOver = async (r: Rig): Promise<void> => {
+    const key = r.session().key();
+    for (const store of [r.durable, r.ephemeral]) {
+      for (const name of [`${key}:lease`, `${key}:lease-mirror`]) {
+        const lease = await store.get(name);
+        if (lease !== null) await store.put(name, { ...lease, token: 'f'.repeat(32) });
+      }
+    }
+  };
+
+  it('writes no record, never starts the outside job, and leaves the session free for the next turn', async () => {
+    const r = new Rig();
+    r.queue.push(r.calls(['write_doc', 'call_w']));
+    const pendingKey = `${r.session().key()}:pending-tools`;
+    let taken = false;
+    r.durable.beforeLock = async (key) => {
+      if (taken || key !== pendingKey) return;
+      taken = true;
+      await takeOver(r);
+    };
+
+    expect(await code(r.runtime.send(r.session(), 'Write the report'))).toBe('session_lock_lost');
+    r.durable.beforeLock = null;
+
+    expect(taken).toBe(true);
+    expect(r.starts).toBe(0);
+    expect(await r.durable.get(pendingKey)).toBeNull();
+    expect(await r.session().pendingTools()).toEqual([]);
+    // Not blocked: the next turn runs.
+    r.queue.length = 0;
+    expect((await r.runtime.send(r.session(), 'Next')).finishReason).toBe('stop');
+  });
+
+  it('a run that lost its lease after the job started does not hold the step', async () => {
+    const r = new Rig();
+    r.queue.push(r.calls(['write_doc', 'call_w']));
+    const pendingKey = `${r.session().key()}:pending-tools`;
+    let locks = 0;
+    r.durable.beforeLock = async (key) => {
+      if (key !== pendingKey) return;
+      locks += 1;
+      // The second lock on the record is the step's hold.
+      if (locks === 2) await takeOver(r);
+    };
+
+    expect(await code(r.runtime.send(r.session(), 'Write the report'))).toBe('session_lock_lost');
+    r.durable.beforeLock = null;
+
+    expect(r.starts).toBe(1);
+    const record = await r.durable.get(pendingKey);
+    // Its hold was never written: no step position, no resume context.
+    expect(record?.step_position).toBeUndefined();
+    expect(record?.resume).toBeUndefined();
+  });
+});
