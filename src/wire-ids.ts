@@ -33,7 +33,9 @@ import type { JsonObject, JsonValue } from './json.js';
  * Provider content replayed from storage follows its call: a `tool_use`
  * block, and a Responses `function_call` item (its id and call_id), is sent
  * under the wire ids of the call it carries; an approval request names its
- * call's wire id.
+ * call's wire id. Such content holding no call of its row is named as a call
+ * is, a result naming it answers it, and it counts when finding the ids that
+ * repeat in the request, with its own name and arguments.
  *
  * Only the request changes. The rows given are never modified (a row that
  * changes is a new object), the rows as stored keep the original ids, and an
@@ -74,7 +76,8 @@ export function withWireIds(rows: readonly JsonObject[]): JsonObject[] {
     if (row.type === 'assistant') {
       const calls = Array.isArray(row.tool_calls) ? row.tool_calls : [];
       const named = calls.filter((call): call is JsonObject => isObject(call) && typeof call.id === 'string');
-      if (named.length === 0) return row;
+      const stored = storedWithoutCall(row, named);
+      if (named.length === 0 && stored.length === 0) return row;
       if (ended) {
         closeTurn();
         turn = [];
@@ -92,11 +95,18 @@ export function withWireIds(rows: readonly JsonObject[]): JsonObject[] {
         if (wire === call.id && wireResult === resultId) return call;
         return { ...call, id: wire, ...(resultId === null ? {} : { result_id: wireResult }) };
       });
-      turn.push(...own);
+      // Stored provider content holding no call is named as a call is, and
+      // a result naming it answers it.
+      const held = stored.map((entry): TurnCall => {
+        const wire = claim(entry.id);
+        const wireResult = entry.resultId === null ? null : entry.resultId === entry.id ? wire : claim(entry.resultId);
+        return { id: entry.id, resultId: entry.resultId, wire, wireResult, name: entry.name, argumentsKey: entry.argumentsKey, repeats: repeated.ids.has(entry.id) || (entry.resultId !== null && repeated.resultIds.has(entry.resultId)) };
+      });
+      turn.push(...own, ...held);
 
-      const changed = own.some((call) => call.wire !== call.id || call.wireResult !== call.resultId);
+      const changed = [...own, ...held].some((call) => call.wire !== call.id || call.wireResult !== call.resultId);
       if (!changed) return row;
-      const next: JsonObject = { ...row, tool_calls: sentCalls };
+      const next: JsonObject = Array.isArray(row.tool_calls) ? { ...row, tool_calls: sentCalls } : { ...row };
       if (Array.isArray(row.tool_approval_requests)) {
         next.tool_approval_requests = row.tool_approval_requests.map((request) => {
           if (!isObject(request) || typeof request.tool_call_id !== 'string') return request;
@@ -104,7 +114,7 @@ export function withWireIds(rows: readonly JsonObject[]): JsonObject[] {
           return call === undefined || call.wire === call.id ? request : { ...request, tool_call_id: call.wire };
         });
       }
-      if (isObject(row.additional_content)) next.additional_content = withReplayedIds(row.additional_content, own);
+      if (isObject(row.additional_content)) next.additional_content = withStoredIds(withReplayedIds(row.additional_content, own), stored, held);
       return next;
     }
 
@@ -163,13 +173,17 @@ export function assertNoContradiction(rows: readonly JsonObject[]): void {
   const repeated = repeatedCallIds(rows);
   let calls: (TurnCall & { taken: boolean })[] = [];
   for (const row of rows) {
-    if (row.type === 'assistant' && Array.isArray(row.tool_calls)) {
-      const named = row.tool_calls.filter((call): call is JsonObject => isObject(call) && typeof call.id === 'string');
-      if (named.length === 0) continue;
-      calls = named.map((call) => {
-        const resultId = typeof call.result_id === 'string' ? call.result_id : null;
-        return { id: call.id as string, resultId, wire: '', wireResult: null, name: typeof call.name === 'string' ? call.name : null, argumentsKey: call.arguments_malformed === true ? null : canonicalKey(call.arguments), repeats: repeated.ids.has(call.id as string) || (resultId !== null && repeated.resultIds.has(resultId)), taken: false };
-      });
+    if (row.type === 'assistant') {
+      const named = (Array.isArray(row.tool_calls) ? row.tool_calls : []).filter((call): call is JsonObject => isObject(call) && typeof call.id === 'string');
+      const stored = storedWithoutCall(row, named);
+      if (named.length === 0 && stored.length === 0) continue;
+      calls = [
+        ...named.map((call) => {
+          const resultId = typeof call.result_id === 'string' ? call.result_id : null;
+          return { id: call.id as string, resultId, wire: '', wireResult: null, name: typeof call.name === 'string' ? call.name : null, argumentsKey: call.arguments_malformed === true ? null : canonicalKey(call.arguments), repeats: repeated.ids.has(call.id as string) || (resultId !== null && repeated.resultIds.has(resultId)), taken: false };
+        }),
+        ...stored.map((entry) => ({ id: entry.id, resultId: entry.resultId, wire: '', wireResult: null, name: entry.name, argumentsKey: entry.argumentsKey, repeats: repeated.ids.has(entry.id) || (entry.resultId !== null && repeated.resultIds.has(entry.resultId)), taken: false })),
+      ];
       continue;
     }
     if (row.type !== 'tool_result' || !Array.isArray(row.tool_results)) continue;
@@ -212,14 +226,82 @@ function repeatedCallIds(rows: readonly JsonObject[]): { ids: Set<string>; resul
     seen[kind].add(id);
   };
   for (const row of rows) {
-    if (row.type !== 'assistant' || !Array.isArray(row.tool_calls)) continue;
-    for (const call of row.tool_calls) {
-      if (!isObject(call) || typeof call.id !== 'string') continue;
-      count('ids', call.id);
+    if (row.type !== 'assistant') continue;
+    const calls = (Array.isArray(row.tool_calls) ? row.tool_calls : []).filter((call): call is JsonObject => isObject(call) && typeof call.id === 'string');
+    for (const call of calls) {
+      count('ids', call.id as string);
       if (typeof call.result_id === 'string') count('resultIds', call.result_id);
+    }
+    // Stored provider content holding no call counts by its id and call_id.
+    for (const entry of storedWithoutCall(row, calls)) {
+      count('ids', entry.id);
+      if (entry.resultId !== null) count('resultIds', entry.resultId);
     }
   }
   return repeated;
+}
+
+/** A replayed `tool_use` block or `function_call` item that holds no call of its row. */
+interface StoredEntry {
+  list: 'content_blocks' | 'output_items';
+  /** Its position in that list. */
+  at: number;
+  id: string;
+  /** A Responses item's call_id, or null. */
+  resultId: string | null;
+  name: string | null;
+  argumentsKey: string | null;
+}
+
+/**
+ * The provider content a row replays that holds no call of the row: the
+ * n-th `tool_use` block (or `function_call` item) with an id holds the n-th
+ * call with that id (withReplayedIds()); one past the row's calls with its
+ * id holds none.
+ */
+function storedWithoutCall(row: JsonObject, calls: readonly JsonObject[]): StoredEntry[] {
+  if (!isObject(row.additional_content)) return [];
+  const out: StoredEntry[] = [];
+  for (const [list, type] of [['content_blocks', 'tool_use'], ['output_items', 'function_call']] as const) {
+    const items = row.additional_content[list];
+    if (!Array.isArray(items)) continue;
+    const seen = new Map<string, number>();
+    items.forEach((item, at) => {
+      if (!isObject(item) || item.type !== type || typeof item.id !== 'string' || item.id === '') return;
+      const index = seen.get(item.id) ?? 0;
+      seen.set(item.id, index + 1);
+      if (calls.filter((call) => call.id === item.id).length > index) return;
+      const input = type === 'tool_use' ? item.input : parsedArguments(item.arguments);
+      out.push({ list, at, id: item.id, resultId: type === 'function_call' && typeof item.call_id === 'string' && item.call_id !== '' ? item.call_id : null, name: typeof item.name === 'string' ? item.name : null, argumentsKey: canonicalKey(input) });
+    });
+  }
+  return out;
+}
+
+/** A Responses item's arguments (a JSON text) read as a map, or undefined. */
+function parsedArguments(value: JsonValue | undefined): JsonValue | undefined {
+  if (isObject(value)) return value;
+  if (typeof value !== 'string') return undefined;
+  try {
+    return JSON.parse(value) as JsonValue;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The stored content holding no call, named by its wire ids. */
+function withStoredIds(additional: JsonObject, stored: readonly StoredEntry[], held: readonly TurnCall[]): JsonObject {
+  if (stored.length === 0) return additional;
+  const next: JsonObject = { ...additional };
+  stored.forEach((entry, k) => {
+    const call = held[k]!;
+    if (call.wire === entry.id && call.wireResult === entry.resultId) return;
+    const list = [...(next[entry.list] as JsonValue[])];
+    const item = list[entry.at] as JsonObject;
+    list[entry.at] = { ...item, id: call.wire, ...(entry.resultId === null ? {} : { call_id: call.wireResult }) };
+    next[entry.list] = list;
+  });
+  return next;
 }
 
 /**
