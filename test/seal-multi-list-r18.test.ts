@@ -8,8 +8,9 @@ import { MemorySessionStore, PrismHarness, type Durability, type JsonObject, typ
 // IDENTITY BEATS THE LABEL for a refused call: an item in those three lists
 // whose call_id or id equals its id or its result id (crossed too; a usable
 // call is owned only uncrossed) is sealed whatever its type says; on a call item every argument
-// field is sealed. A custom tool item naming no refused call, a null field,
-// and any list other than the three are kept as written. Offline.
+// field is sealed. A custom tool item naming no refused call and a null field
+// are kept as written; under any other key, only an object naming a refused
+// call is sealed. Offline.
 
 const network = vi.fn(() => { throw new Error('A test tried to use the network.'); });
 beforeEach(() => { vi.stubGlobal('fetch', network); });
@@ -131,18 +132,18 @@ describe('one call in several lists, and identity before the label (G-472, G-494
     });
   });
 
-  it('the boundary: the three lists are sealed, and any other key a host puts in additional_content (a raw provider response) is stored byte for byte', async () => {
-    // G-506 (next minor) seals recursively; until then additional_content
-    // beyond output_items, content_blocks and tool_calls is persisted exactly
-    // as supplied, which the README and CHANGELOG say.
-    const rawResponse = { output: [{ type: 'function_call', id: 'fc_1', call_id: 'call_1', arguments: RAW }] };
+  it('the boundary: under any other key a host puts in additional_content (a raw provider response), an object naming a refused call is sealed and everything else is stored byte for byte', async () => {
+    const rawResponse = { output: [{ type: 'function_call', id: 'fc_1', call_id: 'call_1', arguments: RAW, raw_text: RAW }], usage: { total: 3 } };
+    const note = { text: `quoted: ${RAW}` };
     const content = await stored([call('fc_1', 'call_1', RAW)], {
       output_items: [{ type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'echo', arguments: RAW }],
       raw_response: rawResponse,
+      note,
     });
     expect(content).toEqual({
       output_items: [{ type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'echo', arguments: ']' }],
-      raw_response: rawResponse,
+      raw_response: { output: [{ type: 'function_call', id: 'fc_1', call_id: 'call_1', arguments: ']' }], usage: { total: 3 } },
+      note,
     });
   });
 });

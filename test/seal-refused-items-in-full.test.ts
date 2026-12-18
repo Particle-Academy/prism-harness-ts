@@ -17,14 +17,15 @@ import {
 } from '../src/index.js';
 
 // A refused call's provider items are sealed IN FULL, through the real store
-// path: every argument field (`arguments`, `input`, `partial_json`, `args`,
-// `parameters`) at any depth inside an item that names the refused call is
-// "]" — a nested item inside it, a nested `function.arguments`, an argument
-// field kept under another key — and the item is otherwise stored exactly as
-// written, nothing added. An item that names it from inside a wrapper is found
-// and sealed the same way, in each of the three item lists. Items naming no
-// refused call are kept byte for byte. Checked in the stored rows, the rows
-// read back, and the next request. Offline.
+// path: an item that names the refused call keeps only its identity keys
+// (type, id, call_id, name, status, toolUseId) and its argument fields
+// (`arguments`, `input`, `partial_json`, `args`, `parameters`, and a nested
+// `function`'s `name` and `arguments`), each argument field as the string
+// "]". Every other key of it, at any depth, is dropped. An item that names it
+// from inside a wrapper is found and sealed the same way, under any key of
+// the row's additional content. Items naming no refused call are kept byte
+// for byte. Checked in the stored rows, the rows read back, and the next
+// request. Offline.
 
 const network = vi.fn(() => { throw new Error('A test tried to use the network.'); });
 beforeEach(() => { vi.stubGlobal('fetch', network); });
@@ -110,7 +111,7 @@ const withMark = (held: readonly string[]): string[] => held.filter((entry) => e
 
 describe('a refused call\'s provider items are sealed in full', () => {
   for (const [name, make] of configs) {
-    it(`${name}: nested items, a nested function.arguments and argument fields under other keys of the refused item are all "]"; nothing is added; siblings are kept`, async () => {
+    it(`${name}: the refused item keeps its identity keys and its argument fields as "]"; every other key of it is dropped; siblings are kept`, async () => {
       const usableItem = { type: 'function_call', id: 'fc_2', call_id: 'call_2', name: 'ping', arguments: '{"x":1}', metadata: { input: 'kept-ping' } };
       const reasoning = { type: 'reasoning', id: 'rs_1', summary: [], meta: { input: 'unrelated', args: 'unrelated' } };
       await step(make, {
@@ -133,13 +134,7 @@ describe('a refused call\'s provider items are sealed in full', () => {
       }, (stored, sent, held, ran) => {
         expect(ran).toEqual([['ping', { x: 1 }]]);
         const expected = [
-          {
-            type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'echo', arguments: ']',
-            extra: { id: 'w', arguments: ']' },
-            metadata: { input: ']', note: 'kept' },
-            steps: [{ args: ']', label: 'a' }, [{ parameters: ']' }]],
-            function: { name: 'echo', arguments: ']' },
-          },
+          { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'echo', arguments: ']', function: { name: 'echo', arguments: ']' } },
           usableItem,
           reasoning,
         ];
@@ -176,7 +171,7 @@ describe('a refused call\'s provider items are sealed in full', () => {
       });
     });
 
-    it(`${name}: an item naming the refused call by a nested link is sealed; items naming no refused call, and keys outside the three lists, are kept`, async () => {
+    it(`${name}: an item naming the refused call by a nested link is sealed; items naming no refused call, and a plain string under another key, are kept`, async () => {
       const accepted = { id: 'x2', type: 'preview', ref: { call_id: 'call_2' }, arguments: '{"y": 2}' };
       await step(make, {
         text: '', finishReason: 'tool_calls',
@@ -197,8 +192,8 @@ describe('a refused call\'s provider items are sealed in full', () => {
         for (const content of [stored.additional_content as JsonObject, sent.additional_content as JsonObject]) {
           expect(content.output_items).toEqual([
             { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'echo', arguments: ']' },
-            { type: 'note', id: 'n1', meta: { tool_use_id: 'call_1' }, input: ']' },
-            { id: 'x1', type: 'preview', ref: { call_id: 'call_1' }, arguments: ']' },
+            { type: 'note', id: 'n1', input: ']' },
+            { id: 'x1', type: 'preview', arguments: ']' },
             accepted,
           ]);
           expect(content.notes).toBe('call_1');
@@ -219,9 +214,7 @@ describe('a refused call\'s provider items are sealed in full', () => {
       }, (stored, sent, held, ran) => {
         expect(ran).toEqual([]);
         for (const content of [stored.additional_content as JsonObject, sent.additional_content as JsonObject]) {
-          const item = (content.output_items as JsonObject[])[0]!;
-          expect(item).toMatchObject({ type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'echo', arguments: ']' });
-          expect(JSON.stringify(item)).not.toContain(MARK);
+          expect(content.output_items).toEqual([{ type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'echo', arguments: ']' }]);
         }
         expect(withMark(held)).toEqual([]);
       });
