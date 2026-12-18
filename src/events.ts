@@ -35,6 +35,7 @@ export type HarnessEvent =
   | RunFellBack
   | RunFallbackSkipped
   | RunAwaitingTool
+  | RunPendingToolSettled
   | RunHeldToolsCancelled
   | ToolAutoAllowed
   | ToolApprovalAsked
@@ -289,6 +290,32 @@ export interface RunAwaitingTool extends HarnessAgentTag {
   rootRunId: string;
   toolCallIds: readonly string[];
   deadlineAt: number;
+  at: string;
+}
+
+/**
+ * A held call settled and its result is recorded (G-391.6 A): once per held
+ * call, when the step that held it is recorded and every durable decision
+ * about it (the step, a cancel, the run's end, the resume) is made.
+ *
+ * `completedBy` is WHO COMPLETED IT, a trust property: the actor the host
+ * named on the completing call (`Session.completeTool()` or
+ * `expirePendingTools()` with `RunContext.metadata(null, actor)`), or `host`
+ * when it named none, and for calls a cancel settled or a request found
+ * expired. Never a value the model, the tool's output, the job or the turn
+ * that went pending asserted. `status` is `done`, `expired` or `cancelled`.
+ */
+export interface RunPendingToolSettled extends HarnessAgentTag {
+  type: 'run.pending_tool_settled';
+  sessionKey: string;
+  runId: string;
+  parentRunId: string | null;
+  rootRunId: string | null;
+  turnId: string | null;
+  toolCallId: string | null;
+  toolName: string;
+  status: 'done' | 'expired' | 'cancelled';
+  completedBy: string;
   at: string;
 }
 

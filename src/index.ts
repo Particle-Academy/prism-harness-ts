@@ -48,6 +48,7 @@ export {
   MIN_PENDING_DEADLINE,
   PENDING_TEXT,
   PendingTool,
+  HOST_ACTOR,
   pendingTool,
 } from './pending-tools.js';
 export type { AwaitingTool, CompleteOutcome, PendingToolView } from './pending-tools.js';
@@ -72,6 +73,7 @@ export type {
   FallbackBindingWire,
   RunAwaitingTool,
   RunHeldToolsCancelled,
+  RunPendingToolSettled,
   RunFallbackSkipped,
   RunFellBack,
   HarnessAgentTag,

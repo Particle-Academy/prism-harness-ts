@@ -826,7 +826,7 @@ A tool whose work takes minutes (a report writer, a build, a human outside the
 chat) returns `pendingTool()` instead of a result:
 
 ```ts
-import { pendingTool } from '@particle-academy/prism-harness';
+import { RunContext, pendingTool } from '@particle-academy/prism-harness';
 
 tools.register({
   name: 'write_report',
@@ -838,7 +838,8 @@ tools.register({
 });
 
 // later, from the job:
-await session.completeTool(capability, reportText); // 'ok' | 'unknown' | 'expired' | 'already_done'
+// Name the caller you authenticated: the call is attributed to it.
+await session.completeTool(capability, reportText, RunContext.metadata(null, workerId)); // 'ok' | 'unknown' | 'expired' | 'already_done'
 ```
 
 - The step's other calls run as usual. The model takes no further step: the run
@@ -857,31 +858,53 @@ await session.completeTool(capability, reportText); // 'ok' | 'unknown' | 'expir
   the turn resumes as an empty-prompt turn, with that path's usual events,
   under the context the held run had: the same tool offer (narrowed and
   authorized again), the same step, cost and time caps with what it had
-  already spent counted against them, the same actor, turn id and fallback
+  already spent counted against them, the same turn id and fallback
   narrowing. A run whose context cannot be stored whole (a structured turn, a
   subagent child, a run under a model binding, a run tree or a plan's shared
   budget) is settled and not resumed: send the empty prompt yourself. Nor is a
   run that is no longer awaiting its tool. A resume that fails is reported by
   class name only and swallowed; the completion stands.
-- **Cancel.** `session.cancelPendingTools()` settles every pending call with
-  `Tool call was interrupted, it may have run` (each had started), records the
-  step, returns held tasks and ends the run `cancelled`; it never resumes, and
-  a later completion reads `already_done` until the session's next request.
-  Events: `run.cancel_requested` (`state` `awaiting_tool` or `running`), then
-  `run.cancelled` once the calls are settled. A pending tool whose run is
+- **Who completed it is yours to say.** `completeTool(capability, output,
+  context)` and `expirePendingTools(context)` take an optional `RunContext`,
+  and the call is attributed to its `actor`: authenticate the caller and pass
+  `RunContext.metadata(null, workerId)`. With no actor the completion is the
+  host's, recorded as `host` (`HOST_ACTOR`). Only a metadata context names
+  one: handing back a run's own context names nobody, and so does naming
+  `host`. A completion after the deadline completed nothing (its output is
+  dropped), so the expired call is the host's. Calls a cancel settled, or a
+  request found expired, are the host's too. It is never the actor of the
+  turn that went pending, and never anything the output, the job or the
+  stored record says: the harness stamps it on the call when it settles.
+  When the step is recorded, `run.pending_tool_settled` (`toolCallId`,
+  `toolName`, `status` `done` / `expired` / `cancelled`, `completedBy`) is
+  emitted once per held call, and a turn that resumes on its own runs as the
+  actor that settled the last call (nobody, when the completing call also
+  found another call expired).
+- **Cancel.** `session.cancel(runId)`, the same durable cancel as any run's,
+  on a run waiting on its tools settles every pending call with `Tool call was
+  interrupted, it may have run` (each had started), records the step, returns
+  held tasks and ends the run `cancelled`; it never resumes, and a later
+  completion reads `already_done` until the session's next request. Events:
+  `run.cancel_requested` (`state` `awaiting_tool`) first, the calls'
+  `run.pending_tool_settled` next, `run.cancelled` last. When another request
+  holds the session lock, the cancel is still `ok` and durable: the next
+  completion, expiry or request settles the calls as cancelled first, so
+  their events follow `run.cancelled`. A run cancelled while its step still
+  ran (`state` `running`) ends `cancelled` once it holds its calls: they
+  settle as cancelled at once and the turn throws `run_cancelled` with
+  `run.cancelled`, never `run.awaiting_tool`. A pending tool whose run is
   already cancelled never starts: it reads `Not run: the run was cancelled.`
 - **A run that had already ended** (failed or completed) while its step was
-  held: cancelling it cancels its HELD TOOLS, not the run. Its status stays
+  held: `cancel(runId)` cancels its HELD TOOLS, not the run. Its status stays
   what it was (it is what billing and UX read), `session.run()` reads
   `held_cancelled: true` (kept in its own durable key, `<sessionKey>:held-cancel`,
   never written onto the run row), and the events are `run.cancel_requested`
-  (`ended_holding`) then `run.held_tools_cancelled` (with the `toolCallIds`
-  the cancel settled), never `run.cancelled`. The cancel is decided under the
-  session lock: a completion or a new turn that came first wins, and the
-  cancel returns false with nothing written. Cancelling an ended run's held
-  tools takes the session lock: while another request holds it, it throws
-  `session_locked` having written nothing; call it again. A second cancel
-  returns false.
+  (`ended_holding`), the settled calls, then `run.held_tools_cancelled` (with
+  the `toolCallIds` the cancel settled), never `run.cancelled`. The cancel is
+  decided under the session lock: a completion or a new turn that came first
+  wins, and the cancel returns `not-running` with nothing written. While
+  another request holds the session lock, it throws `session_locked` having
+  written nothing; call it again. A second cancel returns `not-running`.
 - **Deadlines.** A completion past its deadline settles the call as expired
   (`Error: the tool did not complete before its deadline.`), and so does
   `session.expirePendingTools()` for every overdue call. Run it on a schedule.

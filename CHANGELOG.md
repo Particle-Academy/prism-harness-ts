@@ -7,23 +7,29 @@
 - A tool may return `pendingTool({ start, deadlineSeconds, handle })`. The run
   goes `awaiting_tool` (`run.awaiting_tool`, `AgentResponse.awaitingTool`) and
   resumes as an empty-prompt send once `session.completeTool(capability,
-  output)` or `session.expirePendingTools()` has settled every call.
+  output, context)` or `session.expirePendingTools()` has settled every call.
 - The capability is single-use and only its sha256 is stored; a forged,
   guessed or other session's capability is `unknown`. While a call is pending,
   new turns and decisions are refused `awaiting_tool`.
 - Task state `held`: a task the waiting run's own turn claimed is never
   reclaimed while its hold lasts (until the latest pending deadline).
 - A resumed turn keeps the held run's tool offer, caps (with what it already
-  spent), actor, turn id and fallback narrowing; a run whose context cannot be
+  spent), turn id and fallback narrowing; a run whose context cannot be
   stored whole is settled and left for the host to resume.
-- `session.cancelPendingTools()` settles pending calls as interrupted, ends
-  the run `cancelled` (a failed run stays failed) and never resumes; a pending
-  tool under a cancelled run never starts. Events `run.cancel_requested`
-  and `run.cancelled`. For a run that had already ended while holding, only
-  its held tools are cancelled: status kept, `held_cancelled: true` read
-  from its own durable key (never a run-row write), `run.held_tools_cancelled`;
-  decided under the session lock (a busy lock throws `session_locked`, nothing
-  written; a completion that came first wins). A `start` that throws reads as interrupted.
+- `session.cancel(runId)` on a run waiting on its tools settles its pending
+  calls as interrupted, ends the run `cancelled` and never resumes it
+  (`run.cancel_requested` `awaiting_tool`, the settled calls, then
+  `run.cancelled`); a pending tool under a cancelled run never starts. For a
+  run that had already ended while holding, only its held tools are
+  cancelled: status kept, `held_cancelled: true` read from its own durable key
+  (never a run-row write), `run.held_tools_cancelled`; decided under the
+  session lock (a busy lock throws `session_locked`, nothing written; a
+  completion that came first wins). A `start` that throws reads as interrupted.
+- `completeTool(capability, output, context)` and `expirePendingTools(context)`
+  attribute each call to the actor a metadata `RunContext` names, or `host`;
+  `run.pending_tool_settled` names it as `completedBy`, and a turn that
+  resumes on its own runs as the actor that settled its last call, never as
+  the turn that went pending. `HOST_ACTOR` is exported.
 - `fallback_backoff_ms` is capped at 5000. `thread().clear()` is refused while a
   call is pending.
 

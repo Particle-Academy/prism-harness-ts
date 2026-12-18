@@ -64,6 +64,7 @@ import {
 import {
   EXPIRED_TEXT,
   CANCELLED_TEXT,
+  HOST_ACTOR,
   CANCEL_REFUSED,
   NOT_HERE,
   NOT_STARTED,
@@ -574,12 +575,15 @@ export class AgentRuntime {
    * held tasks return to their workers, the record is removed, and the turn
    * resumes (#resumeAfterTool) unless the step also asked a person, who then
    * answers as usual.
+   *
+   * @internal Called by `Session.completeTool()`, which alone decides the
+   * actor: a non-empty name the host supplied, or null (the host's).
    */
-  async completeTool(session: Session, capability: string, output: unknown): Promise<CompleteOutcome> {
+  async completeTool(session: Session, capability: string, output: unknown, actor: string | null = null): Promise<CompleteOutcome> {
     // The format first, before any read.
     if (!wellFormed(capability)) return 'unknown';
     const text = outputText(output);
-    const result = await this.#pendingLocked(session, (live) => live.changePendingTools<{ outcome: CompleteOutcome; resume: ResumeTarget | null }>(async (record) => {
+    const result = await this.#pendingLocked(session, (live) => live.changePendingTools<{ outcome: CompleteOutcome; resume: Resumption | null }>(async (record) => {
       const index = record === null ? null : callFor(record, capability);
       if (record === null || index === null) return { record: undefined, value: { outcome: 'unknown' as CompleteOutcome, resume: null } };
       const calls = recordCalls(record);
@@ -588,127 +592,112 @@ export class AgentRuntime {
       // Still starting (its run has not held the step): no such call yet.
       if (call.status !== 'pending') return { record: undefined, value: { outcome: 'unknown' as CompleteOutcome, resume: null } };
       const now = this.pendingNow();
+      const cancelled = await callsCancelled(live, record);
       let outcome: CompleteOutcome;
-      if (record.cancel_requested === true) {
+      // Whether this completion's call settled by expiry, or this request
+      // found another call expired: the turn then resumes as nobody.
+      let expiredHere = false;
+      if (cancelled) {
         // A cancelled run's calls end cancelled (F3): a late output is never recorded.
         outcome = 'already_done';
       } else if (deadlineOf(call) <= now) {
+        // A completion after the deadline completed nothing: its output is
+        // dropped, and the expired call is the host's.
         call.status = 'expired';
         call.output = EXPIRED_TEXT;
+        call.completed_by = HOST_ACTOR;
         outcome = 'expired';
+        expiredHere = true;
       } else {
         call.status = 'done';
         call.output = text;
+        // The completing call's actor, stamped here and only here.
+        call.completed_by = actor ?? HOST_ACTOR;
         outcome = 'ok';
       }
       // Every other call that is due settles too: cancelled, or past its deadline.
-      dueCalls(record, now);
+      if (dueCalls(record, now, cancelled) > 0 && !cancelled) expiredHere = true;
       const settledNow = await settleIfDone(live, record, () => this.pendingNow(), this.pendingCancelled(live));
 
-      return { record: settledNow.record, value: { outcome, resume: settledNow.resume } };
+      return { record: settledNow.record, value: { outcome, resume: settledNow.resume === null ? null : { target: settledNow.resume, actor: expiredHere ? null : actor } } };
     }));
-    if (result.resume !== null) await this.#resumeAfterTool(session, result.resume);
+    if (result.resume !== null) await this.#resumeAfterTool(session, result.resume.target, result.resume.actor);
 
     return result.outcome;
   }
 
-  /** Settle every pending call past its deadline as expired (G-391.6 A); see `Session.expirePendingTools()`. */
-  async expirePendingTools(session: Session): Promise<number> {
-    const result = await this.#pendingLocked(session, (live) => live.changePendingTools<{ count: number; resume: ResumeTarget | null }>(async (record) => {
+  /**
+   * Settle every pending call past its deadline as expired (G-391.6 A); see
+   * `Session.expirePendingTools()`. Each call it expires is attributed to
+   * `actor` (the host's when null), and a turn that resumes runs as it.
+   *
+   * @internal Called by `Session.expirePendingTools()`, which alone decides the actor.
+   */
+  async expirePendingTools(session: Session, actor: string | null = null): Promise<number> {
+    const result = await this.#pendingLocked(session, (live) => live.changePendingTools<{ count: number; resume: Resumption | null }>(async (record) => {
       if (record === null) return { record: undefined, value: { count: 0, resume: null } };
-      const count = dueCalls(record, this.pendingNow());
+      const cancelled = await callsCancelled(live, record);
+      const count = dueCalls(record, this.pendingNow(), cancelled, actor ?? HOST_ACTOR);
       if (count === 0) return { record: undefined, value: { count, resume: null } };
       const settledNow = await settleIfDone(live, record, () => this.pendingNow(), this.pendingCancelled(live));
 
-      return { record: settledNow.record, value: { count, resume: settledNow.resume } };
+      return { record: settledNow.record, value: { count, resume: settledNow.resume === null ? null : { target: settledNow.resume, actor } } };
     }));
-    if (result.resume !== null) await this.#resumeAfterTool(session, result.resume);
+    if (result.resume !== null) await this.#resumeAfterTool(session, result.resume.target, result.resume.actor);
 
     return result.count;
   }
 
   /**
-   * Cancel the turn that waits on tools that outlast it (G-391.6 A, F3);
-   * see `Session.cancelPendingTools()`. The request is durable first; then,
-   * under the session lock, every pending call settles with the cancelled
-   * text, the step is recorded, held tasks go back and the run ends
-   * `cancelled`. It never resumes. When another request holds the lock, the
-   * flag stands and the next completion, expiry or turn settles it first.
-   * False when nothing waits on a tool.
+   * Settle the pending calls of run `runId`, which a person cancelled while
+   * it waited on them (G-391.6 A, F3), under the session lock: each settles
+   * with the interrupted text, the step is recorded, held tasks go back and
+   * the run ends `cancelled`. It never resumes. A busy session throws
+   * `session_locked`; the cancel flag is durable, so the next completion,
+   * expiry or request settles them first.
+   *
+   * @internal Called by `Session.cancel()`.
    */
-  async cancelPendingTools(session: Session): Promise<boolean> {
-    // Only a run in a NAMED state that holds a step: waiting on its tools, or
-    // ended (failed, completed) with its step still held, or still inside
-    // the step that is going pending.
-    const current = await session.run();
-    const states: Record<string, 'awaiting_tool' | 'ended_holding' | 'running'> = { awaiting_tool: 'awaiting_tool', failed: 'ended_holding', completed: 'ended_holding', running: 'running' };
-    const state = current === null ? undefined : states[current.status];
-    if (current === null || state === undefined) return false;
-    // Nothing held: nothing to cancel, and no lock is taken.
-    if ((await session.pendingToolRecord()) === null) return false;
-    if (state === 'ended_holding') return this.#cancelHeldTools(session, current.id);
-    // The classification above was an unlocked read: under the flag's lock
-    // the run is read again, past any cached state. One that has ended since
-    // is cancelled as ended_holding, under the session lock.
-    const flagged = await session.changePendingTools<{ tag: CancelTag; state: 'awaiting_tool' | 'running' } | 'ended' | null>(async (record) => {
-      if (record === null || record.cancelled === true || record.cancel_requested === true || record.run_id !== current.id) return { record: undefined, value: null };
-      const fresh = await session.freshRun();
-      if (fresh === null || fresh.id !== current.id) return { record: undefined, value: null };
-      if (fresh.status === 'failed' || fresh.status === 'completed') return { record: undefined, value: 'ended' };
-      if (fresh.status !== 'awaiting_tool' && fresh.status !== 'running') return { record: undefined, value: null };
-      record.cancel_requested = true;
+  async settleCancelledTools(session: Session, runId: string): Promise<void> {
+    await this.#pendingLocked(session, (live) => live.changePendingTools(async (record) => {
+      if (record === null || record.cancelled === true || record.run_id !== runId) return { record: undefined, value: null };
+      const cancelled = await callsCancelled(live, record);
+      if (dueCalls(record, this.pendingNow(), cancelled) === 0 && !recordCalls(record).every(callSettled)) return { record: undefined, value: null };
+      const settledNow = await settleIfDone(live, record, () => this.pendingNow(), this.pendingCancelled(live));
 
-      return { record, value: { tag: cancelTag(record, current.id), state: fresh.status } };
-    });
-    if (flagged === null) return false;
-    if (flagged === 'ended') return this.#cancelHeldTools(session, current.id);
-    const { tag } = flagged;
-    this.#events?.emit({
-      type: 'run.cancel_requested', sessionKey: session.key(), ...tag, state: flagged.state, at: new Date().toISOString(),
-      ...(session.agent === null ? {} : { harnessAgent: session.agent }),
-    });
-    try {
-      await this.#pendingLocked(session, (live) => live.changePendingTools(async (record) => {
-        if (record === null || record.cancelled === true) return { record: undefined, value: null };
-        dueCalls(record, this.pendingNow());
-        const settledNow = await settleIfDone(live, record, () => this.pendingNow(), this.pendingCancelled(live));
-
-        return { record: settledNow.record, value: null };
-      }));
-    } catch (error) {
-      // The flag stands: the next completion, expiry or turn settles it, and closes the pair.
-      if (!(error instanceof HarnessError && error.code === 'session_locked')) throw error;
-    }
-
-    return true;
+      return { record: settledNow.record, value: null };
+    }));
   }
 
   /**
    * Cancel the held tools of a run that ENDED while its step was held
    * (G-391.6 review round 4). Decided under the session lock, then the
-   * cancel (pending-tools) lock, in that order, re-reading both: a
-   * completion or a new turn that came first wins, and nothing is written
-   * and nothing emitted. Otherwise the calls are settled in the same lock;
-   * once the step is written, `run.cancel_requested` (`ended_holding`) is
-   * emitted, the mark is written and `run.held_tools_cancelled` closes the
-   * pair. A settle that fails emits nothing and leaves no mark and no
-   * cancel flag; thread rows it wrote before failing may stay, and a retry
-   * is safe (a call already answered in the step is not answered again). A
-   * busy session throws `session_locked` with nothing written: cancel again.
+   * pending-tools lock, in that order, re-reading both: a completion or a
+   * new turn that came first wins, and nothing is written and nothing
+   * emitted. Otherwise the calls are settled in the same lock; once the step
+   * is written, `run.cancel_requested` (`ended_holding`) is emitted, the mark
+   * is written and `run.held_tools_cancelled` closes the pair. A settle that
+   * fails emits nothing and leaves no mark; thread rows it wrote before
+   * failing may stay, and a retry is safe (a call already answered in the
+   * step is not answered again). A busy session throws `session_locked`
+   * with nothing written: cancel again.
+   *
+   * @internal Called by `Session.cancel()`.
    */
-  async #cancelHeldTools(session: Session, runId: string): Promise<boolean> {
+  async cancelHeldTools(session: Session, runId: string): Promise<boolean> {
     return await this.#pendingLocked(session, async (live) => {
-      const run = await live.run();
-      // The record's own flags say whether its tools were cancelled already:
-      // they change with the settle, atomically, so a settle that failed
-      // half-way can be cancelled again (the mark alone would refuse it).
-      if (run === null || run.id !== runId || (run.status !== 'failed' && run.status !== 'completed')) return false;
+      // As stored, never the cancel mask: an ended run's status stands.
+      const status = await live.runStatus(runId);
+      if ((status !== 'failed' && status !== 'completed') || await live.cancelRequestedFor(runId)) return false;
 
       return live.changePendingTools<boolean>(async (record) => {
+        // The record's own flags say whether its tools were cancelled already:
+        // they change with the settle, atomically, so a settle that failed
+        // half-way can be cancelled again (the mark alone would refuse it).
         if (record === null || record.cancelled === true || record.cancel_requested === true || record.run_id !== runId
           || typeof record.step_position !== 'number' || recordCalls(record).every(callSettled)) return { record: undefined, value: false };
         record.cancel_requested = true;
-        dueCalls(record, this.pendingNow());
+        dueCalls(record, this.pendingNow(), true);
         // The mark and both events come only once the step is written: a
         // settle that fails leaves no mark, no flag and no unpaired event.
         const settledNow = await settleIfDone(live, record, () => this.pendingNow(), this.pendingCancelled(live), () => {
@@ -721,6 +710,16 @@ export class AgentRuntime {
         return { record: settledNow.record, value: true };
       });
     });
+  }
+
+  /** @internal Emits `run.held_tools_cancelled` when an ended run's held calls are settled. */
+  pendingCancelled(session: Session): CancelledListener {
+    return (tag, toolCallIds) => {
+      this.#events?.emit({
+        type: 'run.held_tools_cancelled', sessionKey: session.key(), ...tag, toolCallIds: [...toolCallIds], at: new Date().toISOString(),
+        ...(session.agent === null ? {} : { harnessAgent: session.agent }),
+      });
+    };
   }
 
   /**
@@ -745,16 +744,6 @@ export class AgentRuntime {
     }
   }
 
-  /** @internal Emits `run.cancelled` when a cancelled run's held calls are settled. */
-  pendingCancelled(session: Session): (tag: { runId: string; parentRunId: string | null; rootRunId: string | null; turnId: string | null }, what: 'run' | 'held_tools', toolCallIds: readonly string[]) => void {
-    return (tag, what, toolCallIds) => {
-      const agent = session.agent === null ? {} : { harnessAgent: session.agent };
-      const at = new Date().toISOString();
-      if (what === 'run') this.#events?.emit({ type: 'run.cancelled', sessionKey: session.key(), ...tag, at, ...agent });
-      else this.#events?.emit({ type: 'run.held_tools_cancelled', sessionKey: session.key(), ...tag, toolCallIds: [...toolCallIds], at, ...agent });
-    };
-  }
-
   /**
    * A completion or an expiry under the session lock with this agent's
    * `lock_ttl` and NO wait (G-391.6 A): one that meets the run's own step
@@ -773,17 +762,19 @@ export class AgentRuntime {
    * The turn a settled step resumes (F1): an empty-prompt turn with that
    * path's own events, under the context the held run had: the same tool
    * offer (narrowing and authorization again on top), the same caps, with
-   * what it had already spent counted against them, the same actor, turn id
-   * and fallback narrowing. Only a run whose context was stored whole is
-   * resumed here; any other is left for the host. Not when the run that went
-   * pending no longer is the session's run awaiting its tool. A failure is
-   * reported (class name only) and swallowed: the completion stays recorded
-   * and its outcome is returned.
+   * what it had already spent counted against them, the same turn id and
+   * fallback narrowing. It runs as `actor`: the actor that settled the last
+   * call, or nobody; never the actor of the turn that went pending. Only a
+   * run whose context was stored whole is resumed here; any other is left
+   * for the host. Not when the run that went pending no longer is the
+   * session's run awaiting its tool (as stored), nor when it was cancelled.
+   * A failure is reported (class name only) and swallowed: the completion
+   * stays recorded and its outcome is returned.
    */
-  async #resumeAfterTool(session: Session, target: ResumeTarget): Promise<void> {
+  async #resumeAfterTool(session: Session, target: ResumeTarget, actor: string | null): Promise<void> {
     try {
-      const current = await session.run();
-      if (current === null || current.id !== target.runId || current.status !== 'awaiting_tool') return;
+      // The STORED status: run() reports a requested cancel as cancelled.
+      if (await session.runStatus(target.runId) !== 'awaiting_tool' || await session.cancelRequestedFor(target.runId)) return;
       const runId = randomUUID();
       const stored = target.resume;
       const ledger = new RunLedger(runId, stored.startedAt);
@@ -792,7 +783,7 @@ export class AgentRuntime {
       for (let unmetered = 0; unmetered < stored.unmeteredRuns; unmetered += 1) ledger.recordCost(null);
       if (session.agent !== null && stored.agentSpend !== null) ledger.carryAgentSpend(session.agent, stored.agentSpend.cost_usd, stored.agentSpend.unmetered_runs);
       let context = new RunContext(ledger, new RunBudget(stored.maxSteps, stored.maxCostUsd, stored.maxSeconds, stored.maxOutputTokensPerCall),
-        null, 0, { actor: stored.actor, turnId: stored.turnId });
+        null, 0, { actor, turnId: stored.turnId });
       if (stored.fallback !== null) context = context.withFallback(stored.fallback);
       await this.#turn(session, '', stored.tools, context, [], undefined, { ...this.#observerStepping(context), runId });
     } catch (error) {
@@ -2653,6 +2644,8 @@ export class AgentRuntime {
       cost_usd: ledger.costUsd,
       unmetered_runs: ledger.unmeteredRuns,
       started_at: Math.floor(Date.now() - ledger.elapsedSeconds() * 1000),
+      // Who the turn ran as, for the host to read: never read back, a resumed
+      // turn runs as whoever settled its last call.
       actor: this.#runMetadata.get(runId)?.actor ?? run.actor,
       turn_id: this.#runMetadata.get(runId)?.turnId ?? run.turnId,
       fallback: run.fallback === null ? null : run.fallback.map((binding) => binding.toJSON()),
@@ -2681,7 +2674,7 @@ export class AgentRuntime {
       }
       record.step_position = position;
       record.resume = resume;
-      if (calls.every(callSettled) && record.cancel_requested !== true) {
+      if (calls.every(callSettled) && !(await callsCancelled(session, record))) {
         await settleRecord(session, record, () => this.pendingNow());
         return { record: null, value: [] as AwaitingTool[] };
       }
@@ -2701,6 +2694,20 @@ export class AgentRuntime {
     // calls' deadlines. A claim anyone else holds is not this run's to hold.
     await session.tasks({ now: () => this.pendingNow() }).holdClaimed(runId, awaiting[0]!.toolCallId, Math.max(...awaiting.map((call) => call.deadlineAt)), claimsOfThisTurn());
     await session.awaitTool(runId, called);
+    // Cancelled while its step ran (F3; G-285's cancel of a running run): the
+    // cancel lock turned its end `cancelled`. Its calls settle now, as
+    // cancelled, and it never resumes; the caller's catch announces
+    // run.cancelled instead of run.awaiting_tool, as for any cancelled end.
+    if (await session.runWasCancelled(runId)) {
+      await session.changePendingTools(async (record) => {
+        if (record === null || record.run_id !== runId || record.cancelled === true) return { record: undefined, value: null };
+        dueCalls(record, this.pendingNow(), await callsCancelled(session, record));
+        const settledNow = await settleIfDone(session, record, () => this.pendingNow(), this.pendingCancelled(session));
+
+        return { record: settledNow.record, value: null };
+      });
+      throw HarnessError.runCancelled();
+    }
     try {
       await this.#releases.get(runId)?.();
     } catch {
@@ -2717,15 +2724,6 @@ export class AgentRuntime {
       at: new Date().toISOString(),
       ...(session.agent === null ? {} : { harnessAgent: session.agent }),
     });
-    // Cancelled while its step ran (F3): settled now, never resumed.
-    await session.changePendingTools(async (record) => {
-      if (record === null || record.run_id !== runId || record.cancel_requested !== true || record.cancelled === true) return { record: undefined, value: null };
-      dueCalls(record, this.pendingNow());
-      const settledNow = await settleIfDone(session, record, () => this.pendingNow(), this.pendingCancelled(session));
-
-      return { record: settledNow.record, value: null };
-    });
-
     return {
       runId,
       text,
@@ -3516,7 +3514,7 @@ async function assertNotAwaitingTool(session: Session, now: () => number, cancel
     // A cancelled run's record answered late completions until now: nothing
     // waits on it, and the next request drops it (READY R2).
     if (record.cancelled === true) return { record: null, value: null };
-    const due = dueCalls(record, now());
+    const due = dueCalls(record, now(), await callsCancelled(session, record));
     // Anything still pending refuses; what settled is saved.
     if (!recordCalls(record).every(callSettled)) return { record: due > 0 ? record : undefined, value: 'refused' as const };
     // A record whose step was never held (its run ended inside the step)
@@ -3534,8 +3532,26 @@ async function assertNotAwaitingTool(session: Session, now: () => number, cancel
 /** The longest wait between two fallback attempts (READY R8). */
 const MAX_FALLBACK_BACKOFF_MS = 5000;
 
-/** Told when a cancelled run's held calls are settled. */
-type CancelledListener = (tag: CancelTag, what: 'run' | 'held_tools', toolCallIds: readonly string[]) => void;
+/** Told when an ended run's held calls, its held tools cancelled, are settled. */
+type CancelledListener = (tag: CancelTag, toolCallIds: readonly string[]) => void;
+
+/** A settled step's resume, and the actor it resumes as (null: nobody). */
+interface Resumption {
+  target: ResumeTarget;
+  actor: string | null;
+}
+
+/**
+ * Whether a held record's calls settle as cancelled: its run was cancelled
+ * (the durable cancel, its own or its run tree's), or, for a run that had
+ * already ended, its held tools were (the record's own flag, set with the
+ * settle under the session lock).
+ */
+async function callsCancelled(session: Session, record: JsonObject): Promise<boolean> {
+  if (record.cancel_requested === true) return true;
+
+  return typeof record.run_id === 'string' && await session.cancelRequestedFor(record.run_id);
+}
 
 interface CancelTag {
   runId: string;
@@ -3571,7 +3587,6 @@ interface StoredResume {
   costUsd: number;
   unmeteredRuns: number;
   startedAt: number;
-  actor: string | null;
   turnId: string | null;
   fallback: FallbackBinding[] | null;
   agentSpend: { cost_usd: number; unmetered_runs: number } | null;
@@ -3580,19 +3595,21 @@ interface StoredResume {
 /**
  * Settle what is due (F3): every unsettled call of a cancelled run as
  * cancelled, otherwise every unsettled call past its deadline as expired.
- * The number settled.
+ * The number settled. Each call it settles is stamped with who settled it:
+ * `expirer` for an expiry on an explicit expiry call, the host otherwise.
  */
-function dueCalls(record: JsonObject, now: number): number {
-  const cancelled = record.cancel_requested === true;
+function dueCalls(record: JsonObject, now: number, cancelled: boolean, expirer: string = HOST_ACTOR): number {
   let count = 0;
   for (const call of recordCalls(record)) {
     if (callSettled(call)) continue;
     if (cancelled) {
       call.status = 'cancelled';
       call.output = CANCELLED_TEXT;
+      call.completed_by = HOST_ACTOR;
     } else if (deadlineOf(call) <= now) {
       call.status = 'expired';
       call.output = EXPIRED_TEXT;
+      call.completed_by = expirer;
     } else {
       continue;
     }
@@ -3621,40 +3638,80 @@ async function settleIfDone(session: Session, record: JsonObject, now: () => num
 /** settleIfDone() once every call has settled, under the held run's lease. */
 async function settleHeldStep(session: Session, record: JsonObject, now: () => number, cancelled?: CancelledListener, opened?: () => void): Promise<{ record: JsonObject | null; resume: ResumeTarget | null }> {
   const resumes = await settleRecord(session, record, now);
-  if (record.cancel_requested === true) {
-    const runId = typeof record.run_id === 'string' ? record.run_id : null;
-    const current = runId === null ? null : await session.run();
-    if (runId !== null && current?.id === runId && current.status === 'awaiting_tool') {
-      // A run waiting on its tools: the RUN is cancelled, which closes the pair.
-      await session.cancelRun(runId);
-      opened?.();
-      cancelled?.(cancelTag(record, runId), 'run', []);
-    } else if (runId !== null) {
-      // A run that had already ended (failed, completed) while holding: its
-      // end stands, and was announced. What is cancelled is its HELD TOOLS:
-      // a mark in its own durable key (never the run row, never its status),
-      // never run.cancelled.
-      if (current?.id === runId && (current.status === 'failed' || current.status === 'completed')) await session.markHeldCancelled(runId);
-      // The calls the cancel settled (those still pending when it came).
-      const ids = recordCalls(record).filter((call) => call.status === 'cancelled').map((call) => call.tool_call_id).filter((id): id is string => typeof id === 'string');
-      // A cancel that opens here is announced only now that the step and the
-      // mark are written, then closed at once.
-      opened?.();
-      cancelled?.(cancelTag(record, runId), 'held_tools', ids);
-    }
+  const runId = typeof record.run_id === 'string' ? record.run_id : null;
+  // The held tools of a run that had already ended (its own flag), or the
+  // run itself (the durable cancel, its own or its run tree's).
+  const heldCancel = record.cancel_requested === true;
+  const runCancel = !heldCancel && runId !== null && await session.cancelRequestedFor(runId);
+  if (runId === null || (!heldCancel && !runCancel)) {
+    await announceSettled(session, record, runId);
 
-    return {
-      record: {
-        run_id: record.run_id ?? null,
-        cancelled: true,
-        held: [],
-        calls: recordCalls(record).map((call) => ({ id: call.id ?? null, hash: call.hash ?? null, status: 'cancelled' })),
-      },
-      resume: null,
-    };
+    return { record: null, resume: resumes ? resumeTarget(record) : null };
+  }
+  if (runCancel) {
+    // A run cancelled while it waited ends `cancelled`, and never resumes.
+    // The STORED status: run() already reports a requested cancel as
+    // cancelled, so it never reads awaiting_tool here.
+    if (await session.runStatus(runId) === 'awaiting_tool') await session.cancelRun(runId);
+    await announceSettled(session, record, runId);
+  } else {
+    // A run that had already ended (failed, completed) while holding: its
+    // end stands, and was announced. What is cancelled is its HELD TOOLS:
+    // a mark in its own durable key (never the run row, never its status),
+    // never run.cancelled.
+    const status = await session.runStatus(runId);
+    if (status === 'failed' || status === 'completed') await session.markHeldCancelled(runId);
+    // The calls the cancel settled (those still pending when it came).
+    const ids = recordCalls(record).filter((call) => call.status === 'cancelled').map((call) => call.tool_call_id).filter((id): id is string => typeof id === 'string');
+    // A cancel that opens here is announced only now that the step and the
+    // mark are written, then the settled calls, then it is closed.
+    opened?.();
+    await announceSettled(session, record, runId);
+    cancelled?.(cancelTag(record, runId), ids);
   }
 
-  return { record: null, resume: resumes ? resumeTarget(record) : null };
+  return {
+    record: {
+      run_id: record.run_id ?? null,
+      cancelled: true,
+      held: [],
+      calls: recordCalls(record).map((call) => ({ id: call.id ?? null, hash: call.hash ?? null, status: 'cancelled' })),
+    },
+    resume: null,
+  };
+}
+
+/**
+ * `run.pending_tool_settled`, once per held call, once its step is recorded
+ * and every durable decision about it is made. `completedBy` is the stamp
+ * the harness wrote on the call when it settled (the actor the host named on
+ * the completing call, or the host); nothing else is read as an actor.
+ */
+async function announceSettled(session: Session, record: JsonObject, runId: string | null): Promise<void> {
+  const runtime = session.planRuntime();
+  if (runtime === null || runId === null) return;
+  const run = await session.run();
+  const own = run !== null && run.id === runId;
+  const fallback = cancelTag(record, runId);
+  const tag = (key: 'parent_run_id' | 'root_run_id' | 'turn_id', otherwise: string | null): string | null => (own && typeof run[key] === 'string' ? run[key] as string : otherwise);
+  for (const call of recordCalls(record)) {
+    if (call.status !== 'done' && call.status !== 'expired' && call.status !== 'cancelled') continue;
+    const by = call.completed_by;
+    runtime.announce({
+      type: 'run.pending_tool_settled',
+      sessionKey: session.key(),
+      runId,
+      parentRunId: tag('parent_run_id', fallback.parentRunId),
+      rootRunId: tag('root_run_id', fallback.rootRunId),
+      turnId: tag('turn_id', fallback.turnId),
+      toolCallId: typeof call.tool_call_id === 'string' ? call.tool_call_id : null,
+      toolName: typeof call.tool_name === 'string' ? call.tool_name : '',
+      status: call.status,
+      completedBy: typeof by === 'string' && by !== '' ? by : HOST_ACTOR,
+      at: new Date().toISOString(),
+      ...(session.agent === null ? {} : { harnessAgent: session.agent }),
+    });
+  }
 }
 
 /** The run a settled record resumes, with its stored context: never a child run, and never one whose context was not stored whole. */
@@ -3671,12 +3728,14 @@ function storedResume(value: JsonValue | undefined): StoredResume | null {
   const count = (entry: JsonValue | undefined): entry is number => typeof entry === 'number' && Number.isSafeInteger(entry) && entry >= 0;
   const money = (entry: JsonValue | undefined): entry is number => typeof entry === 'number' && Number.isFinite(entry) && entry >= 0;
   const text = (entry: JsonValue | undefined): entry is string | null => entry === null || (typeof entry === 'string' && entry !== '');
-  const { tools, max_steps, max_cost_usd, max_seconds, max_output_tokens_per_call, steps_used, cost_usd, unmetered_runs, started_at, actor, turn_id, fallback, agent_spend } = value;
+  // An `actor` stored here is never read: a resumed turn runs as whoever
+  // settled its last call, never as anything the record says.
+  const { tools, max_steps, max_cost_usd, max_seconds, max_output_tokens_per_call, steps_used, cost_usd, unmetered_runs, started_at, turn_id, fallback, agent_spend } = value;
   if (!Array.isArray(tools) || !tools.every((name) => typeof name === 'string')) return null;
   if (!count(max_steps) || !count(steps_used) || !money(cost_usd) || !count(unmetered_runs) || unmetered_runs > 10_000 || !count(started_at)) return null;
   if ((max_cost_usd !== null && !money(max_cost_usd)) || (max_seconds !== null && !money(max_seconds))) return null;
   if (max_output_tokens_per_call !== null && !(count(max_output_tokens_per_call) && max_output_tokens_per_call > 0)) return null;
-  if (!text(actor) || !text(turn_id)) return null;
+  if (!text(turn_id)) return null;
   let bindings: FallbackBinding[] | null = null;
   if (fallback !== null) {
     if (!Array.isArray(fallback)) return null;
@@ -3696,7 +3755,7 @@ function storedResume(value: JsonValue | undefined): StoredResume | null {
   return {
     tools: tools as string[], maxSteps: max_steps, maxCostUsd: max_cost_usd as number | null, maxSeconds: max_seconds as number | null,
     maxOutputTokensPerCall: max_output_tokens_per_call as number | null, stepsUsed: steps_used, costUsd: cost_usd, unmeteredRuns: unmetered_runs,
-    startedAt: started_at, actor: actor as string | null, turnId: turn_id as string | null, fallback: bindings, agentSpend,
+    startedAt: started_at, turnId: turn_id as string | null, fallback: bindings, agentSpend,
   };
 }
 

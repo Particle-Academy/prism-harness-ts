@@ -14,12 +14,12 @@ import type { ThreadMessage } from './thread.js';
 import type { HarnessEvent } from './events.js';
 import { RunTrees } from './run-trees.js';
 import { RunIndex, RunOwners } from './runs.js';
-import type { ModelBinding } from './subagents.js';
+import type { ModelBinding, RunContext } from './subagents.js';
 import type { AgentRuntime } from './runtime.js';
 import { PlansDisabled } from './plans/refusal.js';
 import { InjectedInput, type InjectableMessage } from './injected-input.js';
 import type { PlanHandle, Plans } from './plans/plans.js';
-import { pendingView, recordCalls, type CompleteOutcome, type PendingToolView } from './pending-tools.js';
+import { HOST_ACTOR, pendingView, recordCalls, settled, type CompleteOutcome, type PendingToolView } from './pending-tools.js';
 
 /**
  * Who a session belongs to.
@@ -86,8 +86,11 @@ export interface RunTags {
  * What `Session.cancel()` did (G-285). The same wire strings in every port.
  *
  * - `ok`: the cancel flag is set. A running run stops at its next step or
- *   tool; a run parked on a person is settled now. A repeat cancel of a run
- *   still running is `ok` too, and announces nothing a second time.
+ *   tool; a run parked on a person, or waiting on tools that outlast its
+ *   turn, is settled now. A repeat cancel of a run still running is `ok`
+ *   too, and announces nothing a second time. For a run that had already
+ *   ended with its step still held, `ok` means its held tools were cancelled
+ *   (the run keeps its status).
  * - `not-running`: one of this session's runs (the current one, or one of
  *   its last 20) that has ended, or whose cancel was already settled.
  *   Nothing changed.
@@ -1131,6 +1134,8 @@ export class Session {
     if (typeof runId !== 'string' || !RUN_ID.test(runId)) return 'refused';
 
     const events: HarnessEvent[] = [];
+    let awaiting = false;
+    let endedHolding = false;
     const outcome = await this.#underCancelLock(async (): Promise<CancelOutcome> => {
       // Read fresh: the run is written by whichever process executes it.
       this.#cachedState = null;
@@ -1175,6 +1180,28 @@ export class Session {
 
         return 'ok';
       }
+      if (run.status === 'awaiting_tool' && !requested) {
+        // Waiting on tools that outlast its turn (G-391.6 A): no process runs
+        // it, so it is settled here. Its pending calls end with a fixed text,
+        // and it never resumes.
+        await this.#recordCancel(runId);
+        await this.#cancelTreeOf(runId);
+        awaiting = true;
+        const at = new Date().toISOString();
+        events.push({ type: 'run.cancel_requested', ...tags, state: 'awaiting_tool', at });
+        events.push({ type: 'run.cancelled', ...tags, at });
+
+        return 'ok';
+      }
+      if (!requested && await this.endedHolding(runId)) {
+        // A run that ENDED while its step was held (G-391.6 A): only its
+        // held tools are cancelled, decided again under the SESSION lock
+        // (AgentRuntime.cancelHeldTools), where no completion or new turn
+        // can interleave. Nothing is written here.
+        endedHolding = true;
+
+        return 'not-running';
+      }
       if (requested || run.status === 'cancelled' || !(legacyParked || await this.#parkedOn(runId))) return 'not-running';
       // Parked on a person: no process is running it, so it is settled here.
       // Its approvals now read as cancelled and cannot be decided.
@@ -1201,6 +1228,24 @@ export class Session {
 
       return 'ok';
     });
+    if (endedHolding) return await runtime.cancelHeldTools(this, runId) ? 'ok' : 'not-running';
+    if (awaiting) {
+      // The request is announced first and the cancellation last. The calls
+      // settle in between, under the session lock; while another request
+      // holds it, the flag is durable and the next completion, expiry or
+      // request settles them as cancelled first.
+      const [requestedEvent, ...rest] = events;
+      if (requestedEvent !== undefined) runtime.announce(requestedEvent);
+      try {
+        await runtime.settleCancelledTools(this, runId);
+      } catch (error) {
+        if (!(error instanceof HarnessError && error.code === 'session_locked')) throw error;
+      } finally {
+        for (const event of rest) runtime.announce(event);
+      }
+
+      return outcome;
+    }
     // After the lock, in this process, in order.
     for (const event of events) runtime.announce(event);
 
@@ -1614,33 +1659,29 @@ export class Session {
    *
    * Authorize before calling: whoever holds the capability completes the
    * call. Never log the capability.
+   *
+   * WHO COMPLETED IT IS THE HOST'S TO SAY: pass `RunContext.metadata(null,
+   * actor)` naming the caller you authenticated. The call is attributed to
+   * that actor (`run.pending_tool_settled`'s `completedBy`), and a turn that
+   * resumes on its own runs as the actor that settled its last call. With no
+   * actor the completion is the host's (`host`). Only a metadata context
+   * names one: a run's own context names nobody, and neither does `host`.
+   * Never the actor of the turn that went pending, and never anything the
+   * output, the job or the stored record says.
    */
-  async completeTool(capability: string, output: unknown): Promise<CompleteOutcome> {
+  async completeTool(capability: string, output: unknown, context?: RunContext): Promise<CompleteOutcome> {
     if (this.#runtime === null) throw HarnessError.noAgentRuntime('complete a pending tool');
-    return this.#runtime.completeTool(this, capability, output);
-  }
-
-  /** Settle every pending call whose deadline has passed as expired (and resume when all have settled). The number settled. */
-  async expirePendingTools(): Promise<number> {
-    if (this.#runtime === null) throw HarnessError.noAgentRuntime('expire pending tools');
-    return this.#runtime.expirePendingTools(this);
+    return this.#runtime.completeTool(this, capability, output, completer(context));
   }
 
   /**
-   * Cancel the turn waiting on tools that outlast it (G-391.6 A, F3): every
-   * pending call settles with a fixed "Not run" result, the step is
-   * recorded, held tasks go back to their workers and the run ends
-   * `cancelled`. It never resumes, and a later completion reads
-   * `already_done`. False when no turn waits on a tool.
-   *
-   * Cancelling an ended run's held tools takes the session lock: while
-   * another request holds it, it throws `session_locked` having written
-   * nothing; call it again.
+   * Settle every pending call whose deadline has passed as expired (and
+   * resume when all have settled). The number settled. Each call it expires
+   * is attributed to the actor `context` names, as for `completeTool()`.
    */
-  async cancelPendingTools(): Promise<boolean> {
-    this.#assertWritable();
-    if (this.#runtime === null) throw HarnessError.noAgentRuntime('cancel pending tools');
-    return this.#runtime.cancelPendingTools(this);
+  async expirePendingTools(context?: RunContext): Promise<number> {
+    if (this.#runtime === null) throw HarnessError.noAgentRuntime('expire pending tools');
+    return this.#runtime.expirePendingTools(this, completer(context));
   }
 
   /** The calls this session's turn is waiting on: never a hash, never a capability. */
@@ -1675,6 +1716,37 @@ export class Session {
 
   #pendingToolsKey(): string {
     return `${this.key()}:pending-tools`;
+  }
+
+  /**
+   * The status of run `id` in the run slot AS STORED, read fresh, or null
+   * when the slot holds another run or none. Never the cancel mask `run()`
+   * applies: a decision about whether a waiting run has ended reads this.
+   *
+   * @internal
+   */
+  async runStatus(id: string): Promise<string | null> {
+    const run = ((await this.#ephemeral.get(this.#ephemeralKey())) ?? {}).run;
+
+    return isJsonObject(run) && run.id === id && typeof run.status === 'string' ? run.status : null;
+  }
+
+  /**
+   * Whether run `id` ENDED (failed or completed, as stored) while its step
+   * is still held on tools that outlast its turn, with neither the run nor
+   * its held tools cancelled yet (G-391.6 A). Read without a lock: the
+   * runtime decides again under the session lock.
+   *
+   * @internal
+   */
+  async endedHolding(id: string): Promise<boolean> {
+    const status = await this.runStatus(id);
+    if (status !== 'failed' && status !== 'completed') return false;
+    const record = await this.pendingToolRecord();
+    if (record === null || record.run_id !== id || record.cancelled === true || record.cancel_requested === true) return false;
+    if (!recordCalls(record).some((call) => !settled(call))) return false;
+
+    return !(await this.cancelRequestedFor(id)) && !(await this.heldCancelledFor(id));
   }
 
   /**
@@ -2176,4 +2248,16 @@ function liveRuns(runs: Record<string, number>, now: number, except: string | nu
 
 function leaseRecord(token: string, runs: Record<string, number>): JsonObject {
   return { token, until: Math.max(...Object.values(runs)), runs };
+}
+
+/**
+ * The actor a completing call names (G-391.6 A): only a METADATA context's
+ * non-empty actor, never `host` (the reserved value that names nobody), and
+ * never a run's own context, which carries the actor of the turn it runs.
+ */
+function completer(context: RunContext | undefined): string | null {
+  if (context === undefined || context === null || context.metadataOnly !== true) return null;
+  const actor = context.actor;
+
+  return typeof actor === 'string' && actor !== '' && actor !== HOST_ACTOR ? actor : null;
 }

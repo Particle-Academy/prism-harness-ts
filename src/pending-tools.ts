@@ -37,6 +37,12 @@ export const CANCELLED_TEXT = INTERRUPTED_RESULT;
 /** A call a cancel reached before its tool ran: it never starts (READY R2). */
 export const CANCEL_REFUSED = 'Not run: the run was cancelled.';
 
+/**
+ * Who settled a call when no actor was named (G-391.6 A): a completion
+ * without one, a cancel, or an expiry a request found. It names nobody.
+ */
+export const HOST_ACTOR = 'host';
+
 export const MIN_PENDING_DEADLINE = 1;
 export const MAX_PENDING_DEADLINE = 86400;
 export const DEFAULT_PENDING_DEADLINE = 3600;
