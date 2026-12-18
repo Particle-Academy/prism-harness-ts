@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AgentRuntime, MemorySessionStore, ModeRegistry, PrismHarness, ToolRegistry, recordApproval,
   type Durability, type JsonObject, type LlmRequest, type LlmResponse, type Session } from '../src/index.js';
+import { parkAsRuntime } from './support/run-own-rows.js';
 
 // G-472 review BLOCK (R18 TS #118 at fff4947), from the independent review probes: F3 (a host copy of an OPEN parked step supersedes nothing: the original stays parked, its approval resolves, it runs once) and F4 (a malformed call's result args are {}).
 // Oracle: the LlmRequest the fake client receives and the rows the store holds. Offline.
@@ -86,10 +87,10 @@ describe('G-472 review F3/F4: copies and malformed calls', () => {
     }
   }
 
-  it('F4: a host-recorded malformed call, gated and approved, never runs, and its result entry holds {} as its args (never the recorded text spread into an object)', async () => {
+  it('F4: a parked malformed call, gated and approved, never runs, and its result entry holds {} as its args (never the recorded text spread into an object)', async () => {
     const r = rig();
-    await r.session().thread().record([{ type: 'user', content: 'q' }, { type: 'assistant', content: '', tool_calls: [{ id: 'h1', name: 'echo', arguments: 'SECRET{x' }],
-      tool_approval_requests: [{ approval_id: 'apr_h', tool_call_id: 'h1', arguments_format: 1 }] }]);
+    await parkAsRuntime(r.session(), [{ type: 'user', content: 'q' }, { type: 'assistant', content: '', tool_calls: [{ id: 'h1', name: 'echo', arguments: 'SECRET{x' }],
+      tool_approval_requests: [{ approval_id: 'apr_h', tool_call_id: 'h1', arguments_format: 1 }] }], ['echo']);
     await recordApproval(r.session(), 'apr_h', true);
     await r.runtime.send(r.session(), '').catch(() => undefined);
     await r.runtime.send(r.session(), 'next').catch(() => undefined);

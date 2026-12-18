@@ -428,14 +428,24 @@ describe('the steps a parked run used, as its row records them', () => {
     return 'apr_forged';
   }
 
-  it('a host row carrying a step count: read as absent, so the run is counted from its rows (round 16, one trust signal)', async () => {
+  it('a host row carrying a step count: its approval is refused, and once denied the run is counted from its rows, the count read as absent (round 16, one trust signal)', async () => {
     const r = new Rig({ lead: 3 });
     const id = await forged(r, 0, 3, true);
-    await recordApproval(r.session(), id, true);
+    // A host's step has no offer record the harness can verify: an approval
+    // of it is refused, nothing recorded; it can only be denied.
+    const rows = (await r.session().thread().messages()).length;
+    await expect(recordApproval(r.session(), id, true)).rejects.toMatchObject({ code: 'offer_probe_required' });
+    expect((await r.session().thread().messages()).length).toBe(rows);
+    await recordApproval(r.session(), id, false);
 
     await r.runtime.send(r.session(), '');
 
-    expect(r.ran.echo).toBe(1);
+    expect(r.ran.echo ?? 0).toBe(0);
+    const outcome = (await r.session().thread().messages()).flatMap(({ message }) => (message.type === 'tool_result' ? message.tool_results as JsonObject[] : []))
+      .filter((entry) => entry.tool_call_id === 'e1').map((entry) => String(entry.result));
+    expect(outcome).toEqual(['User denied tool execution']);
+    // The forged 0 is read as absent: the run took 3 of 3 by its rows, so the
+    // continuation takes no model step.
     expect(r.requests).toHaveLength(0);
   });
 

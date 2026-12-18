@@ -14,6 +14,7 @@ import {
   type Session,
 } from '../src/index.js';
 import { toolResultRow } from '../src/thread-rows.js';
+import { HISTORY_APPROVAL_RESULT as HISTORY } from '../src/thread.js';
 
 // G-401: a DENIAL for an approval is final. Once a denial is recorded, through
 // recordApproval, recordDecisions or streamDecision, in one batch or later, or
@@ -206,8 +207,10 @@ describe('G-401: a denial for an approval is final', () => {
     await r.agent.send(r.session, '');
     await r.agent.send(r.session, '');
 
+    // The approval was written into the thread, not decided through the
+    // harness: it is read as a denial with the history text, and stands first.
     expect(r.ran).toEqual([]);
-    expect(await outcome(r.session)).toEqual(['no']);
+    expect(await outcome(r.session)).toEqual([HISTORY]);
   });
 
   it('a pair in ONE row written through Thread.record, approve first: the denial stands', async () => {
@@ -216,7 +219,7 @@ describe('G-401: a denial for an approval is final', () => {
     await r.agent.send(r.session, '');
 
     expect(r.ran).toEqual([]);
-    expect(await outcome(r.session)).toEqual(['no']);
+    expect(await outcome(r.session)).toEqual([HISTORY]);
   });
 
   it('a pair in ONE row written through Thread.record, deny first: the denial stands', async () => {

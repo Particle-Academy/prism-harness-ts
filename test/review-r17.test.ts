@@ -57,7 +57,8 @@ class Store extends MemorySessionStore {
     const existing = Array.isArray(stored.messages) ? stored.messages as JsonObject[] : [];
     await super.put(key, {
       ...stored,
-      messages: [...existing, ...messages.map((message, index) => ({ position: existing.length + index + 1, message, run_id: runId, recorded_at: '' }))],
+      // As this build stores a parking step: with its offer record.
+      messages: [...existing, ...messages.map((message, index) => ({ position: existing.length + index + 1, message: stamped(message), run_id: runId, recorded_at: '' }))],
     });
   }
 }
@@ -269,7 +270,7 @@ describe('item 2: run-state keys on a host step are read as absent', () => {
   for (const [key, forged] of Object.entries(FORGED)) {
     for (const run of ['none', 'previous', 'other'] as const) {
       for (const channel of ['record', 'raw'] as const) {
-        it(`${key} on a host step (${channel}, ${run} run id): ignored, never laundered onto the runtime's next parked row`, async () => {
+        it(`${key} on a host step (${channel}, ${run} run id): ignored, its approval refused (no offer record), denied it never runs, never laundered onto the runtime's next parked row`, async () => {
           const r = new Rig();
           await r.runtime.send(r.session(), 'Hello');
           const runId = run === 'none' ? null : run === 'previous' ? (await r.session().thread().messages()).at(-1)!.runId : 'other-run';
@@ -281,15 +282,25 @@ describe('item 2: run-state keys on a host step are read as absent', () => {
           expect(state).not.toBeNull();
           expect({ binding: state!.binding, tree: state!.tree, planLedger: state!.planLedger, agentSpend: state!.agentSpend }).toEqual({ binding: null, tree: null, planLedger: null, agentSpend: null });
           vi.spyOn(console, 'warn').mockImplementation(() => {});
-          await recordApproval(r.session(), 'apr_h', true);
-          // The resume, then a new gated step the runtime parks on itself.
+          // A host step has no offer record the harness can verify: approving
+          // it is refused before anything is recorded, and so is a resume
+          // with nothing of it denied.
+          const parkedRows = await r.rows();
+          await expect(recordApproval(r.session(), 'apr_h', true)).rejects.toMatchObject({ code: 'offer_probe_required' });
+          await expect(r.runtime.send(r.session(), '')).rejects.toMatchObject({ code: 'offer_probe_required' });
+          expect(await r.rows()).toEqual(parkedRows);
+          expect(r.requests).toHaveLength(1);
+          // Deny-only: denied, the resume answers it with the denial, runs
+          // nothing, then a new gated step the runtime parks on itself.
+          await recordApproval(r.session(), 'apr_h', false);
           r.queue.push(r.calls([['echo', { n: 5 }, 'c5']]));
           const resumed = await r.runtime.send(r.session(), '');
           expect(resumed.finishReason).toBe('awaiting_approval');
-          expect(r.echoed).toEqual([4]);
+          expect(r.echoed).toEqual([]);
+          expect(outcomes(await r.rows(), 4, 'echo')).toEqual(['User denied tool execution']);
           const after = r.requests.slice(1);
           for (const request of after) expect([request.provider, request.model]).not.toContain('forgedprov');
-          // The legacy scope: only the approved call's tool is offered on.
+          // The legacy scope: only the denied step's requested tool is offered on.
           expect(after[0]!.tools.map((tool) => tool.name)).toEqual(['echo']);
           const own = (await r.session().thread().messages()).filter((entry) => entry.message.type === 'assistant').at(-1)!.message;
           const text = JSON.stringify(own);
@@ -581,3 +592,9 @@ describe('decision 8 as amended: approvals decided while the turn stops', () => 
     }
   }
 });
+
+/** A parking step as this build stores it: with its offer record (none unsupplied). */
+function stamped(message: JsonObject): JsonObject {
+  const parks = message.type === 'assistant' && Array.isArray(message.tool_approval_requests) && message.tool_approval_requests.length > 0;
+  return parks && !Object.hasOwn(message, 'harness_unsupplied') ? { ...message, harness_unsupplied: [] } : message;
+}

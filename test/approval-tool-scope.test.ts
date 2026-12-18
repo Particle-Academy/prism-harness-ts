@@ -12,6 +12,8 @@ afterEach(() => vi.restoreAllMocks());
 async function exercise(options: {
   requested?: readonly string[]; decision?: boolean; structured?: boolean; ceiling?: string[]; ceilingAfter?: string[];
   seed?: {scope?: JsonValue}; lateAfter?: boolean; legacyWidening?: boolean; refreshBeforeLock?: boolean;
+  /** An approval is attempted first, and must be refused with nothing recorded (a step with no offer record the harness can verify). */
+  approveRefused?: boolean;
 }) {
   const directory = await mkdtemp(join(tmpdir(), 'prism-approval-scope-'));
   const open = async () => {
@@ -73,6 +75,11 @@ async function exercise(options: {
       expect(fresh).not.toBe(session); expect(fresh.key()).toBe(session.key());
       ceiling = options.ceilingAfter ?? ceiling;
       late = options.lateAfter ?? false;
+      if (options.approveRefused) {
+        const before = (await fresh.thread().messages()).length;
+        await expect(recordApproval(fresh, pendingId!, true)).rejects.toMatchObject({code: 'offer_probe_required'});
+        expect((await fresh.thread().messages()).length).toBe(before);
+      }
       await recordApproval(fresh, pendingId!, options.decision);
       if (options.refreshBeforeLock) {
         const nativeLock: typeof fresh.lock = fresh.lock.bind(fresh);
@@ -123,10 +130,11 @@ describe('durable approval tool scope', () => {
     const row = await exercise({requested: ['scope_safe'], decision: true, ceilingAfter: []});
     expect(row.counts.scope_safe).toBe(0); expect(row.offers.at(-1)).toEqual([]);
   });
-  it.each([true, false])('fails closed for a legacy decision %s with a constant diagnostic', async decision => {
+  it.each([true, false])('fails closed for a legacy step (an approval attempted first: %s): an approval is refused, only a denial is recorded, nothing runs, with a constant diagnostic', async approveFirst => {
     const warning = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-    const row = await exercise({seed: {}, decision});
-    expect(row.counts.scope_safe).toBe(decision ? 1 : 0); expect(row.counts.scope_ceiling).toBe(0);
+    const row = await exercise({seed: {}, decision: false, approveRefused: approveFirst});
+    // A host's step with no stored tool scope can only be denied.
+    expect(row.counts.scope_safe).toBe(0); expect(row.counts.scope_ceiling).toBe(0);
     // Round 17 (the reference's rule): the requested tools, approved or not; a call still runs only on its own approval.
     expect(row.offers[0]).toEqual(['scope_safe']);
     expect(warning).toHaveBeenCalledExactlyOnceWith('Pending approval has no valid stored tool scope; offering the requested tools only.');

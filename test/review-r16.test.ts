@@ -76,7 +76,8 @@ class Store extends MemorySessionStore {
     const existing = Array.isArray(stored.messages) ? stored.messages as JsonObject[] : [];
     await super.put(key, {
       ...stored,
-      messages: [...existing, ...messages.map((message, index) => ({ position: existing.length + index + 1, message, run_id: runId, recorded_at: '' }))],
+      // As this build stores a parking step: with its offer record.
+      messages: [...existing, ...messages.map((message, index) => ({ position: existing.length + index + 1, message: stamped(message), run_id: runId, recorded_at: '' }))],
     });
   }
 }
@@ -606,7 +607,7 @@ describe('item 10: the replay\'s decision fold', () => {
 });
 
 describe('item 4: a binding on a row the runtime did not write is read as absent', () => {
-  it('a raw host step whose request carries a binding for OTHER arguments: the request binds its own call by position; approved, that call (the one shown) runs once', async () => {
+  it('a raw host step whose request carries a binding for OTHER arguments: the request binds its own call by position; with no offer record its approval is refused, and denied, that call never runs', async () => {
     const r = new Rig();
     await r.runtime.send(r.session(), 'Hello');
     const { callArgsDigest } = await import('../src/thread-rows.js');
@@ -619,11 +620,19 @@ describe('item 4: a binding on a row the runtime did not write is read as absent
     expect(pendingApprovalIds(rows)).toEqual(['apr_h']);
     expect(JSON.stringify(rows)).not.toContain('harness_call');
     expect(pendingApprovalCalls(rows).map((call) => call.name)).toEqual(['echo']);
-    await recordApproval(r.session(), 'apr_h', true);
+    // A raw host step has no offer record the harness can verify: approving
+    // it is refused before anything is recorded, and so is a resume with
+    // nothing of it denied.
+    await expect(recordApproval(r.session(), 'apr_h', true)).rejects.toMatchObject({ code: 'offer_probe_required' });
+    await expect(r.runtime.send(r.session(), '')).rejects.toMatchObject({ code: 'offer_probe_required' });
+    expect(await r.rows()).toEqual(rows);
+    expect(pendingApprovalIds(await r.rows())).toEqual(['apr_h']);
+    // Deny-only: denied and resumed, the call (the one shown) never runs.
+    await recordApproval(r.session(), 'apr_h', false);
     await r.runtime.send(r.session(), '');
     await r.runtime.send(r.session(), '');
-    expect(r.echoed).toEqual([4]);
-    expect(outcomes(await r.rows(), 4)).toEqual(['ran:4']);
+    expect(r.echoed).toEqual([]);
+    expect(outcomes(await r.rows(), 4)).toEqual(['User denied tool execution']);
   });
 
   it('the runtime\'s OWN step keeps its binding: a stored copy of it with the binding intact, its call altered, is denied', async () => {
@@ -678,3 +687,9 @@ describe('item 5: host code inside the runtime\'s write window', () => {
     expect(outcomes(await r.rows(), 1)).toEqual(['ran:1']);
   });
 });
+
+/** A parking step as this build stores it: with its offer record (none unsupplied). */
+function stamped(message: JsonObject): JsonObject {
+  const parks = message.type === 'assistant' && Array.isArray(message.tool_approval_requests) && message.tool_approval_requests.length > 0;
+  return parks && !Object.hasOwn(message, 'harness_unsupplied') ? { ...message, harness_unsupplied: [] } : message;
+}

@@ -318,16 +318,24 @@ describe('a child a released version parked (item 3)', () => {
     return new Rig({ declared: { worker: 2 }, directory });
   }
 
-  it('fails closed on the approval: the call runs, no model step', async () => {
+  it('fails closed on the approval: the step can only be denied, and the denial takes no model step', async () => {
     const r = await released();
     const child = r.child('worker');
     const [id] = await r.pending(child);
     expect(id).toBeDefined();
     const echoes = r.ran.echo ?? 0;
 
-    await r.approveLoop(() => r.child('worker'), none);
+    // Parked with no offer record the harness can verify: an approval is
+    // refused before it is recorded, and so is a resume, with nothing run.
+    const rows = await rowCount(r.child('worker'));
+    await expect(recordApproval(r.child('worker'), id!, true)).rejects.toMatchObject({ code: 'offer_probe_required' });
+    expect(await rowCount(r.child('worker'))).toBe(rows);
+    expect(await r.pending(r.child('worker'))).toEqual([id]);
+    await expect(r.runtime.send(r.child('worker'), '')).rejects.toMatchObject({ code: 'offer_probe_required' });
+    await recordApproval(r.child('worker'), id!, false);
+    await r.runtime.send(r.child('worker'), '');
 
-    expect(r.ran.echo).toBe(echoes + 1);
+    expect(r.ran.echo ?? 0).toBe(echoes);
     expect(r.requests).toHaveLength(0);
   });
 

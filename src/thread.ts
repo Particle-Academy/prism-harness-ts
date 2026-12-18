@@ -80,6 +80,13 @@ const ROW_MARKS: readonly string[] = [ANSWERS_STEP_KEY, STARTED_KEY, ENDED_BY_ST
   'harness_replaced', 'harness_journal'];
 
 /**
+ * What a call reads when its approval was written into the thread other than
+ * through the decision API: kept as history, it authorizes nothing. The
+ * reference's text.
+ */
+export const HISTORY_APPROVAL_RESULT = 'Not run: this call\'s approval was recorded as history, not decided through the harness.';
+
+/**
  * The rows as every harness reader takes them (G-387 round 15): a row the
  * harness wrote carries `harness: true`; any other row is read without the
  * harness's marks (ROW_MARKS on the row, `not_run` on its results) and
@@ -95,6 +102,17 @@ export function readerRows(entries: readonly { message: JsonObject; harness?: bo
 
 function readerRow(message: JsonObject, harness: boolean): JsonObject {
   if (harness) return { ...message, harness: true };
+  // Only a decision the harness recorded through its decision API authorizes
+  // a call: an approval on any other row, on any step (one an earlier
+  // version stored included), is history, read as a denial with its own
+  // fixed text. A denial stays as it is.
+  if (message.type === 'tool_approval_response' && message.approved === true) {
+    return readerRow({ ...message, approved: false, reason: HISTORY_APPROVAL_RESULT }, false);
+  }
+  if (Array.isArray(message.tool_approval_responses) && message.tool_approval_responses.some((entry) => isJsonObject(entry) && entry.approved === true)) {
+    return readerRow({ ...message, tool_approval_responses: message.tool_approval_responses.map((entry) => (isJsonObject(entry) && entry.approved === true
+      ? { ...entry, approved: false, reason: HISTORY_APPROVAL_RESULT } : entry)) }, false);
+  }
   const marked = Object.hasOwn(message, 'harness') || ROW_MARKS.some((key) => Object.hasOwn(message, key))
     || (Array.isArray(message.tool_results) && message.tool_results.some((entry) => isJsonObject(entry) && Object.hasOwn(entry, NOT_RUN_KEY)))
     || (Array.isArray(message.tool_approval_requests) && message.tool_approval_requests.some((entry) => isJsonObject(entry) && Object.hasOwn(entry, CALL_BINDING_KEY)));
@@ -222,6 +240,12 @@ export class Thread {
     const token = recording.getStore();
     const inRun = token !== undefined && !token.used && token.runId === runId ? runId : null;
     if (token !== undefined) token.used = true;
+    // The session's own recording of a person's decisions, and only that
+    // one: the private single-use window recordingDecisions() opens, taken
+    // here, synchronously, by the first record call made inside it.
+    const window = deciding.getStore();
+    const decisions = inRun === null && window !== undefined && !window.used;
+    if (window !== undefined) window.used = true;
     // FENCED BY THE RUN LEASE (G-414, round 18 A1): a run's own write first
     // proves, inside the thread lock and before it reads or writes a row,
     // that the run still holds the session lease it took. When it does not
@@ -299,7 +323,7 @@ export class Thread {
         const rows = this.#view(full);
         guard?.(rows);
         const batch = build === undefined ? [...await own()] : build(rows);
-        const appended = this.#entries(planned(rows, runs(full), batch, inRun, forced), length, runId, inRun !== null);
+        const appended = this.#entries(planned(rows, runs(full), batch, inRun, forced), length, runId, inRun !== null, decisions);
         // Proved AGAIN, with the write itself (G-472 W2b): a store whose
         // locks expire may have let another worker take the session (and the
         // lease) while this write read the log; the write is then refused.
@@ -328,7 +352,7 @@ export class Thread {
       guard?.(rows);
       const batch = build === undefined ? [...await own()] : build(rows);
 
-      const appended = this.#entries(planned(rows, runs(existing), batch, inRun, forced), existing.length, runId, inRun !== null);
+      const appended = this.#entries(planned(rows, runs(existing), batch, inRun, forced), existing.length, runId, inRun !== null, decisions);
       if (appended.length === 0) return [];
 
       // Proved AGAIN, with the write itself (G-472 W2b; see above).
@@ -452,17 +476,18 @@ export class Thread {
    * `messages` with each parking step (an assistant row asking for approval)
    * carrying UNSUPPLIED_AT_PARK_KEY: its calls whose tool this session's
    * offer does not serve now (`offered`, the runtime's own turn, or the
-   * session's probe), by identity. With neither, the write is refused
-   * (offer_probe_required) and nothing is written. The harness's own
-   * reading, never the writer's: a flag on any other row is dropped.
+   * session's probe), by identity. With neither, the step is recorded
+   * without the flag: it then has no offer record the harness can verify,
+   * and can only be denied. The harness's own reading, never the writer's:
+   * a flag on any other row is dropped.
    */
   #withUnsupplied(messages: readonly JsonObject[], offered: readonly string[] | undefined, own: boolean): JsonObject[] | Promise<JsonObject[]> {
     const parks = (message: JsonObject): boolean => message.type === 'assistant' && Array.isArray(message.tool_approval_requests) && message.tool_approval_requests.length > 0;
-    const flagged = (served: ReadonlySet<string>): JsonObject[] => messages.map((message) => {
+    const flagged = (served: ReadonlySet<string> | null): JsonObject[] => messages.map((message) => {
       // The park mark is the harness's own as well: the runtime's own park
       // gets a fresh one, and a mark any writer passed is dropped.
       const { [UNSUPPLIED_AT_PARK_KEY]: _claimed, [PARK_MARK_KEY]: _mark, ...rest } = message;
-      if (parks(message)) {
+      if (parks(message) && served !== null) {
         return { ...rest, [UNSUPPLIED_AT_PARK_KEY]: unsuppliedNames(message, served), ...(own ? { [PARK_MARK_KEY]: randomBytes(16).toString('hex') } : {}) };
       }
       return Object.hasOwn(message, UNSUPPLIED_AT_PARK_KEY) || Object.hasOwn(message, PARK_MARK_KEY) ? rest : message;
@@ -470,13 +495,13 @@ export class Thread {
     if (!messages.some(parks)) return flagged(new Set());
     if (offered !== undefined) return flagged(new Set(offered));
     const probe = this.offerProbe;
-    if (probe === null) throw HarnessError.offerProbeRequired();
+    if (probe === null) return flagged(null);
     const names = [...new Set(messages.filter(parks).flatMap((message) => (Array.isArray(message.tool_calls) ? message.tool_calls : [])
       .map((call) => (isJsonObject(call) && typeof call.name === 'string' ? call.name : ''))))];
     return probe(names).then(flagged, () => flagged(new Set()));
   }
 
-  #entries(messages: readonly Planned[], length: number, runId: string | null, harness: boolean): JsonObject[] {
+  #entries(messages: readonly Planned[], length: number, runId: string | null, harness: boolean, decisions = false): JsonObject[] {
     const recordedAt = new Date().toISOString();
 
     // Every stored step's approval requests are bound to their own calls
@@ -487,7 +512,7 @@ export class Thread {
       message: withBoundRequests(storedAsRun(message)),
       run_id: runId,
       recorded_at: recordedAt,
-      ...(harness || own ? { harness: true } : {}),
+      ...(harness || own || (decisions && isDecisionRow(message)) ? { harness: true } : {}),
     }));
   }
 
@@ -532,6 +557,29 @@ export function forgetThreadSnapshot(key: string): void {
  * calls (DECISION B): a token the FIRST record() inside it takes (G-406).
  */
 const recording = new AsyncLocalStorage<{ runId: string; used: boolean }>();
+
+/**
+ * The decision window (recordingDecisions): a token the FIRST record() inside
+ * it takes, so a write a store hook or a listener makes meanwhile is outside.
+ */
+const deciding = new AsyncLocalStorage<{ used: boolean }>();
+
+/** A row of a person's decisions and nothing else. */
+function isDecisionRow(message: JsonObject): boolean {
+  return message.type === 'tool_result' && Array.isArray(message.tool_results) && message.tool_results.length === 0
+    && Array.isArray(message.tool_approval_responses) && message.tool_approval_responses.length > 0;
+}
+
+/**
+ * Record a person's decisions as the harness's own row: the only way a
+ * decision row authorizes a call (readerRows). Private and single-use: the
+ * one record() `record` makes takes it.
+ *
+ * @internal Called by the runtime's decision writer only.
+ */
+export function recordingDecisions<T>(record: () => T): T {
+  return deciding.run({ used: false }, record);
+}
 
 /**
  * Record rows as the harness's own, inside `runId` (DECISION B): the only way

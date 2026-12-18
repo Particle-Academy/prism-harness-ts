@@ -15,6 +15,7 @@ import {
 } from '../src/index.js';
 import { pendingApprovalIds } from '../src/thread-rows.js';
 import { PROVIDERS, body, unanswered } from './support/sent-requests.js';
+import { parkAsRuntime } from './support/run-own-rows.js';
 
 // G-472 E2 (sixth edition; the reference's CarryHostStepWithoutOfferTest): a
 // paused step's open call whose tool the mode LISTS but no source supplies to
@@ -64,9 +65,9 @@ describe('E2: a paused call whose tool is listed but not offered', () => {
     for (const resume of ['an approval', 'an empty resume'] as const) {
       it(`${source}, resumed by ${resume}: its one outcome is "not offered", and it never runs`, async () => {
         const r = rig(source === 'not registered' ? [] : ['phantom']);
-        await r.session().thread().record([{ type: 'user', content: 'Weather?' },
+        await parkAsRuntime(r.session(), [{ type: 'user', content: 'Weather?' },
           { type: 'assistant', content: '', additional_content: {}, tool_calls: [{ id: 'h1', name: 'phantom', arguments: { city: 'Paris' } }],
-            tool_approval_requests: [{ approval_id: 'apr_h', tool_call_id: 'h1', arguments_format: 1 }] }]);
+            tool_approval_requests: [{ approval_id: 'apr_h', tool_call_id: 'h1', arguments_format: 1 }] }], ['echo', 'phantom']);
         if (resume === 'an approval') await recordApproval(r.session(), 'apr_h', true).catch(() => undefined);
         await r.runtime.send(r.session(), '').catch(() => undefined);
         // Registered under that name later: still never run.

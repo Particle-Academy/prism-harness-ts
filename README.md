@@ -648,9 +648,19 @@ const harness = new PrismHarness({ drivers, stores, runtime });
 ```
 
 A step that asks for approval, written through a session whose harness has no
-runtime and which no runtime has served, is refused with
-`offer_probe_required`, and nothing is written. A session the runtime has
-already run a turn on is served by it too.
+runtime and which no runtime has served, is recorded without its offer record.
+A session the runtime has already run a turn on is served by it too.
+
+A parked step written by the host can only be denied.
+
+**Only the decision API authorizes a call.** Record a person's decision with
+`decide()`, `recordApproval()`, `recordDecisions()` or `streamDecision()`. An
+approval you write into the thread yourself (`thread().record()` with
+`tool_approval_responses`, or a `tool_approval_response` row) is kept as
+history: on any step, including one an earlier version stored, it reads as a
+denial and its call is answered "Not run: this call's approval was recorded as
+history, not decided through the harness." without running. A denial written
+that way stays a denial.
 
 A step you record yourself that asks a call again under an earlier call's id,
 tool and arguments is a copy, whether the earlier call is still open or was

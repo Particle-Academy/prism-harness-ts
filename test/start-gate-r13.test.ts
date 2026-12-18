@@ -22,7 +22,7 @@ import {
 } from '../src/index.js';
 import { endedByStart, REPEATED_CALL_ID, REPEATED_CALL_ID_RESULT } from '../src/thread-rows.js';
 import { approvalDecisions, pendingApprovalCalls } from '../src/plans/thread.js';
-import { recordingInRunLeased } from './support/run-own-rows.js';
+import { parkAsRuntime, recordingInRunLeased } from './support/run-own-rows.js';
 
 // G-387 round 13: the round-12 review findings, at the public seams (the
 // subagent TOOL inside a parent turn, SubagentRunner.run, send,
@@ -782,13 +782,13 @@ describe('G-399: a row between the results does not hide one', () => {
     const r = new Rig();
     const root = r.session('g399-stored');
     await root.usingMode('work');
-    await root.thread().record([
+    await parkAsRuntime(root, [
       { type: 'user', content: 'Go' },
       { ...assistantRowOf([{ id: 'c1', name: 'echo', arguments: { n: 1 } }], [{ approval_id: 'apr_1', tool_call_id: 'c1', arguments_format: 1 }]), harness_tool_names: ['echo', 'free'] },
       { type: 'system', content: 'Note 1.' },
       { type: 'tool_result', tool_results: [], tool_approval_responses: [{ approval_id: 'apr_1', approved: true, reason: null }] },
       { type: 'system', content: 'Note 2.' },
-    ]);
+    ], ['echo', 'free']);
     for (let resume = 0; resume < 3; resume += 1) {
       await r.runtime.send(root, '', undefined, noStep(resume));
       await root.thread().record([{ type: 'system', content: `After ${resume}.` }]);
@@ -988,7 +988,7 @@ describe('release-line alignment', () => {
     const first = await r.runtime.send(root, 'Go');
     const old = first.pendingApprovals[0]!.id;
     // A later tool-call step another writer recorded: it is the step decided now.
-    await root.thread().record([{ type: 'assistant', content: '', tool_calls: [{ id: 'b', name: 'echo', arguments: { n: 2 } }], additional_content: {}, tool_approval_requests: [{ approval_id: 'apr_later', tool_call_id: 'b', arguments_format: 1 }], harness_tool_names: ['echo', 'free'] }]);
+    await parkAsRuntime(root, [{ type: 'assistant', content: '', tool_calls: [{ id: 'b', name: 'echo', arguments: { n: 2 } }], additional_content: {}, tool_approval_requests: [{ approval_id: 'apr_later', tool_call_id: 'b', arguments_format: 1 }], harness_tool_names: ['echo', 'free'] }], ['echo', 'free']);
     const before = (await root.thread().messages()).length;
     await expect(recordDecisions(root, [{ approvalId: 'apr_later', approved: true }, { approvalId: old, approved: true }])).rejects.toMatchObject({ code: 'approval_not_pending' });
     expect((await root.thread().messages()).length).toBe(before);
@@ -1067,20 +1067,22 @@ describe('upgrade: a thread the 0.11.x line wrote', () => {
   }
 
   for (const answered of [true, false]) {
-    it(`${answered ? 'S1 already answered by 0.11.x' : 'S1 superseded but not yet answered'}: main resumes S2; every call ends with exactly one outcome, S2's own approval runs its call once`, async () => {
+    it(`${answered ? 'S1 already answered by 0.11.x' : 'S1 superseded but not yet answered'}: main resumes S2; every call ends with exactly one outcome, S2 decided by its own denial`, async () => {
       const r = new Rig();
       const root = await legacyThread(r, `upgrade-${String(answered)}`, answered);
       // S1's approval is not pending (S2 is the paused step); S2 is decided by its own.
       await expect(recordApproval(root, 'apr_s1b', true)).rejects.toMatchObject({ code: 'approval_not_pending' });
-      await recordApproval(root, 'apr_s2a', true);
+      // A step 0.11.x parked has no offer record the harness can verify: it
+      // can only be denied.
+      await recordApproval(root, 'apr_s2a', false);
       for (let resume = 0; resume < 3; resume += 1) {
         r.text('Resumed.');
         await r.runtime.send(root, '');
       }
-      expect(r.echoed).toEqual([3]);
+      expect(r.echoed).toEqual([]);
       const outcomes = await outcomesOf(root);
       const by = (n: number): string[] => outcomes.filter(([token]) => token === n).map(([, result]) => result);
-      expect([by(1), by(2), by(3)]).toEqual([[REPLACED], [REPLACED], ['ok']]);
+      expect([by(1), by(2), by(3)]).toEqual([[REPLACED], [REPLACED], ['User denied tool execution']]);
       // No main denial was added for S1 on top of the 0.11.x answer.
       const rows = (await root.thread().messages()).map((row) => row.message);
       expect(rows.filter((row) => Object.hasOwn(row, 'harness_replaced_step'))).toHaveLength(1);

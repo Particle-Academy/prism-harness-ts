@@ -16,6 +16,7 @@ import {
 } from '../src/index.js';
 import { pendingApprovalIds } from '../src/thread-rows.js';
 import { PROVIDERS, body, unanswered } from './support/sent-requests.js';
+import { parkAsRuntime } from './support/run-own-rows.js';
 
 // G-493 (round 18, fail closed; the reference's CarryHostStepWithoutOfferTest
 // G-493 cases and ReviewRound18Test G-493 (b)): whether each call of a step
@@ -104,16 +105,22 @@ describe('G-493: a call whose tool no source supplied when its step parked never
     expect(step[FLAG]).toEqual([{ tool_call_id: 'h1', approval_id: 'apr_h' }]);
   });
 
-  it('a parking step recorded with no runtime to ask what is offered is refused, offer_probe_required, and nothing is written', async () => {
+  it('a parking step recorded with no runtime to ask what is offered is recorded, and can only be denied', async () => {
     for (const write of ['a harness with no runtime registered', 'a thread reached without its session'] as const) {
       const r = rig(false);
       await r.session().thread().record([{ type: 'user', content: 'Weather?' }]);
       const thread = write === 'a harness with no runtime registered' ? r.session().thread() : new Thread(r.durable as SessionStore, `${r.session().key()}:thread`);
-      const refused = await thread.record([hostStep()]).then(() => 'recorded', (error: { code?: string }) => String(error.code));
+      const recorded = await thread.record([hostStep()]).then(() => 'recorded', (error: { code?: string }) => String(error.code));
 
-      expect(refused, write).toBe('offer_probe_required');
-      expect((await r.session().thread().messages()).map(({ message }) => message.type), write).toEqual(['user']);
-      expect(pendingApprovalIds(await r.session().thread().readerRows()), write).toEqual([]);
+      expect(recorded, write).toBe('recorded');
+      expect(pendingApprovalIds(await r.session().thread().readerRows()), write).toEqual(['apr_h']);
+      // A host's step: an approval of it is refused, nothing recorded.
+      await expect(recordApproval(r.session(), 'apr_h', true), write).rejects.toMatchObject({ code: 'offer_probe_required' });
+      await recordApproval(r.session(), 'apr_h', false);
+      r.registerPhantom();
+      await r.runtime.send(r.session(), '');
+      expect(r.ran, write).toEqual([]);
+      expect(await outcomes(r.session(), 'h1'), write).toEqual(['User denied tool execution']);
     }
   });
 
@@ -126,10 +133,10 @@ describe('G-493: a call whose tool no source supplied when its step parked never
     expect(step[FLAG]).toEqual([{ tool_call_id: 'h1', approval_id: 'apr_h' }]);
   });
 
-  it('keyed by identity: a host step [an exact copy of an earlier answered call, a later call to an unsupplied tool] never runs the later call once its tool is registered and approved', async () => {
+  it('keyed by identity: a step [an exact copy of an earlier answered call, a later call to an unsupplied tool] never runs the later call once its tool is registered and approved', async () => {
     const r = rig();
     const copy = { id: 'c1', name: 'echo', arguments: { n: 1 } };
-    await r.session().thread().record([
+    await parkAsRuntime(r.session(), [
       { type: 'user', content: 'Weather?' },
       { type: 'assistant', content: '', additional_content: {}, tool_calls: [copy], tool_approval_requests: [{ approval_id: 'apr_c1', tool_call_id: 'c1', arguments_format: 1 }] },
       { type: 'tool_result', tool_results: [{ tool_call_id: 'c1', tool_name: 'echo', args: { n: 1 }, result: 'ok', tool_call_result_id: null, artifacts: [] }],
@@ -137,7 +144,7 @@ describe('G-493: a call whose tool no source supplied when its step parked never
       { type: 'assistant', content: '', additional_content: {},
         tool_calls: [copy, { id: 'l1', name: 'phantom', arguments: { city: 'Rome' } }],
         tool_approval_requests: [{ approval_id: 'apr_l', tool_call_id: 'l1', arguments_format: 1 }] },
-    ]);
+    ], ['echo']);
     r.registerPhantom();
     await recordApproval(r.session(), 'apr_l', true);
     await r.runtime.send(r.session(), '');
@@ -149,7 +156,7 @@ describe('G-493: a call whose tool no source supplied when its step parked never
   for (const then of ['(i) a resume', '(ii) a new message'] as const) {
     it(`case B, ${then}: an approved call whose tool was registered only after its step parked is answered once and never runs`, async () => {
       const r = rig();
-      await unsuppliedPark(r, (step) => r.session().thread().record([step]));
+      await unsuppliedPark(r, (step) => parkAsRuntime(r.session(), [step], ['echo']));
       const outcome = await r.runtime.send(r.session(), then === '(i) a resume' ? '' : 'Something else.').then((response) => response.finishReason, (error: { code?: string }) => String(error.code));
 
       expect(outcome).toBe('stop');
@@ -159,10 +166,16 @@ describe('G-493: a call whose tool no source supplied when its step parked never
     });
   }
 
-  it('(a) nothing a host passes makes an unsupplied-at-park call runnable: a claimed flag and a claimed offer', async () => {
+  it('(a) nothing a host passes makes an unsupplied-at-park call runnable: a claimed flag and a claimed offer; its approval is refused and it can only be denied', async () => {
     const r = rig();
     // The host claims the call was supplied, and claims an offer that names its tool.
-    await unsuppliedPark(r, (step) => r.session().thread().record([{ ...step, [FLAG]: [], harness_tool_names: ['echo', 'phantom'], harness: true }]));
+    await r.session().thread().record([{ type: 'user', content: 'Weather?' }]);
+    await r.session().thread().record([{ ...hostStep(), [FLAG]: [], harness_tool_names: ['echo', 'phantom'], harness: true }]);
+    // A host's step: an approval of it is refused, nothing recorded.
+    await expect(recordApproval(r.session(), 'apr_h', true)).rejects.toMatchObject({ code: 'offer_probe_required' });
+    expect(pendingApprovalIds(await r.session().thread().readerRows())).toEqual(['apr_h']);
+    r.registerPhantom();
+    await recordApproval(r.session(), 'apr_h', false);
     await r.runtime.send(r.session(), '');
 
     expect(await outcomes(r.session(), 'h1')).toEqual([NOT_OFFERED]);
@@ -202,28 +215,34 @@ describe('G-493: a call whose tool no source supplied when its step parked never
   }
 
   for (const registered of [true, false]) {
-    it(`(c) a legacy parked step stored without the flag keeps E2: ${registered ? 'run when its tool is supplied at the resume' : 'not offered when it is not'}`, async () => {
+    it(`(c) a legacy parked step stored without the flag refuses an approval and can only be denied (${registered ? 'its tool supplied at the resume' : 'its tool not supplied'})`, async () => {
       const r = rig();
       // The thread as an earlier build stored it: no flag on the step.
       await r.durable.put(`${r.session().key()}:thread`, { messages: [
         { position: 1, message: { type: 'user', content: 'Weather?' }, run_id: null, recorded_at: '2026-01-01T00:00:00.000Z' },
         { position: 2, message: hostStep(), run_id: null, recorded_at: '2026-01-01T00:00:00.000Z' },
       ] });
-      await recordApproval(r.session(), 'apr_h', true);
+      await expect(recordApproval(r.session(), 'apr_h', true)).rejects.toMatchObject({ code: 'offer_probe_required' });
+      expect(pendingApprovalIds(await r.session().thread().readerRows())).toEqual(['apr_h']);
       if (registered) r.registerPhantom();
+      await expect(r.runtime.send(r.session(), '')).rejects.toMatchObject({ code: 'offer_probe_required' });
+      expect(await outcomes(r.session(), 'h1')).toEqual([]);
+      await recordApproval(r.session(), 'apr_h', false);
       await r.runtime.send(r.session(), '');
 
-      expect(r.ran).toEqual(registered ? ['phantom:Rome'] : []);
-      expect(await outcomes(r.session(), 'h1')).toEqual([registered ? 'boo' : NOT_OFFERED]);
+      expect(r.ran).toEqual([]);
+      // Denied, it is answered once: by its denial, or "not offered" when no
+      // source supplies its tool at the resume (that answer comes first).
+      expect(await outcomes(r.session(), 'h1')).toEqual([registered ? 'User denied tool execution' : NOT_OFFERED]);
     });
   }
 
   it('an entry of tool_calls that is no call (a string, null, a number) is named by no flag: a served call sharing its empty id is not unsupplied', async () => {
     const r = rig();
-    await r.session().thread().record([{ type: 'user', content: 'Weather?' }, hostStep({
+    await parkAsRuntime(r.session(), [{ type: 'user', content: 'Weather?' }, hostStep({
       tool_calls: ['x', { id: '', name: 'echo', arguments: { n: 1 } }, null, 3, { id: 'h1', name: 'phantom', arguments: { city: 'Rome' } }],
       tool_approval_requests: [{ approval_id: 'apr_e', tool_call_id: '', arguments_format: 1 }, { approval_id: 'apr_h', tool_call_id: 'h1', arguments_format: 1 }],
-    })]);
+    })], ['echo']);
     const step = (await r.session().thread().messages()).map(({ message }) => message).find((message) => message.type === 'assistant')!;
     expect(step[FLAG]).toEqual([{ tool_call_id: 'h1', approval_id: 'apr_h' }]);
 
@@ -238,14 +257,17 @@ describe('G-493: a call whose tool no source supplied when its step parked never
     expect(await outcomes(r.session(), 'h1')).toEqual([NOT_OFFERED]);
   });
 
-  it('a flag that is not a list of call identities (a position, here) fails closed: every call of the step reads unsupplied', async () => {
+  it('a flag that is not a list of call identities (a position, here) fails closed: its approval is refused, and once denied every call of the step reads unsupplied', async () => {
     const r = rig();
     r.registerPhantom();
     await r.durable.put(`${r.session().key()}:thread`, { messages: [
       { position: 1, message: { type: 'user', content: 'Weather?' }, run_id: null, recorded_at: '2026-01-01T00:00:00.000Z' },
       { position: 2, message: hostStep({ [FLAG]: [0] }), run_id: null, recorded_at: '2026-01-01T00:00:00.000Z' },
     ] });
-    await recordApproval(r.session(), 'apr_h', true);
+    // A raw row: an approval of it is refused, nothing recorded; it can only be denied.
+    await expect(recordApproval(r.session(), 'apr_h', true)).rejects.toMatchObject({ code: 'offer_probe_required' });
+    expect(pendingApprovalIds(await r.session().thread().readerRows())).toEqual(['apr_h']);
+    await recordApproval(r.session(), 'apr_h', false);
     await r.runtime.send(r.session(), '');
 
     expect(r.ran).toEqual([]);

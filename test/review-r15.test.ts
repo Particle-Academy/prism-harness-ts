@@ -184,7 +184,7 @@ describe('item 1: a superseding write while an approved call runs', () => {
   };
 
   for (const [label, row] of Object.entries(kinds)) {
-    it(`a host records ${label} from inside the running call: the write is accepted, the call keeps ONE outcome (its real result), no replaced denial names it`, async () => {
+    it(`a host records ${label} from inside the running call: the write is accepted, the call keeps ONE outcome (its real result), no replaced denial names it${Array.isArray(row.tool_approval_requests) && row.tool_approval_requests.length > 0 ? '; the host\'s step (no offer record) can only be denied, and never runs' : ''}`, async () => {
       const r = new Rig();
       const [id] = await r.parked();
       await recordApproval(r.session(), id!, true);
@@ -207,6 +207,19 @@ describe('item 1: a superseding write while an approved call runs', () => {
       expect(rows[started]![ANSWERS_STEP_KEY()]).toEqual({ position: step + 1 });
       // Two more resumes change nothing: it never runs again, nothing more is written for it.
       const count = rows.length;
+      if (asks) {
+        // The host's step has no offer record the harness can verify: its
+        // approval is refused, and a resume with nothing of it denied is
+        // refused, both before anything is written.
+        expect(await recordApproval(r.session(), 'apr_later', true).then(() => 'accepted', code)).toBe('offer_probe_required');
+        expect(await r.runtime.send(r.session(), '').then(() => 'ran', code)).toBe('offer_probe_required');
+        expect((await r.rows()).length).toBe(count);
+        // Deny-only: denied and resumed, its call is answered with the denial and never runs.
+        await recordApproval(r.session(), 'apr_later', false);
+        await r.runtime.send(r.session(), '');
+        expect(r.echoed).toEqual([1]);
+        expect(echoOutcomes(await r.rows(), 3)).toEqual(['User denied tool execution']);
+      }
       for (let i = 0; i < 2; i += 1) await r.runtime.send(r.session(), '');
       expect(r.echoed.filter((n) => n === 1)).toEqual([1]);
       expect(echoOutcomes(await r.rows(), 1)).toEqual(['ran:1']);
@@ -218,7 +231,7 @@ describe('item 1: a superseding write while an approved call runs', () => {
   // person while the call ran stops the resume with no model step, so the
   // run no longer replaces it (it was REPLACED before). Its own approval
   // decides it: two empty resumes with no decision close it as unanswered.
-  it('a tool-call step reusing the call\'s id, recorded mid-call: the resume stops with no model step (parked_elsewhere), the host\'s step stays pending on ITS OWN approval, and the earlier result never answers it', async () => {
+  it('a tool-call step reusing the call\'s id, recorded mid-call: the resume stops with no model step (parked_elsewhere), the host\'s step stays pending on ITS OWN decision, can only be denied (no offer record), and the earlier result never answers it', async () => {
     const r = new Rig();
     const [id] = await r.parked();
     await recordApproval(r.session(), id!, true);
@@ -227,15 +240,25 @@ describe('item 1: a superseding write while an approved call runs', () => {
     expect(await r.runtime.send(r.session(), '').then(() => 'ran', code)).toBe('parked_elsewhere');
     expect(r.requests.length).toBe(requests);
     expect(pendingApprovalIds(await r.rows())).toEqual(['apr_later']);
+    // The host's step has no offer record the harness can verify: empty
+    // resumes with nothing of it denied, and its approval, are refused, and
+    // nothing is written.
+    const count = (await r.rows()).length;
+    for (let i = 0; i < 2; i += 1) expect(await r.runtime.send(r.session(), '').then(() => 'ran', code)).toBe('offer_probe_required');
+    expect(await recordApproval(r.session(), 'apr_later', true).then(() => 'accepted', code)).toBe('offer_probe_required');
+    expect((await r.rows()).length).toBe(count);
+    expect(pendingApprovalIds(await r.rows())).toEqual(['apr_later']);
+    // Deny-only: its own denial decides it.
+    await recordApproval(r.session(), 'apr_later', false);
     for (let i = 0; i < 2; i += 1) await r.runtime.send(r.session(), '');
     const rows = await r.rows();
     expect(r.echoed).toEqual([1]);
     expect(echoOutcomes(rows, 1)).toEqual(['ran:1']);
-    expect(echoOutcomes(rows, 3)).toEqual(['No approval response provided']);
+    expect(echoOutcomes(rows, 3)).toEqual(['User denied tool execution']);
     expect(await recordApproval(r.session(), 'apr_later', true).then(() => 'accepted', code)).toBe('approval_not_pending');
   });
 
-  it('a tool-call step reusing the call\'s id, recorded mid-call on a SPENT run (no model step after): the result stays with its call, the later call is decided by ITS OWN approval and runs only when approved', async () => {
+  it('a tool-call step reusing the call\'s id, recorded mid-call on a SPENT run (no model step after): the result stays with its call, the later call is decided by ITS OWN decision, its approval is refused (no offer record), and denied it never runs', async () => {
     const r = new Rig(1);
     const [id] = await r.parked();
     await recordApproval(r.session(), id!, true);
@@ -246,11 +269,19 @@ describe('item 1: a superseding write while an approved call runs', () => {
     expect(echoOutcomes(rows, 3)).toEqual([]);
     // The later call is open and pending on its own approval; the earlier result never answered it.
     expect(pendingApprovalIds(rows)).toEqual(['apr_later']);
-    await recordApproval(r.session(), 'apr_later', true);
+    // The host's step has no offer record the harness can verify: its
+    // approval is refused before anything is recorded, and so is a resume
+    // with nothing of it denied.
+    await expect(recordApproval(r.session(), 'apr_later', true)).rejects.toMatchObject({ code: 'offer_probe_required' });
+    await expect(r.runtime.send(r.session(), '')).rejects.toMatchObject({ code: 'offer_probe_required' });
+    expect((await r.rows()).length).toBe(rows.length);
+    expect(pendingApprovalIds(await r.rows())).toEqual(['apr_later']);
+    // Deny-only: denied, its call is answered with the denial and never runs.
+    await recordApproval(r.session(), 'apr_later', false);
     await r.runtime.send(r.session(), '');
     await r.runtime.send(r.session(), '');
-    expect(r.echoed).toEqual([1, 3]);
-    expect(echoOutcomes(await r.rows(), 3)).toEqual(['ran:3']);
+    expect(r.echoed).toEqual([1]);
+    expect(echoOutcomes(await r.rows(), 3)).toEqual(['User denied tool execution']);
   });
 
   it('a new message from another run while the call runs: it does not wait on the session lock, writes no replaced denial for the running call, and the call keeps its one result', async () => {
@@ -768,9 +799,11 @@ describe('added: an approval binds to the exact call the person was shown', () =
   // Stored as the RUNTIME writes its own step (round 16: `harness: true` on
   // the entry, the one trust signal); a binding on any other row is read as
   // absent (review-r16).
-  async function stored(r: Rig, request: JsonObject): Promise<void> {
+  async function stored(r: Rig, request: JsonObject, offerRecord = true): Promise<void> {
     const thread = r.session().thread() as unknown as { store: MemorySessionStore; key: string };
-    const rows: [JsonObject, string | null][] = [[{ type: 'user', content: 'Go' }, null], [{ ...copy([call('c1', 1)], 'apr_s'), tool_approval_requests: [request] }, 'run-x']];
+    // With the offer record this build stores on a parking step, unless it
+    // stands for a step an earlier version wrote.
+    const rows: [JsonObject, string | null][] = [[{ type: 'user', content: 'Go' }, null], [{ ...copy([call('c1', 1)], 'apr_s'), tool_approval_requests: [request], ...(offerRecord ? { harness_unsupplied: [] } : {}) }, 'run-x']];
     // A run the run record holds, begun before any row names it, as any run
     // of a release that keeps the record.
     await r.session().beginRun('run-x', 'chat', 'synthetic', 'offline', 'none', 0);
@@ -793,13 +826,20 @@ describe('added: an approval binds to the exact call the person was shown', () =
     });
   }
 
-  it('the upgrade rule: a stored request with NO binding (written before it) binds to its own step\'s call by position, and runs once when approved', async () => {
+  it('the upgrade rule: a stored request with NO binding (written before it) binds to its own step\'s call by position; its step can only be denied', async () => {
     const r = new Rig();
-    await stored(r, { approval_id: 'apr_s', tool_call_id: 'c1', arguments_format: ARGUMENTS_AS_SENT });
-    await recordApproval(r.session(), 'apr_s', true);
-    for (let i = 0; i < 3; i += 1) await r.runtime.send(r.session(), '');
-    expect(r.echoed).toEqual([1]);
-    expect(echoOutcomes(await r.rows(), 1)).toEqual(['ran:1']);
+    await stored(r, { approval_id: 'apr_s', tool_call_id: 'c1', arguments_format: ARGUMENTS_AS_SENT }, false);
+    // Approving it is refused before anything is recorded, and so is a resume
+    // with nothing of it denied.
+    const before = (await r.rows()).length;
+    await expect(recordApproval(r.session(), 'apr_s', true)).rejects.toMatchObject({ code: 'offer_probe_required' });
+    expect((await r.rows()).length).toBe(before);
+    await expect(r.runtime.send(r.session(), '')).rejects.toMatchObject({ code: 'offer_probe_required' });
+    expect(r.echoed).toEqual([]);
+    await recordApproval(r.session(), 'apr_s', false);
+    await r.runtime.send(r.session(), '');
+    expect(r.echoed).toEqual([]);
+    expect(echoOutcomes(await r.rows(), 1)).toEqual(['User denied tool execution']);
   });
 
   it('the binding is never sent to a provider', async () => {

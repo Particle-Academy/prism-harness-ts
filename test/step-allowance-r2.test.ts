@@ -28,6 +28,7 @@ import {
   type SessionStore,
 } from '../src/index.js';
 import { RunTrees } from '../src/run-trees.js';
+import { parkAsRuntime } from './support/run-own-rows.js';
 
 // G-387 round 2 (the final review's findings). The rig is the one of
 // step-allowance.test.ts. G-387: a run's step allowance has ONE authority, decided when the run
@@ -358,10 +359,9 @@ describe('a decision that could not be acted on is refused before it is recorded
     const child = r.child();
     await child.rememberChildRefs({ tree: { session: r.session().key(), run: 'run_root' }, planLedger: null });
     await child.usingMode('work');
-    await child.thread().record([{ type: 'user', content: 'Work.' }], 'run_child');
     const row = assistantRow('', [{ id: 'e1', name: 'echo', arguments: {} }], {}, [{ approval_id: 'apr_child', tool_call_id: 'e1', arguments_format: 1 }]) as unknown as JsonObject;
     row.harness_tool_names = ['echo'];
-    await child.thread().record([row], 'run_child');
+    await parkAsRuntime(child, [{ type: 'user', content: 'Work.' }, row], ['echo'], 'run_child');
 
     await refusedBeforeRecording(r, r.child(), 'child_binding_missing', (id) => recordApproval(r.child(), id, true));
   });

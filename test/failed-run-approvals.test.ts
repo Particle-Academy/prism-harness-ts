@@ -168,6 +168,13 @@ async function lastResults(r: Rig): Promise<Record<string, string>> {
   return out;
 }
 
+/** Deny every approval of the paused step, one decision each. */
+async function denyAll(r: Rig): Promise<void> {
+  for (const id of await r.approvals()) await recordApproval(r.session(), id, false);
+}
+
+const DENIED = 'User denied tool execution';
+
 /** Continue once; the tool_denied events of that turn. */
 async function continued(r: Rig): Promise<HarnessEvent[]> {
   const mark = r.seen.length;
@@ -233,31 +240,56 @@ describe('G-500: approvals decided into a failed run (PHP #181 ChildCallRevocati
   });
 
   for (const dropAll of [false, true]) {
-    it(`still resumes a legacy parked run that never had a run record (${dropAll ? 'no record at all' : 'its own entry missing'})`, async () => {
+    it(`refuses an approval of a parked run an earlier version wrote, which never had a run record, and it can only be denied (${dropAll ? 'no record at all' : 'its own entry missing'})`, async () => {
       const r = await rig({revoked: null});
       const asked = (await r.session().run())!.id;
-      // Written before the run record and the park mark existed.
+      // Written before the run record and the park mark existed: it has no
+      // offer record the harness can verify, so it can only be denied.
       await editStep(r, legacy);
       await editRecord(r, s => { if (dropAll) return null; delete runsOf(s)[asked]; return s; });
-      await r.approveAll();
+      const ids = await r.approvals();
+      await expect(r.approveAll()).rejects.toMatchObject({code: 'offer_probe_required'});
+      expect(await pending(r.session())).toEqual(ids);
 
+      expect(await r.resume()).toMatchObject({code: 'offer_probe_required'});
+      expect(r.handlers).toEqual({alpha: 0, bravo: 0, charlie: 0});
+
+      await denyAll(r);
       expect(await r.resume()).toBeNull();
-      expect(r.handlers).toEqual({alpha: 1, bravo: 1, charlie: 1});
+      expect(r.handlers).toEqual({alpha: 0, bravo: 0, charlie: 0});
+      expect(await lastResults(r)).toEqual({alpha: DENIED, bravo: DENIED, charlie: DENIED});
     });
   }
 
-  it('refuses a parked run that never had a run record once the run resuming it does not continue it', async () => {
+  it('refuses an approval of a parked run an earlier version wrote; denied, none of its calls runs, whichever run resumes it', async () => {
     const r = await rig();
-    const ids = await failed(r, 0, async asked => {
-      // A legacy step: written before the park mark existed.
-      await editStep(r, legacy);
-      await editRecord(r, s => { delete runsOf(s)[asked]; return s; });
-    });
-    await editRecord(r, s => { delete runsOf(s)[ids.asked]; delete runsOf(s)[ids.failed]; return s; });
+    const asked = (await r.session().run())!.id;
+    // A legacy step: written before the park mark existed. It can only be
+    // denied, so no approval of it is recorded, and none of its calls runs,
+    // in this resume or a later one.
+    await editStep(r, legacy);
+    await editRecord(r, s => { delete runsOf(s)[asked]; return s; });
+    r.state.granted = false;
+    await expect(r.approveAll()).rejects.toMatchObject({code: 'offer_probe_required'});
+    await denyAll(r);
+    // The resume that answers the denials fails with them unrecorded.
+    r.store.fault = text => text.includes(DENIED);
+    expect(await r.resume()).not.toBeNull();
+    const run = (await r.session().run())!;
+    expect(run.status).toBe('failed');
+    r.store.fault = null;
+    await editRecord(r, s => { delete runsOf(s)[asked]; delete runsOf(s)[run.id]; return s; });
     await continued(r);
 
-    expect(r.handlers).toEqual({alpha: 1, bravo: 0, charlie: 0});
-    expect((await lastResults(r)).charlie).toBe(UNACCOUNTED);
+    expect(r.handlers).toEqual({alpha: 0, bravo: 0, charlie: 0});
+    expect(await lastResults(r)).toEqual({alpha: DENIED, bravo: DENIED, charlie: DENIED});
+    // None is left unaccounted: each call has exactly one outcome, and no
+    // approval of the step is left pending for a later resume.
+    expect(await r.results()).toEqual({alpha: [DENIED], bravo: [DENIED], charlie: [DENIED]});
+    expect(pendingApprovalIds(await r.session().thread().readerRows())).toEqual([]);
+    expect(await r.resume()).toBeNull();
+    expect(r.handlers).toEqual({alpha: 0, bravo: 0, charlie: 0});
+    expect(await r.results()).toEqual({alpha: [DENIED], bravo: [DENIED], charlie: [DENIED]});
   });
 
   it('emits no tool_denied for a call it ends as approved into a failed run', async () => {
@@ -387,13 +419,35 @@ describe('G-500: approvals decided into a failed run (PHP #181 ChildCallRevocati
     expect((await lastResults(r)).alpha).toBe(UNACCOUNTED);
   });
 
-  it('refuses a marked step that lost its stamp as tampered (offer_probe_required), never as legacy', async () => {
+  it('refuses a marked step that lost its stamp as tampered (offer_probe_required): its approval and a denial are both refused, with nothing written, unlike a legacy step', async () => {
     const r = await rig({revoked: null});
     await editStep(r, (message) => { delete message[UNSUPPLIED]; return message; });
-    await r.approveAll();
+    await expect(r.approveAll()).rejects.toMatchObject({code: 'offer_probe_required', message: OFFER_UNVERIFIABLE});
 
     expect(await r.resume()).toMatchObject({code: 'offer_probe_required', message: OFFER_UNVERIFIABLE});
     expect(r.handlers).toEqual({alpha: 0, bravo: 0, charlie: 0});
+    // A denial is refused too, with nothing written, and the step stays refused.
+    const before = (await r.session().thread().messages()).length;
+    await expect(denyAll(r)).rejects.toMatchObject({code: 'offer_probe_required', message: OFFER_UNVERIFIABLE});
+    expect((await r.session().thread().messages()).length).toBe(before);
+    expect(await r.resume()).toMatchObject({code: 'offer_probe_required', message: OFFER_UNVERIFIABLE});
+    expect(r.handlers).toEqual({alpha: 0, bravo: 0, charlie: 0});
+  });
+
+  it('a marked step that lost its stamp refuses even a denial and stays refused, while a step an earlier version parked is answered deny-only', async () => {
+    const tampered = await rig({revoked: null});
+    await editStep(tampered, (message) => { delete message[UNSUPPLIED]; return message; });
+    await expect(denyAll(tampered)).rejects.toMatchObject({code: 'offer_probe_required', message: OFFER_UNVERIFIABLE});
+    expect(await tampered.resume()).toMatchObject({code: 'offer_probe_required', message: OFFER_UNVERIFIABLE});
+    expect(tampered.handlers).toEqual({alpha: 0, bravo: 0, charlie: 0});
+    expect(await tampered.results()).toEqual({});
+
+    const earlier = await rig({revoked: null});
+    await editStep(earlier, legacy);
+    await denyAll(earlier);
+    expect(await earlier.resume()).toBeNull();
+    expect(earlier.handlers).toEqual({alpha: 0, bravo: 0, charlie: 0});
+    expect(await earlier.results()).toEqual({alpha: [DENIED], bravo: [DENIED], charlie: [DENIED]});
   });
 
   it('refuses a marked step whose stamp was edited to name no unsupplied call (offer_probe_required)', async () => {
@@ -484,12 +538,14 @@ describe('G-500: approvals decided into a failed run (PHP #181 ChildCallRevocati
       }
       const t = await topRig(path === 'host-step park' ? () => ['alpha'] : (n) => (n === 1 ? ['alpha', 'bravo'] : ['bravo']));
       if (path === 'host-step park') {
-        // A host step with a pending approval: the runtime's resume parks again.
+        // A host step with a pending approval: it can only be denied (its
+        // approval is refused), and the runtime's resume parks again.
         await t.session.thread().record([
           {type: 'user', content: 'hi'},
           assistantRow('', [{id: 'call_h', name: 'alpha', arguments: {}}], {}, [{approval_id: 'apr_h', tool_call_id: 'call_h', arguments_format: 1}]) as unknown as JsonObject,
         ]);
-        await recordApproval(t.session, 'apr_h', true);
+        await expect(recordApproval(t.session, 'apr_h', true)).rejects.toMatchObject({code: 'offer_probe_required'});
+        await recordApproval(t.session, 'apr_h', false);
         await t.runtime.send(t.session, '');
         expect(await pending(t.session)).toHaveLength(1);
         await assertMarked(t.store, t.session);

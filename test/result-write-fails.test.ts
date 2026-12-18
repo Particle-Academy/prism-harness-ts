@@ -14,7 +14,7 @@ import {
   type RunStep,
   type Session,
 } from '../src/index.js';
-import { recordingInRunLeased } from './support/run-own-rows.js';
+import { parkAsRuntime, recordingInRunLeased } from './support/run-own-rows.js';
 import { threadView } from '../src/thread-rows.js';
 
 // G-410: a call whose tool ran but whose result could not be written is never
@@ -183,7 +183,7 @@ describe('G-410: the started row', () => {
       const readers = await session.thread().readerRows();
       started = (await session.thread().messages()).filter((entry) => readers[entry.position - 1]?.harness === true && Object.hasOwn(entry.message, 'harness_started')).map((entry) => entry.message);
     });
-    await r.session.thread().record(parked([['call_paris', 'Paris', 'apr_1']]));
+    await parkAsRuntime(r.session, parked([['call_paris', 'Paris', 'apr_1']]), ['weather']);
     await recordApproval(r.session, 'apr_1', true);
     await r.agent.send(r.session, '');
 
@@ -196,7 +196,7 @@ describe('G-410: the started row', () => {
 
   it('a started row with no result (the worker died) reads interrupted in the replay, nothing is stored for it, and the call is never run again', async () => {
     const r = weatherRig();
-    await r.session.thread().record(parked([['call_paris', 'Paris', 'apr_1']]));
+    await parkAsRuntime(r.session, parked([['call_paris', 'Paris', 'apr_1']]), ['weather']);
     await recordApproval(r.session, 'apr_1', true);
     await recordingInRunLeased(r.session, 'run_x', () => r.session.thread().record([{ type: 'tool_result', tool_results: [], tool_approval_responses: [], harness_started: { tool_call_id: 'call_paris', tool_name: 'weather', approval_id: 'apr_1' }, harness_answers_step: { position: 2 } }], 'run_x'));
     for (let i = 0; i < 3; i += 1) await r.agent.send(r.session, '');
@@ -209,7 +209,7 @@ describe('G-410: the started row', () => {
 
   it('a started row a host records through Thread.record is ignored: the approved call runs once', async () => {
     const r = weatherRig();
-    await r.session.thread().record(parked([['call_paris', 'Paris', 'apr_1']]));
+    await parkAsRuntime(r.session, parked([['call_paris', 'Paris', 'apr_1']]), ['weather']);
     await recordApproval(r.session, 'apr_1', true);
     await r.session.thread().record([{ type: 'tool_result', tool_results: [], tool_approval_responses: [], harness_started: { tool_call_id: 'call_paris', tool_name: 'weather', approval_id: 'apr_1' }, harness_answers_step: { position: 2 } }]);
     for (let i = 0; i < 3; i += 1) await r.agent.send(r.session, '');
@@ -220,7 +220,7 @@ describe('G-410: the started row', () => {
 
   it('a harness started row naming a call the step does not have is ignored (segment ownership): the approved call runs once', async () => {
     const r = weatherRig();
-    await r.session.thread().record(parked([['call_paris', 'Paris', 'apr_1']]));
+    await parkAsRuntime(r.session, parked([['call_paris', 'Paris', 'apr_1']]), ['weather']);
     await recordApproval(r.session, 'apr_1', true);
     await recordingInRunLeased(r.session, 'run_x', () => r.session.thread().record([{ type: 'tool_result', tool_results: [], tool_approval_responses: [], harness_started: { tool_call_id: 'call_rome', tool_name: 'weather', approval_id: 'apr_9' }, harness_answers_step: { position: 2 } }], 'run_x'));
     for (let i = 0; i < 2; i += 1) await r.agent.send(r.session, '');
@@ -240,7 +240,7 @@ describe('G-410: the started row', () => {
       if (denial !== null) return;
       denial = recordApproval(session, 'apr_2', false, 'changed my mind').then(() => 'accepted', (error: unknown) => String((error as { code?: string }).code));
     });
-    await r.session.thread().record(parked([['call_paris', 'Paris', 'apr_1'], ['call_rome', 'Rome', 'apr_2']]));
+    await parkAsRuntime(r.session, parked([['call_paris', 'Paris', 'apr_1'], ['call_rome', 'Rome', 'apr_2']]), ['weather']);
     await recordApproval(r.session, 'apr_1', true);
     await recordApproval(r.session, 'apr_2', true);
     for (let i = 0; i < 2; i += 1) await r.agent.send(r.session, '');

@@ -17,6 +17,7 @@ import {
 } from '../src/index.js';
 import { ARGUMENTS_AS_SENT, assistantRow, pendingApprovalIds, replayView, threadView, toolResultEntry, toolResultRow } from '../src/thread-rows.js';
 import { argsDigest, canonicalJson } from '../src/tool-policy.js';
+import { parkAsRuntime } from './support/run-own-rows.js';
 
 // G-392 QC: property tests for the approval pairing invariants.
 //
@@ -366,7 +367,10 @@ async function rawRecord(r: Rig, message: JsonObject): Promise<void> {
   const thread = r.session.thread() as unknown as { store: MemorySessionStore; key: string };
   const stored = (await thread.store.get(thread.key)) ?? {};
   const existing = Array.isArray(stored.messages) ? stored.messages as JsonObject[] : [];
-  await thread.store.put(thread.key, { ...stored, messages: [...existing, { position: existing.length + 1, message, run_id: null, recorded_at: '' }] });
+  // As this build stores a parking step: with its offer record.
+  const parks = message.type === 'assistant' && Array.isArray(message.tool_approval_requests) && message.tool_approval_requests.length > 0;
+  const kept = parks && !Object.hasOwn(message, 'harness_unsupplied') ? { ...message, harness_unsupplied: [] } : message;
+  await thread.store.put(thread.key, { ...stored, messages: [...existing, { position: existing.length + 1, message: kept, run_id: null, recorded_at: '' }] });
 }
 
 /** The step whose calls an inserted row names: the later step's, for one recorded after it. */
@@ -905,9 +909,11 @@ async function runCase(c: Case): Promise<void> {
     if (c.later !== null) {
       // NO-BLIND-SPOT: a row in the earlier segment, between the park and the later step.
       if (c.insert?.segment === 'earlier') await insertRow(r, c);
-      // The later step, as another writer could record it after the park.
+      // The later step, as another run of the runtime parks it after the
+      // park (an offer record the harness can verify: a host's step can only
+      // be denied, which is not what this oracle models).
       const laterCalls = c.later.calls.map((call) => ({ id: call.id, name: call.tool, arguments: { n: call.token } }));
-      await r.session.thread().record([
+      await parkAsRuntime(r.session, [
         {
           ...assistantRow('', laterCalls, {}, c.later.requests.map((request, index) => ({
             approval_id: `apr_later_${c.seed}_${index}`, tool_call_id: c.later!.calls[request.call]!.id, arguments_format: ARGUMENTS_AS_SENT,
@@ -916,12 +922,15 @@ async function runCase(c: Case): Promise<void> {
         },
         ...(c.later.calls.some((call) => call.tool === 'free') ? [toolResultRow(c.later.calls.filter((call) => call.tool === 'free')
           .map((call) => toolResultEntry({ id: call.id, name: call.tool, arguments: { n: call.token } }, `free:${call.token}`)))] : []),
-      ]);
+      ], ['echo', 'free']);
     }
   } else {
     approvalIds = c.requests.map((request, index) => `apr_${c.seed}_${request.approval ?? index}`);
     const calls = c.calls.map((call) => ({ id: call.id, name: call.tool, arguments: { n: call.token } }));
-    await r.session.thread().record([
+    // Stored as the runtime's own park (an offer record the harness can
+    // verify: a host's step can only be denied, which is not what this oracle
+    // models).
+    await parkAsRuntime(r.session, [
       { type: 'user', content: 'go' },
       {
         ...assistantRow('', calls, {}, c.requests.map((request, index) => ({
@@ -933,7 +942,7 @@ async function runCase(c: Case): Promise<void> {
         const call = c.calls[index]!;
         return toolResultEntry({ id: call.id, name: call.tool, arguments: { n: call.token } }, `${call.tool === 'free' ? 'free' : 'prior'}:${call.token}`);
       }))]),
-    ]);
+    ], ['echo', 'free']);
   }
 
   // The decisions, in a shuffled order. One for a call that already has its

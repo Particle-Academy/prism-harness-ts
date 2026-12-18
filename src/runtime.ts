@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { validateAgent } from './address.js';
 import type { JsonObject, JsonValue } from './json.js';
 import { isJsonObject } from './json.js';
-import { fenceRun, recordingInRun, withThreadSnapshots } from './thread.js';
+import { fenceRun, recordingDecisions, recordingInRun, withThreadSnapshots } from './thread.js';
 import type { Clock } from './store-task-source.js';
 import type { Thread, ThreadMessage } from './thread.js';
 import {
@@ -343,6 +343,52 @@ const CHILD_RUN_REVOKED_RESULT = 'Not run: an earlier call in this step was refu
 const FAILED_RUN_APPROVAL_RESULT = 'Not run: the run this call was approved in ended failed.';
 /** What an approved call reads when the run it was approved in cannot be accounted for. */
 const UNACCOUNTED_APPROVAL_RESULT = 'Not run: the run this call was approved in cannot be accounted for.';
+/**
+ * What a call approved on a paused step with no offer record the harness can
+ * verify reads: such a step can only be denied, so in a batch with a denial
+ * the approval is recorded as a denial, by policy, and the call never runs.
+ * The reference's text.
+ */
+const UNVERIFIED_PARK_RESULT = 'Tool call was not run because its step has no offer record the harness can verify';
+/** How a gated call no person decided is answered (the reference's text). */
+const NO_APPROVAL_RESPONSE = 'No approval response provided';
+
+/**
+ * Whether the paused step of `rows` (reader rows) asks for approval and has
+ * no offer record the harness can verify: no tool scope the runtime stored on
+ * its own row (a host's step, a step a tool wrote from inside a call, or one
+ * an older version wrote), or no offer flag (a step an earlier version
+ * parked). Such a step can only be denied.
+ */
+/**
+ * The paused step a resume judges, in `rows` as the readers take them: its
+ * place and its row. A resume answers only the step it judged; when the
+ * paused step read under the lock is not that one, it is refused.
+ */
+function judgedStep(rows: readonly JsonObject[]): string {
+  const at = pausedStepIndex(rows);
+  return JSON.stringify([at, at === null ? null : rows[at]]);
+}
+
+/**
+ * A paused step this build parked (it carries the park mark) whose unsupplied
+ * record is gone: edited, not legacy. Any decision on it, a denial included,
+ * is refused (offer_probe_required), never answered deny-only.
+ */
+function markedWithoutRecord(rows: readonly JsonObject[]): boolean {
+  const step = pausedStepIndex(rows);
+  if (step === null) return false;
+  const stored = rows[step]!;
+  return Object.hasOwn(stored, PARK_MARK_KEY) && !Object.hasOwn(stored, UNSUPPLIED_AT_PARK_KEY);
+}
+
+function unverifiedPark(rows: readonly JsonObject[]): boolean {
+  const scope = approvalToolScope(rows);
+  if (scope === null) return false;
+  if (scope.legacy) return true;
+  const step = pausedStepIndex(rows);
+  return step !== null && !Object.hasOwn(rows[step]!, UNSUPPLIED_AT_PARK_KEY);
+}
 
 const REFUSED_CALL: ToolCallOutcome = { ok: false, code: 'tool_call_refused', refused: true };
 
@@ -1529,6 +1575,9 @@ export class AgentRuntime {
       } else offered = (await this.#offer(session, mode, toolNames, planTools, resuming)).tools;
       const stored = (await thread.readerRows());
       const scope = approvalToolScope(stored);
+      // The step this resume judges (its offer, its gates): the resolution
+      // answers only this step, judged again under the lock.
+      const judged = started === null && prompt === '' ? judgedStep(stored) : null;
       // A NEW prompt on a parked session under a context that was cancelled
       // or whose time is spent is refused: it would act on none of the parked
       // turn's decisions, and its user row would end that turn, so they would
@@ -1674,7 +1723,7 @@ export class AgentRuntime {
         // superseded and unanswered: answered once, first (0.11.x shape).
         if (started === null) await this.#answerReplacedSteps(session, mode, runId, stepping?.locked === true);
         const cancelRequested = (): Promise<boolean> => turn.ledger.cancelRequested();
-        if (started === null && prompt === '' && !(await cancelRequested()) && !turn.ledger.cancelled && !outOfTime) offered = await this.#resolveApprovals(session, mode, offered, runId, called, scope?.legacy === true, cancelRequested, steps, stepping?.locked === true, toolNames, toolOffer);
+        if (started === null && prompt === '' && !(await cancelRequested()) && !turn.ledger.cancelled && !outOfTime) offered = await this.#resolveApprovals(session, mode, offered, runId, called, scope?.legacy === true, cancelRequested, steps, stepping?.locked === true, toolNames, toolOffer, judged);
 
         if (prompt !== '') {
           // With attachments, the shape prism-ts's UserMessage.toObject() writes:
@@ -2388,6 +2437,7 @@ export class AgentRuntime {
     alreadyLocked = false,
     requested?: readonly string[],
     toolOffer?: ToolOffer,
+    judged: string | null = null,
   ): Promise<HarnessTool[]> {
     // A read without the lock first: nearly every send() has nothing to resolve
     // and should not wait on the session lock to find that out.
@@ -2401,6 +2451,12 @@ export class AgentRuntime {
     // SessionLocked, and nothing runs. A streamed turn already holds that lock
     // for the whole turn, and the lock is not reentrant, so it resolves in place.
     const resolve = async (live: Session): Promise<HarnessTool[]> => {
+      // The step judged without the lock must be the one held now (the same
+      // place, the same row): a step any writer recorded since is never
+      // answered on a judgement made about other rows. Refused before
+      // anything is written.
+      const sameStep = (rows: readonly JsonObject[]): boolean => judged === null || judgedStep(rows) === judged;
+      if (!sameStep(await live.thread().readerRows())) throw HarnessError.offerUnverifiable();
       const work = await this.#unresolved(live, mode);
 
       if (work === null) {
@@ -2463,6 +2519,22 @@ export class AgentRuntime {
         const parked = await live.parkRecord(asked);
         if (parked !== null && parked.mark === stepMark.mark && parked.offer !== offerDigest(stored)) throw HarnessError.offerUnverifiable();
       }
+      // A step an earlier version parked carries no offer record the harness
+      // can verify (no UNSUPPLIED_AT_PARK_KEY, whoever wrote the row): none
+      // of its calls runs, and it can only be denied. With a denial, each
+      // open call is answered once below, not run, in the one write, which
+      // checks the denial again under the thread lock. With none (approvals
+      // alone, or nothing decided), the resume is refused, nothing written.
+      // (A step with no approval request of its own has nothing to approve:
+      // its calls are answered as before.) Refused before anything is
+      // written while an approval of it stands (one an earlier version
+      // recorded) or nothing of it is denied.
+      const stepApprovals = work.approvalIds.filter((approvalId): approvalId is string => approvalId !== undefined);
+      const unverified = stepApprovals.length > 0 && unverifiedPark(await thread.readerRows());
+      const standsDenied = (decisions: ReadonlyMap<string, { approved: boolean }>): boolean =>
+        stepApprovals.some((approvalId) => decisions.get(approvalId)?.approved === false)
+          && !stepApprovals.some((approvalId) => decisions.get(approvalId)?.approved === true);
+      if (unverified && !standsDenied(work.decisions)) throw HarnessError.offerUnverifiable();
       let resolving = false;
 
       for (const [index, call] of work.calls.entries()) {
@@ -2494,6 +2566,18 @@ export class AgentRuntime {
           this.#toolDecision('tool_denied', live, runId, input, declared, 'policy');
           const entry = toolResultEntry(input, NOT_OFFERED_RESULT);
           steps?.toolResult(call.id, entry.result, { ok: false, code: 'tool_not_available', refused: true });
+          resolved.push({ entry, at, started: false });
+        } else if (unverified) {
+          // A step with no offer record the harness can verify: not run. Its
+          // denial (an approval was recorded as one, by policy); left
+          // undecided beside a denial, as an unanswered request is denied;
+          // a call no request asked about, not offered.
+          const byPolicy = decision === undefined || decision.approved || decision.reason === UNVERIFIED_PARK_RESULT;
+          this.#toolDecision('tool_denied', live, runId, input, declared, approvalId === undefined || (decision !== undefined && byPolicy) ? 'policy' : 'person');
+          const entry = toolResultEntry(input, approvalId === undefined ? NOT_OFFERED_RESULT
+            : decision === undefined ? NO_APPROVAL_RESPONSE
+              : decision.approved ? UNVERIFIED_PARK_RESULT : (decision.reason ?? 'User denied tool execution'));
+          steps?.toolResult(call.id, entry.result, { ok: false, code: 'approval_denied', refused: true });
           resolved.push({ entry, at, started: false });
         } else if (decision?.approved === true && work.unbound.has(at)) {
           // Approved for ANOTHER call (round 15): its request is bound to a
@@ -2612,6 +2696,10 @@ export class AgentRuntime {
           // The decisions as they STAND now (round 16), never a copy read
           // before a revocation landed.
           const decisions = turnDecisions(rows);
+          // An unverified park is answered only on a denial that still stands.
+          if (unverified && !standsDenied(decisions)) throw HarnessError.offerUnverifiable();
+          // While none of its calls ran, the write answers only the step judged.
+          if (!resolved.some(({ started }) => started) && !sameStep(rows)) throw HarnessError.offerUnverifiable();
           // A row left with no results and no decisions is not written.
           if (own.length === 0 && decisions.size === 0) return [];
 
@@ -3090,9 +3178,27 @@ async function writeDecisionsIn(session: Session, given: readonly ApprovalDecisi
   // every decision on it is RECORDED as a denial with that reason (round
   // 13, as the PHP reference records it): what the thread says was decided
   // is what was acted on, and no reader can take it for approved work.
-  const decisions: ApprovalDecision[] = pausedStepRepeatsCallIds(rows)
+  let decisions: ApprovalDecision[] = pausedStepRepeatsCallIds(rows)
     ? given.map((decision) => ({ approvalId: decision.approvalId, approved: false, reason: REPEATED_CALL_ID_RESULT }))
     : [...given];
+  // A paused step with no offer record the harness can verify can only be
+  // denied: a batch with no denial in it is refused before anything is
+  // recorded (offer_probe_required), and in a batch with one, each approval
+  // is recorded as a denial, by policy.
+  // A marked step whose record is gone was edited: no decision on it is
+  // recorded at all, a denial included. An approval an earlier version
+  // recorded and this batch does not name is denied with the batch, so the
+  // resume answers the whole step (the reference's rule).
+  let revoked: ApprovalDecision[] = [];
+  if (markedWithoutRecord(rows)) throw HarnessError.offerUnverifiable();
+  if (unverifiedPark(rows)) {
+    if (!decisions.some((decision) => !decision.approved)) throw HarnessError.offerUnverifiable();
+    decisions = decisions.map((decision) => (decision.approved ? { approvalId: decision.approvalId, approved: false, reason: UNVERIFIED_PARK_RESULT } : decision));
+    const named = new Set(decisions.map((decision) => decision.approvalId));
+    revoked = revocableApprovalIds(rows).filter((id) => !named.has(id))
+      .map((id) => ({ approvalId: id, approved: false, reason: UNVERIFIED_PARK_RESULT }));
+    decisions = [...decisions, ...revoked];
+  }
   // No budget, steps or cost, refuses a decision (G-387): acting on an
   // approved call makes no provider call, so the resume runs it and takes no
   // model step. A decision the resuming turn could not act on at all is
@@ -3106,11 +3212,13 @@ async function writeDecisionsIn(session: Session, given: readonly ApprovalDecisi
   // The pending check AGAIN inside the thread lock, against every stored row
   // (G-404): any write that superseded the step since the read above (a
   // host's row, a new message) refuses the whole batch, nothing written.
-  await session.thread().record([toolResultRow([], decisions.map((decision) => ({
+  // Through the decision window: stored as the harness's own decision row,
+  // the only kind that authorizes a call.
+  await recordingDecisions(() => session.thread().record([toolResultRow([], decisions.map((decision) => ({
     approval_id: decision.approvalId,
     approved: decision.approved,
     reason: decision.reason ?? null,
-  })))], run?.id ?? null, { guard: (now) => assertPending(now, given), fence });
+  })))], run?.id ?? null, { guard: (now) => { assertPending(now, given); assertPending(now, revoked); if (markedWithoutRecord(now)) throw HarnessError.offerUnverifiable(); }, fence }));
 
   // A plan held on one of these approvals reads the decision from the thread,
   // before the run resumes (G-360).

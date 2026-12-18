@@ -4,6 +4,7 @@ import {join} from 'node:path';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import {AgentRuntime, FileSessionStore, MemorySessionStore, ModeRegistry, PrismHarness, recordApproval, ToolRegistry,
   type JsonObject, type LlmRequest, type LlmResponse} from '../src/index.js';
+import {parkAsRuntime} from './support/run-own-rows.js';
 
 async function run(args: unknown, requiresApproval: string[] = []) {
   const directory = await mkdtemp(join(tmpdir(), 'prism-malformed-'));
@@ -161,7 +162,8 @@ describe('arguments as the loop reads them', () => {
     const harness = new PrismHarness({drivers: {memory: () => new MemorySessionStore(), files: () => new FileSessionStore(directory)}, stores: {ephemeral: 'memory', durable: 'files'}, runtime});
     const session = harness.for({type: 'User', id: 1}).session('stored');
     await session.usingMode('chat'); await session.usingProvider('synthetic'); await session.usingModel('offline');
-    await session.thread().record([
+    // The runtime's own park (an offer record the harness can verify).
+    await parkAsRuntime(session, [
       {type: 'user', content: 'Look it up.', additional_content: [], additional_attributes: {}},
       {
         type: 'assistant',
@@ -170,7 +172,7 @@ describe('arguments as the loop reads them', () => {
         additional_content: {},
         tool_approval_requests: [{approval_id: 'apr-1', tool_call_id: 'call-1', arguments_format: 1}],
       },
-    ]);
+    ], ['lookup']);
 
     await recordApproval(session, 'apr-1', approved);
     await runtime.send(session, '');

@@ -2,6 +2,44 @@
 
 ## Unreleased
 
+### Upgrading
+
+- A step approved but not yet started under 0.11.x will not run after the upgrade: finish it, or re-ask, before upgrading.
+- An approval recorded into the thread other than through the decision API (`decide()`, `recordApproval()`, `recordDecisions()`, `streamDecision()`) never runs a call, on any step, including a step an earlier version stored. Approvals an earlier version recorded are history too: resume or finish those steps before upgrading.
+
+### Changed: only the decision API authorizes a call
+
+- The decision API stores a person's decisions as the harness's own row. An
+  approval on any other row, a host's `thread().record()` included, is read as
+  a denial and its call is answered "Not run: this call's approval was
+  recorded as history, not decided through the harness." without running. A
+  denial written that way stays a denial.
+
+### Changed: a paused step with no offer record the harness can verify can only be denied
+
+- A paused step whose offer the runtime did not record (a step a host wrote,
+  a step a tool wrote from inside a call, or a step an earlier version parked)
+  can only be denied. An approval alone, or with the rest undecided, is
+  refused with `offer_probe_required` before anything is recorded, and so is
+  a resume with no call of the step denied.
+- In a batch with a denial, each approval is recorded as a denial: "Tool call
+  was not run because its step has no offer record the harness can verify".
+- The resume answers every open call of the step in one write and runs none:
+  its denial, "No approval response provided" for one left undecided, or not
+  offered for one never asked about. Each answer is streamed as a tool
+  result, and the continuation is offered only the tools the step asked
+  about, each needing a person. A new message still replaces the step.
+- A batch with a denial also denies, with the same text, each approval an
+  earlier version recorded on that step and the batch does not name, so the
+  resume answers the whole step.
+- A step this version parked that has lost its record of unsupplied calls is
+  refused, never answered deny-only: every decision on it, a denial
+  included, is refused `offer_probe_required` with nothing written.
+- `offer_probe_required` now has one meaning: this refusal.
+- A resume answers only the paused step it judged: when the paused step read
+  under the session lock is not that step, the resume is refused
+  `offer_probe_required`, with nothing written and nothing run.
+
 ### Changed: a run's own durable writes are fenced by its lease
 
 - Every durable write a run makes for itself lands only while it still holds
@@ -216,11 +254,9 @@
   accepted and replaces the step. A tool the mode lists that nothing supplies
   is not offered on any turn; a tool added by name that the mode does not list
   is still refused with `tool_not_available`.
-- **BREAKING:** a step that asks for approval is written only when a runtime
-  can record which of its tools are offered. Through a session whose harness
-  has no runtime and which no runtime has served, it is refused with the new
-  code `offer_probe_required`, and nothing is written. Register the runtime:
-  `new PrismHarness({ ..., runtime })`.
+- A step that asks for approval, written through a session whose harness has
+  no runtime and which no runtime has served, is recorded without its offer
+  record, and can only be denied.
 - A refused call's provider items are sealed by the call's identity (its id
   or its result id, either way round), whatever the item's type, in
   `output_items`, `content_blocks` and `tool_calls`; each argument field holds

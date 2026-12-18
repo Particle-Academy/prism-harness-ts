@@ -29,6 +29,7 @@ import {
 } from '../src/index.js';
 import { HarnessError, Session } from '../src/index.js';
 import { RunTrees } from '../src/run-trees.js';
+import { parkAsRuntime } from './support/run-own-rows.js';
 
 // G-387 round 5 (the fourth final review's findings). The rig is the one of
 // step-allowance.test.ts. G-387: a run's step allowance has ONE authority, decided when the run
@@ -243,10 +244,9 @@ async function deadApproval(r: Rig): Promise<void> {
   const child = r.child();
   await child.rememberChildRefs({ tree: { session: r.session().key(), run: 'run_root' }, planLedger: null });
   await child.usingMode('work');
-  await child.thread().record([{ type: 'user', content: 'Work.' }], 'run_child');
   const row = assistantRow('', [{ id: 'e1', name: 'echo', arguments: {} }], {}, [{ approval_id: 'apr_dead', tool_call_id: 'e1', arguments_format: 1 }]) as unknown as JsonObject;
   row.harness_tool_names = ['echo'];
-  await child.thread().record([row], 'run_child');
+  await parkAsRuntime(child, [{ type: 'user', content: 'Work.' }, row], ['echo'], 'run_child');
 }
 
 // G-387 round 7: a runner start is decided by ONE gate before it writes, so
