@@ -508,7 +508,7 @@ export function threadView(rows: readonly JsonObject[]): JsonObject[] {
 const STORED_RESULT_NAMES = new WeakMap<ToolResultRow, readonly string[]>();
 
 /**
- * A step's results in the order of its calls (G-540, reorder rule v2), when
+ * A step's results in the order of its calls (reorder rule v2), when
  * its call ids repeat and every result can be placed; the same rule in every
  * language. A step's results are placed together across all of its
  * tool-result rows (every one up to the next assistant row with calls), then
@@ -642,10 +642,13 @@ export function turnSteps(rows: readonly JsonObject[]): number {
  * @internal
  */
 function requestView$(rows: readonly JsonObject[]): JsonObject[] {
-  // Last, on the rows as sent (G-540): every call under a wire id no earlier
+  // Last, on the rows as sent: every call under a wire id no earlier
   // row of the request used (wire-ids.ts). The rows as stored are unchanged.
-  return withWireIds(sentRows(rows)).map(userRowAsSent);
+  return withWireIds(sentRows(rows), { storedNames }).map(userRowAsSent);
 }
+
+/** A sent result row's results' tool names as stored (threadView() names each by its call). */
+const storedNames = (row: JsonObject): readonly string[] | undefined => STORED_RESULT_NAMES.get(row as unknown as ToolResultRow);
 
 /** The rows requestView() gives wire ids to. */
 function sentRows(rows: readonly JsonObject[]): JsonObject[] {
@@ -661,7 +664,7 @@ function sentRows(rows: readonly JsonObject[]): JsonObject[] {
  * @internal
  */
 function assertSendable$(rows: readonly JsonObject[]): void {
-  assertNoContradiction(sentRows(rows));
+  assertNoContradiction(sentRows(rows), { storedNames });
 }
 
 /**

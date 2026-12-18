@@ -44,7 +44,7 @@ import type { JsonObject, JsonValue } from './json.js';
  *
  * @internal
  */
-export function withWireIds(rows: readonly JsonObject[]): JsonObject[] {
+export function withWireIds(rows: readonly JsonObject[], options: StoredNames = {}): JsonObject[] {
   const repeated = repeatedCallIds(rows);
   const used = new Set<string>();
   const claim = (id: string): string => {
@@ -78,6 +78,7 @@ export function withWireIds(rows: readonly JsonObject[]): JsonObject[] {
       const named = calls.filter((call): call is JsonObject => isObject(call) && typeof call.id === 'string');
       const stored = storedWithoutCall(row, named);
       if (named.length === 0 && stored.length === 0) return row;
+      if (heldContentContradicts(row, named, repeated)) throw HarnessError.duplicateToolCallId();
       if (ended) {
         closeTurn();
         turn = [];
@@ -121,7 +122,8 @@ export function withWireIds(rows: readonly JsonObject[]): JsonObject[] {
     if (row.type === 'tool_result' && Array.isArray(row.tool_results)) {
       ended = true;
       let changed = false;
-      const results = row.tool_results.map((result): JsonValue => {
+      const names = options.storedNames?.(row);
+      const results = row.tool_results.map((result, k): JsonValue => {
         if (!isObject(result) || typeof result.tool_call_id !== 'string') return result;
         const id = result.tool_call_id;
         const calls = turn.filter((call) => call.id === id);
@@ -141,7 +143,7 @@ export function withWireIds(rows: readonly JsonObject[]): JsonObject[] {
         // re-paired by what they carry: one whose own tool name or arguments
         // are not its in-order call's is ambiguous, whether the id repeats in
         // its turn or anywhere else in the request.
-        if ((calls.length > 1 || call.repeats) && contradicts(call, result)) throw HarnessError.duplicateToolCallId();
+        if ((calls.length > 1 || call.repeats) && contradicts(call, result, names?.[k])) throw HarnessError.duplicateToolCallId();
         const resultId = result.tool_call_result_id;
         const wireResult = typeof resultId === 'string' && resultId === call.resultId ? call.wireResult : resultId;
         if (call.wire === id && wireResult === resultId) return result;
@@ -169,7 +171,7 @@ export function withWireIds(rows: readonly JsonObject[]): JsonObject[] {
  *
  * @internal
  */
-export function assertNoContradiction(rows: readonly JsonObject[]): void {
+export function assertNoContradiction(rows: readonly JsonObject[], options: StoredNames = {}): void {
   const repeated = repeatedCallIds(rows);
   let calls: (TurnCall & { taken: boolean })[] = [];
   for (const row of rows) {
@@ -177,6 +179,7 @@ export function assertNoContradiction(rows: readonly JsonObject[]): void {
       const named = (Array.isArray(row.tool_calls) ? row.tool_calls : []).filter((call): call is JsonObject => isObject(call) && typeof call.id === 'string');
       const stored = storedWithoutCall(row, named);
       if (named.length === 0 && stored.length === 0) continue;
+      if (heldContentContradicts(row, named, repeated)) throw HarnessError.duplicateToolCallId();
       calls = [
         ...named.map((call) => {
           const resultId = typeof call.result_id === 'string' ? call.result_id : null;
@@ -187,7 +190,8 @@ export function assertNoContradiction(rows: readonly JsonObject[]): void {
       continue;
     }
     if (row.type !== 'tool_result' || !Array.isArray(row.tool_results)) continue;
-    for (const result of row.tool_results) {
+    const names = options.storedNames?.(row);
+    for (const [k, result] of row.tool_results.entries()) {
       if (!isObject(result) || typeof result.tool_call_id !== 'string') continue;
       const withId = calls.filter((call) => call.id === result.tool_call_id);
       if (withId.length === 0) continue;
@@ -196,7 +200,7 @@ export function assertNoContradiction(rows: readonly JsonObject[]): void {
       else if (typeof result.tool_name === 'string' && result.tool_name !== '') call = withId.find((candidate) => !candidate.taken && candidate.name === result.tool_name);
       if (call === undefined) continue;
       call.taken = true;
-      if ((withId.length > 1 || call.repeats) && contradicts(call, result)) throw HarnessError.duplicateToolCallId();
+      if ((withId.length > 1 || call.repeats) && contradicts(call, result, names?.[k])) throw HarnessError.duplicateToolCallId();
     }
   }
 }
@@ -241,6 +245,46 @@ function repeatedCallIds(rows: readonly JsonObject[]): { ids: Set<string>; resul
     }
   }
   return repeated;
+}
+
+/**
+ * Each tool-result row's results' tool names as they were STORED, in result
+ * order, where the rows given carry another (the readers name a result by
+ * the call it answers). Absent: the names the results carry.
+ */
+interface StoredNames {
+  storedNames?: (row: JsonObject) => readonly string[] | undefined;
+}
+
+/**
+ * Whether replayed provider content holding a call of its row (the n-th
+ * `tool_use` block or `function_call` item with an id holds the n-th call
+ * with that id) states another tool, or other arguments, than that call,
+ * where the call's id repeats in the request. Absent or empty arguments make
+ * no claim; nor does content for a call whose arguments are not a map.
+ */
+function heldContentContradicts(row: JsonObject, calls: readonly JsonObject[], repeated: { ids: Set<string>; resultIds: Set<string> }): boolean {
+  if (!isObject(row.additional_content)) return false;
+  for (const [list, type] of [['content_blocks', 'tool_use'], ['output_items', 'function_call']] as const) {
+    const items = row.additional_content[list];
+    if (!Array.isArray(items)) continue;
+    const seen = new Map<string, number>();
+    for (const item of items) {
+      if (!isObject(item) || item.type !== type || typeof item.id !== 'string' || item.id === '') continue;
+      const index = seen.get(item.id) ?? 0;
+      seen.set(item.id, index + 1);
+      const call = calls.filter((candidate) => candidate.id === item.id)[index];
+      if (call === undefined) continue;
+      const resultId = typeof call.result_id === 'string' ? call.result_id : null;
+      if (!repeatsIn(repeated, call.id as string, resultId) && calls.filter((candidate) => candidate.id === item.id).length < 2) continue;
+      if (typeof call.name === 'string' && typeof item.name === 'string' && item.name !== '' && item.name !== call.name) return true;
+      const stated = canonicalKey(type === 'tool_use' ? item.input : parsedArguments(item.arguments));
+      if (stated === null || stated === '{}' || call.arguments_malformed === true) continue;
+      const own = canonicalKey(call.arguments);
+      if (own !== null && own !== stated) return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -320,8 +364,11 @@ function withStoredIds(additional: JsonObject, stored: readonly StoredEntry[], h
  * empty (a 0.3.0 row, which reads as `{}`, included) makes no claim through
  * them.
  */
-function contradicts(call: TurnCall, result: JsonObject): boolean {
-  if (call.name !== null && typeof result.tool_name === 'string' && result.tool_name !== call.name) return true;
+function contradicts(call: TurnCall, result: JsonObject, storedName?: string): boolean {
+  // The name the result was STORED with, where the readers gave it its
+  // call's name; an empty name makes no claim, as an absent one.
+  const name = storedName ?? result.tool_name;
+  if (call.name !== null && typeof name === 'string' && name !== '' && name !== call.name) return true;
   if (!isObject(result.args) || Object.keys(result.args).length === 0) return false;
   return call.argumentsKey !== null && canonicalKey(result.args) !== call.argumentsKey;
 }

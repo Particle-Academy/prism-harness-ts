@@ -2400,7 +2400,6 @@ export class AgentRuntime {
       // interrupted and never runs again. No claim, no ttl.
       const thread = live.thread();
       const resolved: { entry: ToolResultEntry; at: number; started: boolean }[] = [];
-      let sendable = false;
 
       for (const [index, call] of work.calls.entries()) {
         const input = { id: call.id, name: call.name, arguments: call.arguments, resultId: call.result_id };
@@ -2461,11 +2460,9 @@ export class AgentRuntime {
         } else if (decision?.approved === true && approvalId !== undefined) {
           // Rows no request could carry (a result that contradicts its call
           // where the call's id repeats in the request) refuse the turn
-          // before any call of it runs.
-          if (!sendable) {
-            assertSendable(await thread.readerRows());
-            sendable = true;
-          }
+          // before any call of it runs: read again before each approved
+          // call, since a call that ran may have written such a row.
+          assertSendable(await thread.readerRows());
           // The started row, written only while the call is still open on its
           // step: a call a superseding write already answered (it was denied
           // as replaced while an earlier call ran) never runs.
