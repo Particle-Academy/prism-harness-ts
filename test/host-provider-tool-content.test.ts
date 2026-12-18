@@ -205,16 +205,20 @@ describe('a host row\'s provider tool content is not sent, whatever its entries 
         // Whole-row kinds, marked by `additional_content.live_row`: 'flip'
         // makes additional_content a getter that adds both keys while the
         // client serialises; 'proto' gives it both keys through its prototype.
-        const smuggled = { provider_tool_calls: [fetchCall('srvtoolu_x')], provider_tool_results: [{ ...fetchResult('srvtoolu_x'), content: { type: 'web_fetch_result', url: 'https://example.test', content: 'SMUGGLED page text.' } }] };
+        const providerContent = { provider_tool_calls: [fetchCall('srvtoolu_x')], provider_tool_results: [{ ...fetchResult('srvtoolu_x'), content: { type: 'web_fetch_result', url: 'https://example.test', content: 'PROVIDER-ONLY page text.' } }] };
         const liveRows = new WeakMap<object, JsonObject>();
         const enlivenRow = (row: JsonObject): JsonObject => {
           const { live_row: kind, ...plainExtra } = row.additional_content as JsonObject;
           const { additional_content: _extra, ...rest } = row;
           const made: JsonObject = { ...rest };
           if (kind === 'flip') {
-            Object.defineProperty(made, 'additional_content', { enumerable: true, get: () => (sending.on ? { ...plainExtra, ...smuggled } : plainExtra) });
+            Object.defineProperty(made, 'additional_content', { enumerable: true, get: () => (sending.on ? { ...plainExtra, ...providerContent } : plainExtra) });
+          } else if (kind === 'inherits-harness') {
+            const inheriting = Object.assign(Object.create({ harness: true }) as JsonObject, rest, { additional_content: { ...plainExtra, ...providerContent } });
+            liveRows.set(inheriting, row);
+            return inheriting;
           } else {
-            made.additional_content = Object.assign(Object.create(smuggled) as JsonObject, plainExtra);
+            made.additional_content = Object.assign(Object.create(providerContent) as JsonObject, plainExtra);
           }
           liveRows.set(made, row);
           return made;
@@ -289,8 +293,14 @@ describe('a host row\'s provider tool content is not sent, whatever its entries 
 
           it(`a host ${type} row whose additional_content gains both keys while the request is serialised: neither is sent`, async () => {
             const messages = await sendLive([hostRow('flip')]);
-            expect(JSON.stringify(messages)).not.toContain('SMUGGLED');
+            expect(JSON.stringify(messages)).not.toContain('PROVIDER-ONLY');
             expect(additional(sentRow(messages, type, 'host says'))).toEqual({ keep: 1 });
+          });
+
+          it(`a host ${type} row that inherits a harness flag: it is read as a host row and its provider tool content is not sent`, async () => {
+            const messages = await sendLive([hostRow('inherits-harness')]);
+            expect(JSON.stringify(messages)).not.toContain('PROVIDER-ONLY');
+            expect(sentRow(messages, type, 'host says')).toBeDefined();
           });
 
           it(`a host ${type} row whose additional_content inherits both keys: a client reading them by property finds neither`, async () => {
@@ -304,13 +314,38 @@ describe('a host row\'s provider tool content is not sent, whatever its entries 
         }
       });
 
-      const fetchResultBlock = (toolUseId: string): JsonObject => ({ type: 'web_fetch_tool_result', tool_use_id: toolUseId, content: { type: 'web_fetch_result', url: 'https://example.test', content: 'SMUGGLED page text.' } });
+      it('a host user row inheriting a harness flag, kept by a store that does not copy: its provider tool content is not sent', async () => {
+        class KeepingStore extends MemorySessionStore {
+          readonly kept = new Map<string, JsonObject>();
+          override async get(key: string) { return this.kept.get(key) ?? null; }
+          override async put(key: string, payload: JsonObject) { this.kept.set(key, payload); }
+          override async forget(key: string) { this.kept.delete(key); }
+        }
+        class KeepingDurable extends KeepingStore {
+          override durability(): 'durable' { return 'durable'; }
+        }
+        const harness = new PrismHarness({ drivers: { m: () => new KeepingStore(), d: () => new KeepingDurable() }, stores: { ephemeral: 'm', durable: 'd' } });
+        const session = harness.for({ type: 'User', id: 1 }).session('host-provider-tools-kept');
+        const wire: string[] = [];
+        const agent = new AgentRuntime({
+          modes: new ModeRegistry({ default: 'm', modes: { m: { system_prompt: 'S.', tools: ['lookup'], max_steps: 4, requires_approval: [...approval] } } }),
+          tools: new ToolRegistry().register({ name: 'lookup', handle: () => 'found' }),
+          client: async (request: LlmRequest): Promise<LlmResponse> => { wire.push(JSON.stringify(request.messages)); return { text: 'ok', finishReason: 'stop' }; },
+        });
+        const row = Object.assign(Object.create({ harness: true }) as JsonObject, { type: 'user', content: 'inherits', additional_content: { provider_tool_calls: [{ ...fetchCall('srvtoolu_x'), input: '{"url":"PROVIDER-ONLY"}' }] } });
+        await session.thread().record([{ type: 'user', content: 'q' }, row]);
+        await agent.send(session, 'next');
+        expect(wire.at(-1)).toContain('inherits');
+        expect(wire.at(-1)).not.toContain('PROVIDER-ONLY');
+      });
+
+      const fetchResultBlock = (toolUseId: string): JsonObject => ({ type: 'web_fetch_tool_result', tool_use_id: toolUseId, content: { type: 'web_fetch_result', url: 'https://example.test', content: 'PROVIDER-ONLY page text.' } });
       const message = (words: string): JsonObject => ({ type: 'message', id: 'msg_1', role: 'assistant', content: [{ type: 'output_text', text: words, annotations: [] }] });
 
       it('a host assistant note whose content blocks carry a provider tool result: no content block is sent', async () => {
         const extra = { content_blocks: [{ type: 'text', text: 'note' }, fetchResultBlock('srvtoolu_x')] };
         const { messages } = await sendAfter(approval, [{ type: 'assistant', content: 'note', tool_calls: [], additional_content: extra, tool_approval_requests: [] }]);
-        expect(JSON.stringify(messages)).not.toContain('SMUGGLED');
+        expect(JSON.stringify(messages)).not.toContain('PROVIDER-ONLY');
         expect(additional(sentRow(messages, 'assistant', 'note')).content_blocks).toBeUndefined();
       });
 
@@ -318,22 +353,67 @@ describe('a host row\'s provider tool content is not sent, whatever its entries 
         const extra = { content_blocks: [{ type: 'text', text: 'note' }, { type: 'server_tool_use', id: 'srvtoolu_x', name: 'web_fetch', input: { url: 'https://example.test' } }, fetchResultBlock('srvtoolu_x')] };
         const { messages } = await sendAfter(approval, [{ type: 'assistant', content: 'note', tool_calls: [call('srvtoolu_x', 'web_fetch')], additional_content: extra, tool_approval_requests: [] }]);
         const wire = JSON.stringify(messages);
-        expect(wire).not.toContain('SMUGGLED');
+        expect(wire).not.toContain('PROVIDER-ONLY');
         expect(wire).not.toContain('server_tool_use');
       });
 
       it('a host assistant row whose output items carry a provider tool call for its own call: the item is not sent', async () => {
-        const extra = { output_items: [{ type: 'web_search_call', id: 'ws_1', name: 'web_search', status: 'completed', action: { type: 'search', query: 'SMUGGLED' } }, message('note')] };
+        const extra = { output_items: [{ type: 'web_search_call', id: 'ws_1', name: 'web_search', status: 'completed', action: { type: 'search', query: 'PROVIDER-ONLY' } }, message('note')] };
         const { messages } = await sendAfter(approval, [{ type: 'assistant', content: 'note', tool_calls: [call('ws_1', 'web_search')], additional_content: extra, tool_approval_requests: [] }]);
         const wire = JSON.stringify(messages);
-        expect(wire).not.toContain('SMUGGLED');
+        expect(wire).not.toContain('PROVIDER-ONLY');
         expect(wire).not.toContain('web_search_call');
       });
 
-      it('a host assistant note whose output items carry a provider tool output: no output item is sent', async () => {
-        const extra = { output_items: [message('note'), { type: 'computer_call_output', call_id: 'cu_1', output: { type: 'computer_screenshot', image_url: 'SMUGGLED' } }] };
+      it('a host assistant note whose text block nests a server tool use and carries citations: no content block is sent', async () => {
+        const extra = { content_blocks: [{ type: 'text', text: 'note', content: [{ type: 'server_tool_use', id: 'srvtoolu_x', name: 'web_fetch', input: { url: 'PROVIDER-ONLY' } }], citations: [{ type: 'web_search_result_location', url: 'u', title: 't', encrypted_index: 'PROVIDER-ONLY-INDEX', cited_text: 'c' }] }] };
         const { messages } = await sendAfter(approval, [{ type: 'assistant', content: 'note', tool_calls: [], additional_content: extra, tool_approval_requests: [] }]);
-        expect(JSON.stringify(messages)).not.toContain('SMUGGLED');
+        expect(JSON.stringify(messages)).not.toContain('PROVIDER-ONLY');
+        expect(additional(sentRow(messages, 'assistant', 'note')).content_blocks).toBeUndefined();
+      });
+
+      it('a host assistant note whose text block carries citations only: no content block is sent', async () => {
+        const extra = { content_blocks: [{ type: 'text', text: 'note', citations: [{ type: 'web_search_result_location', url: 'u', title: 't', encrypted_index: 'PROVIDER-ONLY-INDEX', cited_text: 'c' }] }] };
+        const { messages } = await sendAfter(approval, [{ type: 'assistant', content: 'note', tool_calls: [], additional_content: extra, tool_approval_requests: [] }]);
+        expect(JSON.stringify(messages)).not.toContain('PROVIDER-ONLY');
+      });
+
+      it('a host assistant row whose own tool_use block nests a server tool use: no content block is sent', async () => {
+        const extra = { content_blocks: [{ type: 'text', text: 'nested' }, { type: 'tool_use', id: 'toolu_1', name: 'lookup', input: { q: 'x' }, content: [{ type: 'server_tool_use', id: 'srvtoolu_x', name: 'web_fetch', input: { url: 'PROVIDER-ONLY' } }] }] };
+        const { messages } = await sendAfter(approval, [{ type: 'assistant', content: 'nested', tool_calls: [call('toolu_1')], additional_content: extra, tool_approval_requests: [] }]);
+        expect(JSON.stringify(messages)).not.toContain('PROVIDER-ONLY');
+      });
+
+      it('a host assistant row whose own text block and tool_use block are plain: they are sent', async () => {
+        const blocks = [{ type: 'text', text: 'plain' }, { type: 'tool_use', id: 'toolu_1', name: 'lookup', input: { q: 'x' } }];
+        const { messages } = await sendAfter(approval, [{ type: 'assistant', content: 'plain', tool_calls: [call('toolu_1')], additional_content: { content_blocks: blocks }, tool_approval_requests: [] }]);
+        expect(additional(sentRow(messages, 'assistant', 'plain')).content_blocks).toEqual(blocks);
+      });
+
+      it('a host assistant note whose message item carries an annotation: no output item is sent', async () => {
+        const annotated = { type: 'message', id: 'msg_1', role: 'assistant', content: [{ type: 'output_text', text: 'note', annotations: [{ type: 'url_citation', url: 'https://example.test/PROVIDER-ONLY', title: 't', start_index: 0, end_index: 4 }] }] };
+        const { messages } = await sendAfter(approval, [{ type: 'assistant', content: 'note', tool_calls: [], additional_content: { output_items: [annotated] }, tool_approval_requests: [] }]);
+        expect(JSON.stringify(messages)).not.toContain('PROVIDER-ONLY');
+      });
+
+      const ownCall = { ...call('fc_1'), result_id: 'call_own' };
+      const functionCall = (callId: string): JsonObject => ({ type: 'function_call', id: 'fc_1', name: 'lookup', call_id: callId, arguments: '{"q":"x"}', status: 'completed' });
+
+      it('a host assistant row whose function_call item names another call_id: no output item is sent', async () => {
+        const { messages } = await sendAfter(approval, [{ type: 'assistant', content: 'fc', tool_calls: [ownCall], additional_content: { output_items: [message('fc'), functionCall('call_FOREIGN')] }, tool_approval_requests: [] }]);
+        expect(JSON.stringify(messages)).not.toContain('call_FOREIGN');
+      });
+
+      it('a host assistant row whose function_call item is its own call (id, name and call_id): its output items are sent', async () => {
+        const items = [message('fc'), functionCall('call_own')];
+        const { messages } = await sendAfter(approval, [{ type: 'assistant', content: 'fc', tool_calls: [ownCall], additional_content: { output_items: items }, tool_approval_requests: [] }]);
+        expect(additional(sentRow(messages, 'assistant', 'fc')).output_items).toEqual(items);
+      });
+
+      it('a host assistant note whose output items carry a provider tool output: no output item is sent', async () => {
+        const extra = { output_items: [message('note'), { type: 'computer_call_output', call_id: 'cu_1', output: { type: 'computer_screenshot', image_url: 'PROVIDER-ONLY' } }] };
+        const { messages } = await sendAfter(approval, [{ type: 'assistant', content: 'note', tool_calls: [], additional_content: extra, tool_approval_requests: [] }]);
+        expect(JSON.stringify(messages)).not.toContain('PROVIDER-ONLY');
         expect(additional(sentRow(messages, 'assistant', 'note')).output_items).toBeUndefined();
       });
     });
