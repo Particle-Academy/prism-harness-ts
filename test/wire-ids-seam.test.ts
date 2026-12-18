@@ -471,3 +471,58 @@ describe('a resume whose stored rows hold a contradicting result runs nothing mo
     expect(p.requests.length).toBe(sent);
   });
 });
+
+describe('a host row whose replayed provider items are stored in another order than its calls', () => {
+  const callRow = (calls: [string, string, string][], additional: JsonObject): JsonObject => ({ type: 'assistant', content: '', tool_calls: calls.map(([id, name, city]) => ({ id, name, arguments: { city }, result_id: null, reasoning_id: null, reasoning_summary: null })), additional_content: additional, tool_approval_requests: [] });
+  const answers = (entries: [string, string, string][]): JsonObject => ({ type: 'tool_result', tool_results: entries.map(([id, name, city]) => ({ tool_call_id: id, tool_name: name, args: { city }, result: `${name} ${city}`, tool_call_result_id: null, artifacts: [] })), tool_approval_responses: [] });
+  const block = ([id, name, city]: [string, string, string]): JsonObject => ({ type: 'tool_use', id, name, input: { city } });
+  const item = ([id, name, city]: [string, string, string]): JsonObject => ({ type: 'function_call', id, call_id: id, name, arguments: JSON.stringify({ city }), status: 'completed' });
+
+  /** Every replayed item, and every result, on the wire names the call with its wire id, and states that call's tool and arguments. */
+  function expectPaired(messages: readonly JsonObject[]): void {
+    const calls = new Map<string, { name: string; args: string }>();
+    for (const row of messages) {
+      if (row.type === 'assistant' && Array.isArray(row.tool_calls)) {
+        for (const sent of row.tool_calls as JsonObject[]) calls.set(sent.id as string, { name: sent.name as string, args: JSON.stringify(sent.arguments) });
+        const additional = (row.additional_content ?? {}) as JsonObject;
+        for (const entry of [...((additional.content_blocks ?? []) as JsonObject[]), ...((additional.output_items ?? []) as JsonObject[])]) {
+          if (entry.type !== 'tool_use' && entry.type !== 'function_call') continue;
+          const own = calls.get(entry.id as string);
+          expect(own, `item ${String(entry.id)} names a call`).toBeDefined();
+          expect(entry.name, `item ${String(entry.id)}'s tool`).toBe(own!.name);
+          const stated = entry.type === 'tool_use' ? entry.input : JSON.parse(entry.arguments as string);
+          expect(JSON.stringify(stated), `item ${String(entry.id)}'s arguments`).toBe(own!.args);
+        }
+      }
+      if (row.type === 'tool_result' && Array.isArray(row.tool_results)) {
+        for (const result of row.tool_results as JsonObject[]) {
+          const own = calls.get(result.tool_call_id as string)!;
+          expect(`${String(result.result)}`, `result for ${String(result.tool_call_id)}`).toBe(`${own.name} ${(JSON.parse(own.args) as { city: string }).city}`);
+        }
+      }
+    }
+  }
+
+  const cases: [string, [string, string, string][], (calls: [string, string, string][]) => JsonObject][] = [
+    ['two calls sharing an id, different tools, tool_use blocks swapped', [['c1', 'weather', 'Paris'], ['c1', 'forecast', 'Rome']], (calls) => ({ content_blocks: [block(calls[1]!), block(calls[0]!)] })],
+    ['two calls sharing an id and a tool, tool_use blocks swapped', [['c1', 'weather', 'Paris'], ['c1', 'weather', 'Rome']], (calls) => ({ content_blocks: [block(calls[1]!), block(calls[0]!)] })],
+    ['two calls sharing an id, different tools, function_call items swapped', [['c1', 'weather', 'Paris'], ['c1', 'forecast', 'Rome']], (calls) => ({ output_items: [item(calls[1]!), item(calls[0]!)] })],
+    ['two calls with distinct ids, tool_use blocks swapped', [['a', 'weather', 'Paris'], ['b', 'forecast', 'Rome']], (calls) => ({ content_blocks: [block(calls[1]!), block(calls[0]!)] })],
+    ['two calls with distinct ids, function_call items swapped', [['a', 'weather', 'Paris'], ['b', 'forecast', 'Rome']], (calls) => ({ output_items: [item(calls[1]!), item(calls[0]!)] })],
+  ];
+
+  for (const [title, calls, additional] of cases) {
+    it(`${title}: each item and result is sent paired with its own call, or the request is refused`, async () => {
+      const r = rig([]);
+      await r.session.thread().record([{ type: 'user', content: 'Paris and Rome?' }, callRow(calls, additional(calls)), answers(calls)]);
+      const outcome = await r.agent.send(r.session, 'next').then(() => 'sent', (error: { code?: string }) => error.code ?? String(error));
+      if (outcome !== 'sent') {
+        expect(outcome).toBe('duplicate_tool_call_id');
+        expect(r.requests).toEqual([]);
+        return;
+      }
+      expect(r.requests.length).toBeGreaterThan(0);
+      for (const request of r.requests) expectPaired(request);
+    });
+  }
+});
