@@ -1,3 +1,4 @@
+import { runInNewContext } from 'node:vm';
 import { describe, expect, it } from 'vitest';
 import {
   AgentRuntime,
@@ -124,8 +125,12 @@ describe('a result whose JSON form drops or nulls part of it', () => {
     ['a FinalizationRegistry', () => ({ f: new FinalizationRegistry(() => undefined) })],
     ['a WeakMap', () => ({ w: new WeakMap() })],
     ['a WeakSet', () => ({ w: new WeakSet() })],
-    ['a Map with its Symbol.toStringTag overridden', () => ({ m: Object.assign(new Map([['k', 1]]), { [Symbol.toStringTag]: 'Object' }) })],
+    ['a Map with its Symbol.toStringTag overridden', () => ({ m: Object.defineProperty(new Map([['k', 1]]), Symbol.toStringTag, { value: 'Object' }) })],
     ['an Error with its Symbol.toStringTag overridden', () => ({ e: new (class extends Error { get [Symbol.toStringTag]() { return 'Object'; } })('boom') })],
+    // From another realm, where `instanceof` against this realm's built-ins is false.
+    ['an Error from another realm', () => ({ e: runInNewContext("new Error('boom')") })],
+    ['a RegExp from another realm', () => ({ r: runInNewContext('/x/') })],
+    ['a Promise from another realm', () => ({ p: runInNewContext('Promise.resolve(1)') })],
     ['an invalid Date', () => ({ at: new Date(Number.NaN) })],
     ['an invalid Date at the top level', () => new Date(Number.NaN)],
     ['an invalid Date in an array', () => [new Date(0), new Date(Number.NaN)]],
