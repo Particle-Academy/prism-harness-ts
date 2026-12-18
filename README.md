@@ -168,6 +168,64 @@ pinned across all three by prism-parity's `harness-turn-attachments` corpus.
 
 A refusal happens before a run starts: no run, no events, nothing in the thread.
 
+## Bounding media input
+
+`mediaInputBound(parts, price, options)` answers how many input tokens, and how
+many USD, a call carrying documents, audio or video can cost at most. It is the
+same function as the PHP reference's `MediaInputBound::compute`, pinned by the
+`harness-media-bound` corpus recorded from the PHP reference (vendored at
+`test/fixtures/`). This port has no USD call cap yet, so nothing in the runtime
+calls it.
+
+```ts
+import { mediaInputBound } from '@particle-academy/prism-harness';
+
+const bound = mediaInputBound(
+  [{ kind: 'document', transport: 'file_id', bytes: null }],
+  { documentPageTokenBound: 4568, maxDocumentPagesPerRequest: 100, contextWindowTokens: 200000 },
+  { provider: 'anthropic', baseTokens: 500 },
+);
+bound.toJSON(); // { inputTokens, mediaTokens, mediaUsd, parts: [{ kind, source, units, tokens, usd }], diagnostics }
+```
+
+The price values above are placeholders, not shipped defaults: there are none.
+Take them from your provider's current limits and pricing for the model.
+
+A part is `{ kind: 'document' | 'audio' | 'video', transport: 'inline' | 'file_id' | 'url' | 'text', bytes }`.
+Each part is reserved at the smallest upper bound that can be justified, and the
+call is capped by the context window:
+
+| `source` | Where the bound came from |
+|---|---|
+| `inspector` | the pages or seconds your `inspector(part)` reported, rounded up |
+| `bytes` | inline audio or video at your minimum byte rate; a `text` document at one token per byte |
+| `provider_cap` | the provider's per-request page or second limit |
+| `context_window` | no unit bound: the whole window (never with `serverTools: true`) |
+| `counted` | your `counter(part)`, plus the margin, under `countPolicy: 'provider'`; it only ever lowers a bound |
+
+Price keys, every one optional and refused when present but invalid:
+`documentPageTokenBound`, `audioSecondTokenBound`, `videoSecondTokenBound`,
+`maxDocumentPagesPerRequest`, `maxAudioSecondsPerRequest`,
+`maxVideoSecondsPerRequest`, `audioMinBytesPerSecond`, `videoMinBytesPerSecond`
+and `contextWindowTokens` (whole numbers from 1 to `MAX_TOKENS`, 2^53 - 1);
+`documentPerPageUsd` and `audioInputPerMinuteUsd` (per started minute);
+`countPolicy` (`'structural'` or `'provider'`) and `countMargin` (default
+`DEFAULT_COUNT_MARGIN`, 0.25). Every product and sum saturates at `MAX_TOKENS`.
+
+An inspector must measure the actual bytes it is given, never trust page or
+duration metadata a file declares about itself: a file can claim one page and
+hold a thousand. Both hooks are synchronous. An inspector or counter that
+throws, returns a promise or returns something unusable is ignored, and the
+result lists `media_inspector_failed` or `input_counter_failed`;
+`input_window_bound` says the window capped the call.
+
+**Refused, with a `HarnessError` whose `code` names the problem:**
+
+| Code | When |
+|---|---|
+| `budget_input_unbounded` | a part has no justified bound, a per-unit USD price has no unit count, or a price key is invalid |
+| `media_unsupported` | the provider does not take this media at all (Anthropic: audio and video) |
+
 ## Provider options per mode
 
 A mode can declare `provider_options`. They reach your model client unchanged,

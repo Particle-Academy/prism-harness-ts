@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### Added: `mediaInputBound`, the media input cost bound
+
+- `mediaInputBound(parts, price, { provider, baseTokens, serverTools, inspector, counter })`
+  returns the most input tokens and USD a call carrying documents, audio or
+  video can cost, part by part, with the source of each bound. It is the same
+  function as the PHP reference's `MediaInputBound::compute`, pinned by the
+  `harness-media-bound` corpus recorded from it. An `inspector` or `counter`
+  is synchronous: one that throws, returns a promise or returns something
+  unusable is ignored with `media_inspector_failed` or `input_counter_failed`.
+  Units derived from a byte rate saturate at `MAX_TOKENS`. A part with no justified bound is refused
+  (`budget_input_unbounded`), as is media the provider does not take
+  (`media_unsupported`); both are new `HarnessError` codes.
+- This port has no USD call cap yet, so the runtime does not call it.
+
 ### Changed: a run's own durable writes are fenced by its lease
 
 - Every durable write a run makes for itself lands only while it still holds
