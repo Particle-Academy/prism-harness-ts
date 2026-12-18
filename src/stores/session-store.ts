@@ -66,6 +66,42 @@ export interface SessionStore {
    * Returns the callback's value. Throws `HarnessError` code `session_locked`
    * if the lock cannot be acquired within `waitSeconds`, rather than running
    * the callback anyway.
+   *
+   * The contract every implementation keeps (README "Store lock contract"):
+   *  - Inside the lock: every read-decide-write that must not happen twice;
+   *    state is read AFTER the lock is acquired.
+   *  - NOT reentrant: a `withLock` on the same key from inside its own
+   *    callback waits and then fails `session_locked`. It never runs the
+   *    inner callback without the lock. Only different keys nest.
+   *  - Readers stay synchronous: the thread-row readers (thread-rows.ts) work
+   *    on rows already read and never await, the store or anything else,
+   *    partway through a read. Their per-call index cache is module state
+   *    that lives until the outermost reader returns; an await inside a
+   *    reader would let another call's reads share it.
+   *  - A custom store is exclusive per key across every process sharing it,
+   *    bounds the wait, releases on every exit (a rejection included),
+   *    recovers a dead holder's lock (by its `ttlSeconds` expiry, or by
+   *    proving the holder dead), releases only its own
+   *    hold, and resolves with the callback's value or rejects with its error
+   *    unchanged.
+   *  - Keys the harness makes up are locked like any other, including keys no
+   *    record is stored under: `<sessionKey>:lease-lock` (`<leaseKey>-lock`),
+   *    `<sessionKey>:lease-mirror-lock` and `<sessionKey>:write-fence-lock`
+   *    among them.
+   *  - putIfLease / appendLogIfLease, when offered, check the token and write
+   *    as one step: under `<leaseKey>-lock` through this method, or in a
+   *    transaction (README "The run lease"). `leaseKey` is the lease record,
+   *    its `<sessionKey>:lease-mirror` copy, or a decision's
+   *    `<sessionKey>:write-fence`. A run's own writes call them with the
+   *    written key's own lock held; the reaper's token swap and end-of-run
+   *    write do not. In every case they take `<leaseKey>-lock` and nothing
+   *    else.
+   *  - Lock order: a key's own lock first, then the lease locks: each
+   *    ancestor run's `<leaseKey>-lock`, root first, then the writing run's
+   *    own (the lease record's, or its copy's). Taking a lease, the harness
+   *    holds `<leaseKey>-lock` while it updates the copy under
+   *    `<sessionKey>:lease-mirror-lock`. A key's own lock is never taken while
+   *    one of these `-lock` locks is held.
    */
   withLock<T>(
     key: string,

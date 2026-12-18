@@ -44,6 +44,20 @@
   write apply one after the other.
 - A run settles its budget holds before it releases its lease.
 
+### Documented: the store lock contract; no out-of-process tool calls
+
+- The README and `SessionStore.withLock` now state the store lock contract:
+  what runs inside the lock, that it is not reentrant on one key, that the
+  thread-row readers stay synchronous, the lock order and keys the run lease
+  uses, and what a custom store must guarantee. Tests pin the memory store's
+  non-reentrancy, nesting of different keys, and release on a rejection.
+- The PHP reference journals calls that core runs in child processes from
+  the parent; that has no TypeScript counterpart: every ungated call runs in
+  this process, one at a time, after its started row. A test proves it at
+  `send()`, and a scan fails if src ever imports a worker or child-process
+  API, statically or by a literal specifier, outside the file store's
+  identity query.
+
 ### Changed: the public tool registry drops a name nothing supplies
 
 - `ToolRegistry.resolve()` and `resolveDetailed()` leave a name nothing
