@@ -1920,3 +1920,101 @@ describe('a new message between the settle and the resume', () => {
     expect(await rows(r)).not.toContain('assistant:Stale resume.');
   });
 });
+
+describe('a new message beside a resumed turn', () => {
+  /**
+   * Run `act` once, as another worker, after the resume re-checked the run
+   * under the session lock and before its turn takes the run lease: at the
+   * first lease-lock acquisition after that session lock.
+   */
+  const afterRecheck = (r: Rig, act: () => Promise<void>): void => {
+    const key = r.session().key();
+    let armed = false;
+    let done = false;
+    const hook = async (lockKey: string): Promise<void> => {
+      if (done) return;
+      if (lockKey === key && (await r.durable.get(`${key}:pending-tools`)) === null) { armed = true; return; }
+      if (!armed || lockKey !== `${key}:thread`) return;
+      done = true;
+      await act();
+    };
+    r.durable.beforeLock = hook;
+    r.ephemeral.beforeLock = hook;
+  };
+  const rows = async (r: Rig): Promise<string[]> => (await r.session().thread().messages())
+    .map((entry) => `${String(entry.message.type)}:${typeof entry.message.content === 'string' ? entry.message.content : ''}`);
+
+  it('a new message that parked an approval after the re-check: the resume writes nothing and never answers it', async () => {
+    const r = new Rig({ requires_approval: ['tick'] });
+    r.queue.push(r.calls(['write_doc', 'call_w']), r.calls(['tick', 'call_e1']), { text: 'Stale resume.', finishReason: 'stop' });
+    await r.runtime.send(r.session(), 'Write the report');
+    let beside: { finishReason: string } | null = null;
+    afterRecheck(r, async () => { beside = await r.runtime.send(r.session(), 'please tick'); });
+    vi.spyOn(process, 'emitWarning').mockImplementation(() => {});
+
+    expect(await r.session().completeTool(r.capabilities[0]!, 'doc written')).toBe('ok');
+
+    expect(beside).toMatchObject({ finishReason: 'awaiting_approval' });
+    expect(await r.storedResults('call_e1')).toEqual([]);
+    expect(pendingApprovalIds(await r.session().thread().readerRows())).toHaveLength(1);
+    expect(r.requests).toHaveLength(2);
+    expect(await rows(r)).not.toContain('assistant:Stale resume.');
+  });
+
+  it('a new message that finished after the re-check: the resume takes no model step on a run that moved on', async () => {
+    const r = new Rig();
+    r.queue.push(r.calls(['write_doc', 'call_w']), { text: 'Beside done.', finishReason: 'stop' }, { text: 'Stale resume.', finishReason: 'stop' });
+    await r.runtime.send(r.session(), 'Write the report');
+    afterRecheck(r, async () => { await r.runtime.send(r.session(), 'hello'); });
+    vi.spyOn(process, 'emitWarning').mockImplementation(() => {});
+
+    expect(await r.session().completeTool(r.capabilities[0]!, 'doc written')).toBe('ok');
+
+    expect(r.requests).toHaveLength(2);
+    expect((await rows(r)).at(-1)).toBe('assistant:Beside done.');
+  });
+
+  it('a new message while the resumed turn\'s model step is in flight is refused run_live and writes nothing', async () => {
+    const r = new Rig();
+    r.queue.push(r.calls(['write_doc', 'call_w']), { text: 'Report written.', finishReason: 'stop' }, { text: 'Beside.', finishReason: 'stop' });
+    await r.runtime.send(r.session(), 'Write the report');
+    let beside = '';
+    r.onRequest = async (index) => {
+      if (index !== 1) return;
+      beside = await code(r.runtime.send(r.session(), 'please echo'));
+    };
+
+    expect(await r.session().completeTool(r.capabilities[0]!, 'doc written')).toBe('ok');
+
+    expect(beside).toBe('run_live');
+    expect(r.requests).toHaveLength(2);
+    const thread = await rows(r);
+    expect(thread).not.toContain('user:please echo');
+    expect(thread.at(-1)).toBe('assistant:Report written.');
+  });
+
+  it('a new message while the resumed turn\'s tool runs is refused run_live and writes nothing', async () => {
+    const r = new Rig();
+    r.queue.push(r.calls(['write_doc', 'call_w']), r.calls(['stopper', 'call_s']), { text: 'Report written.', finishReason: 'stop' }, { text: 'Beside.', finishReason: 'stop' });
+    await r.runtime.send(r.session(), 'Write the report');
+    let beside = '';
+    r.stop = async () => { beside = await code(r.runtime.send(r.session(), 'please echo')); };
+
+    expect(await r.session().completeTool(r.capabilities[0]!, 'doc written')).toBe('ok');
+
+    expect(beside).toBe('run_live');
+    expect(r.requests).toHaveLength(3);
+    const thread = await rows(r);
+    expect(thread).not.toContain('user:please echo');
+    expect(thread.at(-1)).toBe('assistant:Report written.');
+  });
+
+  it('a new message after the resumed turn ended runs as usual', async () => {
+    const r = new Rig();
+    r.queue.push(r.calls(['write_doc', 'call_w']), { text: 'Report written.', finishReason: 'stop' }, { text: 'Next.', finishReason: 'stop' });
+    await r.runtime.send(r.session(), 'Write the report');
+    expect(await r.session().completeTool(r.capabilities[0]!, 'doc written')).toBe('ok');
+
+    expect((await r.runtime.send(r.session(), 'next')).text).toBe('Next.');
+  });
+});
