@@ -42,7 +42,23 @@
   claim. Replayed provider content (a `tool_use` block or `function_call`
   item) that holds no call of its row counts by its id and call id, is
   named as a call is, and a result it takes is compared with its stored
-  name and arguments; content that holds a call is compared with that call.
+  name and arguments.
+- A replayed `tool_use` block or `function_call` item holds a call of its
+  row only when it carries that call's id (a Responses item: its call id),
+  its tool name and its arguments, compared in their stored form; it is
+  never tied to a call by its position. Calls that agree on all three are
+  one record. A block or item that holds no call but carries the id of a
+  call of its row is refused, before anything is sent, and is neither sent
+  nor dropped: with the new code `unreplayable_stored_content` when it
+  names another tool than that call (whatever its arguments), and with
+  `duplicate_tool_call_id` when it names the same tool, or none, with
+  other arguments.
+- Stored provider content is sealed per call: when one model turn returns
+  two calls under one provider id and only one of them carries arguments
+  that do not decode, only that call and its item are stored as refused;
+  the other keeps its arguments.
+- A Responses `function_call` item whose call has no call id of its own is
+  sent with the call's wire id as both its id and its call id.
 - A resume whose stored rows hold such a contradicting result is refused
   with `duplicate_tool_call_id` before an approved call of it runs; the
   rows are read again before each approved call.

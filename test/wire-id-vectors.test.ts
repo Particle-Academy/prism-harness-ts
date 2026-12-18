@@ -236,3 +236,29 @@ describe('wire ids, over random id sequences (seeded)', () => {
     }
   });
 });
+
+/**
+ * A vendored core vector this harness deliberately departs from until the
+ * shared vectors move: a stored tool_use block naming another tool than the
+ * call whose id and arguments it carries is refused here
+ * (unreplayable_stored_content: the tool name decides first, and such a
+ * block never ties to its call), where the vendored copy still sends it as
+ * that call's block. Pinned by the vector's own bytes, so this fails the
+ * moment the vector changes; it then joins the vectors checked above.
+ */
+const PENDING_DIVERGENCE: Record<string, { sha256: string; refused: string }> = {
+  'core-anthropic-stored-block-ties-by-id-and-arguments': { sha256: '1d8a7b713b287327126e2456f2ce29bf674a7af72c44c34f39da656387664009', refused: 'unreplayable_stored_content' },
+};
+
+describe('vendored core vectors this harness departs from, pending the shared vectors', () => {
+  it.each(Object.entries(PENDING_DIVERGENCE))('%s', (id, pending) => {
+    const vector = vectors.core.vectors.find((candidate) => candidate.id === id);
+    expect(vector, `${id} is no longer vendored`).toBeDefined();
+    // Still the vendored expectation this harness departs from: a tie.
+    expect(createHash('sha256').update(JSON.stringify(vector)).digest('hex'), `${id} changed: check it against the harness and move it to the vectors checked above`).toBe(pending.sha256);
+    expect(vector!.expected.refused).toBeUndefined();
+    expect(viewable.map((candidate) => candidate.id)).not.toContain(id);
+    // What the harness does instead.
+    expect(() => sentRows(rowsOf(vector!.messages))).toThrow(expect.objectContaining({ code: pending.refused }));
+  });
+});

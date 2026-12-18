@@ -124,6 +124,8 @@ export type HarnessErrorCode =
   /** Attachments were offered with an empty prompt, which sends no user message. */
   | 'attachment_without_prompt'
   | 'duplicate_tool_call_id'
+  /** Stored provider content in a request could be read as something other than what was checked: nothing was sent. */
+  | 'unreplayable_stored_content'
   /** A structured turn came back with text holding no readable document. */
   | 'structured_unreadable'
   /** A structured turn returned a document its schema refuses. */
@@ -155,6 +157,7 @@ export const HARNESS_ERROR_CODES = [
   'tool_policy_refused', 'skill_path_refused', 'approval_not_pending', 'duplicate_task_id', 'task_identifier_blank',
   'task_lease_invalid', 'task_not_found', 'task_already_terminal', 'task_lease_not_held', 'task_outcome_invalid',
   'attachment_by_reference', 'attachment_not_media', 'attachment_empty', 'attachment_without_prompt', 'duplicate_tool_call_id',
+  'unreplayable_stored_content',
   'structured_unreadable', 'structured_schema_violation', 'budget_unpriced', 'agent_spend_ceiling_exceeded',
   'plan.disabled',
 ] as const satisfies readonly HarnessErrorCode[];
@@ -606,6 +609,21 @@ export class HarnessError extends Error {
     return new HarnessError(
       'duplicate_tool_call_id',
       'Two tool calls or two tool results in this request would be sent with the same id, so they could not be told apart.',
+    );
+  }
+
+  /**
+   * Stored provider content in a request could be read as something other
+   * than what was checked (a replayed block or item naming another tool than
+   * the call whose id it carries): nothing was sent. Core's text for the
+   * same refusal.
+   */
+  static unreplayableStoredContent(): HarnessError {
+    return new HarnessError(
+      'unreplayable_stored_content',
+      'Stored provider content in this request could be read as something other than what was checked (a key '
+        + 'differing from another only in case or form, a type that is not one plain lower-case name, or a block or '
+        + 'item that does not belong where it is), so it was not sent.',
     );
   }
 

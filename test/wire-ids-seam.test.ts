@@ -383,22 +383,19 @@ describe('a call id repeated anywhere in the request: its results are checked ag
     expect(r.requests).toEqual([]);
   });
 
-  it('a host step whose replayed tool_use block states other arguments than its call: stored sealed to its call\u2019s arguments, so what is sent agrees with the result', async () => {
+  it('a host step whose replayed tool_use block states other arguments than its call: the block holds no call, so the request is refused and the block is stored as written', async () => {
     const host = step([['c1', 'Paris']]);
     host.additional_content = { content_blocks: [{ type: 'tool_use', id: 'c1', name: 'weather', input: { city: 'Rome' } }] };
     const { r, sent } = await sendAfter([host, results([['c1', 'Paris']]), step([['c1', 'Rome']]), results([['c1', 'Rome']])]);
-    await sent;
-    const replayed = r.requests[0]!.find((row) => row.type === 'assistant' && (row.additional_content as JsonObject | undefined)?.content_blocks !== undefined)!;
-    expect((replayed.additional_content as JsonObject).content_blocks).toEqual([{ type: 'tool_use', id: 'c1', name: 'weather', input: { city: 'Paris' } }]);
-    expect(wire(r.requests[0]!).pairs).toEqual([['c1', '{"city":"Paris"}', '{"city":"Paris"}'], ['c1_1', '{"city":"Rome"}', '{"city":"Rome"}']]);
+    await expect(sent).rejects.toMatchObject({ code: 'duplicate_tool_call_id' });
+    expect(r.requests).toEqual([]);
   });
 
-  it('rows given to the request view unsealed, a replayed tool_use block stating other arguments than its call under a repeated id: refused', () => {
+  it('rows given to the request view, a replayed tool_use block stating other arguments than its call: refused, whether or not the id repeats in the request', () => {
     const host = step([['c1', 'Paris']]);
     host.additional_content = { content_blocks: [{ type: 'tool_use', id: 'c1', name: 'weather', input: { city: 'Rome' } }] };
     expect(() => requestView([host, results([['c1', 'Paris']]), step([['c1', 'Rome']]), results([['c1', 'Rome']])])).toThrow(expect.objectContaining({ code: 'duplicate_tool_call_id' }));
-    // The same block under an id the request carries once is not compared.
-    expect(() => requestView([host, results([['c1', 'Paris']]), step([['c2', 'Rome']]), results([['c2', 'Rome']])])).not.toThrow();
+    expect(() => requestView([host, results([['c1', 'Paris']]), step([['c2', 'Rome']]), results([['c2', 'Rome']])])).toThrow(expect.objectContaining({ code: 'duplicate_tool_call_id' }));
   });
 
   it('control: a replayed tool_use block stating its call\u2019s own arguments is sent with its call', async () => {

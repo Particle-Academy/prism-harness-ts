@@ -1,4 +1,5 @@
-import { assertNoContradiction, withWireIds } from './wire-ids.js';
+import { assertItemsHoldTheirCalls, assertNoContradiction, withWireIds } from './wire-ids.js';
+import { heldCalls, isCallItem } from './item-calls.js';
 import type { JsonObject, JsonValue } from './json.js';
 import { createHash } from 'node:crypto';
 import { UNUSABLE_ARGUMENTS_RECORD, phpArgumentsJson, usableArguments } from './tool-arguments.js';
@@ -210,7 +211,7 @@ const ARGUMENT_FIELDS = ['arguments', 'input', 'partial_json'] as const;
 const ITEM_LISTS = ['output_items', 'content_blocks', 'tool_calls'] as const;
 
 /** A call as sealing reads it: its ids and the arguments it arrived with. */
-type SealCall = { id: string; result_id: string | null; arguments: unknown; arguments_malformed?: unknown };
+type SealCall = { id: string; result_id: string | null; name?: string | null; arguments: unknown; arguments_malformed?: unknown };
 
 /**
  * An assistant row's calls and provider-native content as STORED (G-472,
@@ -220,29 +221,31 @@ type SealCall = { id: string; result_id: string | null; arguments: unknown; argu
  * `content_blocks`, `tool_calls`).
  *
  * A CALL ITEM (a Responses `function_call`, an Anthropic `tool_use`, a Chat
- * Completions `function` entry) is tied to its call the way its provider ties
- * them: a Responses item by `call_id` (the call's result id), then `id`; a
- * block or a Chat entry by `id`; when calls repeat an identity, the first one
- * no earlier item took, and once every such call is taken, the first of them
- * (so one call carried in several lists, or a streamed block beside its final
- * one, is sealed in each). Every argument field it carries (`arguments`,
+ * Completions `function` entry) holds a call only when it carries the call's
+ * identity (a Responses item its `call_id`, the call's result id or its own
+ * id when it has none; any other item its `id`), its tool name and its
+ * arguments (heldCalls()); never by its position. Calls that agree on all
+ * three are one record: each item of a list takes the first no earlier item
+ * of that list took, so one call carried in several lists is held in each.
+ * Every argument field an item holding a call carries (`arguments`,
  * `input`, `partial_json`, a nested `function.arguments`; a null field is
  * skipped) holds its call's stored form in the form the provider carries it:
  * the reference core's argumentsAsJson() text where the field is text, the
  * object where it is an object, UNUSABLE_ARGUMENTS_RECORD when the call is
  * refused. An item no call claims is sealed field by field on its own value.
  *
- * IDENTITY BEATS THE LABEL for a refused call (G-503): ANY item (a call
- * item, or one with a case-varied or unknown label, a custom tool's item, a
- * label that is not text) whose `call_id` or `id` equals a refused call's id
- * or result id (crossed too) has every argument field sealed with the
- * marker. A usable call is owned only uncrossed. Any other item (a custom tool's free-text `input` naming no refused
+ * A call is sealed on its own: an item holding a call is sealed as that
+ * call is, whatever other call shares its id. IDENTITY BEATS THE LABEL for an
+ * item holding no call (G-503): ANY such item (a call item, or one with a
+ * case-varied or unknown label, a custom tool's item, a label that is not
+ * text) whose `call_id` or `id` equals a refused call's id or result id
+ * (crossed too) has every argument field sealed with the marker. Any other item (a custom tool's free-text `input` naming no refused
  * call, any unrelated `{}`) is kept exactly as written.
  *
  * A call is refused when its own arguments are unusable, when it is already
- * flagged, or when a call item names it and carries refused arguments in a
- * field its call is read from (a nested `function.arguments` decides only on
- * a `function` entry). `refused` lists those calls by index.
+ * flagged, or when a call item holding no call names it and carries refused
+ * arguments in a field its call is read from (a nested `function.arguments`
+ * decides only on a `function` entry). `refused` lists those calls by index.
  * @internal
  */
 export function sealedCalls<T extends SealCall>(calls: readonly T[], content: JsonObject | null): { refused: Set<number>; content: JsonObject | null } {
@@ -251,22 +254,25 @@ export function sealedCalls<T extends SealCall>(calls: readonly T[], content: Js
   if (content === null) return { refused, content };
   // The calls an item names under EITHER identity (G-503, crossed too: its
   // call_id or id equal to a call's id or result id). Only refusal reads it;
-  // a usable call is owned only uncrossed (itemOwner).
+  // a call is held only by an item stating it (heldCalls()).
   const named = (item: JsonObject): number[] => {
     const names = [item.call_id, item.id].filter((name): name is string => typeof name === 'string' && name !== '');
     return calls.flatMap((call, k) => (names.some((name) => name === call.id || name === call.result_id) ? [k] : []));
   };
-  const claimed = new Set<number>();
   const slots: { list: string; at: number; path: string[]; owner: number | null; value: JsonValue; usable: JsonObject | null; names: number[] }[] = [];
   const others: { list: string; at: number; item: JsonObject }[] = [];
   for (const list of ITEM_LISTS) {
     const items = content[list];
     if (!Array.isArray(items)) continue;
+    // The call each call item of the list holds: by its identity, tool name
+    // and arguments, never by its position (heldCalls()).
+    const callItems = items.flatMap((item, at) => (isCallItem(item) ? [at] : []));
+    const holders = heldCalls(callItems.map((at) => items[at] as JsonObject), calls.map((call) => ({ id: call.id, result_id: call.result_id, name: call.name ?? null, arguments: call.arguments, arguments_malformed: call.arguments_malformed })));
     items.forEach((item, at) => {
       if (!isObject(item)) return;
       if (typeof item.type !== 'string' || !Object.hasOwn(CALL_ITEMS, item.type)) { others.push({ list, at, item }); return; }
       const type = item.type;
-      const owner = itemOwner(item, type, calls, claimed);
+      const owner = holders[callItems.indexOf(at)] ?? null;
       const names = named(item);
       const fields: [string[], JsonValue, boolean][] = [];
       for (const field of ARGUMENT_FIELDS) {
@@ -280,8 +286,10 @@ export function sealedCalls<T extends SealCall>(calls: readonly T[], content: Js
       for (const [path, value, decides] of fields) {
         const usable = usableArguments(value);
         if (decides && usable === null) {
+          // An item holding a call refuses that call alone; one holding no
+          // call refuses every call it names under either identity.
           if (owner !== null) refused.add(owner);
-          for (const k of names) refused.add(k);
+          else for (const k of names) refused.add(k);
         }
         slots.push({ list, at, path, owner, value, usable, names });
       }
@@ -305,8 +313,9 @@ export function sealedCalls<T extends SealCall>(calls: readonly T[], content: Js
   for (const { list, at, path, owner, value, usable, names } of slots) {
     const given: unknown = owner !== null ? calls[owner]!.arguments : value;
     const source = owner !== null ? usableArguments(given) : usable;
-    // An item naming a refused call under either identity is sealed (G-503).
-    const form: JsonValue = (owner !== null && refused.has(owner)) || names.some((k) => refused.has(k)) || source === null
+    // An item holding a call is sealed as its call is; one holding no call is
+    // sealed when it names a refused call under either identity.
+    const form: JsonValue = (owner !== null ? refused.has(owner) : names.some((k) => refused.has(k))) || source === null
       ? UNUSABLE_ARGUMENTS_RECORD
       // What ran, in the form the provider carries it.
       : typeof value === 'string' ? phpArgumentsJson(given) ?? UNUSABLE_ARGUMENTS_RECORD : source;
@@ -315,30 +324,6 @@ export function sealedCalls<T extends SealCall>(calls: readonly T[], content: Js
     items[at] = path.length === 1 ? { ...item, [path[0]!]: form } : { ...item, function: { ...(item.function as JsonObject), arguments: form } };
   }
   return { refused, content: out };
-}
-
-/**
- * The call an item belongs to, tied the way its provider ties them: a
- * Responses item by `call_id` (the call's result id), then by `id`; an
- * Anthropic block or a Chat Completions entry by `id`. When calls repeat an
- * identity, each item takes the first such call no earlier item took.
- */
-function itemOwner(item: JsonObject, type: string, calls: readonly SealCall[], claimed: Set<number>): number | null {
-  const keys: [string, (call: SealCall) => string | null][] = type === 'function_call'
-    ? [['call_id', (call) => call.result_id], ['id', (call) => call.id]]
-    : [['id', (call) => call.id]];
-  for (const [field, of] of keys) {
-    const name = item[field];
-    if (typeof name !== 'string' || name === '') continue;
-    let first: number | null = null;
-    for (let k = 0; k < calls.length; k++) {
-      if (of(calls[k]!) !== name) continue;
-      first ??= k;
-      if (!claimed.has(k)) { claimed.add(k); return k; }
-    }
-    if (first !== null) return first;
-  }
-  return null;
 }
 
 /**
@@ -356,7 +341,7 @@ export function storedAsRun(message: JsonObject): JsonObject {
     const content = isObject(message.additional_content) ? message.additional_content : null;
     if (!rows.some(isObject) && content === null) return message;
     const calls = rows.map((call) => (isObject(call)
-      ? { id: text(call.id), result_id: typeof call.result_id === 'string' ? call.result_id : null, arguments: call.arguments, arguments_malformed: call.arguments_malformed }
+      ? { id: text(call.id), result_id: typeof call.result_id === 'string' ? call.result_id : null, name: typeof call.name === 'string' ? call.name : null, arguments: call.arguments, arguments_malformed: call.arguments_malformed }
       : { id: '', result_id: null, arguments: {} }));
     const sealed = sealedCalls(calls, content);
     const next: JsonObject = { ...message };
@@ -652,7 +637,11 @@ const storedNames = (row: JsonObject): readonly string[] | undefined => STORED_R
 
 /** The rows requestView() gives wire ids to. */
 function sentRows(rows: readonly JsonObject[]): JsonObject[] {
-  return threadView(withoutRepeatedItemIds(placedRows(rows).filter((row) => !isNoRow(row)).map((row) => (row.harness === true || row.type !== 'assistant' ? row : withoutHostToolItems(row)))));
+  const placed = placedRows(rows).filter((row) => !isNoRow(row));
+  // An item holding no call under a call's id is refused before a host
+  // row's provider content can be left out (wire-ids.ts).
+  assertItemsHoldTheirCalls(placed);
+  return threadView(withoutRepeatedItemIds(placed.map((row) => (row.harness === true || row.type !== 'assistant' ? row : withoutHostToolItems(row)))));
 }
 
 /**

@@ -370,7 +370,7 @@ describe('G-415 (r18-READY section 2): what makes a host row\'s provider content
   const call = (id: string, extra: JsonObject = {}): JsonObject => ({ id, name: 'echo', arguments: { n: 1 }, result_id: null, reasoning_id: null, reasoning_summary: null, ...extra });
 
   it('a tool call carrying a reasoning id drops the row\'s provider content, even when it matches', async () => {
-    const sent = await sentHostRow({ type: 'assistant', content: '', tool_calls: [call('fc_1', { reasoning_id: 'rs_x' })], additional_content: { output_items: [{ type: 'function_call', id: 'fc_1', call_id: 'c1', name: 'echo', arguments: '{"n":1}' }], keep: 'me' }, tool_approval_requests: [] });
+    const sent = await sentHostRow({ type: 'assistant', content: '', tool_calls: [call('fc_1', { reasoning_id: 'rs_x', result_id: 'c1' })], additional_content: { output_items: [{ type: 'function_call', id: 'fc_1', call_id: 'c1', name: 'echo', arguments: '{"n":1}' }], keep: 'me' }, tool_approval_requests: [] });
     expect(sent.additional_content).toEqual({ keep: 'me' });
     expect((sent.tool_calls as JsonObject[])[0]!.reasoning_id).toBeNull();
   });

@@ -1932,7 +1932,7 @@ export class AgentRuntime {
       // arguments core refuses (G-494): the stored row says so, so it never runs.
       const received = responseToolCalls(response.toolCalls);
       const refusedByItems = sealedCalls(
-        received.map((call) => ({ id: call.id, result_id: call.resultId ?? null, arguments: call.arguments as unknown })),
+        received.map((call) => ({ id: call.id, result_id: call.resultId ?? null, name: call.name, arguments: call.arguments as unknown })),
         isJsonObject(response.additionalContent) ? response.additionalContent as JsonObject : null,
       ).refused;
       const toolCalls = received.map((call, at) => {

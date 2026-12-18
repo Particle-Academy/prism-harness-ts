@@ -46,8 +46,8 @@ function rig(responses: LlmResponse[] = []) {
   return { session, agent, requests };
 }
 
-function call(id: string, name = 'lookup'): JsonObject {
-  return { id, name, arguments: { q: 'x' }, result_id: null, reasoning_id: null, reasoning_summary: null };
+function call(id: string, name = 'lookup', resultId: string | null = null): JsonObject {
+  return { id, name, arguments: { q: 'x' }, result_id: resultId, reasoning_id: null, reasoning_summary: null };
 }
 
 function hostRow(content: string, additional: JsonObject, toolCalls: unknown[] = []): JsonObject {
@@ -73,7 +73,8 @@ async function sendWith(row: JsonObject): Promise<{ sent: JsonObject; stored: Js
 
 const additional = (row: JsonObject): JsonObject => row.additional_content as JsonObject;
 
-const openaiCall = (id: string) => ({ type: 'function_call', id, call_id: `c_${id}`, name: 'lookup', arguments: '{"q":"x"}' });
+// A function_call item names its call by the call's result id (call_id), and states its arguments.
+const openaiCall = (id: string, callId = `c_${id}`, args = '{"q":"x"}') => ({ type: 'function_call', id, call_id: callId, name: 'lookup', arguments: args });
 const message = (text: string) => ({ type: 'message', role: 'assistant', content: [{ type: 'output_text', text }] });
 const toolUse = (id: string) => ({ type: 'tool_use', id, name: 'lookup', input: { q: 'x' } });
 
@@ -120,7 +121,7 @@ describe('G-415: a host row\'s provider content is sent only when it is that row
   it('a host row whose provider content IS its own (same calls, same text, no reasoning) is sent as recorded, on both providers', async () => {
     const own = { output_items: [message('Looking.'), openaiCall('fc_1')], content_blocks: [{ type: 'text', text: 'Looking.' }, toolUse('fc_1')] };
     // OpenAI's text is the first part of the last output item: here the call, so empty.
-    const openai = await sendWith(hostRow('', { output_items: [message('Looking.'), openaiCall('fc_1')] }, [call('fc_1')]));
+    const openai = await sendWith(hostRow('', { output_items: [message('Looking.'), openaiCall('fc_1')] }, [call('fc_1', 'lookup', 'c_fc_1')]));
     expect(additional(openai.sent).output_items).toEqual(own.output_items);
     const anthropic = await sendWith(hostRow('Looking.', { content_blocks: own.content_blocks }, [call('fc_1')]));
     expect(additional(anthropic.sent).content_blocks).toEqual(own.content_blocks);
@@ -131,7 +132,7 @@ describe('G-415: a host row\'s provider content is sent only when it is that row
       [{ type: 'reasoning', id: 'rs_copied', summary: [] }, message(NOTE)],
       [{ type: 'reasoning', id: 'rs_copied', summary: [{ type: 'summary_text', text: 'thought' }], encrypted_content: 'x' }, openaiCall('fc_1')],
     ]) {
-      const calls = items.some((item) => item.type === 'function_call') ? [call('fc_1')] : [];
+      const calls = items.some((item) => item.type === 'function_call') ? [call('fc_1', 'lookup', 'c_fc_1')] : [];
       const { sent, stored } = await sendWith(hostRow(calls.length > 0 ? '' : NOTE, { output_items: items, keep: 'me' }, calls));
       expect(additional(sent)).toEqual({ keep: 'me' });
       expect(additional(stored).output_items).toEqual(items);
@@ -198,7 +199,7 @@ describe('G-415: a host row\'s provider content is sent only when it is that row
               { id: 'fc_1', name: 'lookup', arguments: { q: 'x' }, resultId: 'call_1', reasoningId: 'rs_1', reasoningSummary: summary },
               { id: 'fc_2', name: 'lookup', arguments: { q: 'y' }, resultId: 'call_2', reasoningId: 'rs_1', reasoningSummary: summary },
             ],
-            ...(withItems ? { additionalContent: { output_items: [{ type: 'reasoning', id: 'rs_1', summary }, openaiCall('fc_1'), openaiCall('fc_2')] } } : {}),
+            ...(withItems ? { additionalContent: { output_items: [{ type: 'reasoning', id: 'rs_1', summary }, openaiCall('fc_1', 'call_1'), openaiCall('fc_2', 'call_2', '{"q":"y"}')] } } : {}),
           },
           { text: 'done', finishReason: 'stop' },
         ]);
