@@ -143,11 +143,11 @@ export type HarnessErrorCode =
   | 'agent_spend_ceiling_exceeded'
   /**
    * A media part, or the call, has no justified upper bound on its input
-   * tokens, or a media bound in the price entry is invalid (G-391.1). The same
+   * tokens, or a media bound in the price entry is invalid. The same
    * code in the PHP reference and the Python port.
    */
   | 'budget_input_unbounded'
-  /** The provider does not accept this kind of media at all (G-391.1). The same code in every language. */
+  /** The provider does not accept this kind of media at all. The same code in every language. */
   | 'media_unsupported'
   /** An agent plan operation was refused (G-360); the same codes in every language. */
   | import('./plans/refusal.js').PlanRefusalCode
@@ -263,7 +263,7 @@ export class HarnessError extends Error {
     );
   }
 
-  /** A media input bound refusal (G-391.1). The text is content-free: it names no part, size or price. */
+  /** A media input bound refusal. The text is content-free: it names no part, size or price. */
   static mediaBound(code: 'budget_input_unbounded' | 'media_unsupported'): HarnessError {
     return new HarnessError(
       code,

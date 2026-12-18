@@ -1,7 +1,7 @@
 import { HarnessError } from './errors.js';
 
 /**
- * The media input cost bound (G-391.1), as a pure function.
+ * The media input cost bound, as a pure function.
  *
  * Every provider bills a document by the page and audio or video by the
  * second, never by the bytes it was sent as, so neither the 1-byte-1-token

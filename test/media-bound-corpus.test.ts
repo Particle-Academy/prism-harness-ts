@@ -9,7 +9,7 @@ import {
 } from '../src/index.js';
 
 /**
- * The cross-language media-bound corpus (G-391.1).
+ * The cross-language media-bound corpus.
  *
  * Every expected value was recorded from the PHP reference
  * (`MediaInputBound::compute`). A part this port reserves lower than PHP, or
