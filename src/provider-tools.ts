@@ -114,19 +114,38 @@ export function providerToolsForRun(declared: readonly ProviderToolDeclaration[]
 
 /**
  * The provider tools a subagent's run sends: its own, kept only where the
- * run that started it sent a tool of the same name. `kept` is null when no
- * run started it (the host ran the subagent itself), and then bounds
- * nothing. Never refused: what the parent left out is simply not sent.
+ * run that started it sent the SAME tool: the same type, the same name (or
+ * both unnamed) and options deep-equal to the parent's (key order aside).
+ * Sharing a name is not enough: a tool of another type, or one with other
+ * options, under a name the parent kept is a different tool. `kept` is null
+ * only for a session no run started (the runtime decides when); then it
+ * bounds nothing. Never refused: what the parent did not send is simply not
+ * sent, like every other bound miss.
  */
-export function providerToolsWithin(tools: readonly ProviderToolDeclaration[], kept: readonly string[] | null): ProviderToolDeclaration[] {
-  return kept === null ? [...tools] : tools.filter((tool) => kept.includes(providerToolIdentity(tool)));
+export function providerToolsWithin(tools: readonly ProviderToolDeclaration[], kept: readonly ProviderToolDeclaration[] | null): ProviderToolDeclaration[] {
+  return kept === null ? [...tools] : tools.filter((tool) => kept.some((parent) => sameProviderTool(parent, tool)));
 }
 
-/** A stored bound as the runtime reads it: null for none, a list of names, or none at all when it cannot be read. */
-export function storedProviderToolBound(value: unknown): string[] | null {
-  if (value === undefined || value === null) return null;
+/** Whether two declarations are the same tool: type, name and options all equal. */
+export function sameProviderTool(a: ProviderToolDeclaration, b: ProviderToolDeclaration): boolean {
+  return a.type === b.type && a.name === b.name && sameJson(a.options, b.options);
+}
 
-  return Array.isArray(value) && value.every((name) => typeof name === 'string') ? [...value] as string[] : [];
+/**
+ * A stored bound as the runtime reads it: the declarations the starting run
+ * sent. Absent or null reads as null (no bound) only where `bounded` is
+ * false, a session the runner never started; for a runner child it reads as
+ * none at all, so a record saved without one fails closed. A value that does
+ * not read as a list of declarations is none at all, too.
+ */
+export function storedProviderToolBound(value: unknown, bounded: boolean): ProviderToolDeclaration[] | null {
+  if (value === undefined || value === null) return bounded ? [] : null;
+  if (!Array.isArray(value)) return [];
+  try {
+    return normaliseProviderTools('stored', value);
+  } catch {
+    return [];
+  }
 }
 
 /**
@@ -144,6 +163,17 @@ export function providerToolMarks(tools: readonly ProviderToolDeclaration[]): Ho
   }
 
   return marks;
+}
+
+function sameJson(a: JsonValue, b: JsonValue): boolean {
+  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') return a === b;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((child, index) => sameJson(child, b[index]!));
+  }
+  const keys = Object.keys(a);
+
+  return keys.length === Object.keys(b).length
+    && keys.every((key) => Object.prototype.hasOwnProperty.call(b, key) && sameJson(a[key]!, b[key]!));
 }
 
 function isPlainMap(value: unknown): value is Record<string, unknown> {

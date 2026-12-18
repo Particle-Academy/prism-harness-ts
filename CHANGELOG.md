@@ -5,7 +5,10 @@
 ### Added: provider tools per mode
 
 - Provider tools per mode (`provider_tools`, such as Anthropic's `web_fetch`): off unless a mode declares them, carried on every model request of the run as `request.providerTools`; a session may narrow them by name (`usingProviderTools()`) and never add one, an undeclared name is refused with `provider_tool_undeclared`; a `cache_control` in their options counts against the four cache marks.
-- A subagent is offered only provider tools its parent run kept: a child run sends what its own mode declares within the names the starting run sent, a grandchild within what the child sent, and the bound is saved with the child so later turns on it keep it.
+- A subagent is offered only provider tools its parent run kept: a child run sends a tool its own mode declares only when the starting run sent the same tool (the same type, name and options), a grandchild within what the child sent, and the bound is saved with the child so later turns on it keep it. A tool that differs from the parent's in type or options under the same name is left out of the child's request. The bound fails closed: a runner child with no saved bound, or whose binding comes only from its paused row, sends none, and a subagent tool run outside any turn keeps the bound saved on the child, never replacing it with none.
+
+### Changed (breaking): `LlmRequest.providerTools` is required
+
 - Breaking for code that builds an `LlmRequest` itself: `providerTools` is required; pass `[]`.
 
 ### Added: what core drops from a request reaches the host

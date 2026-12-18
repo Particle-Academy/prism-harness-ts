@@ -83,7 +83,7 @@ import { buildPromptLayout, contextIndex, hostMarksFromOptions, providerDroppedM
 import { inRunTool, type SkillRegistry } from './skills.js';
 import { ToolOffer } from './tool-offer.js';
 import { InjectedInput, type InjectionConfig } from './injected-input.js';
-import { providerToolIdentity, providerToolMarks, providerToolsForRun, providerToolsWithin, type ProviderToolDeclaration } from './provider-tools.js';
+import { providerToolMarks, providerToolsForRun, providerToolsWithin, type ProviderToolDeclaration } from './provider-tools.js';
 
 /**
  * What the runtime needs from a model, and NOTHING MORE.
@@ -698,7 +698,7 @@ export class AgentRuntime {
    * runs in a parent turn's context instead: its cancel, time, steps and
    * cost stop the start too.
    */
-  async #startRunner(session: Session, runId: string, prompt: string, mode: AgentMode, run: RunContext, membership: TreeMembership, context: RunContext, start: { mode: string | null; host: RunContext | null; fence: RunWriteFence | null; providerTools: readonly string[] | null }, runnerBinding: ModelBinding | null, savedRefs: ChildRefs, holdTtl: number): Promise<RunnerStart> {
+  async #startRunner(session: Session, runId: string, prompt: string, mode: AgentMode, run: RunContext, membership: TreeMembership, context: RunContext, start: { mode: string | null; host: RunContext | null; fence: RunWriteFence | null; providerTools: readonly ProviderToolDeclaration[] | null }, runnerBinding: ModelBinding | null, savedRefs: ChildRefs, holdTtl: number): Promise<RunnerStart> {
     const host = start.host;
     // The lease of the run whose turn is starting this child: every write
     // the start makes (the child's records and mode, its undo, and the
@@ -1381,10 +1381,15 @@ export class AgentRuntime {
     // The run's provider tools: the mode's, narrowed by the session. A name
     // the mode does not declare is refused HERE, before the run begins and
     // before anything of it is written. A subagent's run then keeps only
-    // those the run that started it sent: named on the start when the runner
-    // starts it, else as that start saved them on the child (a new message,
-    // a resume), so no later turn on the child sends one its parent did not.
-    const providerToolBound = start !== null ? start.providerTools : await session.childProviderTools();
+    // those the run that started it sent: given on the start when the runner
+    // starts it, else as a start saved them on the child (a new message, a
+    // resume), so no later turn on the child sends one its parent did not.
+    // Unbounded (null) only for a session the runner never started: a runner
+    // start with no calling turn, and a child whose binding is read off its
+    // paused row, with no bound saved, get none.
+    const pausedRowBinding = legacyBinding !== null && (await session.childBinding()) === null;
+    const providerToolBound = (start?.providerTools ?? await session.childProviderTools())
+      ?? (start !== null || pausedRowBinding ? [] : null);
     const providerTools = providerToolsWithin(providerToolsForRun(mode.providerTools, await session.providerTools()), providerToolBound);
     const runId = stepping?.runId ?? randomUUID();
     const tag = session.agent === null ? {} : { harnessAgent: session.agent };
@@ -1413,7 +1418,7 @@ export class AgentRuntime {
     // its run begins (c). A refusal, from the gate or a commit race, has
     // written nothing. Once committed, a later stop only stops model steps.
     const started = start === null ? null
-      : await this.#startRunner(session, runId, prompt, mode, run, membership, context!, start, runnerBinding, savedRefs, holdTtl);
+      : await this.#startRunner(session, runId, prompt, mode, run, membership, context!, { ...start, providerTools: providerToolBound }, runnerBinding, savedRefs, holdTtl);
     if (started === null && run.tooDeep()) {
       throw HarnessError.runNotPermitted(
         `This run is nested ${run.depth} deep, at or past the ceiling. Nobody debugs a tree that deep, ` +
@@ -1710,9 +1715,9 @@ export class AgentRuntime {
       // outside this scope an approved subagent would run in no tree, at the
       // depth and on the budget of the context the host wired its tool with.
       const turn = run;
-      // The provider tools this run sends, by name: a subagent it starts
-      // sends none outside them.
-      const sentProviderTools = providerTools.map(providerToolIdentity);
+      // The provider tools this run sends, whole: a subagent it starts sends
+      // only the same tools (type, name and options) among them.
+      const sentProviderTools = structuredClone(providerTools) as ProviderToolDeclaration[];
       return await activeTurns.run({ sessionKey: session.key(), runId, run: turn, fence: runFence, renew: renewLease, providerTools: sentProviderTools }, async () => {
         // A RESUME (an empty prompt) acts on the decisions recorded since the
         // run stopped, before any model call, so the results land after the
@@ -3274,7 +3279,7 @@ function assertDecisions(decisions: unknown): ApprovalDecision[] {
 }
 
 /** The turn whose tools are running, for the code those tools call. */
-const activeTurns = new AsyncLocalStorage<{ sessionKey: string; runId: string; run: RunContext; fence: RunWriteFence | null; renew: (() => Promise<void>) | null; providerTools: readonly string[] }>();
+const activeTurns = new AsyncLocalStorage<{ sessionKey: string; runId: string; run: RunContext; fence: RunWriteFence | null; renew: (() => Promise<void>) | null; providerTools: readonly ProviderToolDeclaration[] }>();
 
 /**
  * The run id and run context of the turn running on this session whose tool
@@ -3284,7 +3289,7 @@ const activeTurns = new AsyncLocalStorage<{ sessionKey: string; runId: string; r
  *
  * @internal Read by SubagentRunner.
  */
-export function activeTurn(sessionKey: string): { runId: string; run: RunContext; fence: RunWriteFence | null; renew: (() => Promise<void>) | null; providerTools: readonly string[] } | null {
+export function activeTurn(sessionKey: string): { runId: string; run: RunContext; fence: RunWriteFence | null; renew: (() => Promise<void>) | null; providerTools: readonly ProviderToolDeclaration[] } | null {
   const turn = activeTurns.getStore();
 
   return turn === undefined || turn.sessionKey !== sessionKey ? null : { runId: turn.runId, run: turn.run, fence: turn.fence, renew: turn.renew, providerTools: turn.providerTools };

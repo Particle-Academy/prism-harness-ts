@@ -210,6 +210,9 @@ pending.withProviderTools(request.providerTools.map((tool) => new ProviderTool(t
 
 - **Off by default.** A mode that declares none sends `providerTools: []`. The harness has no
   default provider tool.
+- **Breaking for a hand-built request.** `LlmRequest.providerTools` is required. Code that
+  builds an `LlmRequest` itself (a test double, a client wrapper) must pass
+  `providerTools: []`.
 - **The mode's list is the only allow-list.** The `type` reaches your client as you declared
   it, and the provider decides which types and versions it accepts. The harness keeps no list
   of its own.
@@ -234,12 +237,23 @@ pending.withProviderTools(request.providerTools.map((tool) => new ProviderTool(t
   `provider_tool_undeclared` until the host changes it or clears it with
   `usingProviderTools(null)`.
 - **A subagent is offered only provider tools its parent run kept.** A child run sends what its
-  own mode declares, and only those whose name is among the tools the run that started it
-  sent. A grandchild is bounded by what the child sent, and so on down the tree. A parent that
-  sent none leaves its children none, so a provider tool a subagent needs must also be
-  declared, and kept, by the parent. The bound is saved with the child's durable records, and
-  every later turn on the child (a new message, a resume after an approval) keeps it. A
-  subagent the host runs itself, outside any run, is bounded only by its own mode.
+  own mode declares, and only a tool that is the same tool as one the run that started it
+  sent: the same `type`, the same `name` (or both without one) and the same `options`, compared
+  as data with key order ignored. Sharing a name is not enough: a child's tool of another type,
+  or with any other options (wider or narrower), under a name the parent kept is left out of the
+  child's request, as every tool outside the bound is; it is never refused. To pass one down,
+  declare it identically in both modes. A grandchild is bounded by what the child sent, and so
+  on down the tree. A parent that sent none leaves its children none, so a provider tool a
+  subagent needs must also be declared, and kept, by the parent.
+
+  The bound is saved with the child's durable records, and every later turn on the child (a
+  new message, a resume after an approval) keeps it. It fails closed: a child the runner
+  started whose record holds no bound (one saved by an earlier version, or a null), or whose
+  binding is read only from its paused row, sends none. When the subagent tool runs outside
+  any turn, there is no parent run to bound the child by: the bound already saved on the child
+  is kept, never replaced with nothing, and a child with none saved sends none. Only a session
+  the runner never started (one a host runs itself, as an ordinary session) is bounded by its
+  own mode alone.
 - **Provider tools are not approved per call.** The provider runs them inside a single model
   request, so the harness never sees an individual call before it happens: `requires_approval`,
   the approval list and the `ToolAuthorizer` do not apply to them. Declaring a provider tool in a
@@ -247,7 +261,10 @@ pending.withProviderTools(request.providerTools.map((tool) => new ProviderTool(t
   and whatever else the provider offers). The run budget counts model steps and the cost the
   client reports; it does not limit how many times the provider uses the tool within a step or
   what that costs.
-- A tool is identified by its `name`, or by its `type` when it has none. Declaring the same
+- A tool is identified by its `name`, or by its `type` when it has none; that identity is what
+  `usingProviderTools()` names. So an unnamed tool of type `x` and a tool named `x` share one
+  identity, and a mode may not declare both. The subagent bound above compares type, name and
+  options, never the identity alone. Declaring the same
   one twice, a malformed entry, options that are not plain data, or `type` or `name` inside
   `options` is refused with `mode_malformed` when the mode is resolved.
 - **Declarations are copied.** The harness copies what you declare to plain data when the
