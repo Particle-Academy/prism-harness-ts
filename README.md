@@ -698,13 +698,42 @@ thread key or participant.
 ### The run lease
 
 Every turn holds a run lease on its session for the agent's `lock_ttl`
-(seconds), renewed before each model step and each tool call. A tool call that
-outlasts `lock_ttl` lets the lease lapse, and another worker may then take the
-session. The run that lost its lease stores nothing more: its next write fails
-with a `HarnessError` coded `session_lock_lost` ("session_lock_lost: the
+(seconds). The run that lost its lease stores nothing more: its next write
+fails with a `HarnessError` coded `session_lock_lost` ("session_lock_lost: the
 harness run no longer owns the session lock."), and it records no failure of
-its own. A call it had started reads "Tool call was interrupted, it may have
-run". Set `lock_ttl` above your longest tool call.
+its own and announces no end. A call it had started reads "Tool call was
+interrupted, it may have run".
+
+#### How long a run holds its session
+
+- The lease lasts `lock_ttl` seconds from its last renewal, on the runtime's
+  `clock`.
+- It is renewed before every model step, before every tool call, and before
+  an approved call starts. A renewal extends the run's lease only while that
+  lease is still the run's own and has not expired. A lease that lapsed is
+  never brought back, whether or not another worker took the session since.
+- A subagent's lease is nested under the lease of the run that started it,
+  and so on up to the root: the child holds its session only while its own
+  lease AND every lease above it are held (each with its token, unexpired on
+  the runtime's `clock`). Every write the child makes as its own (its rows,
+  its run state, its tasks, its plan, the budget it gives back) is made while
+  each lease above it is locked and checked, root first, the lock every take
+  and retake of that lease is made under, so none of them can change hands
+  between the check and the write. A child whose parent's lease is retaken
+  writes nothing more and asks the provider nothing more.
+- A run renews bottom-up: its own lease first, then the run that started it,
+  then that run's parent, up to the root. A parent waiting on a child of many
+  short steps therefore keeps its session. If any of those leases has lapsed
+  or been taken, the child stops before its next step with
+  `session_lock_lost`, and nothing above that point is renewed.
+- That nesting is exactly as strong as the lock store's `withLock`: an
+  exclusive lock across every worker that shares the session (see
+  `lockScope()`; the memory store's lock covers one process, the file store's
+  one host).
+- A single model call or tool call longer than `lock_ttl` is refused: the run
+  writes nothing after it, even when no other worker took the session. Set
+  `lock_ttl` above your longest single call, and use held or long tools for
+  work that takes longer.
 
 A resume (an empty prompt, or `streamDecision()`) while another run on the
 session still holds its lease, the same parked run resumed by another worker
@@ -720,9 +749,34 @@ state writes start from what is stored at that moment, so a model, mode or
 capability another worker sets during a run is kept, and a run that no longer
 holds its lease does not end the run another worker began.
 
-Each of the run's own writes (its thread rows and its run state) is made only
-while the lease is still the one it took. The built-in stores check that and
-write in ONE step: `SessionStore` has two optional methods,
+Every durable write a run makes on its own behalf is made only while it still
+holds its lease: its thread rows, its run state, its entry in the session's
+run history, the records of a subagent it starts (and their confirmation or
+undo), the model's `complete_task` tool, its plan records (the plan, the
+live-plans index, and what the plan tools, the turn's plan context and its
+end-of-turn bookkeeping write), and the budget it gives back when it
+ends (a run tree's or a delegation's settle, a plan step's settle, the release
+of a start's holds). A plan tool whose write is refused returns that refusal as
+its result, and the run's next write is refused. A child start that fails and cannot be undone because the
+parent's lease no longer holds fails with `session_lock_lost`, and the start's
+own failure is its `cause`. A subagent's records are written by the run that started
+it, so they are fenced by that run's lease. A write of budget a run takes
+(a hold, a plan or run-tree budget debit) is not fenced: a run that has lost
+its lease can still be charged for a step it started, never credited. A refused write writes nothing; a refused
+budget release is not reported as a failure. Writes you make yourself (your own
+`thread().record()`, `tasks().release()`, `usingModel()`) are never fenced.
+
+The session lock and the run lease do different jobs. The session lock is a
+short mutex: it lasts `lock_ttl` from when it is taken, is never extended, and
+only keeps two writers out of the same step at once. The run lease is what
+authorises a run's writes. A resumed turn and a decision write are both
+checked against it, so a run whose session lock lapsed during its turn, and
+whose session another worker then took, has its next write refused with
+`session_lock_lost`.
+
+Each of these writes first checks that the run's lease has not expired, then
+writes in ONE step with the lease's token. The built-in stores do the second
+part atomically: `SessionStore` has two optional methods,
 
 ```ts
 putIfLease?(key: string, payload: JsonObject, leaseKey: string, token: string, ttlSeconds?: number | null): Promise<boolean>;
@@ -737,6 +791,9 @@ must not be separable: hold `<leaseKey>-lock` (your `withLock`) across both, as
 harness keeps the lease token where each store can read it: the lease record
 in the store it locks in, and a copy at `<sessionKey>:lease-mirror` in any
 other store.
+
+A delete a run makes as its own (a start it undoes) needs no new method: the
+harness takes `<leaseKey>-lock`, checks the token and deletes under it.
 
 A store of your own without these methods still works. The harness then checks
 the lease just before an ordinary `put` or `appendLog`, which leaves a window:

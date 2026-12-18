@@ -166,11 +166,19 @@ describe('an approved call that outlives the lock TTL', () => {
     });
     const one = build(), other = build();
     const agent = runtime(), worker = runtime();
+    // The clock is held still for the whole test and moved only by the jump
+    // below. A run lease is held only while its run's entry is unexpired on
+    // the clock (a lapsed lease is refused even when nobody retook it), and
+    // with a 1 s ttl on a moving wall clock any turn that crosses a second
+    // boundary between two renewals would lose its lease. (Before: the clock
+    // was faked only around the jump, which a lapsed-but-untaken lease
+    // tolerated.)
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
     const [pending] = (await agent.send(one.session, 'go')).pendingApprovals;
     await recordApproval(one.session, pending!.id, true);
     let stolen: unknown = 'not tried';
-    vi.useFakeTimers({ toFake: ['Date'] });
-    try {
+    {
       during = async () => {
         // Well past the 1 s TTL, without waiting.
         vi.setSystemTime(Date.now() + 60_000);
@@ -183,8 +191,6 @@ describe('an approved call that outlives the lock TTL', () => {
       // its result write is refused, session_lock_lost. (Before round 18:
       // parked_elsewhere, its result appended after the host's step.)
       await expect(agent.send(one.session, '')).rejects.toMatchObject({ code: 'session_lock_lost' });
-    } finally {
-      vi.useRealTimers();
     }
     await recordApproval(one.session, 'apr_later', false, 'not this');
     for (let i = 0; i < 2; i += 1) await agent.send(one.session, '');
@@ -194,5 +200,8 @@ describe('an approved call that outlives the lock TTL', () => {
     // Its one outcome is its started row, read and sent as interrupted: no result is stored for it.
     expect([...new Set(await results(one.session, 1))]).toEqual([]);
     expect([...new Set(await results(one.session, 3))]).toEqual(['not this']);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
