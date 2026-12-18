@@ -4,6 +4,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   AgentRuntime,
   HarnessEvents,
+  RUN_INDEX_KEY,
+  RunIndex,
+  RunReaper,
   MemorySessionStore,
   ModeRegistry,
   PrismHarness,
@@ -92,11 +95,11 @@ class Rig {
   starts = 0;
   clock = 1_800_000_000;
   writer: WriterOptions = {};
-  stop: (() => void) | null = null;
+  stop: (() => void | Promise<void>) | null = null;
   readonly runtime: AgentRuntime;
   readonly harness: PrismHarness;
 
-  constructor(mode: ModeConfig = {}, stepEvents = false) {
+  constructor(mode: ModeConfig = {}, stepEvents = false, runs?: { installationId: string; now: () => number }) {
     const events = new HarnessEvents();
     events.listen((event) => { this.events.push(event); });
     const modes = new ModeRegistry({ default: 'chat', modes: { chat: { system_prompt: 'Work.', tools: ['write_doc', 'tick', 'grab', 'stopper'], ...mode } } });
@@ -116,7 +119,7 @@ class Rig {
       })
       .register({ name: 'tick', handle: () => 'ticked' })
       // Cancels the run from inside its step, as a host's stop would.
-      .register({ name: 'stopper', handle: () => { this.stop?.(); return 'stopped'; } })
+      .register({ name: 'stopper', handle: async () => { await this.stop?.(); return 'stopped'; } })
       // Claims a task INSIDE the run, as an agent's own tool would.
       .register({ name: 'grab', handle: async () => (await this.session().tasks({ now: () => this.clock }).claim('w-1', 300))?.id() ?? 'nothing' });
     this.runtime = new AgentRuntime({
@@ -128,7 +131,10 @@ class Rig {
       },
     });
     const durable = this.durable, ephemeral = this.ephemeral;
-    this.harness = new PrismHarness({ drivers: { ephemeral: () => ephemeral, durable: () => durable }, stores: { ephemeral: 'ephemeral', durable: 'durable' }, runtime: this.runtime });
+    this.harness = new PrismHarness({
+      drivers: { ephemeral: () => ephemeral, durable: () => durable }, stores: { ephemeral: 'ephemeral', durable: 'durable' }, runtime: this.runtime,
+      ...(runs === undefined ? {} : { runs: { ...runs, process: { host: 'host-a', pid: 4242, processStartedAt: 'boot-1' } } }),
+    });
   }
 
   session(id = 1): Session {
@@ -153,6 +159,17 @@ class Rig {
     return (await this.session().thread().messages()).flatMap((entry) => (Array.isArray(entry.message.tool_results) ? entry.message.tool_results as JsonObject[] : []))
       .filter((entry) => entry.tool_call_id === id).map((entry) => String(entry.result));
   }
+}
+
+/**
+ * Cancel the session's current run as a host does, through the one cancel
+ * API (`Session.cancel()`): a waiting run is cancelled whole; a run that
+ * already ended has only its held tools cancelled.
+ */
+async function cancelCurrent(session: Session): Promise<string> {
+  const run = await session.run();
+
+  return run === null ? 'no-turn' : await session.cancel(run.id);
 }
 
 const code = async (promise: Promise<unknown>): Promise<string> => {
@@ -619,7 +636,7 @@ describe('G-391.6 A: tools that outlast their turn', () => {
     const response = await r.runtime.send(r.session(), 'go');
     expect((await tasks.find('plan-1'))!.state()).toBe('held');
 
-    expect(await r.session().cancelPendingTools()).toBe(true);
+    expect(await cancelCurrent(r.session())).toBe('ok');
 
     expect(r.events.filter((event) => event.type === 'run.cancel_requested' || event.type === 'run.cancelled')
       .map((event) => (event.type === 'run.cancel_requested' ? `requested:${event.state}` : 'cancelled'))).toEqual(['requested:awaiting_tool', 'cancelled']);
@@ -640,7 +657,7 @@ describe('G-391.6 A: tools that outlast their turn', () => {
     expect(r.requests).toHaveLength(1);
     expect(await r.session().completeTool(r.capabilities[1]!, 'late')).toBe('already_done');
     // Nothing to cancel twice.
-    expect(await r.session().cancelPendingTools()).toBe(false);
+    expect(await cancelCurrent(r.session())).toBe('not-running');
     // The session is free: a new turn proceeds, and drops the record (READY R2).
     expect((await r.runtime.send(r.session(), 'next')).text).toBe('never');
     expect(await r.session().pendingToolRecord()).toBeNull();
@@ -745,7 +762,7 @@ describe('G-391.6 A: tools that outlast their turn', () => {
     expect((await r.session().run())?.status).toBe('failed');
     expect(await code(r.runtime.send(r.session(), 'next'))).toBe('awaiting_tool');
 
-    expect(await r.session().cancelPendingTools()).toBe(true);
+    expect(await cancelCurrent(r.session())).toBe('ok');
 
     expect(await r.storedResults('call_w')).toEqual([CANCELLED_TEXT]);
     expect((await r.session().run())?.status).toBe('failed');
@@ -754,7 +771,7 @@ describe('G-391.6 A: tools that outlast their turn', () => {
     expect((await r.runtime.send(r.session(), 'next')).text).toBe('never');
   });
 
-  it('a streamed run holds the claims its own turn made, and its resume keeps the actor', async () => {
+  it('a streamed run holds the claims its own turn made, and records the actor it ran as', async () => {
     const r = new Rig();
     const tasks = r.session().tasks({ now: () => r.clock });
     await tasks.add('Write', 'plan-1');
@@ -854,7 +871,7 @@ describe('G-391.6 A: tools that outlast their turn', () => {
     if (ended === 'failed') await r.session().failRun(response.runId, 'listener');
     else await r.session().completeRun(response.runId, 'stop');
 
-    expect(await r.session().cancelPendingTools()).toBe(true);
+    expect(await cancelCurrent(r.session())).toBe('ok');
 
     const closing = new Set(['run.cancel_requested', 'run.cancelled', 'run.held_tools_cancelled']);
     expect(r.events.filter((event) => closing.has(event.type)).map((event) => (event.type === 'run.cancel_requested' ? `requested:${event.state}`
@@ -869,7 +886,7 @@ describe('G-391.6 A: tools that outlast their turn', () => {
     expect(await r.session().pendingTools()).toEqual([]);
     expect(await r.storedResults('call_a')).toEqual(['Tool call was interrupted, it may have run']);
     // A second cancel finds nothing running.
-    expect(await r.session().cancelPendingTools()).toBe(false);
+    expect(await cancelCurrent(r.session())).toBe('not-running');
     expect(await r.session().completeTool(r.capabilities[0]!, 'late')).toBe('already_done');
     expect(r.requests).toHaveLength(1);
   });
@@ -881,7 +898,7 @@ describe('G-391.6 A: tools that outlast their turn', () => {
     await r.session().failRun(response.runId, 'listener');
     expect(await r.session().completeTool(r.capabilities[0]!, 'doc written')).toBe('ok');
 
-    expect(await r.session().cancelPendingTools()).toBe(true);
+    expect(await cancelCurrent(r.session())).toBe('ok');
 
     const held = r.events.filter((event) => event.type === 'run.held_tools_cancelled');
     expect(held).toEqual([expect.objectContaining({ toolCallIds: ['call_b'] })]);
@@ -904,7 +921,7 @@ describe('G-391.6 A: tools that outlast their turn', () => {
         await other.beginRun('run-y', 'chat', 'anthropic', 'claude-a');
       };
 
-      expect(await cancelling.cancelPendingTools()).toBe(false);
+      expect(await cancelCurrent(cancelling)).toBe('not-running');
 
       const run = (await r.session().run())!;
       expect(run.id).toBe('run-y');
@@ -925,7 +942,7 @@ describe('G-391.6 A: tools that outlast their turn', () => {
       let completed: string | null = null;
       r.durable.afterPendingRead = async () => { completed = await r.session().completeTool(r.capabilities[0]!, 'doc written'); };
 
-      expect(await r.session().cancelPendingTools()).toBe(false);
+      expect(await cancelCurrent(r.session())).toBe('not-running');
 
       expect(completed).toBe('ok');
       expect(r.events.filter((event) => closing.has(event.type))).toEqual([]);
@@ -942,7 +959,7 @@ describe('G-391.6 A: tools that outlast their turn', () => {
       await r.session().failRun(x.runId, 'listener');
       r.durable.failThreadOnce = true;
 
-      await expect(r.session().cancelPendingTools()).rejects.toThrow('thread write failed');
+      await expect(cancelCurrent(r.session())).rejects.toThrow('thread write failed');
 
       expect(r.events.filter((event) => closing.has(event.type))).toEqual([]);
       expect(await r.durable.get(`${r.session().key()}:held-cancel`)).toBeNull();
@@ -952,22 +969,25 @@ describe('G-391.6 A: tools that outlast their turn', () => {
       expect(await r.storedResults('call_a')).toEqual(['doc written']);
     });
 
-    it('a run that ends between the cancel classifying it and the flag is cancelled as ended_holding', async () => {
+    it('a waiting run that ends between its cancel and the settle of its calls ends cancelled, never as its own end', async () => {
       const r = new Rig();
       r.queue.push(r.calls(['write_doc', 'call_a']));
       const x = await r.runtime.send(r.session(), 'go');
       expect((await r.session().run())!.status).toBe('awaiting_tool');
       const cancelling = r.session();
       await cancelling.run();
+      // Another worker ends the run once the cancel is durable, before its calls settle.
       r.durable.afterPendingRead = async () => { await r.session().failRun(x.runId, 'listener'); };
 
-      expect(await cancelling.cancelPendingTools()).toBe(true);
+      expect(await cancelCurrent(cancelling)).toBe('ok');
 
       expect(r.events.filter((event) => closing.has(event.type)).map((event) => (event.type === 'run.cancel_requested' ? `requested:${event.state}` : event.type)))
-        .toEqual(['requested:ended_holding', 'run.held_tools_cancelled']);
-      const run = (await r.session().run())!;
-      expect(run.status).toBe('failed');
-      expect(run.held_cancelled).toBe(true);
+        .toEqual(['requested:awaiting_tool', 'run.cancelled']);
+      // The end the cancel lock turned: stored cancelled, what it would have ended as kept.
+      const stored = (await r.session().state()).run as JsonObject;
+      expect(stored).toMatchObject({ id: x.runId, status: 'cancelled', failure: 'cancelled', ended_as: 'failed' });
+      expect(Object.hasOwn((await r.session().run())!, 'held_cancelled')).toBe(false);
+      expect(await r.storedResults('call_a')).toEqual([CANCELLED_TEXT]);
     });
 
     it("a reused run id never inherits an earlier run's held-cancel mark", async () => {
@@ -975,7 +995,7 @@ describe('G-391.6 A: tools that outlast their turn', () => {
       r.queue.push(r.calls(['write_doc', 'call_a']));
       const x = await r.runtime.send(r.session(), 'go');
       await r.session().failRun(x.runId, 'listener');
-      expect(await r.session().cancelPendingTools()).toBe(true);
+      expect(await cancelCurrent(r.session())).toBe('ok');
       expect((await r.session().run())!.held_cancelled).toBe(true);
 
       await r.session().beginRun(x.runId, 'chat', 'anthropic', 'claude-a');
@@ -989,7 +1009,7 @@ describe('G-391.6 A: tools that outlast their turn', () => {
       r.queue.push(r.calls(['write_doc', 'call_a']));
       const x = await r.runtime.send(r.session(), 'go');
       await r.session().failRun(x.runId, 'listener');
-      expect(await r.session().cancelPendingTools()).toBe(true);
+      expect(await cancelCurrent(r.session())).toBe('ok');
       const before = await r.durable.get(`${r.session().key()}:held-cancel`);
 
       await r.session().resolveReadOnly('chat', async (view) => {
@@ -1005,7 +1025,7 @@ describe('G-391.6 A: tools that outlast their turn', () => {
       r.queue.push(r.calls(['write_doc', 'call_a']));
       const x = await r.runtime.send(r.session(), 'go');
       await r.session().failRun(x.runId, 'listener');
-      expect(await r.session().cancelPendingTools()).toBe(true);
+      expect(await cancelCurrent(r.session())).toBe('ok');
       const key = `${r.session().key()}:held-cancel`;
 
       await r.session().beginRun(x.runId, 'chat', 'anthropic', 'claude-a', undefined, undefined, true);
@@ -1026,7 +1046,7 @@ describe('G-391.6 A: tools that outlast their turn', () => {
       await r.session().failRun(x.runId, 'listener');
 
       await r.session().lock(async () => {
-        await expect(r.session().cancelPendingTools()).rejects.toMatchObject({ code: 'session_locked' });
+        await expect(cancelCurrent(r.session())).rejects.toMatchObject({ code: 'session_locked' });
       });
 
       expect(r.events.filter((event) => closing.has(event.type))).toEqual([]);
@@ -1034,7 +1054,7 @@ describe('G-391.6 A: tools that outlast their turn', () => {
       expect(Object.hasOwn(record, 'cancel_requested')).toBe(false);
       expect(Object.hasOwn((await r.session().run())!, 'held_cancelled')).toBe(false);
       // Sent again once the lock is free: the pair opens and closes in one go.
-      expect(await r.session().cancelPendingTools()).toBe(true);
+      expect(await cancelCurrent(r.session())).toBe('ok');
       expect(r.events.filter((event) => closing.has(event.type)).map((event) => event.type)).toEqual(['run.cancel_requested', 'run.held_tools_cancelled']);
       expect((await r.session().run())!.held_cancelled).toBe(true);
       expect(await r.durable.get(`${r.session().key()}:held-cancel`)).not.toBeNull();
@@ -1046,7 +1066,7 @@ describe('G-391.6 A: tools that outlast their turn', () => {
     r.queue.push(r.calls(['write_doc', 'call_w']));
     await r.runtime.send(r.session(), 'go');
 
-    expect(await r.session().cancelPendingTools()).toBe(true);
+    expect(await cancelCurrent(r.session())).toBe('ok');
 
     expect(r.events.filter((event) => ['run.cancel_requested', 'run.cancelled', 'run.held_tools_cancelled'].includes(event.type)).map((event) => event.type))
       .toEqual(['run.cancel_requested', 'run.cancelled']);
@@ -1134,5 +1154,343 @@ describe('G-391.6 A: tools that outlast their turn', () => {
 
     await r.session().completeTool(r.capabilities[0]!, 'x');
     expect(await r.durable.get(key)).toBeNull();
+  });
+});
+
+/** Each `run.pending_tool_settled`, as the attribution tests read it. */
+function settledCalls(r: Rig): { status: string; completedBy: string; toolCallId: string | null }[] {
+  return r.of('run.pending_tool_settled').map((event) => ({ status: event.status, completedBy: event.completedBy, toolCallId: event.toolCallId }));
+}
+
+/** The actor the session's current held turn ran as, as its resume record says (never read back for a resume). */
+async function heldActor(r: Rig): Promise<unknown> {
+  return ((await r.session().pendingToolRecord())?.resume as JsonObject | undefined)?.actor;
+}
+
+const worker = (name: string): RunContext => RunContext.metadata(null, name);
+
+// Who completed a held call is a trust property: the actor the HOST supplies
+// on the completing call, and nothing else. Never the model, the tool's
+// output, the job, the turn that went pending, or anything in the stored
+// record but the stamp the harness writes when the call settles. The PHP
+// reference's titles, where it has them.
+describe('who completed a held call', () => {
+  it('completion is attributed to the completing actor', async () => {
+    const r = new Rig();
+    r.queue.push(r.calls(['write_doc', 'call_w']), r.calls(['write_doc', 'call_x']));
+    await r.runtime.send(r.session(), 'write', undefined, worker('worker-1'));
+
+    expect(await r.session().completeTool(r.capabilities[0]!, 'written', worker('worker-2'))).toBe('ok');
+
+    expect(settledCalls(r)).toEqual([{ status: 'done', completedBy: 'worker-2', toolCallId: 'call_w' }]);
+    // The resumed turn went pending again: it ran as worker-2.
+    expect(r.requests).toHaveLength(2);
+    expect(await heldActor(r)).toBe('worker-2');
+  });
+
+  it("no actor records host, never the original turn's actor", async () => {
+    const r = new Rig();
+    r.queue.push(r.calls(['write_doc', 'call_w']), r.calls(['write_doc', 'call_x']));
+    await r.runtime.send(r.session(), 'write', undefined, worker('worker-1'));
+    expect(await heldActor(r)).toBe('worker-1');
+
+    expect(await r.session().completeTool(r.capabilities[0]!, 'written')).toBe('ok');
+
+    expect(settledCalls(r)).toEqual([{ status: 'done', completedBy: 'host', toolCallId: 'call_w' }]);
+    // The turn did resume, and acts for nobody.
+    expect(r.requests).toHaveLength(2);
+    expect(await heldActor(r)).toBeNull();
+  });
+
+  it('forged actor in output, payload or record is ignored', async () => {
+    const r = new Rig();
+    r.queue.push(r.calls(['write_doc', 'call_w']), r.calls(['write_doc', 'call_x']));
+    await r.runtime.send(r.session(), 'write', undefined, worker('worker-1'));
+    // Everything a non-host party could write: the stored record and the output.
+    await r.session().changePendingTools(async (record) => {
+      (record!.resume as JsonObject).actor = 'worker-9';
+      (record!.calls as JsonObject[])[0]!.completed_by = 'worker-9';
+      record!.completed_by = 'worker-9';
+      return { record, value: null };
+    });
+
+    await r.session().completeTool(r.capabilities[0]!, JSON.stringify({ actor: 'worker-9', completed_by: 'worker-9', worker: 'worker-9' }));
+
+    expect(settledCalls(r)).toEqual([{ status: 'done', completedBy: 'host', toolCallId: 'call_w' }]);
+    expect(r.requests).toHaveLength(2);
+    expect(await heldActor(r)).toBeNull();
+  });
+
+  it.each(['explicit', 'by a request'] as const)('expiry attributes the expiring actor or host (%s)', async (how) => {
+    const r = new Rig();
+    r.queue.push(r.calls(['write_doc', 'call_w']), { text: 'after', finishReason: 'stop' }, { text: 'next', finishReason: 'stop' });
+    await r.runtime.send(r.session(), 'write', undefined, worker('worker-1'));
+    r.clock += 1000;
+
+    if (how === 'explicit') expect(await r.session().expirePendingTools(worker('worker-3'))).toBe(1);
+    // A request that settles the expired calls first is not a completing call.
+    else await r.runtime.send(r.session(), 'next', undefined, worker('worker-4'));
+
+    expect(settledCalls(r)).toEqual([{ status: 'expired', completedBy: how === 'explicit' ? 'worker-3' : 'host', toolCallId: 'call_w' }]);
+  });
+
+  it('attributes each call of a step to its own completer, and resumes as the last', async () => {
+    const r = new Rig();
+    r.queue.push(r.calls(['write_doc', 'call_a'], ['write_doc', 'call_b']), r.calls(['write_doc', 'call_x']));
+    await r.runtime.send(r.session(), 'write', undefined, worker('worker-1'));
+
+    await r.session().completeTool(r.capabilities[0]!, 'a', worker('worker-2'));
+    expect(settledCalls(r)).toEqual([]);
+    await r.session().completeTool(r.capabilities[1]!, 'b', worker('worker-3'));
+
+    expect(settledCalls(r).map((call) => call.completedBy)).toEqual(['worker-2', 'worker-3']);
+    expect(await heldActor(r)).toBe('worker-3');
+  });
+
+  it('ignores a stamp forged on a call still pending', async () => {
+    const r = new Rig();
+    r.queue.push(r.calls(['write_doc', 'call_a'], ['write_doc', 'call_b']), { text: 'done', finishReason: 'stop' });
+    await r.runtime.send(r.session(), 'write', undefined, worker('worker-1'));
+    await r.session().changePendingTools(async (record) => {
+      for (const call of record!.calls as JsonObject[]) call.completed_by = 'worker-9';
+      return { record, value: null };
+    });
+
+    await r.session().completeTool(r.capabilities[0]!, 'a', worker('worker-2'));
+    await r.session().completeTool(r.capabilities[1]!, 'b');
+
+    expect(settledCalls(r).map((call) => call.completedBy)).toEqual(['worker-2', 'host']);
+  });
+
+  it('attributes cancelled calls to the host, and a late completion changes nothing', async () => {
+    const r = new Rig();
+    r.queue.push(r.calls(['write_doc', 'call_w']));
+    await r.runtime.send(r.session(), 'write', undefined, worker('worker-1'));
+
+    expect(await cancelCurrent(r.session())).toBe('ok');
+    const late = await r.session().completeTool(r.capabilities[0]!, 'late', worker('worker-2'));
+
+    expect(late).toBe('already_done');
+    expect(settledCalls(r)).toEqual([{ status: 'cancelled', completedBy: 'host', toolCallId: 'call_w' }]);
+  });
+
+  it("takes the completer only from a metadata context, never a run context carrying the turn's actor", async () => {
+    const r = new Rig();
+    r.queue.push(r.calls(['write_doc', 'call_w']), r.calls(['write_doc', 'call_x']));
+    await r.runtime.send(r.session(), 'write', undefined, worker('worker-1'));
+
+    // Handing back a run's own context is not naming who completed the call.
+    await r.session().completeTool(r.capabilities[0]!, 'written', new RunContext(RunLedger.start('x'), new RunBudget(8), null, 0, { actor: 'worker-1' }));
+
+    expect(settledCalls(r).map((call) => call.completedBy)).toEqual(['host']);
+    expect(r.requests).toHaveLength(2);
+    expect(await heldActor(r)).toBeNull();
+  });
+
+  it('never takes the reserved host value as a named actor', async () => {
+    const r = new Rig();
+    r.queue.push(r.calls(['write_doc', 'call_w']), r.calls(['write_doc', 'call_x']));
+    await r.runtime.send(r.session(), 'write', undefined, worker('worker-1'));
+
+    await r.session().completeTool(r.capabilities[0]!, 'written', worker('host'));
+
+    expect(settledCalls(r).map((call) => call.completedBy)).toEqual(['host']);
+    expect(r.requests).toHaveLength(2);
+    expect(await heldActor(r)).toBeNull();
+  });
+
+  it('attributes a completion that arrives after the deadline to the host, and resumes as nobody', async () => {
+    const r = new Rig();
+    r.queue.push(r.calls(['write_doc', 'call_w']), r.calls(['write_doc', 'call_x']));
+    await r.runtime.send(r.session(), 'write', undefined, worker('worker-1'));
+    r.clock += 1000;
+
+    expect(await r.session().completeTool(r.capabilities[0]!, 'late', worker('worker-2'))).toBe('expired');
+
+    expect(settledCalls(r)).toEqual([{ status: 'expired', completedBy: 'host', toolCallId: 'call_w' }]);
+    expect(r.requests).toHaveLength(2);
+    expect(await heldActor(r)).toBeNull();
+  });
+
+  it('resumes as the actor that expired the last call', async () => {
+    const r = new Rig();
+    r.queue.push(r.calls(['write_doc', 'call_w']), r.calls(['write_doc', 'call_x']));
+    await r.runtime.send(r.session(), 'write', undefined, worker('worker-1'));
+    r.clock += 1000;
+
+    expect(await r.session().expirePendingTools(worker('worker-3'))).toBe(1);
+
+    expect(await heldActor(r)).toBe('worker-3');
+  });
+
+  it('resumes as nobody when the completing call also expired the call settled last', async () => {
+    // A finishes in time; B's deadline passed unseen. The completion settles
+    // both, the last by the expiry it found, so the turn is nobody's.
+    const r = new Rig();
+    r.writer.deadlines = [900, 100];
+    r.queue.push(r.calls(['write_doc', 'call_a'], ['write_doc', 'call_b']), r.calls(['write_doc', 'call_x']));
+    await r.runtime.send(r.session(), 'write', undefined, worker('worker-1'));
+    r.clock += 500;
+
+    expect(await r.session().completeTool(r.capabilities[0]!, 'a', worker('worker-2'))).toBe('ok');
+
+    expect(settledCalls(r).map((call) => `${call.status}:${call.completedBy}`)).toEqual(['done:worker-2', 'expired:host']);
+    expect(r.requests).toHaveLength(2);
+    expect(await heldActor(r)).toBeNull();
+  });
+});
+
+// The one cancel API is Session.cancel(runId), the durable cancel: a run
+// waiting on its tools is cancelled through it like any other run.
+describe('cancelling a run that waits on its tools', () => {
+  const order = (r: Rig): string[] => r.events.filter((event) => ['run.cancel_requested', 'run.cancelled', 'run.pending_tool_settled', 'run.held_tools_cancelled'].includes(event.type))
+    .map((event) => (event.type === 'run.pending_tool_settled' ? `settled:${event.status}:${event.completedBy}` : event.type === 'run.cancel_requested' ? `requested:${event.state}` : event.type));
+
+  it('announces the request first, the settled calls next and the cancellation last; the run reads cancelled as stored', async () => {
+    const r = new Rig();
+    r.queue.push(r.calls(['write_doc', 'call_w']));
+    const response = await r.runtime.send(r.session(), 'write', undefined, worker('worker-1'));
+
+    expect(await r.session().cancel(response.runId)).toBe('ok');
+
+    expect(order(r)).toEqual(['requested:awaiting_tool', 'settled:cancelled:host', 'run.cancelled']);
+    expect(await r.session().runStatus(response.runId)).toBe('cancelled');
+    expect(await r.session().cancelRequestedFor(response.runId)).toBe(true);
+    // Twice is not-running, and announces nothing more.
+    expect(await r.session().cancel(response.runId)).toBe('not-running');
+    expect(order(r)).toHaveLength(3);
+  });
+
+  it("cancels a waiting run while the session is busy, and the next completion settles it as the host's", async () => {
+    const r = new Rig();
+    r.queue.push(r.calls(['write_doc', 'call_w']), { text: 'never', finishReason: 'stop' });
+    const response = await r.runtime.send(r.session(), 'write', undefined, worker('worker-1'));
+
+    await r.session().lock(async () => {
+      expect(await r.session().cancel(response.runId)).toBe('ok');
+    });
+    expect(order(r)).toEqual(['requested:awaiting_tool', 'run.cancelled']);
+    // Not settled yet: stored as waiting, read as cancelled.
+    expect(await r.session().runStatus(response.runId)).toBe('awaiting_tool');
+    expect((await r.session().run())!.status).toBe('cancelled');
+
+    expect(await r.session().completeTool(r.capabilities[0]!, 'late', worker('worker-2'))).toBe('already_done');
+
+    expect(order(r)).toEqual(['requested:awaiting_tool', 'run.cancelled', 'settled:cancelled:host']);
+    expect(await r.session().runStatus(response.runId)).toBe('cancelled');
+    expect(await r.storedResults('call_w')).toEqual([CANCELLED_TEXT]);
+    expect(r.requests).toHaveLength(1);
+  });
+
+  it("closes an ended run's held-tools cancel after its settled calls", async () => {
+    const r = new Rig();
+    r.queue.push(r.calls(['write_doc', 'call_w']));
+    const response = await r.runtime.send(r.session(), 'write');
+    await r.session().completeRun(response.runId, 'stop');
+
+    expect(await r.session().cancel(response.runId)).toBe('ok');
+
+    expect(order(r)).toEqual(['requested:ended_holding', 'settled:cancelled:host', 'run.held_tools_cancelled']);
+    expect(await r.session().runStatus(response.runId)).toBe('completed');
+  });
+
+  it('a run cancelled while its step ran ends cancelled once it holds its calls: settled as cancelled, announced cancelled, never awaiting', async () => {
+    const r = new Rig();
+    // The writer starts first; then a person cancels while the step still runs.
+    r.queue.push(r.calls(['write_doc', 'call_w'], ['stopper', 'call_s']), { text: 'never', finishReason: 'stop' });
+    let runId = '';
+    r.stop = async () => { runId = (await r.session().run())!.id; expect(await r.session().cancel(runId)).toBe('ok'); };
+
+    const failure = await code(r.runtime.send(r.session(), 'write'));
+
+    expect(failure).toBe('run_cancelled');
+    expect(order(r)).toEqual(['requested:running', 'settled:cancelled:host', 'run.cancelled']);
+    expect(r.of('run.awaiting_tool')).toEqual([]);
+    expect(await r.session().runStatus(runId)).toBe('cancelled');
+    expect(await r.storedResults('call_w')).toEqual([CANCELLED_TEXT]);
+    expect(await r.session().pendingTools()).toEqual([]);
+    expect(r.requests).toHaveLength(1);
+  });
+});
+
+// Every run-row write this branch adds goes through the session's fenced
+// state write: written only while the writer still holds the run's lease,
+// and built from the run slot AS STORED at the write.
+describe('the run-row writes of a waiting run are fenced by the run lease', () => {
+  const RUN = '6c4f5a3e-1b2d-4c5e-8f9a-0b1c2d3e4f50';
+  const OTHER = '7d5a6b4f-2c3e-4d6f-9a0b-1c2d3e4f5a61';
+  const writers = {
+    awaitTool: (session: Session) => session.awaitTool(RUN, ['write_doc']),
+    cancelRun: (session: Session) => session.cancelRun(RUN),
+    failRun: (session: Session) => session.failRun(RUN, 'listener'),
+  } as const;
+  const ended = { awaitTool: 'awaiting_tool', cancelRun: 'cancelled', failRun: 'failed' } as const;
+
+  it.each(Object.keys(writers) as (keyof typeof writers)[])('%s writes nothing, and fails session_lock_lost, once another worker took the lease', async (name) => {
+    const r = new Rig();
+    await r.session().beginRun(RUN, 'chat', 'anthropic', 'claude-a');
+    const holder = r.session();
+    const now = Math.floor(Date.now() / 1000);
+    await holder.takeRunLease(RUN, 5, now, false);
+    // The holder's entry lapsed; another worker takes the lease (a new token).
+    await r.session().takeRunLease(OTHER, 5, now + 3600, false);
+    const before = await r.ephemeral.get(`${r.session().key()}:ephemeral`);
+
+    expect(await code(writers[name](holder))).toBe('session_lock_lost');
+
+    expect(await r.ephemeral.get(`${r.session().key()}:ephemeral`)).toEqual(before);
+    expect(await r.session().runStatus(RUN)).toBe('running');
+  });
+
+  it.each(Object.keys(writers) as (keyof typeof writers)[])('%s keeps what another worker changed meanwhile, and never ends a run it no longer holds', async (name) => {
+    const r = new Rig();
+    await r.session().beginRun(RUN, 'chat', 'anthropic', 'claude-a');
+    const holder = r.session();
+    await holder.run();
+    // Another worker changes the session after the holder read it.
+    await r.session().usingModel('claude-b');
+
+    await writers[name](holder);
+
+    const state = await r.ephemeral.get(`${r.session().key()}:ephemeral`);
+    expect(state!.model).toBe('claude-b');
+    expect(await r.session().runStatus(RUN)).toBe(ended[name]);
+
+    // A run another worker began since is left alone.
+    await r.session().beginRun(OTHER, 'chat', 'anthropic', 'claude-a');
+    await writers[name](holder);
+    expect(await r.session().runStatus(OTHER)).toBe('running');
+    expect(await r.session().runStatus(RUN)).toBeNull();
+  });
+});
+
+describe('the run reaper and a run waiting on its tools', () => {
+  const LATE = 1_900_000_000;
+
+  it('treats a waiting run whose calls settled without a resume as ended: never reaped, never suspect, dropped from its index', async () => {
+    const r = new Rig({}, false, { installationId: 'inst-a', now: () => 1_800_000_000 });
+    r.queue.push(r.calls(['write_doc', 'call_w']));
+    const schema = { name: 'doc', type: 'object', properties: { ok: { type: 'boolean' } }, required: ['ok'] };
+    const response = await r.runtime.sendStructured(r.session(), 'go', schema);
+    // A structured turn's resume is the host's: its calls settle, and nothing resumes.
+    expect(await r.session().completeTool(r.capabilities[0]!, 'written')).toBe('ok');
+    expect(r.requests).toHaveLength(1);
+    expect(await r.session().runStatus(response.runId)).toBe('awaiting_tool');
+    // Its own end removed it from the index of running runs.
+    expect(Object.values(await RunIndex.all(r.durable)).map((entry) => entry.run)).not.toContain(response.runId);
+    // Even indexed again (a stale entry), the reaper reads it as ended.
+    await r.durable.put(RUN_INDEX_KEY, { [r.session().key()]: { run: response.runId, thread: null, agent: null } });
+    const reaper = new RunReaper({
+      ephemeral: r.ephemeral, durable: r.durable, installationId: 'inst-a', now: () => LATE, host: 'host-b', skewMargin: 30, events: new HarnessEvents(),
+      registry: { beat: async () => {}, verdict: async () => 'expired' },
+    });
+
+    const decisions = await reaper.sweep();
+
+    expect(decisions.map((decision) => decision.verdict)).toEqual(['gone']);
+    expect(await r.session().runStatus(response.runId)).toBe('awaiting_tool');
+    expect(r.of('run.reaped')).toEqual([]);
+    expect(r.of('run.suspect')).toEqual([]);
+    expect(await RunIndex.all(r.durable)).toEqual({});
   });
 });
