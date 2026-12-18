@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { AgentRuntime, HarnessError, MemorySessionStore, ModeRegistry, PrismHarness, ToolRegistry, assistantRow, threadView, toolResultRow, type JsonObject, type LlmResponse } from '../src/index.js';
@@ -37,7 +38,10 @@ interface RowsCase {
   agrees: boolean;
 }
 
-const corpus = JSON.parse(readFileSync(new URL('./fixtures/harness-thread-rows.json', import.meta.url), 'utf8')) as {
+const CORPUS_TEXT = readFileSync(new URL('./fixtures/harness-thread-rows.json', import.meta.url), 'utf8');
+// prism-parity fbbc168 (suites/harness-thread-rows/cases.json), line endings as LF.
+const CORPUS_SHA256 = '47c14566f4a6026da6954042e1ed17fcef8b7adac1d5e2d5d6a49a1c0dd9e92b';
+const corpus = JSON.parse(CORPUS_TEXT) as {
   cases: RowsCase[];
 };
 
@@ -241,6 +245,10 @@ describe('harness-thread-rows corpus', () => {
       writeFileSync(RECORD, JSON.stringify(Object.fromEntries(recorded), null, 2));
     });
   }
+
+  it('is the vendored file, byte for byte', () => {
+    expect(createHash('sha256').update(CORPUS_TEXT.replace(/\r\n/g, '\n'), 'utf8').digest('hex')).toBe(CORPUS_SHA256);
+  });
 
   it('is the whole suite, not a subset someone trimmed to green', () => {
     // 0.8.0 (round 18): thr-0042..thr-0053 added, thr-0020 changed (G-418); 5th edition: thr-0054..thr-0056;
