@@ -369,6 +369,18 @@ function judgedStep(rows: readonly JsonObject[]): string {
   return JSON.stringify([at, at === null ? null : rows[at]]);
 }
 
+/**
+ * A paused step this build parked (it carries the park mark) whose unsupplied
+ * record is gone: edited, not legacy. Any decision on it, a denial included,
+ * is refused (offer_probe_required), never answered deny-only.
+ */
+function markedWithoutRecord(rows: readonly JsonObject[]): boolean {
+  const step = pausedStepIndex(rows);
+  if (step === null) return false;
+  const stored = rows[step]!;
+  return Object.hasOwn(stored, PARK_MARK_KEY) && !Object.hasOwn(stored, UNSUPPLIED_AT_PARK_KEY);
+}
+
 function unverifiedPark(rows: readonly JsonObject[]): boolean {
   const scope = approvalToolScope(rows);
   if (scope === null) return false;
@@ -3107,9 +3119,19 @@ async function writeDecisionsIn(session: Session, given: readonly ApprovalDecisi
   // denied: a batch with no denial in it is refused before anything is
   // recorded (offer_probe_required), and in a batch with one, each approval
   // is recorded as a denial, by policy.
+  // A marked step whose record is gone was edited: no decision on it is
+  // recorded at all, a denial included. An approval an earlier version
+  // recorded and this batch does not name is denied with the batch, so the
+  // resume answers the whole step (the reference's rule).
+  let revoked: ApprovalDecision[] = [];
+  if (markedWithoutRecord(rows)) throw HarnessError.offerUnverifiable();
   if (unverifiedPark(rows)) {
     if (!decisions.some((decision) => !decision.approved)) throw HarnessError.offerUnverifiable();
     decisions = decisions.map((decision) => (decision.approved ? { approvalId: decision.approvalId, approved: false, reason: UNVERIFIED_PARK_RESULT } : decision));
+    const named = new Set(decisions.map((decision) => decision.approvalId));
+    revoked = revocableApprovalIds(rows).filter((id) => !named.has(id))
+      .map((id) => ({ approvalId: id, approved: false, reason: UNVERIFIED_PARK_RESULT }));
+    decisions = [...decisions, ...revoked];
   }
   // No budget, steps or cost, refuses a decision (G-387): acting on an
   // approved call makes no provider call, so the resume runs it and takes no
@@ -3128,7 +3150,7 @@ async function writeDecisionsIn(session: Session, given: readonly ApprovalDecisi
     approval_id: decision.approvalId,
     approved: decision.approved,
     reason: decision.reason ?? null,
-  })))], run?.id ?? null, { guard: (now) => assertPending(now, given), fence });
+  })))], run?.id ?? null, { guard: (now) => { assertPending(now, given); assertPending(now, revoked); if (markedWithoutRecord(now)) throw HarnessError.offerUnverifiable(); }, fence });
 
   // A plan held on one of these approvals reads the decision from the thread,
   // before the run resumes (G-360).
