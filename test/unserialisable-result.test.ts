@@ -108,6 +108,7 @@ describe('a result whose JSON form drops or nulls part of it', () => {
     ['a lone surrogate in a nested string', () => ({ a: ['ok', { b: 'x\ud83d' }] })],
     ['a lone surrogate in an object key', () => ({ ['k\udfff']: 1 })],
     ['a lone surrogate in what a toJSON returns', () => ({ a: { toJSON: () => '\ud800' } })],
+    ['a lone surrogate in a String object', () => ({ a: new String('\ud800') })], // eslint-disable-line no-new-wrappers
   ] as [string, () => unknown][]) {
     it(`${label}: the tool failing with the fixed text, stored and sent alike; the run continues`, async () => {
       const r = rig([], { B: make }, calls('B'));

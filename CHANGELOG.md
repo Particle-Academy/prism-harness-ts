@@ -65,9 +65,10 @@
   same way, as the tool failing with that fixed text: a function or Symbol
   anywhere in it (at the top level, or nested in an object or array at any
   depth), `undefined` in an array slot or as an array hole, a number with no
-  JSON form (`NaN`, `Infinity`), or a `Map`, `Set`, `WeakMap` or `WeakSet`.
-  Other calls in the same step keep their own results, and no call runs
-  again.
+  JSON form (`NaN`, `Infinity`), a `Map`, `Set`, `WeakMap` or `WeakSet`, or
+  text that is not well-formed (a lone surrogate in a returned string, a
+  nested string or a key), which has no UTF-8 form. Other calls in the same
+  step keep their own results, and no call runs again.
 - An object property whose value is `undefined` is left out of the recorded
   result, as `JSON.stringify` writes it. A tool that returns `undefined`
   itself is recorded as `null`; the PHP reference reports a tool returning
