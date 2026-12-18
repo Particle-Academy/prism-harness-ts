@@ -129,8 +129,12 @@ export class MemorySessionStore implements SessionStore {
 
     if (!acquired) {
       // Release before throwing, or everyone queued behind this caller waits on
-      // a lock that was never actually taken.
-      this.#releaseSlot(key, chained, release);
+      // a lock that was never actually taken. The slot stays: `chained` still
+      // resolves only once the holder ahead finishes, so a caller arriving
+      // after this one still waits for that holder. It is cleared once the
+      // holder is done, if nobody queued behind it meanwhile.
+      release();
+      void chained.then(() => this.#clearSlot(key, chained));
 
       throw HarnessError.sessionLocked(key, waitSeconds);
     }
@@ -144,10 +148,15 @@ export class MemorySessionStore implements SessionStore {
 
   #releaseSlot(key: string, chained: Promise<unknown>, release: () => void): void {
     release();
+    this.#clearSlot(key, chained);
+  }
 
-    // Only clear the slot if nobody queued behind us. Deleting a slot another
-    // caller has already chained onto would let a third caller start while the
-    // second is still running.
+  /**
+   * Only clear the slot if nobody queued behind us. Deleting a slot another
+   * caller has already chained onto would let a third caller start while the
+   * second is still running.
+   */
+  #clearSlot(key: string, chained: Promise<unknown>): void {
     if (this.#locks.get(key) === chained) {
       this.#locks.delete(key);
     }
