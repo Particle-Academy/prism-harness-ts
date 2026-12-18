@@ -8,6 +8,9 @@
   goes `awaiting_tool` (`run.awaiting_tool`, `AgentResponse.awaitingTool`) and
   resumes as an empty-prompt send once `session.completeTool(capability,
   output, context)` or `session.expirePendingTools()` has settled every call.
+- Such a run reads `outcome` `awaiting_tool` and `stopReason` `end_turn`
+  (`RunOutcome.AWAITING_TOOL`), before `awaiting_approval` when its step also
+  asked a person; a failed step keeps `failed`.
 - The capability is single-use and only its sha256 is stored; a forged,
   guessed or other session's capability is `unknown`. While a call is pending,
   new turns and decisions are refused `awaiting_tool`.

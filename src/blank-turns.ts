@@ -135,6 +135,11 @@ export const RunOutcome = {
   COMPLETED: 'completed',
   EMPTY: 'empty',
   AWAITING_APPROVAL: 'awaiting_approval',
+  /**
+   * The turn holds a call to a tool that outlasts it: the run resumes when
+   * that call completes. Never `completed`, `empty` or `max_steps`.
+   */
+  AWAITING_TOOL: 'awaiting_tool',
   /** A run its host or a person cancelled: never `max_steps`, a budget nobody spent. */
   CANCELLED: 'cancelled',
   MAX_STEPS: 'max_steps',
@@ -147,8 +152,11 @@ export const RunOutcome = {
     return kind === 'error' || kind === 'unknown';
   },
 
-  stopReason(finishReason: string, awaitingApproval: boolean, empty: boolean): string | null {
+  stopReason(finishReason: string, awaitingApproval: boolean, empty: boolean, awaitingTool = false): string | null {
     if (empty) return 'end_turn';
+    // The turn ended on a call that outlasts it: a held step, never a step
+    // limit reached with work left.
+    if (awaitingTool && !RunOutcome.isError(finishReason)) return 'end_turn';
     switch (finishKind(finishReason)) {
       case 'stop': return 'end_turn';
       case 'length': return 'max_tokens';
@@ -162,8 +170,11 @@ export const RunOutcome = {
     }
   },
 
-  outcome(finishReason: string, awaitingApproval: boolean, empty: boolean): string {
+  outcome(finishReason: string, awaitingApproval: boolean, empty: boolean, awaitingTool = false): string {
     if (empty) return RunOutcome.EMPTY;
+    // Before approval, as the reference reports it: a turn holding a pending
+    // call is not yet waiting on anyone's approval.
+    if (awaitingTool && !RunOutcome.isError(finishReason)) return RunOutcome.AWAITING_TOOL;
     if (awaitingApproval) return RunOutcome.AWAITING_APPROVAL;
     switch (finishKind(finishReason)) {
       case 'length': return RunOutcome.MAX_TOKENS;
@@ -218,7 +229,9 @@ export const RunOutcome = {
    * The outcome of a run this port ends by its own finish string: a
    * `budget_exhausted` stop whose code is `cancelled` is `cancelled` (it wins
    * over an empty end); any other budget stop is `max_steps`; a turn parked on a
-   * person (`awaiting_approval`) is awaiting approval; a turn whose step was
+   * person (`awaiting_approval`) is awaiting approval; a turn held on a tool
+   * that outlasts it (`awaiting_tool`) is awaiting that tool, whatever else
+   * its step asked; a turn whose step was
    * replaced or parked elsewhere (DECISION 8) stopped with calls left, as the
    * reference reports it. Any other string is the model's finish.
    *
@@ -231,6 +244,8 @@ export const RunOutcome = {
         return { outcome: RunOutcome.MAX_STEPS, stopReason: 'max_turn_requests', isError: false };
       case 'awaiting_approval':
         return { outcome: RunOutcome.AWAITING_APPROVAL, stopReason: 'end_turn', isError: false };
+      case 'awaiting_tool':
+        return { outcome: RunOutcome.AWAITING_TOOL, stopReason: 'end_turn', isError: false };
       case 'replaced':
       case 'parked_elsewhere':
         return { outcome: RunOutcome.outcome('tool_calls', false, empty), stopReason: RunOutcome.stopReason('tool_calls', false, empty), isError: false };

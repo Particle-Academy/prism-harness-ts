@@ -727,7 +727,7 @@ Every response and `run.finished` also carry the following. `run.continued` (`re
 
 | field | values |
 |---|---|
-| `outcome` | `completed`, `empty`, `awaiting_approval`, `cancelled`, `max_steps`, `max_tokens`, `refusal`, `failed` |
+| `outcome` | `completed`, `empty`, `awaiting_approval`, `awaiting_tool`, `cancelled`, `max_steps`, `max_tokens`, `refusal`, `failed` |
 | `stopReason` | `end_turn`, `max_tokens`, `max_turn_requests`, `refusal`, `cancelled`; null when there is none |
 | `providerStopReason` | the provider's own stop reason; always null here, because `LlmResponse` carries no raw response |
 | `blankContinuations` | continuations the run took |
@@ -994,7 +994,9 @@ await session.completeTool(capability, reportText, RunContext.metadata(null, wor
 - The step's other calls run as usual. The model takes no further step: the run
   is `awaiting_tool`, `send()` returns `finishReason: 'awaiting_tool'` with
   `awaitingTool` (`toolCallId`, `toolName`, `deadlineAt`, `handle`), and
-  `run.awaiting_tool` is emitted. A stream yields the fixed pending text for the
+  `run.awaiting_tool` is emitted (never `run.finished`). Its `outcome` is
+  `awaiting_tool` and its `stopReason` `end_turn`, even when the step also
+  asked a person for approval: never `completed`, `empty` or `max_steps`. A stream yields the fixed pending text for the
   call.
 - **The capability is the only authority.** It is `phc_` plus 64 hex, handed to
   `start` once; only its sha256 is stored and it is compared in constant time.
