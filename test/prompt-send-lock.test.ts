@@ -210,7 +210,7 @@ describe('a new message waits for the turn that holds its session', () => {
       expect(r.ran).toEqual(['gated:1']);
     });
 
-    it('(2) the session lock lapses while the resume\'s run lease is live: a new message is refused run_live, and nothing of it is written', async () => {
+    it('(2) a new message during a live run lease is refused run_live, and nothing of it is written', async () => {
       const r = rig(1);
       const { approvalId } = await r.park();
       r.holds.resume = gate();
@@ -329,7 +329,7 @@ describe('a new message waits for the turn that holds its session', () => {
     expect(r.newRequests()).toHaveLength(1);
   });
 
-  it('an empty-prompt turn with nothing parked (no session lock) in flight: a new message is refused run_live by its live run lease, and never runs beside it', async () => {
+  it('an empty-prompt turn with nothing parked in flight: a new message is refused run_live by its live run lease, and never runs beside it', async () => {
     const r = rig(5);
     // A finished first exchange, so the empty turn continues a conversation.
     await r.runtime.send(r.session(), 'chat');

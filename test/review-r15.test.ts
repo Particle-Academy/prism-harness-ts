@@ -302,7 +302,7 @@ describe('item 1: a tool that writes to its OWN session while it runs', () => {
     });
   }
 
-  it('a new message on its own session from inside its tool is refused session_locked after lock_wait (the turn holds the lock), writing nothing; the call keeps its one result', async () => {
+  it('a turn\'s own session accepts no second turn while it runs: refused session_locked after lock_wait, writing nothing; the call keeps its one result', async () => {
     const r = new Rig(8, { lock_wait: 1 });
     const [id] = await r.parked();
     await recordApproval(r.session(), id!, true);

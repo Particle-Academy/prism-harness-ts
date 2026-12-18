@@ -287,7 +287,6 @@ describe('A10: a resume while another run on the session holds an unexpired leas
   });
 
   it('after the live run\'s lease lapses on the clock, the resume proceeds as before', async () => {
-    // A resume with nothing parked takes no session lock: only the live run's lease keeps it out.
     const w = rig(false);
     w.a.queue.push({ text: '', finishReason: 'tool_calls', toolCalls: [{ id: 'A1', name: 'slow', arguments: { n: 1 } }] });
     let bOutcome = '';
