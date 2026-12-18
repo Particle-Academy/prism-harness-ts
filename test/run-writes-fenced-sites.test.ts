@@ -399,7 +399,7 @@ describe('the model\'s task tool, against a task source of the host\'s own', () 
     expect((await store.find(task.id()))?.state()).toBe('claimed');
   });
 
-  it('a subagent child whose parent lost its lease after the tool read the task never calls the source\'s release: the task stays claimed', async () => {
+  it('a subagent child whose parent\'s lease was retaken after the tool read the task, its own lease still held, never calls the source\'s release: the task stays claimed', async () => {
     let parentCalls = 0;
     const w = rig(async (name, request) => {
       if (name === 'B') return { text: 'B done', finishReason: 'stop' };
@@ -407,14 +407,21 @@ describe('the model\'s task tool, against a task source of the host\'s own', () 
       return { text: '', finishReason: 'tool_calls', toolCalls: [{ id: 't1', name: 'complete_task', arguments: { outcome: 'done' } }] };
     }, ['complete_task']);
     const a = w.make('A');
-    const b = w.make('B');
     const store = a.session().tasks();
     await store.add('do it');
     const task = (await store.claim('w-1'))!;
     const seen = { released: 0 };
-    toolsOf(a).registerFactory('complete_task', agentCompletionTool({ source: own(store, seen, () => takeover(w, b)), task, worker: 'w-1', authorizer: w.authorizer() }));
+    // Another worker retakes the PARENT's lease, as a takeover does (under
+    // its lease lock); the clock does not move, so the child's own lease holds.
+    const parentLease = `${a.session().key()}:lease`;
+    const retake = async (): Promise<void> => {
+      await w.ephemeral.withLock(`${parentLease}-lock`, async () => {
+        await w.ephemeral.put(parentLease, { token: 'b'.repeat(32), until: w.clock.now + TTL, runs: { run_b: w.clock.now + TTL } });
+      });
+    };
+    toolsOf(a).registerFactory('complete_task', agentCompletionTool({ source: own(store, seen, retake), task, worker: 'w-1', authorizer: w.authorizer() }));
 
-    await outcome(a.runtime.send(a.session(), 'from A'));
+    expect(await outcome(a.runtime.send(a.session(), 'from A'))).toBe('session_lock_lost');
     expect(seen.released).toBe(0);
     expect((await store.find(task.id()))?.state()).toBe('claimed');
   });
