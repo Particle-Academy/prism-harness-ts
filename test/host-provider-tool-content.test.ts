@@ -79,13 +79,22 @@ describe('a host row sends only the provider tool content that belongs to its ow
 
       it('a host assistant row with its own tool call carrying another call\'s provider tool result: only the entries of its own call are sent', async () => {
         const extra = {
-          provider_tool_calls: [fetchCall('srvtoolu_own'), fetchCall('srvtoolu_other'), fetchCall('srvtoolu_own', 'web_search')],
+          provider_tool_calls: [fetchCall('srvtoolu_own'), fetchCall('srvtoolu_other')],
           provider_tool_results: [fetchResult('srvtoolu_own'), fetchResult('srvtoolu_other')],
         };
         const { messages } = await sendAfter(approval, [{ type: 'assistant', content: '', tool_calls: [call('srvtoolu_own', 'web_fetch')], additional_content: extra, tool_approval_requests: [] }]);
         const sent = messages.find((row) => row.type === 'assistant' && Array.isArray(row.tool_calls) && (row.tool_calls as JsonObject[]).some((entry) => entry.id === 'srvtoolu_own'));
         expect(sent).toBeDefined();
         expect(additional(sent).provider_tool_calls).toEqual([fetchCall('srvtoolu_own')]);
+        expect(additional(sent).provider_tool_results).toEqual([fetchResult('srvtoolu_own')]);
+      });
+
+      it('a provider tool call with an own call\'s id under another name: it is not sent', async () => {
+        const extra = { provider_tool_calls: [fetchCall('srvtoolu_own', 'web_search')], provider_tool_results: [fetchResult('srvtoolu_own')] };
+        const { messages } = await sendAfter(approval, [{ type: 'assistant', content: '', tool_calls: [call('srvtoolu_own', 'web_fetch')], additional_content: extra, tool_approval_requests: [] }]);
+        const sent = messages.find((row) => row.type === 'assistant' && Array.isArray(row.tool_calls) && (row.tool_calls as JsonObject[]).some((entry) => entry.id === 'srvtoolu_own'));
+        expect(sent).toBeDefined();
+        expect(additional(sent).provider_tool_calls).toBeUndefined();
         expect(additional(sent).provider_tool_results).toEqual([fetchResult('srvtoolu_own')]);
       });
 

@@ -8,6 +8,11 @@
   and `provider_tool_results` entries only when they belong to one of that
   row's own tool calls (a call by id and name, a result by `tool_use_id`).
   Rows the runtime wrote are sent as recorded; stored rows never change.
+- Each of the row's calls keeps at most one provider tool call and one
+  provider tool result; an id that appears more than once keeps no entry.
+- The entries and the row's call ids and names are judged on their JSON form,
+  read once, and that form is what is sent; an entry that cannot be
+  serialised is left out.
 
 ### Changed: a run's own durable writes are fenced by its lease
 

@@ -551,33 +551,71 @@ function requestView$(rows: readonly JsonObject[]): JsonObject[] {
 const PROVIDER_TOOL_KEYS = ['provider_tool_calls', 'provider_tool_results'] as const;
 
 /**
- * A host row (any type) with only the provider tool content of its OWN calls:
- * a `provider_tool_calls` entry is kept when its id and name are those of one
- * of the row's tool calls (stepCalls(), as withoutForeignContent() judges a
- * tool item), a `provider_tool_results` entry when its tool_use_id is one of
- * those calls' ids. A row with no tool calls (a note, a user row) keeps none.
- * A key left with no entry is dropped; every other key is kept. Rows the
- * runtime wrote never come here.
+ * A host row (any type) with only the provider tool content of its OWN calls.
+ * Everything is judged on its JSON form, taken once, and the judged form is
+ * what is sent: each `provider_tool_calls` and `provider_tool_results` entry,
+ * and the id and name of each of the row's tool calls (stepCalls()), are
+ * serialised once; an entry that cannot be serialised is dropped. Each own
+ * call claims at most one entry of each kind, as withoutForeignContent()
+ * counts each call once: a `provider_tool_calls` entry is kept when its id and
+ * name are those of an own call, a `provider_tool_results` entry when its
+ * tool_use_id is an own call's id, and an id that appears more than once among
+ * the own calls, the provider tool calls or the provider tool results keeps no
+ * entry at all. A row with no tool calls (a note, a user row) keeps none. A
+ * key left with no entry is dropped; every other key is kept. Rows the runtime
+ * wrote never come here.
  */
 function withoutForeignProviderTools(row: JsonObject): JsonObject {
   if (!isObject(row.additional_content)) return row;
   const additional = row.additional_content;
-  if (!PROVIDER_TOOL_KEYS.some((key) => Object.hasOwn(additional, key))) return row;
-  const calls = stepCalls(row);
-  const ownPrints = new Set(calls.map((call) => callPrints([[text(call.id), text(call.name)]])));
-  const ownIds = new Set(calls.map((call) => nonEmpty(call.id)).filter((id): id is string => id !== null));
+  if (!PROVIDER_TOOL_KEYS.some((key) => Object.hasOwn(additional, key)) && typeof additional.toJSON !== 'function') return row;
   const kept: JsonObject = { ...additional };
-  const toolCalls = Array.isArray(additional.provider_tool_calls)
-    ? additional.provider_tool_calls.filter((entry) => isObject(entry) && nonEmpty(entry.id) !== null && ownPrints.has(callPrints([[text(entry.id), text(entry.name)]])))
-    : [];
-  const toolResults = Array.isArray(additional.provider_tool_results)
-    ? additional.provider_tool_results.filter((entry) => isObject(entry) && typeof entry.tool_use_id === 'string' && ownIds.has(entry.tool_use_id))
-    : [];
+  const rawCalls = kept.provider_tool_calls;
+  const rawResults = kept.provider_tool_results;
   delete kept.provider_tool_calls;
   delete kept.provider_tool_results;
+  if (typeof kept.toJSON === 'function') delete kept.toJSON;
+  const calls = isToolStep(row) ? jsonForms(row.tool_calls).filter(isObject) : [];
+  const owned = once(calls.map((call) => nonEmpty(call.id)));
+  const own = new Map(calls.filter((call) => owned.has(nonEmpty(call.id) ?? '')).map((call) => [call.id as string, text(call.name)]));
+  const toolCallForms = jsonForms(rawCalls).filter(isObject);
+  const toolResultForms = jsonForms(rawResults).filter(isObject);
+  const singleCalls = once(toolCallForms.map((entry) => nonEmpty(entry.id)));
+  const singleResults = once(toolResultForms.map((entry) => nonEmpty(entry.tool_use_id)));
+  const toolCalls = toolCallForms.filter((entry) => {
+    const id = nonEmpty(entry.id);
+    return id !== null && singleCalls.has(id) && own.get(id) === text(entry.name);
+  });
+  const toolResults = toolResultForms.filter((entry) => {
+    const id = nonEmpty(entry.tool_use_id);
+    return id !== null && singleResults.has(id) && own.has(id);
+  });
   if (toolCalls.length > 0) kept.provider_tool_calls = toolCalls;
   if (toolResults.length > 0) kept.provider_tool_results = toolResults;
-  return { ...row, additional_content: kept };
+  const { toJSON: _toJSON, ...rest } = row;
+  return { ...(typeof _toJSON === 'function' ? rest : row), additional_content: kept };
+}
+
+/** Each entry of `value` (when it is an array) as its JSON form, read once; an entry that cannot be serialised is left out. */
+function jsonForms(value: JsonValue | undefined): JsonValue[] {
+  if (!Array.isArray(value)) return [];
+  const forms: JsonValue[] = [];
+  for (const entry of Array.from(value)) {
+    try {
+      const serialised = JSON.stringify(entry);
+      if (typeof serialised === 'string') forms.push(JSON.parse(serialised) as JsonValue);
+    } catch {
+      // Not serialisable: not sent.
+    }
+  }
+  return forms;
+}
+
+/** The non-null ids that appear exactly once in `ids`. */
+function once(ids: readonly (string | null)[]): Set<string> {
+  const counts = new Map<string, number>();
+  for (const id of ids) if (id !== null) counts.set(id, (counts.get(id) ?? 0) + 1);
+  return new Set([...counts].filter(([, count]) => count === 1).map(([id]) => id));
 }
 
 /**
