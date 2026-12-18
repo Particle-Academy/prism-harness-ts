@@ -8,13 +8,10 @@ import {
 } from '../src/index.js';
 import { declarationDigest, pausedSkillsRead, pendingApprovalIds } from '../src/thread-rows.js';
 
-// A resume judges its paused step from a read without the session lock, then
-// acts under the lock. The step it acts on must be the step it judged, and
-// what the parking run read is taken from the locked read: a step another
-// writer recorded in between refuses the resume (offer_probe_required) and
-// nothing is written or run. The window is driven by a store whose lock runs
-// another writer first when the resolution takes it. Oracle: the tools each
-// provider request offered and which handlers ran. Offline.
+// A resume acts only on the step it judged; a step written in between
+// refuses the resume (offer_probe_required), and nothing is written or run.
+// Oracle: the tools each provider request offered and which handlers ran.
+// Offline.
 
 const network = vi.fn(() => { throw new Error('A test tried to use the network.'); });
 beforeEach(() => { vi.stubGlobal('fetch', network); });
@@ -26,7 +23,7 @@ type Reply = { text: string; finishReason: string; toolCalls?: { id: string; nam
 
 const window: { hook: (() => Promise<void>) | null; fired: number } = { hook: null, fired: 0 };
 
-/** A store whose lock, when the resolution takes it, first lets another writer act. */
+/** A store that lets the test write a step in between. */
 class WindowStore extends MemorySessionStore {
   constructor(private readonly kind: Durability) { super(); }
   override durability(): Durability { return this.kind; }
@@ -67,7 +64,7 @@ function world() {
 const hostStep = (id: string): JsonObject => ({ type: 'assistant', content: '', tool_calls: [{ id, name: 'booking', arguments: { q: id } }], tool_approval_requests: [{ approval_id: `apr_${id}`, tool_call_id: id }] });
 
 describe('a resume acts only on the step it judged', () => {
-  it('a step recorded and approved while a resume (outside a remembered run tree) waits for the lock: refused, nothing written, nothing offered or run', async () => {
+  it('a step written in between refuses the resume: nothing written, offered or run', async () => {
     const w = world();
     w.calls(['skill_read', { skill: 'travel', path: 'NOTES.md' }]); w.calls(['weather', { q: 'A' }]);
     await w.runtime.send(w.session(), 'go', undefined, new RunContext(RunLedger.start('host_root'), new RunBudget(10)) as never);
@@ -89,7 +86,7 @@ describe('a resume acts only on the step it judged', () => {
     expect(w.ran).toEqual({ search: 0, weather: 0, booking: 0 });
   });
 
-  it('a deny-only step judged, then a step with no offer record approved in the window: refused, nothing run', async () => {
+  it('a step written in between refuses the resume whatever step was judged: nothing run', async () => {
     const w = world();
     await w.session().thread().record([{ type: 'user', content: 'q' }, { type: 'assistant', content: '', tool_calls: [{ id: 'hw', name: 'weather', arguments: {} }], tool_approval_requests: [{ approval_id: 'apr_hw', tool_call_id: 'hw' }] }]);
     await recordApproval(w.session(), 'apr_hw', false);
@@ -98,7 +95,7 @@ describe('a resume acts only on the step it judged', () => {
       const s = w.session();
       await s.thread().record([hostStep('hb3')]);
       await recordApproval(s, 'apr_hb3', true);
-      // An older writer sharing the store: the step carries no record.
+      // The step written in between carries no offer record.
       const key = `${s.key()}:thread`;
       const store = (s as unknown as { planStore(): MemorySessionStore }).planStore();
       const payload = (await store.get(key))!;
