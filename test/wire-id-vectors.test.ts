@@ -16,9 +16,9 @@ const sentRows = (rows: JsonObject[]): JsonObject[] => withWireIds(resultsInCall
  */
 
 const FILE = new URL('./fixtures/harness-wire-id-vectors.json', import.meta.url);
-// prism-parity 159fe70, line endings as LF. The `responses`
+// prism-parity 91ab26c, line endings as LF. The `responses`
 // and `mistral` sections are core's (raw provider items), not the request view's.
-const PINNED = 'b1d0243e2b9f1a71f3bc6df28e7ef232152fbb2f6257722597ae5df6b90c4a27';
+const PINNED = '0fafe87014c7c8cf02a7b4dbccd1e3c54d82b612d954ee083b1e22603343d60c';
 
 interface Call { id: string; name?: string; arguments?: JsonObject; call_id?: string }
 interface Message { role: 'user' | 'assistant' | 'tool_results'; content?: string; tool_calls?: Call[]; content_blocks?: JsonObject[]; output_items?: JsonObject[]; results?: { id: string; name?: string; arguments?: JsonObject; call_id?: string; content: string }[] }
@@ -51,7 +51,17 @@ const STORED_NO_CALL = [
   'core-stored-block-without-call-repeats-id-contradiction-own-step',
   'core-stored-item-without-call-repeats-call-id-contradiction',
 ];
-const viewable = [...plain, ...vectors.core.vectors.filter((vector) => STORED_NO_CALL.includes(vector.id))];
+/**
+ * And the Responses vectors where a call with no call_id is sent under its
+ * own id as its call_id, which another call names. (A stored item with no
+ * call_id and no call is refused by core as an invalid id, a code the
+ * request view does not have.)
+ */
+const CALL_ID_FALLBACK = [
+  'core-responses-call-id-falls-back-to-id-contradiction',
+  'core-responses-call-id-falls-back-to-id-contradiction-reversed',
+];
+const viewable = [...plain, ...vectors.core.vectors.filter((vector) => STORED_NO_CALL.includes(vector.id) || CALL_ID_FALLBACK.includes(vector.id))];
 
 /** Vector messages as the rows the request view holds. A Responses result names its call by call_id. */
 function rowsOf(messages: readonly Message[]): JsonObject[] {
@@ -151,6 +161,7 @@ describe('the shared core vectors the request view can hold', () => {
       'core-repeated-id-across-steps-contradiction-anthropic',
       'core-repeated-id-across-steps-contradiction-openai-chat',
       ...STORED_NO_CALL,
+      ...CALL_ID_FALLBACK,
     ]));
   });
 
