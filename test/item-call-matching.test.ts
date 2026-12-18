@@ -152,9 +152,8 @@ describe('an item holds a call only by its id, tool name and arguments, never by
     expect(((row.additional_content as JsonObject).content_blocks as JsonObject[]).map((entry) => entry.input)).toEqual([{ city: 'Paris' }, { city: 'Rome' }]);
   });
 
-  // A block naming no tool makes no claim through the name: it differs from
-  // its call by what it lacks, so it is refused as a contradiction.
-  for (const [title, name, code] of [['no tool name', null, 'duplicate_tool_call_id'], ['another tool name', 'forecast', 'unreplayable_stored_content']] as const) {
+  // A block with no tool name differs from its call's name, as another name does.
+  for (const [title, name, code] of [['no tool name', null, 'unreplayable_stored_content'], ['another tool name', 'forecast', 'unreplayable_stored_content']] as const) {
     it(`a block with ${title} does not hold the named call with its id: the next request is refused (${code})`, async () => {
       const r = rig([{
         text: '', finishReason: 'tool_calls',
@@ -181,6 +180,12 @@ describe('a stored item under a call\u2019s id that does not hold it: the tool n
     ['another tool name and other arguments', { type: 'tool_use', id: 'c1', name: 'forecast', input: { city: 'Rome' } }, 'unreplayable_stored_content'],
     ['a Responses item: another tool name, the same arguments', { type: 'function_call', id: 'c1', call_id: 'c1', name: 'forecast', arguments: '{"city":"Paris"}' }, 'unreplayable_stored_content'],
     ['a Responses item: the same tool name, other arguments', { type: 'function_call', id: 'c1', call_id: 'c1', name: 'weather', arguments: '{"city":"Rome"}' }, 'duplicate_tool_call_id'],
+    // A missing or non-string tool name differs from the call's, whatever the arguments.
+    ['no tool name, the same arguments', { type: 'tool_use', id: 'c1', input: { city: 'Paris' } }, 'unreplayable_stored_content'],
+    ['no tool name, other arguments', { type: 'tool_use', id: 'c1', input: { city: 'Rome' } }, 'unreplayable_stored_content'],
+    ['a tool name that is not text', { type: 'tool_use', id: 'c1', name: 7, input: { city: 'Paris' } }, 'unreplayable_stored_content'],
+    ['a Responses item: no tool name, the same arguments', { type: 'function_call', id: 'c1', call_id: 'c1', arguments: '{"city":"Paris"}' }, 'unreplayable_stored_content'],
+    ['a Responses item: a tool name that is not text', { type: 'function_call', id: 'c1', call_id: 'c1', name: null, arguments: '{"city":"Rome"}' }, 'unreplayable_stored_content'],
   ];
 
   for (const [title, item, code] of cases) {
