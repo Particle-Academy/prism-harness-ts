@@ -67,15 +67,12 @@
   depth), `undefined` in an array slot or as an array hole, a number with no
   JSON form (`NaN`, `Infinity`, including what a `Number` object converts to
   through `Symbol.toPrimitive`), an invalid `Date` value (written as `null`),
-  any object other than a plain object or an array (a `Map`, `Set`, `Map` or
-  `Set` iterator, `WeakMap`, `WeakSet`, `WeakRef`, `FinalizationRegistry`,
-  `Promise`, `Error`, `RegExp`, `ArrayBuffer`, `SharedArrayBuffer`,
-  `DataView`, typed array, `KeyObject`, `CryptoKey`, `Headers`,
-  `URLSearchParams`, `Response`, generator or `arguments` object, whose
-  state JSON cannot see), found by its tag and its prototype (also behind a
-  `Proxy` that reports them) and by its internal slot where the runtime
-  exposes one, which holds for a value from another realm whatever its tag
-  says, an array with a named property or an own enumerable Symbol-keyed property
+  a built-in object whose state JSON cannot see (a `Map`, `Set`, `Map`,
+  `Set`, `Array`, `String` or `RegExp` String iterator, iterator helper,
+  `WeakMap`, `WeakSet`, `WeakRef`, `FinalizationRegistry`, `Promise`,
+  `Error`, `RegExp`, `ArrayBuffer`, `SharedArrayBuffer`, `DataView`, typed
+  array, `KeyObject`, `CryptoKey`, `Headers`, `URLSearchParams`,
+  `Response`, generator or `arguments` object), an array with a named property or an own enumerable Symbol-keyed property
   (both left out of the JSON form), or text that is not well-formed (a lone
   surrogate in a returned string, a nested string, a `String` object or a
   key), which has no UTF-8 form. A `Number` or `String` object is converted
@@ -84,7 +81,11 @@
   serialised, after `toJSON()`: a valid `Date`, or a built-in whose
   `toJSON()` returns a plain form, is kept as that form. A class instance, an
   object with no prototype and a `Proxy` of a plain object or array are
-  serialised by their own enumerable properties, as before. Other calls in
+  serialised by their own enumerable properties, as before. An object is
+  recorded only when its tag is `Object` or `Array` and it is not a
+  built-in by prototype (also behind a `Proxy` that reports it) or by an
+  internal slot the runtime exposes, which holds for a value from another
+  realm whatever its tag says. Other calls in
   the same step keep their own results, and no call runs again. The check
   is a few look-ups per value, so a large result is recorded promptly.
 - An object property whose value is `undefined` is left out of the recorded

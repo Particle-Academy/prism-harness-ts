@@ -16,13 +16,30 @@ const PLAIN_TAGS = new Set(['[object Object]', '[object Array]']);
 const TypedArray = Object.getPrototypeOf(Int8Array) as Function;
 
 /**
+ * The prototype of an iterator helper (what Iterator.prototype.map returns),
+ * on a runtime that has them. Iterator.prototype itself is not listed: a
+ * class extending Iterator is the caller's own object.
+ */
+function iteratorHelperPrototype(): unknown[] {
+  const values = [].values() as unknown as { map?: (mapper: (value: unknown) => unknown) => object };
+  return typeof values.map === 'function' ? [Object.getPrototypeOf(values.map((value) => value))] : [];
+}
+
+/**
  * Built-ins by prototype, so a tag overridden with Symbol.toStringTag (or a
  * Proxy, which reports the target's prototype) cannot pass one off as plain.
  */
 const BUILT_IN_PROTOTYPES: ReadonlySet<unknown> = new Set([
-  Map, Set, WeakMap, WeakSet, WeakRef, FinalizationRegistry, Promise, Error, RegExp, Date,
-  ArrayBuffer, SharedArrayBuffer, DataView, TypedArray, Number, String, Boolean,
-].map((type) => type.prototype as unknown));
+  ...[
+    Map, Set, WeakMap, WeakSet, WeakRef, FinalizationRegistry, Promise, Error, RegExp, Date,
+    ArrayBuffer, SharedArrayBuffer, DataView, TypedArray, Number, String, Boolean,
+  ].map((type) => type.prototype as unknown),
+  // Array, String and RegExp String iterators: their state is internal.
+  Object.getPrototypeOf([][Symbol.iterator]()),
+  Object.getPrototypeOf(''[Symbol.iterator]()),
+  Object.getPrototypeOf('a'.matchAll(/a/g)),
+  ...iteratorHelperPrototype(),
+]);
 
 /** Past this many prototypes the chain is not an ordinary one, and is refused. */
 const MAX_PROTOTYPE_DEPTH = 1_000;
@@ -101,10 +118,10 @@ function hasEnumerableSymbolKey(value: object): boolean {
  * value: a function or Symbol anywhere in it; `undefined` in an array slot,
  * an array hole, or as the whole value a toJSON returns at the top level; a
  * number JSON has no form for (NaN, Infinity), including what a boxed
- * Number converts to; an invalid Date value (written as `null`); any object
- * other than a plain object or an array, such as a Map, Set, Map or Set
- * iterator, Promise, Error, RegExp, ArrayBuffer, typed array, KeyObject,
- * Headers or generator, whose state JSON cannot see, found by its tag and its
+ * Number converts to; an invalid Date value (written as `null`); a built-in
+ * object whose state JSON cannot see, such as a Map, Set, Map, Set, Array,
+ * String or RegExp String iterator, iterator helper, Promise, Error, RegExp,
+ * ArrayBuffer, typed array, KeyObject, Headers or generator, found by its tag and its
  * prototype (also behind a Proxy that reports them) and by its internal slot
  * where the runtime exposes one, which holds for a value from another realm
  * whatever its tag says; an array with a named

@@ -85,6 +85,19 @@ const endless = (): object => new Proxy({}, { getPrototypeOf: () => endless() })
 
 const cyclic = (): unknown => { const value: Record<string, unknown> = { a: 1 }; value.self = value; return value; };
 
+/** The object with its Symbol.toStringTag set to Object, so the tag alone cannot tell it apart. */
+function asObject(value: object): object {
+  return Object.defineProperty(value, Symbol.toStringTag, { value: 'Object' });
+}
+
+/** The Iterator global, and its helpers (Iterator.prototype.map), are not on every supported runtime. */
+const IteratorBase = (globalThis as unknown as { Iterator?: new () => object }).Iterator;
+const hasIteratorHelpers = typeof (IteratorBase?.prototype as { map?: unknown } | undefined)?.map === 'function';
+
+function iteratorHelper(): object {
+  return ([1].values() as unknown as { map(f: (x: number) => number): object }).map((x) => x);
+}
+
 describe('a result whose JSON form drops or nulls part of it', () => {
   for (const [label, make] of [
     ['a top-level function', () => () => 1],
@@ -179,6 +192,10 @@ describe('a result whose JSON form drops or nulls part of it', () => {
     ['a CryptoKey with its Symbol.toStringTag overridden', async () => ({ k: Object.defineProperty(await webcrypto.subtle.importKey('raw', new Uint8Array([1, 2]), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']), Symbol.toStringTag, { value: 'Object' }) })],
     ['a KeyObject with its Symbol.toStringTag overridden', () => ({ k: Object.defineProperty(createSecretKey(Buffer.from('ab')), Symbol.toStringTag, { value: 'Object' }) })],
     ['a Proxy whose prototype chain never ends', () => ({ p: endless() })],
+    ['an Array iterator with its Symbol.toStringTag overridden', () => ({ i: asObject([1][Symbol.iterator]()) })],
+    ['a String iterator with its Symbol.toStringTag overridden', () => ({ i: asObject('ab'[Symbol.iterator]()) })],
+    ['a RegExp String iterator with its Symbol.toStringTag overridden', () => ({ i: asObject('aa'.matchAll(/a/g)) })],
+    ...(hasIteratorHelpers ? [['an iterator helper with its Symbol.toStringTag overridden', () => ({ i: asObject(iteratorHelper()) })]] : []),
     ['an object inheriting from Number.prototype', () => ({ n: Object.create(Number.prototype) as object })],
     // An array is written by its indices alone: a named property is left out.
     ['an array with a named property', () => ({ a: Object.assign([1, 2], { extra: 3 }) })],
@@ -230,6 +247,7 @@ describe('results with a faithful JSON form are unchanged', () => {
     ['a Proxy of an array', () => ({ a: new Proxy([1, 2], {}) }), '{"a":[1,2]}'],
     ['a Proxy of a plain object', () => new Proxy({ a: 1 }, {}), '{"a":1}'],
     ['a plain object from another realm', () => runInNewContext('({ a: [1, { b: 2 }] })'), '{"a":[1,{"b":2}]}'],
+    ...(IteratorBase !== undefined ? [['a class instance extending Iterator, with its tag set to Object', () => ({ i: new (class Counter extends IteratorBase { a = 1; get [Symbol.toStringTag]() { return 'Object'; } next(): IteratorResult<number> { return { done: true, value: undefined }; } })() }), '{"i":{"a":1}}']] : []),
   ] as [string, () => unknown, string][]) {
     it(`${label}: recorded as its JSON text, ok`, async () => {
       const r = rig([], { B: make }, calls('B'));
@@ -295,10 +313,33 @@ describe('a step with one good call and one result that cannot be serialised', (
 });
 
 describe('a large result', () => {
+  const rows = Array.from({ length: 50_000 }, (_, i) => ({ i, s: `row ${i}`, a: [i], n: null }));
+
+  /** The fastest of a few runs, in milliseconds, after one run to warm up. */
+  function fastest(run: () => unknown): number {
+    run();
+    let best = Infinity;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const started = performance.now();
+      run();
+      best = Math.min(best, performance.now() - started);
+    }
+    return best;
+  }
+
   // The check is a few constant-time look-ups per value, not an exception
-  // thrown and caught per object: a large result must not stall the run.
-  it('50,000 rows are recorded as their JSON text well within two seconds', async () => {
-    const rows = Array.from({ length: 50_000 }, (_, i) => ({ i, s: `row ${i}`, a: [i], n: null }));
+  // thrown and caught per object. Measured against JSON.stringify with a
+  // replacer that does nothing, in the same process, so the bound holds
+  // however fast the machine running it is.
+  it('the check costs a small multiple of serialising with a replacer that does nothing', () => {
+    expect(resultText(rows)).toBe(JSON.stringify(rows));
+    const checked = fastest(() => resultText(rows));
+    const baseline = fastest(() => JSON.stringify(rows, (_key, value: unknown) => value));
+
+    expect(checked / baseline).toBeLessThan(40);
+  }, 60_000);
+
+  it('50,000 rows through a registered tool are recorded as their JSON text', async () => {
     const r = rig([], { B: () => rows }, calls('B'));
     const started = performance.now();
     const { steps } = await stepsOf(r.runtime.streamSteps(r.session, 'go'));
@@ -306,6 +347,7 @@ describe('a large result', () => {
 
     expect(steps.filter((step) => step.type === 'tool_result')[0]).toMatchObject({ ok: true });
     expect(await storedResults(r.session)).toEqual([{ id: 'b1', result: JSON.stringify(rows) }]);
-    expect(elapsed).toBeLessThan(2000);
-  });
+    // A guard against a hang only: the relative bound above is the measure.
+    expect(elapsed).toBeLessThan(10_000);
+  }, 60_000);
 });
