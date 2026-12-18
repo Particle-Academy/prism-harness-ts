@@ -2800,7 +2800,11 @@ export class AgentRuntime {
     // The claims THIS run made on the session's own list wait with it:
     // never reclaimed, never lease-expired, until the latest of its pending
     // calls' deadlines. A claim anyone else holds is not this run's to hold.
-    await session.tasks({ now: () => this.pendingNow() }).holdClaimed(runId, awaiting[0]!.toolCallId, Math.max(...awaiting.map((call) => call.deadlineAt)), claimsOfThisTurn());
+    // The run's own write, fenced by its lease: a run that lost it holds
+    // nothing, and its claims run out with their own lease.
+    const holdFence = session.runFence(runId);
+    if (holdFence === null) throw HarnessError.sessionLockLost();
+    await session.tasks({ now: () => this.pendingNow() }).holdClaimed(runId, awaiting[0]!.toolCallId, Math.max(...awaiting.map((call) => call.deadlineAt)), claimsOfThisTurn(), holdFence);
     await session.awaitTool(runId, called);
     // Cancelled while its step ran (the durable cancel of a running run): the
     // cancel lock turned its end `cancelled`. Its calls settle now, as

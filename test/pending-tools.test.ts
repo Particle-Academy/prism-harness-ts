@@ -1695,4 +1695,50 @@ describe('a pending call written by a run that lost its lease', () => {
     expect(record?.step_position).toBeUndefined();
     expect(record?.resume).toBeUndefined();
   });
+
+  it('a run that lost its lease after its step was written does not hold its claims: they stay claimed and run out with their lease', async () => {
+    const r = new Rig();
+    const tasks = r.session().tasks({ now: () => r.clock });
+    await tasks.add('Write', 'plan-1');
+    r.queue.push(r.calls(['grab', 'call_g'], ['write_doc', 'call_w']));
+    const pendingKey = `${r.session().key()}:pending-tools`;
+    const tasksKey = `${r.session().key()}:tasks`;
+    let taken = false;
+    r.durable.beforeLock = async (key) => {
+      if (taken || key !== tasksKey) return;
+      // The step's hold has been written: the next task-list lock is the claims' hold.
+      if ((await r.durable.get(pendingKey))?.step_position === undefined) return;
+      taken = true;
+      await takeOver(r);
+    };
+
+    expect(await code(r.runtime.send(r.session(), 'Write the report'))).toBe('session_lock_lost');
+    r.durable.beforeLock = null;
+
+    expect(taken).toBe(true);
+    const task = (await tasks.find('plan-1'))!;
+    expect(task.state()).toBe('claimed');
+    expect(task.toRecord()).toMatchObject({ claimed_by: 'w-1', claimed_until: r.clock + 300 });
+    expect(JSON.stringify(await r.durable.get(tasksKey))).not.toContain('"held"');
+    expect((await r.session().run())?.status).not.toBe('awaiting_tool');
+    expect(r.of('run.awaiting_tool')).toEqual([]);
+    // Past the claim's lease, the task is anyone's again.
+    r.clock += 301;
+    expect((await tasks.claim('w-2', 300))?.id()).toBe('plan-1');
+  });
+
+  it('a run that still holds its lease holds its claims as before', async () => {
+    const r = new Rig();
+    const tasks = r.session().tasks({ now: () => r.clock });
+    await tasks.add('Write', 'plan-1');
+    r.queue.push(r.calls(['grab', 'call_g'], ['write_doc', 'call_w']));
+
+    const response = await r.runtime.send(r.session(), 'Write the report');
+
+    expect(response.finishReason).toBe('awaiting_tool');
+    expect((await tasks.find('plan-1'))!.toRecord()).toMatchObject({ state: 'held', held_run: response.runId, claimed_by: 'w-1' });
+    r.clock += 301;
+    expect(await tasks.claim('w-2', 300)).toBeNull();
+  });
 });
+

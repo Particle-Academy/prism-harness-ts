@@ -439,9 +439,13 @@ export class StoreTaskSource implements AgentTaskSource {
    * until `until` (integer unix seconds). The worker stays the
    * holder. The number held.
    *
+   * The run's own write: it lands only while that run still holds its
+   * session lease (`fence`); a run that lost it holds nothing and is refused
+   * session_lock_lost, so its claims run out with their own lease.
+   *
    * @internal The harness runtime.
    */
-  async holdClaimed(run: string, call: string, until: number, claims: ReadonlySet<string>): Promise<number> {
+  async holdClaimed(run: string, call: string, until: number, claims: ReadonlySet<string>, fence: RunWriteFence | null): Promise<number> {
     return this.#store.withLock(this.#key, async () => {
       const now = this.#seconds();
       const stored = await this.#read();
@@ -452,7 +456,7 @@ export class StoreTaskSource implements AgentTaskSource {
         records[index] = makeHeld(record, run, call, Math.floor(until));
         held += 1;
       }
-      if (held > 0 || changed) await this.#write(records, stored.nextId);
+      if (held > 0 || changed) await this.#write(records, stored.nextId, fence);
 
       return held;
     });
