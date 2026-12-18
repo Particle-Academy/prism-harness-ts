@@ -982,6 +982,10 @@ grant.
   unchanged. The offer stored beside a pending approval is the step's,
   activations included, so a resume offers exactly what was offered when it
   asked.
+- A resume releases a held-back tool only through a skill the parking run
+  read and the resuming runtime declares for that tool with the same
+  declaration it had when read; a skill whose declared tools changed in
+  between releases nothing.
 - The mode never changes mid-turn. A changed tool list rebuilds the provider's
   prompt cache.
 - `effectiveTools()` reports the whole resolved offer, nothing held back.
