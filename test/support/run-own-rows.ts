@@ -12,7 +12,11 @@ export async function recordingInRunLeased<T>(session: Session, runId: string, r
   const token = await session.takeRunLease(runId, 3600, Math.floor(Date.now() / 1000), false);
   const unfence = fenceRun(runId, async () => {}, session.runLeaseCondition(token));
   try {
-    return await recordingInRun(runId, record);
+    const result = await recordingInRun(runId, record);
+    // As the runtime does after its own park: the parking run's record keeps
+    // the step's mark (written only while that run is the live run).
+    await session.rememberParkMark(runId);
+    return result;
   } finally {
     unfence();
     await session.releaseRunLease(runId, token);

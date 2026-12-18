@@ -1,5 +1,6 @@
 import { HarnessError } from './errors.js';
 import type { RunContext } from './subagents.js';
+import type { RunWriteFence } from './lease-write.js';
 
 /**
  * What a runner start (the subagent runner starting a child) is decided
@@ -75,7 +76,25 @@ function count(value: unknown): number {
 }
 
 /** What the start is decided by, before it writes, for the code that refuses it. */
-const START_MARKS = new WeakMap<RunContext, { mode: string | null; host: RunContext | null }>();
+const START_MARKS = new WeakMap<RunContext, StartMark>();
+
+/**
+ * What the runner marked on a context it starts a child under. `fence` is the
+ * lease of the run whose turn is starting the child: the child's records,
+ * mode and the start's refunds are that run's own writes, fenced by it. Kept
+ * here, never on the context itself, so nothing a host builds can state one.
+ */
+interface StartMark {
+  mode: string | null;
+  host: RunContext | null;
+  fence: RunWriteFence | null;
+  /**
+   * Renews the starting run's lease, and through it every ancestor's: the
+   * child's own renewal calls it first, so a parent waiting on a child of
+   * many short steps keeps its session. A refusal stops the child.
+   */
+  renew: (() => Promise<void>) | null;
+}
 
 /**
  * One gate for a runner start (G-387 round 7), pure, and the marks the
@@ -120,15 +139,15 @@ export const RunStarts = {
    * (written only once the start commits) and the host context the subagent
    * tool was wired with, whose stops the gate also reads.
    */
-  starting(context: RunContext, mode: string | null, host: RunContext | null): RunContext {
-    START_MARKS.set(context, { mode, host });
+  starting(context: RunContext, mode: string | null, host: RunContext | null, fence: RunWriteFence | null = null, renew: (() => Promise<void>) | null = null): RunContext {
+    START_MARKS.set(context, { mode, host, fence, renew });
 
     return context;
   },
 
   /** What the runner marked on `context`, or a mark with no mode and no host. */
-  startOf(context: RunContext): { mode: string | null; host: RunContext | null } {
-    return START_MARKS.get(context) ?? { mode: null, host: null };
+  startOf(context: RunContext): StartMark {
+    return START_MARKS.get(context) ?? { mode: null, host: null, fence: null, renew: null };
   },
 };
 

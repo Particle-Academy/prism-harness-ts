@@ -1,7 +1,8 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { randomBytes } from 'node:crypto';
 import type { JsonObject, JsonValue } from './json.js';
 import { isJsonObject, jsonForm } from './json.js';
-import { ANSWERS_STEP_KEY, CALL_BINDING_KEY, ENDED_BY_START_KEY, NOT_RUN_KEY, REPLACED_STEP_KEY, STARTED_KEY, SUPERSEDED_KEY, markedOwners, onlyACopy, storedAsRun, UNSUPPLIED_AT_PARK_KEY, unsuppliedNames, pausedStepIndex, supersededRow, supersedes, withBoundRequests, withoutCopiedCalls } from './thread-rows.js';
+import { ANSWERS_STEP_KEY, CALL_BINDING_KEY, ENDED_BY_START_KEY, NOT_RUN_KEY, REPLACED_STEP_KEY, STARTED_KEY, SUPERSEDED_KEY, markedOwners, onlyACopy, storedAsRun, UNSUPPLIED_AT_PARK_KEY, PARK_MARK_KEY, offerDigest, unsuppliedNames, pausedStepIndex, supersededRow, supersedes, withBoundRequests, withoutCopiedCalls } from './thread-rows.js';
 import { HarnessError } from './errors.js';
 import { assertRowAgrees, assertStoredIdentifiers } from './host-values.js';
 
@@ -247,7 +248,11 @@ export class Thread {
     // A write its caller fenced (a decision, under the session lock): the
     // same conditioned write, against the fence the caller took.
     const given = options.fence;
-    const fence: RunFence | undefined = runFence ?? (given === undefined ? undefined : {
+    // A fence given for a run this worker fences (a person's message the
+    // runtime delivers at a step boundary) gets that run's own checks: its
+    // entry unexpired, and every lease above it held.
+    const registered = given !== undefined && runId !== null ? runFences.get(fenceKey(runId, given.token)) : undefined;
+    const fence: RunFence | undefined = runFence ?? registered ?? (given === undefined ? undefined : {
       lease: given,
       check: async () => { if ((await store.get(given.key))?.token !== given.token) throw HarnessError.sessionLockLost(); },
     });
@@ -259,13 +264,20 @@ export class Thread {
     // itself as a window; the host is told once (warnUnconditioned).
     const owned = async (conditioned: ((leaseKey: string, token: string) => Promise<boolean>) | undefined, plain: () => Promise<void>): Promise<void> => {
       if (fence === undefined) return plain();
-      if (conditioned !== undefined) {
-        if (!(await conditioned(fence.lease.key, fence.lease.token))) throw HarnessError.sessionLockLost();
-        return;
-      }
-      warnUnconditioned(store);
-      await fence.check();
-      await plain();
+      // The lease is asserted (its run's entry unexpired, for a run's fence)
+      // immediately before the store's conditioned write, which then catches
+      // a takeover atomically through the token. A subagent child's write is
+      // made while every lease above its own is held (`hold`).
+      const write = async (): Promise<void> => {
+        await fence.check();
+        if (conditioned !== undefined) {
+          if (!(await conditioned(fence.lease.key, fence.lease.token))) throw HarnessError.sessionLockLost();
+          return;
+        }
+        warnUnconditioned(store);
+        await plain();
+      };
+      await (fence.hold === undefined ? write() : fence.hold(write));
     };
     const forced = inRun !== null && options.supersede === true;
     const build = inRun !== null ? options.build : undefined;
@@ -311,6 +323,7 @@ export class Thread {
           const conditioned = store.appendLogIfLease === undefined ? undefined
             : (leaseKey: string, token: string) => store.appendLogIfLease!(this.key, appended, leaseKey, token);
           await owned(conditioned, () => store.appendLog(this.key, appended));
+          if (inRun !== null) noteParked(inRun, appended);
         }
         // With nothing open before, an open step can only be one just appended.
         const covered = kept === false ? appended : [...full, ...appended];
@@ -339,6 +352,7 @@ export class Thread {
       const conditioned = store.putIfLease === undefined ? undefined
         : (leaseKey: string, token: string) => store.putIfLease!(this.key, payload, leaseKey, token);
       await owned(conditioned, () => store.put(this.key, payload));
+      if (inRun !== null) noteParked(inRun, appended);
 
       return appended.map((entry) => this.#toMessage(entry));
     });
@@ -466,10 +480,13 @@ export class Thread {
     const parking = messages.some(parksStep);
     const read = parking ? withoutCopiedCalls([...stored, ...messages.map((message) => readerRow(message, harness))]).slice(stored.length) : [];
     const flagged = (served: ReadonlySet<string>): JsonObject[] => messages.map((message, index) => {
-      if (parksStep(message)) return { ...message, [UNSUPPLIED_AT_PARK_KEY]: unsuppliedNames(read[index] ?? message, served) };
-      if (!Object.hasOwn(message, UNSUPPLIED_AT_PARK_KEY)) return message;
-      const { [UNSUPPLIED_AT_PARK_KEY]: _claimed, ...rest } = message;
-      return rest;
+      // The park mark is the harness's own as well: the runtime's own park
+      // gets a fresh one, and a mark any writer passed is dropped.
+      const { [UNSUPPLIED_AT_PARK_KEY]: _claimed, [PARK_MARK_KEY]: _mark, ...rest } = message;
+      if (parksStep(message)) {
+        return { ...rest, [UNSUPPLIED_AT_PARK_KEY]: unsuppliedNames(read[index] ?? message, served), ...(harness ? { [PARK_MARK_KEY]: randomBytes(16).toString('hex') } : {}) };
+      }
+      return Object.hasOwn(message, UNSUPPLIED_AT_PARK_KEY) || Object.hasOwn(message, PARK_MARK_KEY) ? rest : message;
     });
     if (!parking) return flagged(new Set());
     if (offered !== undefined) return flagged(new Set(offered));
@@ -559,9 +576,35 @@ export function recordingInRun<T>(runId: string, record: () => T): T {
 interface RunFence {
   check: () => Promise<void>;
   lease: { key: string; token: string };
+  /** Runs the check and the write while every lease above the run's is held (a subagent child's). */
+  hold?: <T>(work: () => Promise<T>) => Promise<T>;
 }
 
 const runFences = new Map<string, RunFence>();
+
+/**
+ * The park mark and offer digest the last write the runtime made in each run
+ * parked with, as that write made them: filled only by the in-run write that
+ * stored the park row, taken (and removed) by Session.rememberParkMark(). No
+ * caller supplies either value (the reference's Thread::takeParkedIn).
+ */
+const parkedIn = new Map<string, { mark: string; offer: string }>();
+
+function noteParked(runId: string, appended: readonly JsonObject[]): void {
+  for (const entry of appended) {
+    const message = entry.message;
+    if (isJsonObject(message) && typeof message[PARK_MARK_KEY] === 'string') {
+      parkedIn.set(runId, { mark: message[PARK_MARK_KEY], offer: offerDigest(message) });
+    }
+  }
+}
+
+/** The park the last write in run `runId` made, removed as it is read; null when none. @internal */
+export function takeParkedIn(runId: string): { mark: string; offer: string } | null {
+  const parked = parkedIn.get(runId) ?? null;
+  parkedIn.delete(runId);
+  return parked;
+}
 
 /**
  * Fence every row `runId` writes as its own (recordingInRun) with `check`,
@@ -569,8 +612,8 @@ const runFences = new Map<string, RunFence>();
  * called. @internal Called by the runtime for each turn, with the run lease
  * it took.
  */
-export function fenceRun(runId: string, check: () => Promise<void>, lease: { key: string; token: string }): () => void {
-  const fence: RunFence = { check, lease };
+export function fenceRun(runId: string, check: () => Promise<void>, lease: { key: string; token: string }, hold?: <T>(work: () => Promise<T>) => Promise<T>): () => void {
+  const fence: RunFence = hold === undefined ? { check, lease } : { check, lease, hold };
   const key = fenceKey(runId, lease.token);
   runFences.set(key, fence);
   return () => { if (runFences.get(key) === fence) runFences.delete(key); };

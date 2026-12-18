@@ -97,6 +97,52 @@
 - When a provider response item's identifiers name both a usable and a
   refused call, both calls are refused. A step is sealed once, as it is
   written, and sealing its own output again changes nothing.
+### Changed: a run's own durable writes are fenced by its lease
+
+- Every durable write a run makes for itself lands only while it still holds
+  its session lease: its entry in the session's run history, the records of a
+  subagent it starts with their confirmation and undo, the model's
+  `complete_task` tool, its plan records (the plan, the live-plans index, and
+  the writes of the plan tools, the turn's plan context and its end-of-turn
+  bookkeeping), and the budget it gives back (run tree, delegation and plan
+  step settles, the release of a start's holds). A run that lost its lease
+  writes nothing and is refused `session_lock_lost`. Holds a run takes are not
+  fenced. A host's own writes are not fenced.
+- The `complete_task` tool still calls a task source's own `release()` when a
+  subclass of `StoreTaskSource` overrides it, or the source is of another
+  kind; that call runs while the run's lease, and every lease above it, is
+  held, under their locks. Keep such a `release()` short: those locks last
+  10 seconds, and while it runs, renewals and fenced writes on those leases
+  wait for it, up to 5 seconds, then fail with `session_locked`.
+- A subagent start refused because the calling run lost its lease ends that
+  run with `session_lock_lost` instead of becoming a tool result. A plan tool
+  whose write is refused returns the refusal as its result.
+- A subagent's lease is nested under its parent's, up to the root: the child's
+  own writes land only while its lease and every lease above it are held,
+  checked under each ancestor's lease lock in the same step as the write.
+- A child start that fails and cannot be undone because the parent's lease no
+  longer holds fails with `session_lock_lost`; the start's own failure is kept
+  as the error's `cause`. `HarnessError.sessionLockLost()` takes an optional
+  `cause`.
+- The session lock stays a short mutex that is never extended; the run lease
+  is what authorises a run's writes, a resumed turn's and a decision's
+  included.
+- A run's lease is held only while it has not expired, even when no other
+  worker took the session. A single model or tool call longer than `lock_ttl`
+  is now refused. Set `lock_ttl` above your longest single call.
+- A renewal extends a lease only while it is still the run's own and
+  unexpired; a lapsed lease is never brought back. Runs now also renew before
+  an approved call starts.
+- A run renews bottom-up, its own lease first and then each lease above it to
+  the root, so a parent waiting on a child keeps its session.
+- On an installation that reaps, each renewal also extends the end of the
+  lease the run's recorded owner carries (`run.owner.lease_until`), in the
+  same conditional step, so the run reaper judges a renewing run live. It
+  updates only a running record of that run, never shortens the end, and
+  keeps the lease id. `RunOwners.leaseUntil()` is new.
+- `Session.forget()` now takes the state's lock, so a forget and a run's state
+  write apply one after the other.
+- A run settles its budget holds before it releases its lease.
 
 ### Changed: the public tool registry drops a name nothing supplies
 
@@ -211,6 +257,16 @@
   `session.run()` keeps reading `cancelled` for that run, because the cancel
   was recorded first; listeners should treat the first terminal event for a
   run id as final.
+
+### Changed: a subagent child fails when a granted call is revoked
+
+- A linked subagent child whose approved call the tool authorization policy now refuses (the grant was revoked while it waited) fails with `call_not_authorized` instead of continuing: no further provider request, and no other tool runs. Top-level sessions are unchanged.
+- **Behaviour change:** an approved tool call now never runs once the run that resumed its approval ended failed. A later continue answers it "Not run: the run this call was approved in ended failed." instead of running it. This applies to top-level sessions as well as subagent children.
+- An approved call whose run cannot be accounted for (its run record is missing and the resuming run does not continue that run, or another run already took the step's approvals up) is answered "Not run: the run this call was approved in cannot be accounted for." and is not run. Neither answer emits a `tool_denied`. A run id begun again keeps the marks of its run record.
+- A later call of a refused child step that the person denied keeps the person's denial and its one `person` event.
+- The runtime's own park writes a random mark (`harness_park_mark`) into the step row and into the parking run's durable record, with a digest of the offer the park stored. A step stored with the park stamp (`harness_unsupplied`) resumes only when the asking run's record carries the same mark; otherwise its approved calls are answered "Not run: the run this call was approved in cannot be accounted for.". A stored step whose mark has no stamp, or whose stored offer differs from the one its park recorded, is refused with `offer_probe_required`. A host-written step carries no mark.
+- `beginRun()` refuses, with the new code `run_id_taken`, a run id that a step the runtime wrote already names, except the parked run continued under its own id.
+- These run-record marks (the run that took up a step's approvals, the park mark, and a failed end) are written only while the run still holds its run lease. A worker whose session another worker has taken over writes none of them, so it neither takes up nor ends the approvals that worker is now to resolve.
 
 ### Fixed: a run that lost its session stores nothing more, and a host's copy of a call is no call (G-387 round 18)
 
