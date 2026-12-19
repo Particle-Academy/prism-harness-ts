@@ -584,3 +584,20 @@ describe('recovery reads supersession as every reader reads it', () => {
     expect(r.ran).toEqual([]);
   });
 });
+
+describe('a parked step that only a flagged no-call row superseded', () => {
+  it('recovery ends it, and approving it afterwards runs nothing', async () => {
+    const r = rig(null);
+    await appendRaw(r, [
+      { type: 'user', content: 'a' },
+      assistant([{ id: 'old_1', q: 'old' }], [['apr_old', 'old_1']]),
+      { type: 'assistant', content: 'note', tool_calls: [], tool_approval_requests: [], additional_content: { output_items: [{ type: 'function_call', id: 'fc_x', call_id: 'call_x', name: 'lookup', arguments: '{}' }] } },
+    ], true);
+    await r.agent.recoverRepeatedIdSteps(r.session);
+    const ended = r.lines().map((line) => line.message as JsonObject).filter((row) => Object.hasOwn(row, 'harness_replaced_step'));
+    expect(ended).toHaveLength(1);
+    await recordApproval(r.session, 'apr_old', true).catch(() => undefined);
+    await r.agent.send(r.session, '');
+    expect(r.ran).toEqual([]);
+  });
+});

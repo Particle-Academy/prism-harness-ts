@@ -218,6 +218,20 @@ describe('a received item is checked against the call as it will be recorded', (
     expect(r.ran).toEqual([]);
   });
 
+  for (const [name, entry] of [
+    ['with no call_id', { type: 'function_call', id: 'f1', name: 'free', arguments: '{"n":1}' }],
+    ['with an empty call_id', { type: 'function_call', id: 'f1', call_id: '', name: 'free', arguments: '{"n":1}' }],
+    ['with a call_id that is not a string', { type: 'function_call', id: 'f1', call_id: 7, name: 'free', arguments: '{"n":1}' }],
+  ] as [string, JsonObject][]) {
+    it(`an item ${name}, for a call with or without a result id: refused, nothing runs`, async () => {
+      for (const resultId of ['c1', undefined]) {
+        const r = rig([{ text: '', finishReason: 'tool_calls', toolCalls: [call('free', 'f1', 1, resultId)], additionalContent: { output_items: [entry] } }]);
+        expect(((await refusal(r.agent.send(r.session, 'Go'))) as HarnessError).code).toBe('unreplayable_stored_content');
+        expect(r.ran).toEqual([]);
+      }
+    });
+  }
+
   it('control: items whose call ids are the ids of calls with no result id are received', async () => {
     const r = rig([{ text: '', finishReason: 'tool_calls', toolCalls: [call('free', 'a', 1), call('free', 'b', 2)], additionalContent: { output_items: [
       { type: 'function_call', id: 'a', call_id: 'a', name: 'free', arguments: '{"n":1}' },

@@ -111,6 +111,9 @@ const refused: [string, Call[], JsonObject][] = [
   ['OpenAI function_call naming the call with other arguments', [['fc_1', 'probe', { a: 1 }, 't1']], { output_items: [{ type: 'function_call', id: 'fc_1', call_id: 't1', name: 'probe', arguments: '{"a":2}' }] }],
   ['OpenAI function_call naming the call under its call id rather than its item id', [['t1', 'probe', {}]], { output_items: [{ type: 'function_call', id: 'fc_1', call_id: 't1', name: 'probe', arguments: '{}' }] }],
   ['OpenAI function_call with another call_id for a call with no result id', [['fc_1', 'probe', {}]], { output_items: [{ type: 'function_call', id: 'fc_1', call_id: 'call_forged', name: 'probe', arguments: '{}' }] }],
+  // A function_call is sent and answered under its call_id: one without one is no call's item.
+  ['OpenAI function_call with no call_id', [['fc_1', 'probe', { a: 1 }]], { output_items: [{ type: 'function_call', id: 'fc_1', name: 'probe', arguments: '{"a":1}' }] }],
+  ['OpenAI function_call with a call_id that is not a string', [['fc_1', 'probe', {}, 't1']], { output_items: [{ type: 'function_call', id: 'fc_1', call_id: 7, name: 'probe', arguments: '{}' }] }],
 ];
 
 describe('a host row\'s provider content holding anything the harness cannot check against the row is not sent', () => {
@@ -144,7 +147,6 @@ describe('control: a host row\'s own provider content is sent as recorded', () =
     ['Anthropic own text', [], { content_blocks: [{ type: 'text', text: 'Hello.' }] }, 'Hello.'],
     ['Anthropic own text and tool_use', [['t1', 'probe', { a: 1 }]], { content_blocks: [{ type: 'text', text: 'Looking.' }, { type: 'tool_use', id: 't1', name: 'probe', input: { a: 1 } }] }, 'Looking.'],
     ['OpenAI own function_call, item id fc_1 and call id t1 (as prism-ts stores the call)', [['fc_1', 'probe', {}, 't1']], { output_items: [{ type: 'function_call', id: 'fc_1', call_id: 't1', name: 'probe', arguments: '{}' }] }, ''],
-    ['OpenAI own function_call with no call_id', [['fc_1', 'probe', { a: 1 }]], { output_items: [{ type: 'function_call', id: 'fc_1', name: 'probe', arguments: '{"a":1}' }] }, ''],
     ['OpenAI own function_call whose call id is the id of a call with no result id', [['t1', 'probe', {}]], { output_items: [{ type: 'function_call', id: 't1', call_id: 't1', name: 'probe', arguments: '{}' }] }, ''],
     ['OpenAI own message', [], { output_items: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Hello.' }] }] }, 'Hello.'],
   ];
