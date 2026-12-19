@@ -72,7 +72,9 @@ Security release on the 0.11 line. Nothing else from main is included.
   `mcp_approval_response`, their outputs, or an Anthropic `tool_result`
   block), content only a user turn carries, a malformed entry, an OpenAI
   Responses kind the file does not list, and an Anthropic block of an
-  unlisted type that could carry a call or result at any depth. Items the
+  unlisted type that could carry a call or result at any depth. Stored item
+  keys and types must be ASCII; others are refused. Values (text,
+  arguments, names) are never refused for their characters. Items the
   provider ran itself are accepted as stored. A new provider-run Responses
   output kind is refused until a release adds it. A provider-run item with
   its paired result is taken as stored: it can be shown to the model, and
@@ -85,7 +87,10 @@ Security release on the 0.11 line. Nothing else from main is included.
   files (a stored document's, an index's and a lock release's) are created
   new, readable and writable by their owner only, synced, and never through
   a link: a file or link already at the name is neither written into nor
-  replaced.
+  replaced. A lock release whose temporary name is taken again while it
+  runs fails and is not retried; the lock stays held until it expires. A
+  local writer to the lock directory can block a lock release; it can never
+  redirect a write.
 
 ### Added
 

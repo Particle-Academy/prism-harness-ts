@@ -334,8 +334,10 @@ way: a call or result the client runs or answers (such as an OpenAI
 `function_call_output` or `custom_tool_call`, or an Anthropic `tool_result`
 block), content only a user turn carries, a malformed entry, an OpenAI
 Responses kind it does not list, and an Anthropic block of an unlisted type
-that could carry a call or result at any depth. Items the provider ran
-itself are accepted as stored. A new provider-run Responses output kind is
+that could carry a call or result at any depth. Stored item keys and types
+must be ASCII; others are refused. Values (text, arguments, names) are never
+refused for their characters. Items the provider ran itself are accepted as
+stored. A new provider-run Responses output kind is
 refused until a release adds it. A provider-run item with its paired result
 is taken as stored: it can be shown to the model, and nothing of it runs on
 the client.
@@ -346,7 +348,9 @@ refused, and the file it points at is neither read nor written. An append
 that fails cuts back only its own bytes, and only while the file ends where
 they end. Its temporary files are created new, readable by their owner only,
 and never through a link: a file or link already at the name is neither
-written into nor replaced.
+written into nor replaced. A local writer to the lock directory can block a
+lock release (it then fails and the lock is held until it expires); it can
+never redirect a write.
 
 `Thread.record()` refuses a row carrying `unreplayable`,
 `recovery_denial` or `harness` (`reserved_row_key`).
