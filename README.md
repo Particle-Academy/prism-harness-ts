@@ -344,7 +344,10 @@ The file session store opens its files without following a link where the
 platform supports it (not on Windows): a store file that is a link is
 refused, and the file it points at is neither read nor written. An append
 that fails cuts back only its own bytes, and only while the file ends where
-they end.
+they end. Its temporary files are created new, readable by their owner only,
+and never through a link: a file or link already at the name is neither
+written into nor replaced.
+
 `Thread.record()` refuses a row carrying `unreplayable`,
 `recovery_denial` or `harness` (`reserved_row_key`).
 

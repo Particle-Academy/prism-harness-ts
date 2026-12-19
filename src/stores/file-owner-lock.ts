@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { lstat, mkdir, readdir, readFile, rename, rmdir, unlink, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import { HarnessError } from '../errors.js';
+import { writeNewFile } from './file-session-log.js';
 import { nativeLockIdentity, sameLockIdentity, lockPidIsDead } from './file-lock-identity.js';
 import type { LockIdentity } from './file-lock-identity.js';
 
@@ -139,8 +140,13 @@ async function release(progress: ReleaseProgress): Promise<void> {
   const temporary = join(lockPath, 'owner-' + owner.nonce + '.release.tmp');
   // The callback has finished; close the full release record before publishing it.
   // While this exact live owner is still unreleased, nobody may reclaim it.
-  // Retrying its own known nonce temporary can safely replace a partial write.
-  await writeFile(temporary, payload({ ...owner, released: true }), { encoding: 'utf8', flag: 'w' });
+  // The name is fixed by the lock protocol every port reads (only an owner
+  // record and its release temporary may be in the directory), so it cannot be
+  // random. Retrying replaces a partial write of it: whatever is at the name is
+  // unlinked, never written into, and the temporary is created anew
+  // (writeNewFile()), so neither a link nor a file planted there is written through.
+  await unlink(temporary).catch((error: unknown) => { if (code(error) !== 'ENOENT') throw error; });
+  await writeNewFile(temporary, payload({ ...owner, released: true }));
   for (let attempt = 0; ; attempt++) {
     try { await rename(temporary, join(lockPath, name)); break; }
     catch (error) {

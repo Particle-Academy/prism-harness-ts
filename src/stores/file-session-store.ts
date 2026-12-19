@@ -1,6 +1,6 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { constants, mkdirSync } from 'node:fs';
-import { lstat, mkdir, open, rename, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, open, rename, rm } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -12,7 +12,7 @@ import { fileLockIdentityStatus } from './file-lock-identity.js';
 import type { FileLockIdentityStatus } from './file-lock-identity.js';
 import type { PendingFileLockRelease } from './file-owner-lock.js';
 import type { AppendLogStore, Durability, SessionStore } from './session-store.js';
-import { NO_FOLLOW, matchesLog, readLogIndex, saveLogIndex, scanLog } from './file-session-log.js';
+import { NO_FOLLOW, matchesLog, readLogIndex, saveLogIndex, scanLog, writeNewFile } from './file-session-log.js';
 import type { LogIndex } from './file-session-log.js';
 
 /**
@@ -105,7 +105,9 @@ export class FileSessionStore implements SessionStore, AppendLogStore {
 
   async put(key: string, payload: JsonObject, ttlSeconds: number | null = null): Promise<void> {
     const target = this.#pathFor(key);
-    const temporary = `${target}.${process.pid}.${Date.now()}.tmp`;
+    // A name no one can know ahead, in the target's own directory, created only
+    // when nothing is there and never through a link (writeNewFile()).
+    const temporary = `${target}.${randomUUID()}.tmp`;
     const document = JSON.stringify({
       key,
       payload,
@@ -113,13 +115,14 @@ export class FileSessionStore implements SessionStore, AppendLogStore {
     });
 
     await mkdir(this.#directory, { recursive: true });
-    await writeFile(temporary, document, 'utf8');
+    await writeNewFile(temporary, document);
 
     try {
       // Atomic on both POSIX and Windows. A reader either sees the whole old
       // payload or the whole new one, never half of either.
       await replaceStateFile(temporary, target);
     } catch (error) {
+      // The temporary is this call's own: writeNewFile() created it.
       await rm(temporary, { force: true });
       throw error;
     }

@@ -81,7 +81,11 @@ Security release on the 0.11 line. Nothing else from main is included.
   without following a link where the platform supports it (not on Windows):
   a store file that is a link is refused, and the file it points at is
   neither read nor written. A failed append cuts back only its own bytes,
-  and only while the file ends where they end; it then syncs.
+  and only while the file ends where they end; it then syncs. Its temporary
+  files (a stored document's, an index's and a lock release's) are created
+  new, readable and writable by their owner only, synced, and never through
+  a link: a file or link already at the name is neither written into nor
+  replaced.
 
 ### Added
 
