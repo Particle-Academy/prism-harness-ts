@@ -26,7 +26,10 @@ Security release on the 0.11 line. Nothing else from main is included.
   with the call's id and tool name, its arguments where the item carries them
   (compared with the arguments the call is recorded with, both read as the
   harness reads arguments) and, where the item carries a call id, the call's
-  pairing key, each call standing for one item at most. Every tool_use block
+  pairing key (an OpenAI `function_call` item must carry one), each call
+  standing for one item at most. A call whose arguments cannot be read is
+  recorded with none, so an item carrying them is not its item, and such a
+  response is refused rather than run with none. Every tool_use block
   is checked, wherever it sits among the blocks. Content that leaves calls
   out, as prism-ts stores it, is the step's own and is sent as before. An
   assistant row the harness stored with no tool calls whose content holds a
@@ -71,8 +74,10 @@ Security release on the 0.11 line. Nothing else from main is included.
   ended in one row: a call that may have run as interrupted with
   `prior_run_unconfirmed`, any other as replaced. It returns `[{ session_key, position, call_ids }]`
   and emits one `step_marked_unreplayable` event per step. A row claiming to
-  be a recovery row that the harness did not write for a flagged step is
-  never trusted or sent, and emits `recovery_row_ignored`. It is never run
+  be a recovery row (a `tool_result` row carrying one of those keys) that
+  the harness did not write for a flagged step is never trusted or sent, and
+  emits `recovery_row_ignored`; a row of another type carrying one is read
+  as an ordinary row. It is never run
   automatically. Each session is held as a turn holds it, a dry run writes
   and emits nothing, and a second call changes nothing.
 

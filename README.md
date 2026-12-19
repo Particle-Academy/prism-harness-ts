@@ -309,8 +309,9 @@ so is an assistant row the harness stored with no tool calls whose content
 holds a tool item; a response like that is refused the same way when it is received, before any
 of its calls runs or anything of it is stored. A tool item is one of the
 step's calls only when it has the call's id and tool name, the call's
-arguments as recorded where it carries any, and the call's pairing key where
-it carries a call id;
+arguments as recorded where it carries any, and the call's pairing key as
+its call id (an OpenAI `function_call` item must carry one; a `tool_use`
+block is checked where it carries one);
 each call stands for one item at most, and every tool_use block is checked,
 wherever it sits. Content that leaves calls out is the step's own. Provider
 text or reasoning a host writes into a row is not sent back as provider

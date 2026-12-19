@@ -76,6 +76,7 @@ const shapes: [string, LlmToolCall[], JsonObject[]][] = [
   ['no result id, an item under a call id that is no call\'s', [call('a', 1), call('b', 2)], [item('a', 1, 'x')]],
   ['result ids, the items swap call ids', [call('fc_1', 1, 'call_1'), call('fc_2', 2, 'call_2')], [item('fc_1', 1, 'call_2'), item('fc_2', 2, 'call_1')]],
   ['a result id, its item under the call\'s id', [call('fc_1', 1, 'call_1')], [item('fc_1', 1, 'fc_1')]],
+  ['no result id, an item with no call_id', [call('a', 1)], [{ type: 'function_call', id: 'a', name: 'free', arguments: '{"n":1}' }]],
 ];
 
 describe.skipIf(!available)('a step the harness accepts is paired by prism-ts as the harness pairs it', () => {
@@ -92,6 +93,8 @@ describe.skipIf(!available)('a step the harness accepts is paired by prism-ts as
   }
 });
 
-describe.skipIf(available)('without a built prism-ts', () => {
-  it.skip('PRISM_TS_DIST is not set: the comparison with prism-ts pairing did not run', () => undefined);
-});
+if (!available) {
+  describe('without a built prism-ts', () => {
+    it.skip('skipped: needs prism-ts >= 0.13.1 pinned as a dev dependency (PRISM_TS_DIST unset)', () => undefined);
+  });
+}

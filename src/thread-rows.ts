@@ -721,8 +721,8 @@ const PROVIDER_CONTENT_KEYS = ['output_items', 'content_blocks', ...REASONING_KE
  * at most: the same id and name, the same arguments where the item carries
  * them (both read as the harness reads arguments, compared canonically), and
  * an item's call id, where it carries one, the call's pairing key (its result
- * id, or its id when it has none). With `exact`, the items must also be ALL
- * the calls.
+ * id, or its id when it has none); a function_call item must carry one. With
+ * `exact`, the items must also be ALL the calls.
  */
 function itemsAreCalls(items: readonly JsonObject[], calls: readonly JsonObject[], argumentsKey: 'arguments' | 'input', exact: boolean): boolean {
   if (exact && items.length !== calls.length) return false;
@@ -731,11 +731,20 @@ function itemsAreCalls(items: readonly JsonObject[], calls: readonly JsonObject[
     const at = calls.findIndex((call, place) => !used.has(place)
       && text(call.id) === text(item.id) && text(call.name) === text(item.name)
       && (!Object.hasOwn(item, argumentsKey) || sameArguments(item[argumentsKey], call.arguments))
-      && (typeof item.call_id !== 'string' || item.call_id === (typeof call.result_id === 'string' ? call.result_id : text(call.id))));
+      && (argumentsKey === 'arguments'
+        // A function_call is sent and answered under its call_id: one without
+        // a call id that is a non-empty string is no call's item.
+        ? typeof item.call_id === 'string' && item.call_id !== '' && item.call_id === pairingKey(call)
+        : typeof item.call_id !== 'string' || item.call_id === pairingKey(call)));
     if (at === -1) return false;
     used.add(at);
     return true;
   });
+}
+
+/** A call's pairing key: its result id, or its id when it has none. */
+function pairingKey(call: JsonObject): string {
+  return typeof call.result_id === 'string' ? call.result_id : text(call.id);
 }
 
 /**
@@ -1252,16 +1261,23 @@ export function recoveryPlan(messages: readonly StoredRow[], recoveredAt: string
  * Written once: afterwards every call of it has a result.
  */
 function endedOlderStepRows(messages: readonly StoredRow[], owners: Map<number, Set<number>>): JsonObject[] {
-  const flagged = new Set(messages.flatMap(({ message, harness }, at) => (unreplayableReason(message, harness) === null ? [] : [at])));
+  const flagged = new Set(messages.flatMap(({ position, message, harness }) => (unreplayableReason(message, harness) === null ? [] : [position])));
   if (flagged.size === 0) return [];
-  // Supersession read as every reader reads it: without the recovery rows.
+  // Supersession read as every reader reads it: without the recovery rows,
+  // and then, as readers read it once recovery has run, without every flagged
+  // step and every row answering one.
   const view = messages.filter(({ message }) => !isRecoveryRow(message));
-  const without = view.filter((row) => !flagged.has(messages.indexOf(row)));
+  const without = withoutSteps(view, flagged);
+  const inView = new Map(view.map((row, at) => [row, at]));
+  const inWithout = new Map(without.map((row, at) => [row, at]));
   return messages.flatMap((row, at) => {
     const step = row.message;
-    if (flagged.has(at) || !isToolCallStep(step) || list(step.tool_approval_requests).length === 0) return [];
-    const by = supersededAt(view, view.indexOf(row));
-    if (by === -1 || !flagged.has(messages.indexOf(view[by]!)) || supersededAt(without, without.indexOf(row)) !== -1) return [];
+    if (flagged.has(row.position) || !isToolCallStep(step) || list(step.tool_approval_requests).length === 0) return [];
+    const viewAt = inView.get(row);
+    const withoutAt = inWithout.get(row);
+    if (viewAt === undefined || withoutAt === undefined) return [];
+    const by = supersededAt(view, viewAt);
+    if (by === -1 || !flagged.has(view[by]!.position) || supersededAt(without, withoutAt) !== -1) return [];
     const done = owners.get(at) ?? new Set<number>();
     const started = startedCalls(messages, at);
     const asked = new Set(list(step.tool_approval_requests).map((request) => text(request.tool_call_id)));
@@ -1278,6 +1294,28 @@ function endedOlderStepRows(messages: readonly StoredRow[], owners: Map<number, 
       [REPLACED_STEP_KEY]: { position: row.position },
     } as JsonObject];
   });
+}
+
+/**
+ * `rows` without the assistant rows at `positions` and every row answering
+ * one: its segment's result rows, and any row whose mark names it. The same
+ * rows `replayableRows` leaves out for marked steps.
+ */
+function withoutSteps<T extends StoredRow>(rows: readonly T[], positions: ReadonlySet<number>): T[] {
+  const kept: T[] = [];
+  let segment: number | null = null;
+  for (const row of rows) {
+    const { position, message } = row;
+    if (isToolCallStep(message)) segment = position;
+    else if (message.type !== 'tool_result') segment = null;
+    if (message.type === 'assistant' && positions.has(position)) continue;
+    if (message.type === 'tool_result') {
+      const named = answeredStep(message);
+      if (named !== undefined ? positions.has(named) : segment !== null && positions.has(segment)) continue;
+    }
+    kept.push(row);
+  }
+  return kept;
 }
 
 /**
