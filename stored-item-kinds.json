@@ -1,7 +1,7 @@
 {
   "name": "stored-item-kinds",
-  "version": 1,
-  "description": "One classification of the provider content a host may store from an assistant turn and replay in a later request. Every Prism core and harness classifies stored content by this file. replayed: sent back as stored once it belongs to its turn. provider_run_replayed: run or written by the provider, sent back as stored. provider_run_not_sent: run or supplied by the provider, accepted and not sent back. client_refused: a call or result the client runs or answers; the request is refused before anything is sent. user_turn_only: content only a user turn carries; the request is refused before anything is sent. unknown_refused: a kind this file does not list, refused by the provider's unknown rule. malformed_refused: an entry that is not an object, or whose type is absent, not a string, or not one plain lower-case name; refused. Every refusal is unreplayable_stored_content and sends nothing.",
+  "version": 2,
+  "description": "One classification of the provider content a host may store from an assistant turn and replay in a later request. Every Prism core and harness classifies stored content by this file. replayed: sent back as stored once it belongs to its turn. provider_run_replayed: run or written by the provider, sent back as stored. provider_run_not_sent: run or supplied by the provider, accepted and not sent back. client_refused: a call or result the client runs or answers; the request is refused before anything is sent. user_turn_only: content only a user turn carries; the request is refused before anything is sent. unknown_refused: a kind this file does not list, refused by the provider's unknown rule. malformed_refused: an entry that is not an object, whose type is absent, not a string, or not one plain lower-case name, or whose keys or type are not printable ASCII or are ambiguous (see each provider's malformed rule); refused. Every refusal is unreplayable_stored_content and sends nothing. Stored item keys and types must be ASCII; others are refused. Values (text, arguments, names, inputs) are never folded and never refused for their characters.",
   "classes": [
     "replayed",
     "provider_run_replayed",
@@ -253,15 +253,14 @@
         }
       ],
       "unknown": {
-        "description": "A well-formed entry whose type is not listed in kinds is tool-shaped, and refused, when it or any object at any depth inside it (members of lists and objects, walked to every depth) has a key that folds (key_fold) to one of keys_any, or keys that fold to every member of one of keys_together, or a type member that is a string whose folded form (type_fold) contains one of type_stems. Otherwise it is replayed as stored.",
+        "description": "A well-formed entry whose type is not listed in kinds is tool-shaped, and refused, when it or any object at any depth inside it (members of lists and objects, walked to every depth) has a key that folds (key_fold) to one of keys_any, or keys that fold to every member of one of keys_together, or a type member that is a string whose folded form (type_fold) contains one of type_stems, or (non_ascii_is_tool_shaped) a key, or a type member that is a string, holding a character outside printable_ascii. Otherwise it is replayed as stored. Folds are defined in folds.",
         "decision": {
           "tool_shaped": "unknown_refused",
           "otherwise": "replayed"
         },
         "any_depth": true,
         "key_fold": [
-          "NFKC",
-          "lowercase"
+          "ascii_lowercase"
         ],
         "keys_any": [
           "tool_use_id"
@@ -277,13 +276,11 @@
           ]
         ],
         "type_key_fold": [
-          "NFKC",
-          "lowercase"
+          "ascii_lowercase"
         ],
         "type_key": "type",
         "type_fold": [
-          "NFKC",
-          "lowercase",
+          "ascii_lowercase",
           "remove characters outside a-z and 0-9"
         ],
         "type_stems": [
@@ -291,16 +288,30 @@
           "toolresult",
           "toolcall",
           "functioncall"
-        ]
+        ],
+        "non_ascii_is_tool_shaped": true
       },
       "malformed": {
-        "description": "An entry is malformed, and refused, when it is not an object, has no key named exactly type, has a type that is not a string, or has a type that does not match type_pattern (so a padded, capitalised, hyphenated or empty type is malformed). An entry with two keys that fold (key_fold) to one form, or with a key that folds to type but is not spelled type, is malformed too.",
+        "description": "An entry is malformed, and refused, when it is not an object, has no key named exactly type, has a type that is not a string, or has a type that does not match type_pattern (so a padded, capitalised, hyphenated or empty type is malformed). It is malformed too when one of its keys, or its type, holds a character outside printable_ascii; when two of its keys fold (key_fold) to one form; or when a key folds to one of structural_keys without being spelled so. Keys are the entry's own; keys inside its values are not. These rules apply to every entry of the field, whether or not it would be sent. Folds are defined in folds.",
         "type_key": "type",
         "type_pattern": "^[a-z][a-z0-9_]*$",
         "key_fold": [
-          "NFKC",
-          "lowercase"
-        ]
+          "ascii_lowercase"
+        ],
+        "structural_keys": [
+          "id",
+          "call_id",
+          "type",
+          "input",
+          "arguments",
+          "name",
+          "tool_use_id",
+          "content",
+          "output",
+          "role"
+        ],
+        "keys_and_type_printable_ascii": true,
+        "applies_to_every_entry": true
       }
     },
     "openai_responses": {
@@ -797,12 +808,25 @@
         "patterns": []
       },
       "malformed": {
-        "description": "An entry is malformed, and refused, when it is not an object, has no key named exactly type, or has a type that is not a string. An entry with two keys that fold (key_fold) to one form, or with a key that folds to type but is not spelled type, is malformed too. A string type that is not exactly a listed kind (padded, capitalised, hyphenated, empty) is an unknown kind.",
+        "description": "An entry is malformed, and refused, when it is not an object, has no key named exactly type, or has a type that is not a string. It is malformed too when one of its keys, or its type, holds a character outside printable_ascii; when two of its keys fold (key_fold) to one form; or when a key folds to one of structural_keys without being spelled so. Keys are the entry's own; keys inside its values are not. These rules apply to every entry of the field, whether or not it would be sent. A printable ASCII string type that is not exactly a listed kind (padded, capitalised, hyphenated, empty) is an unknown kind. Folds are defined in folds.",
         "type_key": "type",
         "key_fold": [
-          "NFKC",
-          "lowercase"
-        ]
+          "ascii_lowercase"
+        ],
+        "structural_keys": [
+          "id",
+          "call_id",
+          "type",
+          "input",
+          "arguments",
+          "name",
+          "tool_use_id",
+          "content",
+          "output",
+          "role"
+        ],
+        "keys_and_type_printable_ascii": true,
+        "applies_to_every_entry": true
       }
     }
   },
@@ -867,7 +891,7 @@
         "Tool_Use_Id": "toolu_1",
         "content": "r"
       },
-      "expected": "unknown_refused"
+      "expected": "malformed_refused"
     },
     {
       "provider": "anthropic",
@@ -896,7 +920,7 @@
         "ID": "x_1",
         "Name": "lookup"
       },
-      "expected": "unknown_refused"
+      "expected": "malformed_refused"
     },
     {
       "provider": "anthropic",
@@ -1269,6 +1293,282 @@
         "content": []
       },
       "expected": "malformed_refused"
+    },
+    {
+      "provider": "anthropic",
+      "item": {
+        "type": "text",
+        "text": "a",
+        "ключ": "v"
+      },
+      "expected": "malformed_refused"
+    },
+    {
+      "provider": "anthropic",
+      "item": {
+        "type": "text",
+        "text": "a",
+        "café": "v"
+      },
+      "expected": "malformed_refused"
+    },
+    {
+      "provider": "anthropic",
+      "item": {
+        "type": "tëxt",
+        "text": "a"
+      },
+      "expected": "malformed_refused"
+    },
+    {
+      "provider": "anthropic",
+      "item": {
+        "type": "ｔｏｏｌ_ｕｓｅ",
+        "id": "toolu_1",
+        "name": "lookup",
+        "input": {}
+      },
+      "expected": "malformed_refused"
+    },
+    {
+      "provider": "anthropic",
+      "item": {
+        "type": "tоol_use",
+        "id": "toolu_1",
+        "name": "lookup",
+        "input": {}
+      },
+      "expected": "malformed_refused"
+    },
+    {
+      "provider": "anthropic",
+      "item": {
+        "type": "later_answer",
+        "tоol_use_id": "toolu_1",
+        "content": "r"
+      },
+      "expected": "malformed_refused"
+    },
+    {
+      "provider": "anthropic",
+      "item": {
+        "type": "later_answer",
+        "ｔｏｏｌ_ｕｓｅ_ｉｄ": "toolu_1",
+        "content": "r"
+      },
+      "expected": "malformed_refused"
+    },
+    {
+      "provider": "anthropic",
+      "item": {
+        "type": "text",
+        "text": "a",
+        "na\u0007me": "x"
+      },
+      "expected": "malformed_refused"
+    },
+    {
+      "provider": "anthropic",
+      "item": {
+        "type": "text",
+        "te\u0000xt": "a"
+      },
+      "expected": "malformed_refused"
+    },
+    {
+      "provider": "anthropic",
+      "item": {
+        "type": "text\t",
+        "text": "a"
+      },
+      "expected": "malformed_refused"
+    },
+    {
+      "provider": "anthropic",
+      "item": {
+        "type": "text",
+        "text": "a"
+      },
+      "expected": "malformed_refused"
+    },
+    {
+      "provider": "anthropic",
+      "item": {
+        "type": "text",
+        "text": "a",
+        "ID": "x"
+      },
+      "expected": "malformed_refused"
+    },
+    {
+      "provider": "anthropic",
+      "item": {
+        "type": "later_note",
+        "Content": "x"
+      },
+      "expected": "malformed_refused"
+    },
+    {
+      "provider": "anthropic",
+      "item": {
+        "type": "later_wrapper",
+        "content": [
+          {
+            "tоol_use_id": "toolu_1"
+          }
+        ]
+      },
+      "expected": "unknown_refused"
+    },
+    {
+      "provider": "anthropic",
+      "item": {
+        "type": "later_wrapper",
+        "content": [
+          {
+            "type": "ｔｏｏｌ_ｕｓｅ"
+          }
+        ]
+      },
+      "expected": "unknown_refused"
+    },
+    {
+      "provider": "anthropic",
+      "item": {
+        "type": "text",
+        "text": "héllo 日本 привет ｔｏｏｌ_ｕｓｅ"
+      },
+      "expected": "replayed"
+    },
+    {
+      "provider": "anthropic",
+      "item": {
+        "type": "tool_use",
+        "id": "toolu_n1",
+        "name": "búsqueda",
+        "input": {
+          "q": "日本",
+          "clé": "поиск"
+        }
+      },
+      "expected": "replayed"
+    },
+    {
+      "provider": "anthropic",
+      "item": {
+        "type": "thinking",
+        "thinking": "思考 tоol_use",
+        "signature": "s"
+      },
+      "expected": "replayed"
+    },
+    {
+      "provider": "openai_responses",
+      "item": {
+        "type": "message",
+        "role": "assistant",
+        "content": [
+          {
+            "type": "output_text",
+            "text": "a"
+          }
+        ],
+        "ключ": "v"
+      },
+      "expected": "malformed_refused"
+    },
+    {
+      "provider": "openai_responses",
+      "item": {
+        "type": "méssage",
+        "role": "assistant",
+        "content": []
+      },
+      "expected": "malformed_refused"
+    },
+    {
+      "provider": "openai_responses",
+      "item": {
+        "type": "ｆｕｎｃｔｉｏｎ_ｃａｌｌ",
+        "id": "fc_1",
+        "call_id": "call_1",
+        "name": "lookup",
+        "arguments": "{}"
+      },
+      "expected": "malformed_refused"
+    },
+    {
+      "provider": "openai_responses",
+      "item": {
+        "type": "function_call",
+        "id": "fc_1",
+        "cаll_id": "call_1",
+        "name": "lookup",
+        "arguments": "{}"
+      },
+      "expected": "malformed_refused"
+    },
+    {
+      "provider": "openai_responses",
+      "item": {
+        "type": "message",
+        "role": "assistant",
+        "content": [],
+        "ro\u0001le": "x"
+      },
+      "expected": "malformed_refused"
+    },
+    {
+      "provider": "openai_responses",
+      "item": {
+        "type": "message\u0000",
+        "role": "assistant",
+        "content": []
+      },
+      "expected": "malformed_refused"
+    },
+    {
+      "provider": "openai_responses",
+      "item": {
+        "type": "web_search_call",
+        "id": "ws_1",
+        "status": "completed",
+        "ID": "ws_2"
+      },
+      "expected": "malformed_refused"
+    },
+    {
+      "provider": "openai_responses",
+      "item": {
+        "type": "message",
+        "role": "assistant",
+        "content": [
+          {
+            "type": "output_text",
+            "text": "héllo 日本 ｆｕｎｃｔｉｏｎ_ｃａｌｌ"
+          }
+        ]
+      },
+      "expected": "replayed"
+    },
+    {
+      "provider": "openai_responses",
+      "item": {
+        "type": "function_call",
+        "id": "fc_n1",
+        "call_id": "call_n1",
+        "name": "búsqueda",
+        "arguments": "{\"q\":\"日本\",\"clé\":\"поиск\"}"
+      },
+      "expected": "replayed"
     }
-  ]
+  ],
+  "folds": {
+    "ascii_lowercase": "Each character A-Z (U+0041..U+005A) becomes a-z (U+0061..U+007A); every other character is unchanged. No Unicode normalisation or case mapping is applied.",
+    "remove characters outside a-z and 0-9": "After the folds before it, every character that is not a-z or 0-9 is removed."
+  },
+  "printable_ascii": {
+    "from": "U+0020",
+    "to": "U+007E"
+  }
 }

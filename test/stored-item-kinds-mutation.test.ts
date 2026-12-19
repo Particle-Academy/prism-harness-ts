@@ -65,7 +65,7 @@ describe('a classification copy that is not the canonical bytes', () => {
   });
 
   it('a copy changed by one byte refuses every stored entry, the provider-run item included', async () => {
-    expect(await receive((text) => text.replace('"version": 1', '"version": 2'), [own, providerRun])).toEqual({ code: 'unreplayable_stored_content', ran: 0 });
+    expect(await receive((text) => text.replace('"version": 2', '"version": 3'), [own, providerRun])).toEqual({ code: 'unreplayable_stored_content', ran: 0 });
   });
 
   it('a missing copy refuses every stored entry', async () => {

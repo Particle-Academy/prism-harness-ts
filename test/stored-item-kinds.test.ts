@@ -22,7 +22,9 @@ import {
 // request hands the client. Offline; every store is in memory.
 
 /** The sha256 of the canonical file; every copy must have these bytes. */
-const CANONICAL_SHA256 = 'f25e752e4ce283c0d38fe2d0b4e44f1e45fd3ee488f780e3be0052778418cf60';
+const CANONICAL_SHA256 = 'c729ac8f4df4fd48eecbace63155ca07b1718660746055e943760a2ecd7d2d40';
+/** The first published classification, which folded keys by Unicode compatibility form; never this copy. */
+const SUPERSEDED_SHA256 = 'f25e752e4ce283c0d38fe2d0b4e44f1e45fd3ee488f780e3be0052778418cf60';
 const bytes = readFileSync(new URL('../stored-item-kinds.json', import.meta.url));
 
 type Provider = 'anthropic' | 'openai_responses';
@@ -45,14 +47,17 @@ class Recording extends MemorySessionStore {
   }
 }
 
-const modes = new ModeRegistry({ default: 'open', modes: { open: { system_prompt: 'Go.', tools: ['lookup'], max_steps: 4 } } });
+// The tool names the file's examples and vectors call (values are never folded, so a name may be any text).
+const TOOL_NAMES = ['lookup', 'b\u00fasqueda'];
+const modes = new ModeRegistry({ default: 'open', modes: { open: { system_prompt: 'Go.', tools: TOOL_NAMES, max_steps: 4 } } });
 
 function rig(replies: LlmResponse[]): { send: (text: string) => Promise<unknown>; store: Recording; requests: LlmRequest[]; ran: string[] } {
   const store = new Recording();
   const harness = new PrismHarness({ drivers: { memory: () => new MemorySessionStore(), durable: () => store }, stores: { ephemeral: 'memory', durable: 'durable' } });
   const session = harness.for({ type: 'User', id: 1 }).session('kinds');
   const ran: string[] = [];
-  const tools = new ToolRegistry().register({ name: 'lookup', handle: (args: JsonObject) => { ran.push(JSON.stringify(args)); return 'ok'; } });
+  const tools = new ToolRegistry();
+  for (const name of TOOL_NAMES) tools.register({ name, handle: (args: JsonObject) => { ran.push(JSON.stringify(args)); return 'ok'; } });
   const requests: LlmRequest[] = [];
   const client = async (request: LlmRequest): Promise<LlmResponse> => {
     requests.push(request);
@@ -112,6 +117,7 @@ async function expectClass(provider: Provider, item: JsonValue, expected: string
 describe('the shared stored-item classification', () => {
   it('this copy has the canonical bytes', () => {
     expect(createHash('sha256').update(bytes).digest('hex')).toBe(CANONICAL_SHA256);
+    expect(createHash('sha256').update(bytes).digest('hex')).not.toBe(SUPERSEDED_SHA256);
   });
 
   it('names only its own classes', () => {
@@ -127,5 +133,27 @@ describe('the shared stored-item classification', () => {
 
   it.each(classification.vectors.map((vector, index) => [index, vector.provider, JSON.stringify(vector.item), vector] as const))('vector %i (%s) %s, received from a provider, is handled as its expected class', async (_index, provider, _item, vector) => {
     await expectClass(provider, vector.item, vector.expected);
+  });
+});
+
+// Cases beside the shared file's own vectors, each pinning one rule of the
+// file where a looser reading would pass every vector: keys outside printable
+// ASCII are refused, a provider-run shell call needs a call id, and
+// `execution` is compared exactly.
+describe('the shared classification, read exactly', () => {
+  const container = { type: 'container_reference', container_id: 'cntr_1' };
+  it.each([
+    ['anthropic', { type: 'later_answer', '\uFF54\uFF4F\uFF4F\uFF4C_\uFF55\uFF53\uFF45_\uFF49\uFF44': 'toolu_1', content: 'r' }, 'malformed_refused'],
+    ['anthropic', { type: 'later_invocation', '\uFF49\uFF44': 'x_1', name: 'lookup' }, 'malformed_refused'],
+    // Nested, where the entry's own keys are not read as malformed: outside printable ASCII is tool-shaped.
+    ['anthropic', { type: 'later_wrapper', content: [{ '\uFF49\uFF44': 'x_1', name: 'lookup' }] }, 'unknown_refused'],
+    ['anthropic', { type: 'later_wrapper', content: [{ label: 'caf\u00e9' }] }, 'replayed'],
+    ['openai_responses', { type: 'shell_call', id: 'sh_3', call_id: '', environment: container, action: { commands: ['ls'] } }, 'client_refused'],
+    ['openai_responses', { type: 'shell_call', id: 'sh_4', environment: container, action: { commands: ['ls'] } }, 'client_refused'],
+    ['openai_responses', { type: 'tool_search_call', id: 'ts_1', execution: 'Server' }, 'client_refused'],
+    ['openai_responses', { type: 'tool_search_call', id: 'ts_2', execution: ' server' }, 'client_refused'],
+    ['openai_responses', { type: 'tool_search_call', id: 'ts_3', execution: 'server' }, 'provider_run_not_sent'],
+  ] as [Provider, JsonValue, string][])('%s %j is handled as %s', async (provider, item, expected) => {
+    await expectClass(provider, item, expected);
   });
 });
