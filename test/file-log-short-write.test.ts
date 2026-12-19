@@ -1,0 +1,46 @@
+import { mkdtempSync, readFileSync, readdirSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, expect, it, vi } from 'vitest';
+
+// A write may take fewer bytes than it was given. The log must hold every
+// entry appended, or the append must fail: never a batch cut short in silence.
+
+let shortWrites = 0;
+vi.mock('node:fs/promises', async (original) => {
+  const actual = await original<typeof import('node:fs/promises')>();
+  return {
+    ...actual,
+    open: async (...args: Parameters<typeof actual.open>) => {
+      const handle = await actual.open(...args);
+      const write = handle.write.bind(handle) as (...a: unknown[]) => Promise<{ bytesWritten: number }>;
+      (handle as unknown as { write: unknown }).write = async (data: unknown, ...rest: unknown[]) => {
+        if (shortWrites > 0) {
+          shortWrites--;
+          const bytes = typeof data === 'string' ? Buffer.from(data, (typeof rest[1] === 'string' ? rest[1] : 'utf8') as BufferEncoding) : Buffer.from(data as Uint8Array);
+          // Takes the bytes up to and including the first newline, as a short write can.
+          const cut = bytes.indexOf(0x0a) + 1;
+          return write(bytes.subarray(0, cut), 0, cut, typeof rest[0] === 'number' ? rest[0] : null);
+        }
+        return write(data, ...rest);
+      };
+      return handle;
+    },
+  };
+});
+
+const { FileSessionStore } = await import('../src/index.js');
+
+describe('a short write to the log', () => {
+  it('every entry of the batch is in the log afterwards', async () => {
+    const dir = mkdtempSync(join(process.env.TMP ?? tmpdir(), 'short-'));
+    const store = new FileSessionStore(dir);
+    await store.appendLog('k', [{ position: 1, message: { type: 'user', content: 'one' } }]);
+    shortWrites = 1;
+    await store.appendLog('k', [{ position: 2, message: { type: 'user', content: 'two' } }, { position: 3, message: { type: 'user', content: 'three' } }]);
+    const file = join(dir, readdirSync(dir).find((name) => name.endsWith('.jsonl'))!);
+    const lines = readFileSync(file, 'utf8').split('\n').filter((line) => line !== '').map((line) => (JSON.parse(line) as { position: number }).position);
+    expect(lines).toEqual([1, 2, 3]);
+    expect(((await store.readLog('k')) ?? []).map((entry) => entry.position)).toEqual([1, 2, 3]);
+  });
+});

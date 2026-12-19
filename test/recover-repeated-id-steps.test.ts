@@ -230,14 +230,18 @@ describe('recovery: the wider predicate, the stored-content check, and an older 
     expect(appended[0]).toEqual({
       type: 'tool_result',
       tool_results: [{ tool_call_id: 'old_1', tool_name: 'lookup', args: { q: 'old' }, result: 'Tool call was not run because a later step replaced it', tool_call_result_id: null, artifacts: [] }],
-      tool_approval_responses: [],
+      tool_approval_responses: [{ approval_id: 'apr_old', approved: false, reason: 'Tool call was not run because a later step replaced it' }],
       harness_replaced_step: { position: 2 },
     });
     expect((appended[1]!.unreplayable as JsonObject).position).toBe(3);
-    await recordApproval(r.session, 'apr_old', true).catch(() => undefined);
+    const stored = r.bytes();
+    const decision = await recordApproval(r.session, 'apr_old', true).then(() => null, (e: unknown) => (e as { code?: string }).code);
+    expect(decision).toBe('approval_not_pending');
+    expect(r.bytes()).toBe(stored);
     await r.agent.send(r.session, '');
     await r.agent.send(r.session, 'next');
     expect(r.ran).toEqual([]);
+    for (const request of r.requests) expect(JSON.stringify(request)).not.toContain('"approved":true');
   });
 });
 
@@ -325,6 +329,83 @@ describe('the recovery row is honoured only where the harness wrote it for a fla
   });
 });
 
+describe('a legacy host row carrying a recovery key is read as the ordinary row it is', () => {
+  const parked = [{ type: 'user', content: 'a' }, assistant([{ id: 'c1', q: '1' }], [['apr_1', 'c1']])];
+
+  it('a denial on a host row with host metadata in the harness key stands: a later approval is refused and nothing runs', async () => {
+    const r = rig(null);
+    await appendRaw(r, [...parked, {
+      type: 'tool_result', tool_results: [], tool_approval_responses: [{ approval_id: 'apr_1', approved: false, reason: 'No.' }], harness: 'host-metadata',
+    }], false);
+    const decision = await recordApproval(r.session, 'apr_1', true).then(() => null, (e: unknown) => (e as { code?: string }).code);
+    expect(decision).toBe('approval_not_pending');
+    await r.agent.send(r.session, '');
+    await r.agent.send(r.session, 'next');
+    expect(r.ran).toEqual([]);
+  });
+
+  it('a result a host recorded on such a row answers its call: the call is not run again', async () => {
+    const r = rig(null);
+    await appendRaw(r, [...parked, {
+      type: 'tool_result',
+      tool_results: [{ tool_call_id: 'c1', tool_name: 'lookup', args: { q: '1' }, result: 'host ran it', tool_call_result_id: null, artifacts: [] }],
+      tool_approval_responses: [{ approval_id: 'apr_1', approved: true }],
+      harness: 'host-metadata',
+    }], false);
+    await r.agent.send(r.session, '');
+    await r.agent.send(r.session, 'next');
+    expect(r.ran).toEqual([]);
+    const sent = JSON.stringify(r.requests.at(-1));
+    expect(sent).toContain('host ran it');
+    expect(sent.split('host ran it')).toHaveLength(2);
+  });
+
+  // No reader drops a row the honouring check did not honour: every
+  // recovery-shaped row below is honoured by nothing (no flagged step, or no
+  // harness origin), so its result reaches the wire and its call never runs.
+  const shapes: [string, JsonObject, boolean][] = [
+    ['harness metadata', { harness: 'host-metadata' }, false],
+    ['harness: false', { harness: false }, false],
+    ['harness: true with no harness origin', { harness: true }, false],
+    ['an unreplayable claim on the unflagged step', { unreplayable: { reason: 'repeated_call_id', recovered_at: '2026-12-01T00:00:00.000000Z', position: 2 } }, false],
+    ['a recovery_denial note', { recovery_denial: { code: 'recovered_unreplayable' } }, false],
+    ['every recovery key, harness origin, claiming the unflagged step', {
+      harness_answers_step: { position: 2 }, recovery_denial: { code: 'recovered_unreplayable' },
+      unreplayable: { reason: 'repeated_call_id', recovered_at: '2026-12-01T00:00:00.000000Z', position: 2 }, harness: true,
+    }, true],
+  ];
+  for (const [name, keys, origin] of shapes) {
+    it(`a result row carrying ${name} that nothing honours is read and sent as the row it is`, async () => {
+      const r = rig(null);
+      await appendRaw(r, parked, false);
+      await appendRaw(r, [{
+        type: 'tool_result',
+        tool_results: [{ tool_call_id: 'c1', tool_name: 'lookup', args: { q: '1' }, result: 'answered elsewhere', tool_call_result_id: null, artifacts: [] }],
+        tool_approval_responses: [{ approval_id: 'apr_1', approved: true }],
+        ...keys,
+      }], origin);
+      await r.agent.send(r.session, '');
+      await r.agent.send(r.session, 'next');
+      expect(r.ran).toEqual([]);
+      expect(JSON.stringify(r.requests.at(-1)).split('answered elsewhere')).toHaveLength(2);
+      expect(recoveryEvents(r).filter((event) => event.type === 'recovery_row_ignored')).toContainEqual(expect.objectContaining({ position: 3 }));
+    });
+  }
+
+  for (const key of ['unreplayable', 'recovery_denial'] as const) {
+    it(`a host denial row carrying ${key} that claims no flagged step keeps its denial`, async () => {
+      const r = rig(null);
+      await appendRaw(r, [...parked, {
+        type: 'tool_result', tool_results: [], tool_approval_responses: [{ approval_id: 'apr_1', approved: false, reason: 'No.' }], [key]: { note: 'host' },
+      }], false);
+      const decision = await recordApproval(r.session, 'apr_1', true).then(() => null, (e: unknown) => (e as { code?: string }).code);
+      expect(decision).toBe('approval_not_pending');
+      await r.agent.send(r.session, '');
+      expect(r.ran).toEqual([]);
+    });
+  }
+});
+
 describe('recovery answers a call that may have run as interrupted, never as not run', () => {
   it('a started call with no result reads interrupted with prior_run_unconfirmed and its approval gets no denial; the other closes as not run', async () => {
     const { startedRow } = await import('../src/thread-rows.js');
@@ -344,6 +425,26 @@ describe('recovery answers a call that may have run as interrupted, never as not
       { tool_call_id: 'dup', tool_name: 'lookup', args: { q: '2' }, result: REPEATED_REASON, tool_call_result_id: null, artifacts: [], code: 'recovered_unreplayable' },
     ]);
     expect(payload.tool_approval_responses).toEqual([{ approval_id: 'apr_2', approved: false, reason: REPEATED_REASON, code: 'recovered_unreplayable' }]);
+  });
+
+  it('calls sharing an id that fewer approval requests name than there are calls read interrupted with prior_run_unconfirmed: which of them was asked cannot be told', async () => {
+    const r = rig(null);
+    await appendRaw(r, [{ type: 'user', content: 'a' }, {
+      ...assistant([{ id: 'x', q: '1' }, { id: 'x', q: '2' }], [['apr_1', 'x']]),
+      tool_calls: [
+        { id: 'x', name: 'lookup', arguments: { q: '1' }, result_id: null, reasoning_id: null, reasoning_summary: null },
+        { id: 'x', name: 'free', arguments: { q: '2' }, result_id: null, reasoning_id: null, reasoning_summary: null },
+      ],
+    }], true);
+    await r.agent.recoverRepeatedIdSteps(r.session);
+    const payload = r.lines().at(-1)!.message as JsonObject;
+    expect((payload.tool_results as JsonObject[]).map((entry) => [entry.tool_name, entry.result, entry.code])).toEqual([
+      ['lookup', 'Tool call was interrupted, it may have run', 'prior_run_unconfirmed'],
+      ['free', 'Tool call was interrupted, it may have run', 'prior_run_unconfirmed'],
+    ]);
+    expect(payload.tool_approval_responses).toEqual([]);
+    const decision = await recordApproval(r.session, 'apr_1', true).then(() => null, (e: unknown) => (e as { code?: string }).code);
+    expect(decision).toBe('approval_not_pending');
   });
 
   it('an ungated call of a marked step with no result reads interrupted with prior_run_unconfirmed', async () => {
