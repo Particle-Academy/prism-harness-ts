@@ -1,0 +1,162 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  AgentRuntime,
+  HarnessError,
+  MemorySessionStore,
+  ModeRegistry,
+  PrismHarness,
+  ToolRegistry,
+  type JsonObject,
+  type LlmRequest,
+  type LlmResponse,
+  type LlmToolCall,
+  type Session,
+} from '../src/index.js';
+
+// A response whose tool calls repeat an id within the step (an id, the empty
+// id included, or a non-null resultId) is refused when the harness receives
+// it: before anything of the step is stored and before any tool runs, gated or
+// not. The checks read only what was stored (every byte a store was handed)
+// and what ran. Offline; every store is in memory.
+
+const network = vi.fn(() => { throw new Error('A test tried to use the network.'); });
+beforeEach(() => { vi.stubGlobal('fetch', network); });
+afterEach(() => { expect(network).not.toHaveBeenCalled(); vi.unstubAllGlobals(); });
+
+/** A durable store that keeps every payload it was handed, as bytes. */
+class Recording extends MemorySessionStore {
+  readonly writes: string[] = [];
+  override durability(): 'durable' { return 'durable'; }
+  override async put(key: string, payload: JsonObject, ttl: number | null = null): Promise<void> {
+    this.writes.push(JSON.stringify(payload));
+    await super.put(key, payload, ttl);
+  }
+}
+
+const modes = new ModeRegistry({
+  default: 'guarded',
+  modes: { guarded: { system_prompt: 'Careful.', tools: ['echo', 'free'], max_steps: 6, requires_approval: ['echo'] } },
+});
+
+interface Rig {
+  session: Session;
+  agent: AgentRuntime;
+  store: Recording;
+  requests: LlmRequest[];
+  ran: string[];
+}
+
+function rig(replies: LlmResponse[]): Rig {
+  const store = new Recording();
+  const harness = new PrismHarness({
+    drivers: { memory: () => new MemorySessionStore(), durable: () => store },
+    stores: { ephemeral: 'memory', durable: 'durable' },
+  });
+  const session = harness.for({ type: 'User', id: 1 }).session('receipt');
+  const ran: string[] = [];
+  const tools = new ToolRegistry()
+    .register({ name: 'echo', handle: (args: JsonObject) => { ran.push(`echo:${String(args.n)}`); return 'ok'; } })
+    .register({ name: 'free', handle: (args: JsonObject) => { ran.push(`free:${String(args.n)}`); return 'free ok'; } });
+  const requests: LlmRequest[] = [];
+  const client = async (request: LlmRequest): Promise<LlmResponse> => {
+    requests.push(request);
+    return replies[requests.length - 1] ?? { text: 'done', finishReason: 'stop' };
+  };
+
+  return { session, agent: new AgentRuntime({ client, modes, tools }), store, requests, ran };
+}
+
+const call = (name: string, id: string, n: number, resultId?: string): LlmToolCall =>
+  ({ id, name, arguments: { n }, ...(resultId === undefined ? {} : { resultId }) });
+const step = (calls: LlmToolCall[]): LlmResponse => ({ text: '', finishReason: 'tool_calls', toolCalls: calls });
+
+async function refusal(work: Promise<unknown>): Promise<unknown> {
+  try { await work; } catch (error) { return error; }
+  return null;
+}
+
+/** Every stored row in the thread, from the bytes the store holds now. */
+function storedRows(store: Recording): JsonObject[] {
+  const last = store.writes.filter((bytes) => bytes.includes('"messages"')).at(-1);
+  if (last === undefined) return [];
+  const messages = (JSON.parse(last) as { messages?: JsonObject[] }).messages ?? [];
+  return messages.map((entry) => entry.message as JsonObject);
+}
+
+const repeated: [string, LlmToolCall[]][] = [
+  ['two gated calls sharing an id', [call('echo', 'c1', 1), call('echo', 'c1', 2)]],
+  ['two gated calls sharing the empty id', [call('echo', '', 1), call('echo', '', 2)]],
+  ['two ungated calls sharing the empty id', [call('free', '', 1), call('free', '', 2)]],
+  ['an ungated and a gated call sharing an id', [call('free', 'dup', 1), call('echo', 'dup', 2)]],
+  ['two ungated calls sharing an id', [call('free', 'dup', 1), call('free', 'dup', 2)]],
+  ['two calls sharing a result id under distinct ids', [call('free', 'fc_1', 1, 'call_1'), call('echo', 'fc_2', 2, 'call_1')]],
+  ['two calls sharing an id under distinct result ids', [call('free', 'fc_1', 1, 'call_1'), call('free', 'fc_1', 2, 'call_2')]],
+];
+
+describe('a response whose calls repeat an id is refused at receipt', () => {
+  const entries: [string, (r: Rig) => Promise<unknown>][] = [
+    ['send', (r) => r.agent.send(r.session, 'Weather?')],
+    ['sendStructured', (r) => r.agent.sendStructured(r.session, 'Weather?', { type: 'object' })],
+  ];
+
+  for (const [entry, start] of entries) {
+    for (const [name, calls] of repeated) {
+      it(`${entry}, ${name}: duplicate_tool_call_id, no tool runs, no step or result is stored, and the next send works`, async () => {
+        const r = rig([step(calls)]);
+
+        const error = await refusal(start(r));
+        expect(error).toBeInstanceOf(HarnessError);
+        expect((error as HarnessError).code).toBe('duplicate_tool_call_id');
+        expect(r.ran).toEqual([]);
+
+        // Stored bytes: no assistant row, no tool result row, ever written.
+        for (const bytes of r.store.writes) {
+          expect(bytes).not.toContain('"type":"assistant"');
+          expect(bytes).not.toContain('"type":"tool_result"');
+        }
+        expect(storedRows(r.store).map((row) => row.type)).toEqual(['user']);
+
+        const next = await r.agent.send(r.session, 'Again?');
+        expect(next.finishReason).toBe('stop');
+        expect(next.text).toBe('done');
+        const sent = JSON.stringify(r.requests.at(-1)!.messages);
+        expect(sent).not.toContain('tool_calls":[{');
+        expect(sent).toContain('Again?');
+        expect(r.ran).toEqual([]);
+      });
+    }
+  }
+
+  it('a later step of the turn that repeats an id is refused: the earlier step stays, nothing of the later one is stored', async () => {
+    const r = rig([step([call('free', 'a1', 1)]), step([call('free', 'b1', 2), call('free', 'b1', 3)])]);
+
+    const error = await refusal(r.agent.send(r.session, 'Go'));
+    expect((error as HarnessError).code).toBe('duplicate_tool_call_id');
+    expect(r.ran).toEqual(['free:1']);
+    const rows = storedRows(r.store);
+    expect(rows.map((row) => row.type)).toEqual(['user', 'assistant', 'tool_result']);
+    expect(JSON.stringify(rows)).not.toContain('"b1"');
+  });
+});
+
+describe('control: distinct ids are received as before', () => {
+  it('distinct ids and distinct result ids run and are stored', async () => {
+    const r = rig([step([call('free', 'fc_1', 1, 'call_1'), call('free', 'fc_2', 2, 'call_2')])]);
+    const done = await r.agent.send(r.session, 'Go');
+    expect(done.finishReason).toBe('stop');
+    expect(r.ran).toEqual(['free:1', 'free:2']);
+  });
+
+  it("one call's id equal to another call's result id is not a repeat", async () => {
+    const r = rig([step([call('free', 'x', 1, 'y'), call('free', 'y', 2, 'z')])]);
+    const done = await r.agent.send(r.session, 'Go');
+    expect(done.finishReason).toBe('stop');
+    expect(r.ran).toEqual(['free:1', 'free:2']);
+  });
+
+  it('two calls with a null result id and distinct ids are not a repeat', async () => {
+    const r = rig([step([call('free', 'p', 1), call('free', 'q', 2)])]);
+    expect((await r.agent.send(r.session, 'Go')).finishReason).toBe('stop');
+    expect(r.ran).toEqual(['free:1', 'free:2']);
+  });
+});
