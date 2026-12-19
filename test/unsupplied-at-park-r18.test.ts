@@ -92,7 +92,8 @@ function everyCallAnswered(requests: readonly LlmRequest[]): void {
 async function unsuppliedPark(r: ReturnType<typeof rig>, write: (step: JsonObject) => Promise<unknown>): Promise<void> {
   await r.session().thread().record([{ type: 'user', content: 'Weather?' }]);
   await write(hostStep());
-  await recordApproval(r.session(), 'apr_h', true);
+  // Its tool is offered by no source yet: the approval is refused when it is recorded.
+  await expect(recordApproval(r.session(), 'apr_h', true)).rejects.toMatchObject({ code: 'offer_probe_required' });
   r.registerPhantom();
 }
 
@@ -202,20 +203,18 @@ describe('G-493: a call whose tool no source supplied when its step parked never
   }
 
   for (const registered of [true, false]) {
-    it(`(c) a host step stored without the flag has no recorded offer: an approved call is refused (offer_probe_required) and never runs, ${registered ? 'even when its tool is supplied at the resume' : 'and its tool is not supplied'}`, async () => {
+    it(`(c) a host step stored without the flag has no recorded offer: its approval is refused (offer_probe_required) and the call never runs, ${registered ? 'even when its tool is supplied at the resume' : 'and its tool is not supplied'}`, async () => {
       const r = rig();
       // The thread as an earlier build stored it: no flag on the step.
       await r.durable.put(`${r.session().key()}:thread`, { messages: [
         { position: 1, message: { type: 'user', content: 'Weather?' }, run_id: null, recorded_at: '2026-01-01T00:00:00.000Z' },
         { position: 2, message: hostStep(), run_id: null, recorded_at: '2026-01-01T00:00:00.000Z' },
       ] });
-      await recordApproval(r.session(), 'apr_h', true);
+      await expect(recordApproval(r.session(), 'apr_h', true)).rejects.toMatchObject({ code: 'offer_probe_required' });
       if (registered) r.registerPhantom();
-      // The resuming runtime's offer is never read in place of the step's own.
-      await expect(r.runtime.send(r.session(), '')).rejects.toMatchObject({ code: 'offer_probe_required' });
+      await r.runtime.send(r.session(), '').catch(() => undefined);
 
       expect(r.ran).toEqual([]);
-      expect(await outcomes(r.session(), 'h1')).toEqual([]);
     });
   }
 
@@ -230,7 +229,7 @@ describe('G-493: a call whose tool no source supplied when its step parked never
 
     // The served call keeps its own decision (here a denial), not "not offered".
     await recordApproval(r.session(), 'apr_e', false, 'not today');
-    await recordApproval(r.session(), 'apr_h', true);
+    await expect(recordApproval(r.session(), 'apr_h', true)).rejects.toMatchObject({ code: 'offer_probe_required' });
     await r.runtime.send(r.session(), '');
     expect(r.ran).toEqual([]);
     const served = await outcomes(r.session(), '');

@@ -321,7 +321,7 @@ describe('a child a released version parked (item 3)', () => {
   it('fails closed on the approval: nothing runs, no model step', async () => {
     // v0.11.2 wrote no entry `harness` flag, so its parked row is read as a
     // host's, with no record of the tools offered at the park: an approved
-    // call refuses (offer_probe_required, G-493) before anything runs.
+    // call refuses (offer_probe_required) before anything runs.
     const r = await released();
     const child = r.child('worker');
     const [id] = await r.pending(child);

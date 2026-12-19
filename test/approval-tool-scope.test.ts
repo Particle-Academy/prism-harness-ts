@@ -73,7 +73,14 @@ async function exercise(options: {
       expect(fresh).not.toBe(session); expect(fresh.key()).toBe(session.key());
       ceiling = options.ceilingAfter ?? ceiling;
       late = options.lateAfter ?? false;
-      await recordApproval(fresh, pendingId!, options.decision);
+      if (options.seed !== undefined && 'scope' in options.seed) {
+        // The seeded run keeps no park record, so the decision API refuses an
+        // approval of its step (offer_probe_required): the decision is written
+        // as that run's own row, as the run would have.
+        await recordingInRunLeased(fresh, 'seed-run', () => fresh.thread().record([{type: 'tool_result', tool_results: [], tool_approval_responses: [{approval_id: pendingId!, approved: options.decision!, reason: null}]}], 'seed-run'));
+      } else {
+        await recordApproval(fresh, pendingId!, options.decision);
+      }
       if (options.refreshBeforeLock) {
         const nativeLock: typeof fresh.lock = fresh.lock.bind(fresh);
         let scheduled = false;

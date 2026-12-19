@@ -7,7 +7,7 @@ import { pendingApprovalIds } from '../src/thread-rows.js';
 
 // An approval is checked against the offer its step was parked with when it
 // is recorded: an approval whose step's offer no longer matches is refused
-// (offer_probe_required) and nothing is stored. A denial is always recorded.
+// (offer_probe_required) and nothing is recorded. A denial is always recorded.
 // The check made when the run resumes stands on its own as well. Entered at
 // each public decision seam. Oracle: what the thread and the store hold, and
 // which handlers ran. Offline.
@@ -68,10 +68,10 @@ async function world() {
     for (const entry of Object.values(runs)) edit(entry);
     await durable.put(key, stored);
   };
-  /** What a refused decision must leave as it was: the thread and the session's write fence. */
+  /** What a refused decision must leave as it was: the thread and the run records. */
   const stored = async (): Promise<string> => JSON.stringify([
     await durable.get(`${session().key()}:thread`),
-    await durable.get(`${session().key()}:write-fence`),
+    await durable.get(`${session().key()}:run-trees`),
   ]);
   const resume = async (): Promise<unknown> => runtime.send(session(), '').then(() => null, (error: unknown) => error);
 
@@ -103,7 +103,7 @@ const changes: Record<string, (w: World) => Promise<void>> = {
 describe('an approval is checked against its step\'s offer when it is recorded', () => {
   for (const [seam, decide] of Object.entries(seams)) {
     for (const [change, apply] of Object.entries(changes)) {
-      it(`${seam}: an approval is refused when ${change}, and nothing is stored`, async () => {
+      it(`${seam}: an approval is refused when ${change}, and nothing is recorded`, async () => {
         const w = await world();
         await apply(w);
         const before = await w.stored();
@@ -157,12 +157,14 @@ describe('the offer is checked again when the run resumes', () => {
     });
   }
 
-  it('an approval recorded before its offered tool names changed is refused at the resume', async () => {
-    const w = await world();
-    await seams.recordDecisions!(w, true);
-    await changes['its offered tool names changed']!(w);
+  for (const seam of ['recordDecisions', 'decide'] as const) {
+    it(`${seam}: an approval recorded before its offered tool names changed (its tool still named) is refused at the resume`, async () => {
+      const w = await world();
+      await seams[seam]!(w, true);
+      await changes['its offered tool names changed']!(w);
 
-    expect(await w.resume()).toMatchObject({ code: 'offer_probe_required', message: OFFER_UNVERIFIABLE });
-    expect(w.ran).toEqual({ alpha: 0, bravo: 0 });
-  });
+      expect(await w.resume()).toMatchObject({ code: 'offer_probe_required', message: OFFER_UNVERIFIABLE });
+      expect(w.ran).toEqual({ alpha: 0, bravo: 0 });
+    });
+  }
 });

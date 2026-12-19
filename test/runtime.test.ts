@@ -517,7 +517,7 @@ describe('approvals', () => {
     // 0.3.0 kept the request in its own row, keyed by the CALL id, and answered
     // it in a tool_approval_response row. Those rows carry no record of the
     // tools offered at the park, so an approved call refuses
-    // (offer_probe_required, G-493) before anything runs.
+    // (offer_probe_required) before anything runs.
     const session = await aSession('guarded');
     const counts: Record<string, number> = {};
 

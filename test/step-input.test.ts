@@ -753,7 +753,7 @@ describe('G-391.4 B: skills bring authorised tools mid-turn', () => {
   });
 });
 
-describe('G-391.4 B with the record of what a parked step was offered', () => {
+describe('skills bring authorised tools: the record of what a parked step was offered', () => {
   it('a gated held-back tool called before its skill was read is answered in the run as no tool found: no approval is asked, and it never runs', async () => {
     const w = world({ tools: ['search', 'weather', 'booking'], requiresApproval: ['booking'], skills: ['research', 'travel'] });
     w.calls(['booking', { query: 'Paris' }]);

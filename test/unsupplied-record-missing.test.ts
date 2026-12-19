@@ -64,7 +64,7 @@ describe('a parked step with no record of its unsupplied calls', () => {
   it('(a) a harness row whose record AND recorded offer are gone: the resume is refused, offer_probe_required, and X never runs', async () => {
     const r = rig();
     await r.R1.send(r.session(), 'go');
-    await r.editPark((row) => { delete row.harness_unsupplied; delete row.harness_tool_names; });
+    await r.editPark((row) => { delete row.harness_unsupplied; delete row.harness_tool_names; delete row.harness_park_mark; });
     await approveAll(r.session);
     await expect(r.R2.send(r.session(), '')).rejects.toMatchObject({
       code: 'offer_probe_required',
@@ -88,7 +88,7 @@ describe('a parked step with no record of its unsupplied calls', () => {
     const r = rig();
     await r.R1.send(r.session(), 'go');
     // An older build's row: the parking runtime's recorded offer, no record.
-    await r.editPark((row) => { delete row.harness_unsupplied; });
+    await r.editPark((row) => { delete row.harness_unsupplied; delete row.harness_park_mark; });
     await approveAll(r.session);
     // R2 offers X, but the recorded offer (echo) does not: X never runs.
     expect(await r.R2.send(r.session(), '').then(() => 'ok', errCode)).toBe('ok');
@@ -98,7 +98,7 @@ describe('a parked step with no record of its unsupplied calls', () => {
   it('control: a harness row with its recorded offer naming X, and no record, runs the approved call once', async () => {
     const r = rig();
     await r.R2.send(r.session(), 'go');
-    await r.editPark((row) => { delete row.harness_unsupplied; });
+    await r.editPark((row) => { delete row.harness_unsupplied; delete row.harness_park_mark; });
     await approveAll(r.session);
     expect(await r.R2.send(r.session(), '').then(() => 'ok', errCode)).toBe('ok');
     expect(r.ran).toEqual(['X']);
@@ -107,7 +107,7 @@ describe('a parked step with no record of its unsupplied calls', () => {
   it('a denial needs no offer: with no record and no recorded offer, a denied call is answered and the session goes on', async () => {
     const r = rig();
     await r.R1.send(r.session(), 'go');
-    await r.editPark((row) => { delete row.harness_unsupplied; delete row.harness_tool_names; });
+    await r.editPark((row) => { delete row.harness_unsupplied; delete row.harness_tool_names; delete row.harness_park_mark; });
     for (const id of pendingApprovalIds(await r.session().thread().readerRows())) await recordApproval(r.session(), id, false);
     expect(await r.R2.send(r.session(), '').then(() => 'ok', errCode)).toBe('ok');
     expect(r.ran).toEqual([]);

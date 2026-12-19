@@ -131,6 +131,14 @@ async function approveAll(session: () => Session): Promise<void> {
   for (const id of pendingApprovalIds(await session().thread().readerRows())) await recordApproval(session(), id, true);
 }
 
+/** Every pending approval is refused when it is recorded: its call's tool is not offered (offer_probe_required). */
+async function approvalsRefused(session: () => Session): Promise<void> {
+  const ids = pendingApprovalIds(await session().thread().readerRows());
+  expect(ids.length).toBeGreaterThan(0);
+  for (const id of ids) await expect(recordApproval(session(), id, true)).rejects.toMatchObject({ code: 'offer_probe_required' });
+  expect(pendingApprovalIds(await session().thread().readerRows())).toEqual(ids);
+}
+
 async function resumeAll(r: ReturnType<typeof runtimesRig>, order: ('R1' | 'R2')[]): Promise<void> {
   for (const who of order) {
     const rt = who === 'R1' ? r.R1 : r.R2;
@@ -141,29 +149,29 @@ async function resumeAll(r: ReturnType<typeof runtimesRig>, order: ('R1' | 'R2')
 
 describe('only the registered runtime answers what was offered', () => {
   for (const order of [['R1', 'R2'], ['R2', 'R1'], ['R2'], ['R1']] as ('R1' | 'R2')[][]) {
-    it(`R1 registered; R2 sends and parks on X; approved; resumed by ${order.join(' then ')}`, async () => {
+    it(`only the registered runtime's offer applies at park and resume (${order.join(', ')})`, async () => {
       const r = runtimesRig(true);
       await r.R2.send(r.session(), 'go');
-      await approveAll(r.session);
+      await approvalsRefused(r.session);
       await resumeAll(r, order);
       expect(r.ran.filter((x) => x === 'X')).toEqual([]);
     });
   }
 
-  it('R1 registered; R2 sends and parks on X; approved; a fresh send by R2 then R1', async () => {
+  it('only the registered runtime\'s offer applies at park and resume, after a fresh send', async () => {
     const r = runtimesRig(true);
     await r.R2.send(r.session(), 'go');
-    await approveAll(r.session);
+    await approvalsRefused(r.session);
     await r.R2.send(r.session(), 'fresh').catch(() => undefined);
     await r.R1.send(r.session(), 'fresh').catch(() => undefined);
     await r.R2.send(r.session(), '').catch(() => undefined);
     expect(r.ran.filter((x) => x === 'X')).toEqual([]);
   });
 
-  it('R1 registered; a host records the park; approved; resumed by R2 then R1', async () => {
+  it('only the registered runtime\'s offer applies to a host\'s park', async () => {
     const r = runtimesRig(true);
     await r.session().thread().record([{ type: 'user', content: 'q' }, { type: 'assistant', content: '', tool_calls: [{ id: 'cx', name: 'X', arguments: { a: 1 } }], tool_approval_requests: [{ approval_id: 'apr_x', tool_call_id: 'cx' }] }]);
-    await approveAll(r.session);
+    await approvalsRefused(r.session);
     await resumeAll(r, ['R2', 'R1']);
     expect(r.ran.filter((x) => x === 'X')).toEqual([]);
   });
@@ -220,7 +228,7 @@ describe('a host copy of an unsupplied call beside a new supplied call', () => {
     r.queue.push({ text: '', finishReason: 'tool_calls', toolCalls: [C0] });
     await r.runtime.send(r.session(), 'go');
     await r.session().thread().record([{ type: 'assistant', content: '', tool_calls: [{ ...C0 }, { id: 'c2', name: 'phantom', arguments: { v: 2 } }], tool_approval_requests: [{ approval_id: 'a2', tool_call_id: 'c2' }] }]);
-    await approveAll(r.session);
+    await approvalsRefused(r.session);
     r.register();
     await r.runtime.send(r.session(), '');
     await r.runtime.send(r.session(), 'next');

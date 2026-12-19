@@ -59,7 +59,7 @@ async function parked() {
 }
 
 describe('a decision is read once and checked against its own JSON form', () => {
-  it('fields that deny and a JSON form that approves: refused, nothing recorded, no handler, no event', async () => {
+  it('a decision must match its stored form: refused, nothing recorded, no handler, no event', async () => {
     const r = await parked();
     const decision = { approvalId: r.id, approved: false, toJSON: () => ({ approvalId: r.id, approved: true }) };
     expect(await recordDecisions(r.session(), [decision]).then(() => 'ok', errCode)).toBe('inconsistent_host_value');
@@ -68,7 +68,7 @@ describe('a decision is read once and checked against its own JSON form', () => 
     expect(r.ran).toEqual([]);
   });
 
-  it('an accessor that denies on its first read and approves after: refused, nothing recorded, no handler, no event', async () => {
+  it('a decision is read once (an accessor): refused, nothing recorded, no handler, no event', async () => {
     const r = await parked();
     let reads = 0;
     const decision = { approvalId: r.id } as ApprovalDecision;
@@ -79,7 +79,7 @@ describe('a decision is read once and checked against its own JSON form', () => 
     expect(r.ran).toEqual([]);
   });
 
-  it('a Proxy whose get trap flips: refused, nothing recorded, no handler, no event', async () => {
+  it('a decision is read once (a Proxy): refused, nothing recorded, no handler, no event', async () => {
     const r = await parked();
     let reads = 0;
     const decision = new Proxy({ approvalId: r.id, approved: false }, { get: (t, k) => (k === 'approved' ? reads++ > 0 : (t as Record<string | symbol, unknown>)[k]) });
