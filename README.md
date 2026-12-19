@@ -304,11 +304,13 @@ without a result ended the same way, any other as replaced. One
 `step_marked_unreplayable` event is emitted per step. A second call marks
 nothing. A stored step whose provider content (OpenAI `output_items`,
 Anthropic `content_blocks`) names a call that is not one of its own is refused
-at the next send with `unreplayable_stored_content` until recovery marks it; a
-response like that is refused the same way when it is received, before any
+at the next send with `unreplayable_stored_content` until recovery marks it, and
+so is an assistant row the harness stored with no tool calls whose content
+holds a tool item; a response like that is refused the same way when it is received, before any
 of its calls runs or anything of it is stored. A tool item is one of the
 step's calls only when it has the call's id and tool name, the call's
-arguments where it carries any, and the call's call id where both carry one;
+arguments as recorded where it carries any, and the call's pairing key where
+it carries a call id;
 each call stands for one item at most, and every tool_use block is checked,
 wherever it sits. Content that leaves calls out is the step's own. Provider
 text or reasoning a host writes into a row is not sent back as provider
