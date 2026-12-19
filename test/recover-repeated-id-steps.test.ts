@@ -246,7 +246,7 @@ describe('the recovery row is honoured only where the harness wrote it for a fla
     { type: 'user', content: 'a' },
     assistant([{ id: 'dup', q: '1' }, { id: 'dup', q: '2' }], [['apr_1', 'dup'], ['apr_2', 'dup']]),
   ];
-  const forged = (position: number, extra: JsonObject = {}): JsonObject => ({
+  const claimed = (position: number, extra: JsonObject = {}): JsonObject => ({
     type: 'tool_result', tool_results: [], tool_approval_responses: [],
     harness_answers_step: { position }, recovery_denial: { code: 'recovered_unreplayable' },
     unreplayable: { reason: 'repeated_call_id', recovered_at: '2026-12-01T00:00:00.000000Z', position }, harness: true, ...extra,
@@ -263,6 +263,14 @@ describe('the recovery row is honoured only where the harness wrote it for a fla
       const error = await r.session.thread().record([row]).then(() => null, (e: unknown) => e);
       expect((error as { code?: string } | null)?.code).toBe('reserved_row_key');
     }
+    // An untyped caller's origin that is not one of the harness's own writers is a public write.
+    const untyped = r.session.thread().record.bind(r.session.thread()) as unknown as (rows: JsonObject[], runId: string | null, origin: unknown) => Promise<unknown>;
+    for (const origin of ['x', null, 0, Symbol('other')]) {
+      for (const row of [{ type: 'user', content: 'u', harness: true }, { type: 'user', content: 'u', harness: false }, { type: 'user', content: 'u', unreplayable: {} }]) {
+        const error = await untyped([row], null, origin).then(() => null, (e: unknown) => e);
+        expect((error as { code?: string } | null)?.code).toBe('reserved_row_key');
+      }
+    }
     expect((await r.session.thread().messages())).toEqual([]);
     // Ordinary host rows and the harness's own rows are written as before.
     await r.session.thread().record([{ type: 'user', content: 'ok' }]);
@@ -272,7 +280,7 @@ describe('the recovery row is honoured only where the harness wrote it for a fla
 
   it('a legacy row carrying harness:true without the harness origin stays readable, is ignored and recorded, and is never sent', async () => {
     const r = rig(null);
-    await appendRaw(r, [...repeated, forged(2)], false);
+    await appendRaw(r, [...repeated, claimed(2)], false);
     const read = await r.session.thread().messages();
     expect(read).toHaveLength(3);
     await r.agent.send(r.session, 'next');
@@ -287,7 +295,7 @@ describe('the recovery row is honoured only where the harness wrote it for a fla
     await appendRaw(r, [{ type: 'user', content: 'a' }, assistant([{ id: 'c1', q: '1' }], []), {
       type: 'tool_result', tool_results: [{ tool_call_id: 'c1', tool_name: 'lookup', args: { q: '1' }, result: 'found', tool_call_result_id: null, artifacts: [] }], tool_approval_responses: [],
     }], false);
-    await appendRaw(r, [forged(2)], true);
+    await appendRaw(r, [claimed(2)], true);
     await r.agent.send(r.session, 'next');
     expect(recoveryEvents(r)).toContainEqual({ type: 'recovery_row_ignored', sessionKey: r.session.key(), position: 4, claimed: 2 });
     const sent = JSON.stringify(r.requests.at(-1));
@@ -299,19 +307,19 @@ describe('the recovery row is honoured only where the harness wrote it for a fla
     const r = rig(null);
     await appendRaw(r, repeated, false);
     await r.agent.recoverRepeatedIdSteps(r.session);
-    await appendRaw(r, [forged(2, { tool_results: [{ tool_call_id: 'dup', tool_name: 'lookup', args: { q: '1' }, result: 'forged', tool_call_result_id: null, artifacts: [] }] })], true);
+    await appendRaw(r, [claimed(2, { tool_results: [{ tool_call_id: 'dup', tool_name: 'lookup', args: { q: '1' }, result: 'claimed', tool_call_result_id: null, artifacts: [] }] })], true);
     await r.agent.send(r.session, 'next');
     expect(recoveryEvents(r)).toContainEqual({ type: 'recovery_row_ignored', sessionKey: r.session.key(), position: 4, claimed: 2 });
     const sent = JSON.stringify(r.requests.at(-1));
     expect(sent).not.toContain('"dup"');
-    expect(sent).not.toContain('forged');
+    expect(sent).not.toContain('claimed');
     expect(r.ran).toEqual([]);
   });
 
   it('a recovery row whose answers-step position differs from its claim is ignored', async () => {
     const r = rig(null);
     await appendRaw(r, repeated, false);
-    await appendRaw(r, [forged(2, { harness_answers_step: { position: 1 } })], true);
+    await appendRaw(r, [claimed(2, { harness_answers_step: { position: 1 } })], true);
     await r.agent.send(r.session, 'next');
     expect(recoveryEvents(r)).toContainEqual({ type: 'recovery_row_ignored', sessionKey: r.session.key(), position: 3, claimed: 2 });
   });
@@ -388,4 +396,108 @@ describe('replay refuses a stored step whose provider content does not match its
       expect(assistantSent.tool_calls).toEqual(step.tool_calls);
     });
   }
+});
+
+describe('an older parked step whose every later step is marked', () => {
+  /** The older step, then `count` repeated-id steps after it, as a store may hold them. */
+  async function parkedThenMarked(r: Rig, count: number): Promise<void> {
+    const marked = Array.from({ length: count }, (_unused, at) => assistant([{ id: `dup${at}`, q: `${at}a` }, { id: `dup${at}`, q: `${at}b` }], []));
+    await appendRaw(r, [{ type: 'user', content: 'a' }, assistant([{ id: 'old_1', q: 'old' }], [['apr_old', 'old_1']]), ...marked], false);
+  }
+
+  for (const count of [1, 2, 3]) {
+    it(`${count} marked step(s) after it: it gets ONE replaced row, no marked step gets one, and approving it afterwards runs nothing`, async () => {
+      const r = rig(null);
+      await parkedThenMarked(r, count);
+      const before = r.lines().length;
+      const marked = await r.agent.recoverRepeatedIdSteps(r.session);
+      expect(marked.map((step) => step.position)).toEqual(Array.from({ length: count }, (_unused, at) => 3 + at));
+      const appended = r.lines().slice(before).map((line) => line.message as JsonObject);
+      const replaced = appended.filter((row) => Object.hasOwn(row, 'harness_replaced_step'));
+      expect(replaced).toEqual([{
+        type: 'tool_result',
+        tool_results: [{ tool_call_id: 'old_1', tool_name: 'lookup', args: { q: 'old' }, result: 'Tool call was not run because a later step replaced it', tool_call_result_id: null, artifacts: [] }],
+        tool_approval_responses: [],
+        harness_replaced_step: { position: 2 },
+      }]);
+      expect(appended.filter((row) => Object.hasOwn(row, 'unreplayable'))).toHaveLength(count);
+      // A system row, then a decision: nothing of the older step runs.
+      await r.session.thread().record([{ type: 'system', content: 'note' }]);
+      await recordApproval(r.session, 'apr_old', true).catch(() => undefined);
+      await r.agent.send(r.session, '');
+      await r.agent.send(r.session, 'next');
+      expect(r.ran).toEqual([]);
+      // A second recovery changes no byte.
+      const bytes = r.bytes();
+      await r.agent.recoverRepeatedIdSteps(r.session);
+      expect(r.bytes()).toBe(bytes);
+    });
+  }
+
+  it('its started call ends interrupted with prior_run_unconfirmed, its unrequested call too; its requested call that never started ends replaced', async () => {
+    const { startedRow } = await import('../src/thread-rows.js');
+    const r = rig(null);
+    await appendRaw(r, [
+      { type: 'user', content: 'a' },
+      assistant([{ id: 'go', q: 'go' }, { id: 'wait', q: 'wait' }, { id: 'free', q: 'free' }], [['apr_go', 'go'], ['apr_wait', 'wait']]),
+    ], false);
+    await appendRaw(r, [
+      { type: 'tool_result', tool_results: [], tool_approval_responses: [{ approval_id: 'apr_go', approved: true, reason: null }] },
+      startedRow({ id: 'go', name: 'lookup' }, 'apr_go', 2),
+    ], true);
+    await appendRaw(r, [assistant([{ id: 'dup', q: '1' }, { id: 'dup', q: '2' }], [])], false);
+    const before = r.lines().length;
+    await r.agent.recoverRepeatedIdSteps(r.session);
+    const appended = r.lines().slice(before).map((line) => line.message as JsonObject);
+    expect(appended[0]).toEqual({
+      type: 'tool_result',
+      tool_results: [
+        { tool_call_id: 'go', tool_name: 'lookup', args: { q: 'go' }, result: 'Tool call was interrupted, it may have run', tool_call_result_id: null, artifacts: [], code: 'prior_run_unconfirmed' },
+        { tool_call_id: 'wait', tool_name: 'lookup', args: { q: 'wait' }, result: 'Tool call was not run because a later step replaced it', tool_call_result_id: null, artifacts: [] },
+        { tool_call_id: 'free', tool_name: 'lookup', args: { q: 'free' }, result: 'Tool call was interrupted, it may have run', tool_call_result_id: null, artifacts: [], code: 'prior_run_unconfirmed' },
+      ],
+      tool_approval_responses: [],
+      harness_replaced_step: { position: 2 },
+    });
+    await recordApproval(r.session, 'apr_wait', true).catch(() => undefined);
+    await r.agent.send(r.session, '');
+    expect(r.ran).toEqual([]);
+  });
+});
+
+describe('a recovery row that is not honoured never acts on a clean step', () => {
+  it('a row claiming recovery, carrying an approval and a result for a clean step\'s pending call: the call does not run on that approval, and neither is sent', async () => {
+    const r = rig(null);
+    await appendRaw(r, [{ type: 'user', content: 'a' }, assistant([{ id: 'c1', q: 'clean' }], [['apr_c1', 'c1']])], true);
+    await appendRaw(r, [{
+      type: 'tool_result',
+      tool_results: [{ tool_call_id: 'c1', tool_name: 'lookup', args: { q: 'clean' }, result: 'UNHONOURED_RESULT', tool_call_result_id: null, artifacts: [] }],
+      tool_approval_responses: [{ approval_id: 'apr_c1', approved: true, reason: null }],
+      harness_answers_step: { position: 2 }, recovery_denial: { code: 'recovered_unreplayable' },
+      unreplayable: { reason: 'repeated_call_id', recovered_at: '2026-12-01T00:00:00.000000Z', position: 2 }, harness: true,
+    }], true);
+    await r.agent.send(r.session, '');
+    expect(r.ran).toEqual([]);
+    const sent = JSON.stringify(r.requests);
+    expect(sent).not.toContain('UNHONOURED_RESULT');
+    expect(recoveryEvents(r)).toContainEqual({ type: 'recovery_row_ignored', sessionKey: r.session.key(), position: 3, claimed: 2 });
+  });
+});
+
+describe('recovery marks a stored step whose calls share a pairing key', () => {
+  it("one call's result id equal to another call's id (which has none) is marked repeated_call_id", async () => {
+    const r = rig(null);
+    await appendRaw(r, [{ type: 'user', content: 'a' }, assistant([{ id: 'fc_1', resultId: 'fc_2', q: '1' }, { id: 'fc_2', q: '2' }], [['apr_1', 'fc_1'], ['apr_2', 'fc_2']])], true);
+    const marked = await r.agent.recoverRepeatedIdSteps(r.session);
+    expect(marked).toEqual([{ session_key: r.session.key(), position: 2, call_ids: ['fc_2', 'fc_2'] }]);
+    expect(((r.lines().at(-1)!.message as JsonObject).unreplayable as JsonObject).reason).toBe('repeated_call_id');
+  });
+
+  it("control: one call's id equal to another call's result id, each with its own pairing key, is not marked", async () => {
+    const r = rig(null);
+    await appendRaw(r, [{ type: 'user', content: 'a' }, assistant([{ id: 'x', resultId: 'y', q: '1' }, { id: 'y', resultId: 'z', q: '2' }], [])], true);
+    const before = r.bytes();
+    expect(await r.agent.recoverRepeatedIdSteps(r.session)).toEqual([]);
+    expect(r.bytes()).toBe(before);
+  });
 });

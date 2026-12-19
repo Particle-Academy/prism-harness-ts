@@ -91,6 +91,9 @@ const repeated: [string, LlmToolCall[]][] = [
   ['two ungated calls sharing an id', [call('free', 'dup', 1), call('free', 'dup', 2)]],
   ['two calls sharing a result id under distinct ids', [call('free', 'fc_1', 1, 'call_1'), call('echo', 'fc_2', 2, 'call_1')]],
   ['two calls sharing an id under distinct result ids', [call('free', 'fc_1', 1, 'call_1'), call('free', 'fc_1', 2, 'call_2')]],
+  // A result pairs with its call by result id, or by id when it has none: two
+  // calls whose pairing keys are equal share one result.
+  ["one call's result id equal to another call's id, the other with no result id", [call('free', 'x', 1, 'y'), call('echo', 'y', 2)]],
 ];
 
 describe('a response whose calls repeat an id is refused at receipt', () => {
@@ -172,6 +175,9 @@ describe('a response whose provider content names other calls than its tool call
     ['Anthropic content_blocks naming a call with other input', { content_blocks: [{ type: 'tool_use', id: 'f1', name: 'free', input: { n: 9 } }] }],
     ['OpenAI output_items naming a call under another call_id', { output_items: [{ type: 'function_call', id: 'f1', call_id: 'c_other', name: 'free', arguments: '{"n":1}' }] }],
     ['OpenAI output_items naming one of its calls twice', { output_items: [{ type: 'function_call', id: 'f1', call_id: 'c1', name: 'free', arguments: '{"n":1}' }, { type: 'function_call', id: 'f1', call_id: 'c1', name: 'free', arguments: '{"n":1}' }] }],
+    // A client built on prism-ts sends blocks from the last fallback block on as stored, tool_use included.
+    ['Anthropic content_blocks naming another call after a fallback block', { content_blocks: [{ type: 'fallback' }, { type: 'tool_use', id: 'toolu_other', name: 'free', input: { n: 1 } }] }],
+    ['Anthropic content_blocks naming another call before a fallback block', { content_blocks: [{ type: 'tool_use', id: 'toolu_other', name: 'free', input: { n: 1 } }, { type: 'fallback' }, { type: 'text', text: 'x' }] }],
   ];
   for (const [name, additionalContent] of contents) {
     it(`${name}: unreplayable_stored_content, no tool runs, nothing of the step is stored, and the next send works`, async () => {
@@ -200,6 +206,21 @@ describe('a response whose provider content names other calls than its tool call
     const step = (r.requests.at(-1)!.messages as JsonObject[]).find((row) => row.type === 'assistant' && Array.isArray(row.tool_calls) && row.tool_calls.length > 0)!;
     expect(step.additional_content).toEqual(additionalContent);
   });
+});
+
+describe('an item whose arguments the harness reads as none matches a call with none', () => {
+  for (const [name, item, args] of [
+    ['OpenAI function_call with arguments ""', { type: 'function_call', id: 'f1', call_id: 'c1', name: 'free', arguments: '' }, {}],
+    ['OpenAI function_call with arguments "{}" for a call given ""', { type: 'function_call', id: 'f1', call_id: 'c1', name: 'free', arguments: '{}' }, ''],
+    ['Anthropic tool_use with input {} for a call given ""', { type: 'tool_use', id: 'f1', name: 'free', input: {} }, ''],
+  ] as [string, JsonObject, JsonObject | string][]) {
+    it(`${name}: received, run and sent as stored`, async () => {
+      const key = item.type === 'tool_use' ? 'content_blocks' : 'output_items';
+      const r = rig([{ text: '', finishReason: 'tool_calls', toolCalls: [{ id: 'f1', name: 'free', arguments: args, resultId: 'c1' } as LlmToolCall], additionalContent: { [key]: [item] } }]);
+      expect((await r.agent.send(r.session, 'Go')).finishReason).toBe('stop');
+      expect(r.ran).toHaveLength(1);
+    });
+  }
 });
 
 describe('provider content stored without its tool items, as prism-ts stores it, is received and sent as before', () => {
