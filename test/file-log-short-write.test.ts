@@ -7,6 +7,7 @@ import { describe, expect, it, vi } from 'vitest';
 // entry appended, or the append must fail: never a batch cut short in silence.
 
 let shortWrites = 0;
+let failAfterShort = false;
 vi.mock('node:fs/promises', async (original) => {
   const actual = await original<typeof import('node:fs/promises')>();
   return {
@@ -15,6 +16,7 @@ vi.mock('node:fs/promises', async (original) => {
       const handle = await actual.open(...args);
       const write = handle.write.bind(handle) as (...a: unknown[]) => Promise<{ bytesWritten: number }>;
       (handle as unknown as { write: unknown }).write = async (data: unknown, ...rest: unknown[]) => {
+        if (shortWrites === 0 && failAfterShort) { failAfterShort = false; return { bytesWritten: 0, buffer: data }; }
         if (shortWrites > 0) {
           shortWrites--;
           // write(string, position, encoding) or write(buffer, offset, length, position).
@@ -35,6 +37,19 @@ vi.mock('node:fs/promises', async (original) => {
 const { FileSessionStore } = await import('../src/index.js');
 
 describe('a short write to the log', () => {
+  it('an append that cannot finish fails and leaves none of its lines', async () => {
+    const dir = mkdtempSync(join(process.env.TMP ?? tmpdir(), 'short-'));
+    const store = new FileSessionStore(dir);
+    await store.appendLog('k', [{ position: 1, message: { type: 'user', content: 'one' } }]);
+    shortWrites = 1;
+    failAfterShort = true;
+    const failed = await store.appendLog('k', [{ position: 2, message: { type: 'user', content: 'two' } }, { position: 3, message: { type: 'user', content: 'three' } }]).then(() => false, () => true);
+    expect(failed).toBe(true);
+    const file = join(dir, readdirSync(dir).find((name) => name.endsWith('.jsonl'))!);
+    expect(readFileSync(file, 'utf8').split('\n').filter((line) => line !== '').map((line) => (JSON.parse(line) as { position: number }).position)).toEqual([1]);
+    expect(((await store.readLog('k')) ?? []).map((entry) => entry.position)).toEqual([1]);
+  });
+
   it('every entry of the batch is in the log afterwards', async () => {
     const dir = mkdtempSync(join(process.env.TMP ?? tmpdir(), 'short-'));
     const store = new FileSessionStore(dir);

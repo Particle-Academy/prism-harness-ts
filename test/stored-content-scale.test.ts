@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { storedContentMismatch } from '../src/thread-rows.js';
+import { replayableRows, resultOwners, storedContentMismatch, type StoredRow } from '../src/thread-rows.js';
 import type { JsonObject } from '../src/index.js';
 
 // Matching a step's provider items to its calls is done on every response
@@ -24,6 +24,29 @@ describe('matching provider items to calls scales with the step', () => {
     const sharedItems = items.map((item) => ({ ...item, id: 'x', call_id: 'x' })).reverse();
     const started = performance.now();
     expect(storedContentMismatch({ type: 'assistant', content: '', tool_calls: shared, additional_content: { output_items: sharedItems } })).toBe(false);
+    expect(performance.now() - started).toBeLessThan(1000);
+  });
+
+  it(`pairing the results of a step of ${COUNT} calls with them, and reading a thread that holds a marked step, each take well under a second`, () => {
+    const many = { type: 'assistant', content: '', tool_calls: calls.map((call) => ({ ...call, result_id: null })), additional_content: {}, tool_approval_requests: [] };
+    const results = { type: 'tool_result', tool_results: calls.map((call, at) => ({ tool_call_id: call.id, tool_name: 'lookup', args: { q: String(at) }, result: 'r', tool_call_result_id: null, artifacts: [] })).reverse(), tool_approval_responses: [], harness_answers_step: { position: 4 } };
+    const repeated = { type: 'assistant', content: '', tool_calls: [{ id: 'd', name: 'lookup', arguments: {} }, { id: 'd', name: 'lookup', arguments: {} }], additional_content: {}, tool_approval_requests: [] };
+    const recovery = { type: 'tool_result', tool_results: [], tool_approval_responses: [], harness_answers_step: { position: 2 }, recovery_denial: { code: 'recovered_unreplayable' }, unreplayable: { reason: 'repeated_call_id', recovered_at: '2026-12-01T00:00:00.000000Z', position: 2 }, harness: true };
+    const thread: StoredRow[] = [
+      { position: 1, message: { type: 'user', content: 'a' }, runId: null },
+      { position: 2, message: repeated, runId: null, harness: true },
+      { position: 3, message: recovery, runId: null, harness: true },
+      { position: 4, message: many, runId: null, harness: true },
+      { position: 5, message: results, runId: null, harness: true },
+    ];
+    let started = performance.now();
+    const owners = resultOwners(thread);
+    expect(owners.get(3)!.size).toBe(COUNT);
+    expect(performance.now() - started).toBeLessThan(1000);
+    started = performance.now();
+    const { rows, marked } = replayableRows(thread);
+    expect(marked.has(2)).toBe(true);
+    expect(rows.map((row) => row.position)).toEqual([1, 4, 5]);
     expect(performance.now() - started).toBeLessThan(1000);
   });
 
