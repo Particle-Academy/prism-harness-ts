@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { AgentRuntime, MemorySessionStore, ModeRegistry, PrismHarness, ToolRegistry, type JsonObject, type LlmRequest, type LlmResponse } from '../src/index.js';
+import { AgentRuntime, MemorySessionStore, ModeRegistry, PrismHarness, ToolRegistry, recordApproval, type JsonObject, type LlmRequest, type LlmResponse } from '../src/index.js';
 import { body, PROVIDERS } from './support/sent-requests.js';
 
 // A model's call to a tool its turn did not offer (no source supplies it, the
@@ -109,6 +109,29 @@ describe('a call to a tool the turn did not offer is answered, never run', () =>
     expect(w.counts).toEqual({ echo: 1 });
     expect(sentResults(w.requests[1]!, 'u1')).toEqual(PROVIDERS.map(() => UNOFFERED));
     expect(sentResults(w.requests[1]!, 'e1')).toEqual(PROVIDERS.map(() => 'echo ok'));
+  });
+
+  it('a step that parks records the call its turn did not offer by its call id, its approval id null', async () => {
+    const w = world(['echo', 'gated'], [{ id: 'u1', name: 'ghost', arguments: {} }, { id: 'g1', name: 'gated', arguments: { q: 3 } }]);
+    const result = await w.runtime.send(w.session, 'go');
+
+    expect(result.pendingApprovals.map((approval) => approval.toolCallId)).toEqual(['g1']);
+    const step = (await w.session.thread().messages()).map((entry) => entry.message).find((message) => message.type === 'assistant')!;
+    // As stored: the record's bytes, one entry per call no source supplies.
+    expect(JSON.stringify(step.harness_unsupplied)).toBe('[{"tool_call_id":"u1","approval_id":null}]');
+  });
+
+  it('a host step records a call it asks nothing about, whose tool is not offered, with its approval id null', async () => {
+    const w = world(['echo', 'gated'], []);
+    w.session.servedBy(w.runtime);
+    await w.session.thread().record([{ type: 'user', content: 'q' }, { type: 'assistant', content: '', tool_calls: [{ id: 'h0', name: 'ghost', arguments: {} }, { id: 'h1', name: 'gated', arguments: {} }], tool_approval_requests: [{ approval_id: 'apr_h1', tool_call_id: 'h1', arguments_format: 1 }] }]);
+    const step = (await w.session.thread().messages()).map((entry) => entry.message).find((message) => message.type === 'assistant')!;
+
+    expect(JSON.stringify(step.harness_unsupplied)).toBe('[{"tool_call_id":"h0","approval_id":null}]');
+    // Read back by call identity: the served call beside it still runs on its approval.
+    await recordApproval(w.session, 'apr_h1', true);
+    await w.runtime.send(w.session, '');
+    expect(w.counts).toEqual({ gated: 1 });
   });
 
   it('a later turn replays the answer as stored, never as a call that may have run', async () => {

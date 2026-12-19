@@ -231,7 +231,8 @@ describe('a host copy of an unsupplied call beside a new supplied call', () => {
     await r.session().thread().record([{ type: 'assistant', content: '', tool_calls: [{ ...C0 }, { id: 'c2', name: 'phantom', arguments: { v: 2 } }], tool_approval_requests: [{ approval_id: 'a2', tool_call_id: 'c2' }] }]);
     await approvalsRefused(r.session);
     r.register();
-    await r.runtime.send(r.session(), '');
+    // Undecided, on a host step that records it as not supplied: the resume is refused.
+    await expect(r.runtime.send(r.session(), '')).rejects.toMatchObject({ code: 'offer_probe_required' });
     await r.runtime.send(r.session(), 'next');
     expect(r.ran).toEqual([]);
   });

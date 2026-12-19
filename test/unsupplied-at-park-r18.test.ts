@@ -141,6 +141,10 @@ describe('G-493: a call whose tool no source supplied when its step parked never
     ]);
     r.registerPhantom();
     await recordApproval(r.session(), 'apr_l', true);
+    // Its host step records the call as not supplied: it can only be denied.
+    await expect(r.runtime.send(r.session(), '')).rejects.toMatchObject({ code: 'offer_probe_required' });
+    expect(await outcomes(r.session(), 'l1')).toEqual([]);
+    await recordApproval(r.session(), 'apr_l', false);
     await r.runtime.send(r.session(), '');
 
     expect(r.ran).toEqual([]);
@@ -153,7 +157,14 @@ describe('G-493: a call whose tool no source supplied when its step parked never
       await unsuppliedPark(r, (step) => r.session().thread().record([step]));
       const outcome = await r.runtime.send(r.session(), then === '(i) a resume' ? '' : 'Something else.').then((response) => response.finishReason, (error: { code?: string }) => String(error.code));
 
-      expect(outcome).toBe('stop');
+      // A resume of a host step whose record names the call as not supplied,
+      // with no decision: refused, nothing written; it can only be denied.
+      expect(outcome).toBe(then === '(i) a resume' ? 'offer_probe_required' : 'stop');
+      if (then === '(i) a resume') {
+        expect(await outcomes(r.session(), 'h1')).toEqual([]);
+        await recordApproval(r.session(), 'apr_h', false);
+        expect(await r.runtime.send(r.session(), '').then((response) => response.finishReason)).toBe('stop');
+      }
       expect(await outcomes(r.session(), 'h1')).toEqual([then === '(i) a resume' ? NOT_OFFERED : SUPERSEDED]);
       expect(r.ran).toEqual([]);
       everyCallAnswered(r.requests);
@@ -164,6 +175,9 @@ describe('G-493: a call whose tool no source supplied when its step parked never
     const r = rig();
     // The host claims the call was supplied, and claims an offer that names its tool.
     await unsuppliedPark(r, (step) => r.session().thread().record([{ ...step, [FLAG]: [], harness_tool_names: ['echo', 'phantom'], harness: true }]));
+    await expect(r.runtime.send(r.session(), '')).rejects.toMatchObject({ code: 'offer_probe_required' });
+    expect(await outcomes(r.session(), 'h1')).toEqual([]);
+    await recordApproval(r.session(), 'apr_h', false);
     await r.runtime.send(r.session(), '');
 
     expect(await outcomes(r.session(), 'h1')).toEqual([NOT_OFFERED]);
@@ -230,6 +244,9 @@ describe('G-493: a call whose tool no source supplied when its step parked never
     // The served call keeps its own decision (here a denial), not "not offered".
     await recordApproval(r.session(), 'apr_e', false, 'not today');
     await expect(recordApproval(r.session(), 'apr_h', true)).rejects.toMatchObject({ code: 'offer_probe_required' });
+    // Undecided, on a host step that records it as not supplied: the resume is refused until it is denied.
+    await expect(r.runtime.send(r.session(), '')).rejects.toMatchObject({ code: 'offer_probe_required' });
+    await recordApproval(r.session(), 'apr_h', false);
     await r.runtime.send(r.session(), '');
     expect(r.ran).toEqual([]);
     const served = await outcomes(r.session(), '');
@@ -246,6 +263,9 @@ describe('G-493: a call whose tool no source supplied when its step parked never
       { position: 2, message: hostStep({ [FLAG]: [0] }), run_id: null, recorded_at: '2026-01-01T00:00:00.000Z' },
     ] });
     await recordApproval(r.session(), 'apr_h', true);
+    await expect(r.runtime.send(r.session(), '')).rejects.toMatchObject({ code: 'offer_probe_required' });
+    expect(await outcomes(r.session(), 'h1')).toEqual([]);
+    await recordApproval(r.session(), 'apr_h', false);
     await r.runtime.send(r.session(), '');
 
     expect(r.ran).toEqual([]);
