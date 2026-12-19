@@ -19,6 +19,14 @@ describe('matching provider items to calls scales with the step', () => {
     expect(performance.now() - started).toBeLessThan(1000);
   });
 
+  it(`${COUNT} calls sharing one id and name, their items in reverse order, are matched well within a second`, () => {
+    const shared = calls.map((call) => ({ ...call, id: 'x', result_id: 'x' }));
+    const sharedItems = items.map((item) => ({ ...item, id: 'x', call_id: 'x' })).reverse();
+    const started = performance.now();
+    expect(storedContentMismatch({ type: 'assistant', content: '', tool_calls: shared, additional_content: { output_items: sharedItems } })).toBe(false);
+    expect(performance.now() - started).toBeLessThan(1000);
+  });
+
   it('one item that is no call\'s among them is still found', () => {
     const forged = [...items];
     forged[COUNT - 1] = { ...forged[COUNT - 1]!, call_id: 'call_0' };

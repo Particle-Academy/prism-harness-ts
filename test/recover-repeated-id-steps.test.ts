@@ -427,6 +427,51 @@ describe('a legacy host row carrying a recovery key is read as the ordinary row 
   }
 });
 
+describe('a call recovery denied never runs later, whatever reads the thread afterwards', () => {
+  it('after recovery, a runtime on another provider and model, with every approval then approved, runs nothing and sends none of the step', async () => {
+    const r = rig(null);
+    await appendRaw(r, [{ type: 'user', content: 'a' }, assistant([{ id: 'dup', q: '1' }, { id: 'dup', q: '2' }], [['apr_1', 'dup'], ['apr_2', 'dup']])], false);
+    await r.agent.recoverRepeatedIdSteps(r.session);
+    const ran: string[] = [];
+    const requests: LlmRequest[] = [];
+    await r.session.usingProvider('anthropic');
+    await r.session.usingModel('another-model');
+    const later = new AgentRuntime({
+      client: async (request: LlmRequest): Promise<LlmResponse> => { requests.push(JSON.parse(JSON.stringify(request)) as LlmRequest); return { text: 'done', finishReason: 'stop' }; },
+      modes: new ModeRegistry({ modes: { m: { system_prompt: 'sys', tools: ['lookup'], requires_approval: ['lookup'] } }, default: 'm' }),
+      tools: new ToolRegistry().register({ name: 'lookup', handle: (args: JsonObject) => { ran.push(String(args.q)); return 'found'; } }),
+    });
+    for (const id of ['apr_1', 'apr_2']) await recordApproval(r.session, id, true).catch(() => undefined);
+    await later.send(r.session, '');
+    await later.send(r.session, 'next');
+    expect(ran).toEqual([]);
+    expect(r.ran).toEqual([]);
+    expect(requests.at(-1)!.provider).toBe('anthropic');
+    for (const request of requests) expect(JSON.stringify(request)).not.toContain('"dup"');
+  });
+
+  it('a recovery row the harness wrote for a step the checks no longer flag is not honoured as a mark, but its denials stand: the step is sent, and approving its calls runs nothing', async () => {
+    const r = rig(null);
+    await appendRaw(r, [{ type: 'user', content: 'a' }, assistant([{ id: 'c1', q: '1' }, { id: 'c2', q: '2' }], [['apr_1', 'c1'], ['apr_2', 'c2']])], false);
+    // The row recovery writes, as a release whose checks flagged this step wrote it.
+    await appendRaw(r, [{
+      type: 'tool_result',
+      tool_results: ['1', '2'].map((q) => ({ tool_call_id: `c${q}`, tool_name: 'lookup', args: { q }, result: REPEATED_REASON, tool_call_result_id: null, artifacts: [], code: 'recovered_unreplayable' })),
+      tool_approval_responses: ['apr_1', 'apr_2'].map((id) => ({ approval_id: id, approved: false, reason: REPEATED_REASON, code: 'recovered_unreplayable' })),
+      harness_answers_step: { position: 2 }, recovery_denial: { code: 'recovered_unreplayable' },
+      unreplayable: { reason: 'repeated_call_id', recovered_at: '2026-12-01T00:00:00.000000Z', position: 2 }, harness: true,
+    }], true);
+    for (const id of ['apr_1', 'apr_2']) await recordApproval(r.session, id, true).catch(() => undefined);
+    await r.agent.send(r.session, '');
+    await r.agent.send(r.session, 'next');
+    expect(r.ran).toEqual([]);
+    const sent = JSON.stringify(r.requests.at(-1));
+    expect(sent).toContain('"c1"');
+    expect(sent).not.toContain('"approved":true');
+    expect(recoveryEvents(r)).toContainEqual({ type: 'recovery_row_ignored', sessionKey: r.session.key(), position: 3, claimed: 2 });
+  });
+});
+
 describe('recovery answers a call that may have run as interrupted, never as not run', () => {
   it('a started call with no result reads interrupted with prior_run_unconfirmed and its approval gets no denial; the other closes as not run', async () => {
     const { startedRow } = await import('../src/thread-rows.js');
