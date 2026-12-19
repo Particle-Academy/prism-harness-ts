@@ -526,6 +526,8 @@ class StepIdentities {
 
   add(position: number, step: JsonObject): void {
     this.#steps.set(position, step);
+    // A step added again is read afresh.
+    this.#identities.delete(position);
   }
 
   of(position: number): Set<string> | undefined {
