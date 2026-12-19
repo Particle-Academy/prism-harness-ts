@@ -301,8 +301,11 @@ nothing. A stored step whose provider content (OpenAI `output_items`,
 Anthropic `content_blocks`) names a call that is not one of its own is refused
 at the next send with `unreplayable_stored_content` until recovery marks it; a
 response like that is refused the same way when it is received, before any
-of its calls runs or anything of it is stored. Content that leaves calls out
-is the step's own. Provider text or reasoning a host writes into a row is not
+of its calls runs or anything of it is stored. A tool item is one of the
+step's calls only when it has the call's id and tool name, the call's
+arguments where it carries any, and the call's call id where both carry one;
+each call stands for one item at most. Content that leaves calls out is the
+step's own. Provider text or reasoning a host writes into a row is not
 sent back as provider content, and a tool item copied onto a host row with no
 tool calls is never sent as a call.
 `Thread.record()` refuses a row carrying `unreplayable`,

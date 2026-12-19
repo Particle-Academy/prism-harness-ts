@@ -20,7 +20,10 @@ Security release on the 0.11 line. Nothing else from main is included.
   is resolved, recorded or sent. This changes what a 0.11.3 thread sends.
   A model response like that (provider content naming a call that is not one
   of its tool calls) is refused the same way when it is received: no call of
-  it runs and nothing of it is stored. Content that leaves calls out, as
+  it runs and nothing of it is stored. A tool item is one of the calls only
+  with the call's id and tool name, its arguments where the item carries them
+  and its call id where both carry one, each call standing for one item at
+  most. Content that leaves calls out, as
   prism-ts stores it, is the step's own and is sent as before.
 - A thread row recorded through `Thread.record()` may not carry the keys
   `unreplayable`, `recovery_denial` or `harness`: such a write is refused

@@ -1015,7 +1015,9 @@ export function unreplayableReason(row: JsonObject): UnreplayableReason | null {
  * Whether an assistant row's provider content names a call that is not one of
  * its tool calls: a function_call item (OpenAI Responses `output_items`) or a
  * tool_use block (Anthropic `content_blocks`) that no call of the row is, by
- * id and name, each call standing for one item at most. Content that leaves
+ * id and name, with equal arguments where the item carries them (canonical
+ * comparison) and the same call id where both carry one, each call standing
+ * for one item at most. Content that leaves
  * calls out is the row's own: prism-ts stores it without its tool items and
  * rebuilds them from the calls. Blocks that hold a fallback block are not
  * judged, as prism-ts does not send them as stored.
@@ -1024,25 +1026,35 @@ export function unreplayableReason(row: JsonObject): UnreplayableReason | null {
  */
 export function storedContentMismatch(row: JsonObject): boolean {
   if (!isObject(row.additional_content)) return false;
-  const names = (items: JsonObject[]): boolean => {
-    const free = new Map<string, number>();
-    for (const call of list(row.tool_calls)) {
-      const key = ownerKey(text(call.id), text(call.name));
-      free.set(key, (free.get(key) ?? 0) + 1);
+  const calls = list(row.tool_calls);
+  const args = (value: JsonValue | undefined): string | null => {
+    let parsed: JsonValue | undefined = value;
+    if (typeof value === 'string') {
+      try { parsed = JSON.parse(value) as JsonValue; } catch { return null; }
     }
+    const usable = usableArguments(parsed);
+    return usable === null ? null : canonicalJson(usable);
+  };
+  // Each item must BE a call of the row not yet stood for: the same id and
+  // name, the same arguments where it carries them (canonical comparison),
+  // and the same call id where both carry one.
+  const names = (items: JsonObject[], argumentsKey: 'arguments' | 'input'): boolean => {
+    const used = new Set<number>();
     return items.some((item) => {
-      const key = ownerKey(text(item.id), text(item.name));
-      const left = free.get(key) ?? 0;
-      if (left === 0) return true;
-      free.set(key, left - 1);
+      const at = calls.findIndex((call, place) => !used.has(place)
+        && text(call.id) === text(item.id) && text(call.name) === text(item.name)
+        && (!Object.hasOwn(item, argumentsKey) || (args(item[argumentsKey]) !== null && args(item[argumentsKey]) === canonicalJson(usableArguments(call.arguments) ?? {})))
+        && (typeof item.call_id !== 'string' || typeof call.result_id !== 'string' || item.call_id === call.result_id));
+      if (at === -1) return true;
+      used.add(at);
       return false;
     });
   };
   const items = row.additional_content.output_items;
   const blocks = row.additional_content.content_blocks;
-  if (Array.isArray(items) && names(items.filter(isObject).filter((item) => item.type === 'function_call'))) return true;
+  if (Array.isArray(items) && names(items.filter(isObject).filter((item) => item.type === 'function_call'), 'arguments')) return true;
   return Array.isArray(blocks) && !blocks.some((block) => isObject(block) && block.type === 'fallback')
-    && names(blocks.filter(isObject).filter((block) => block.type === 'tool_use'));
+    && names(blocks.filter(isObject).filter((block) => block.type === 'tool_use'), 'input');
 }
 
 /** Whether a stored row is (or claims to be) a recovery row: never replayed as a result. @internal */

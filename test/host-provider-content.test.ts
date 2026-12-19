@@ -199,7 +199,7 @@ describe('G-415: a host row\'s provider content is sent only when it is that row
               { id: 'fc_1', name: 'lookup', arguments: { q: 'x' }, resultId: 'call_1', reasoningId: 'rs_1', reasoningSummary: summary },
               { id: 'fc_2', name: 'lookup', arguments: { q: 'y' }, resultId: 'call_2', reasoningId: 'rs_1', reasoningSummary: summary },
             ],
-            ...(withItems ? { additionalContent: { output_items: [{ type: 'reasoning', id: 'rs_1', summary }, openaiCall('fc_1'), openaiCall('fc_2')] } } : {}),
+            ...(withItems ? { additionalContent: { output_items: [{ type: 'reasoning', id: 'rs_1', summary }, { ...openaiCall('fc_1'), call_id: 'call_1' }, { ...openaiCall('fc_2'), call_id: 'call_2', arguments: '{"q":"y"}' }] } } : {}),
           },
           { text: 'done', finishReason: 'stop' },
         ]);
