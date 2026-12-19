@@ -19,6 +19,8 @@ interface ReleaseProgress {
   owner: FileLockOwner;
   unlinked: boolean;
   flushing?: Promise<void>;
+  /** The release temporary's name was taken again after it was cleared: never retried. */
+  refused?: boolean;
 }
 // Failed release is observable, then retried by this process's next lock call.
 // Key by nonce: old and replacement owners of one path must never overwrite
@@ -146,7 +148,16 @@ async function release(progress: ReleaseProgress): Promise<void> {
   // unlinked, never written into, and the temporary is created anew
   // (writeNewFile()), so neither a link nor a file planted there is written through.
   await unlink(temporary).catch((error: unknown) => { if (code(error) !== 'ENOENT') throw error; });
-  await writeNewFile(temporary, payload({ ...owner, released: true }));
+  try {
+    await writeNewFile(temporary, payload({ ...owner, released: true }));
+  } catch (error) {
+    // Something took the name again between the unlink and the create: a
+    // writer racing the release. It fails closed and is never retried; the
+    // lock stays held as an unreleased owner's does. A local writer to the
+    // lock directory can block a release this way, never redirect a write.
+    if (code(error) === 'EEXIST' || code(error) === 'ELOOP') progress.refused = true;
+    throw error;
+  }
   for (let attempt = 0; ; attempt++) {
     try { await rename(temporary, join(lockPath, name)); break; }
     catch (error) {
@@ -163,7 +174,11 @@ async function flushPendingReleases(): Promise<void> {
     if (!progress.flushing) progress.flushing = release(progress);
     const operation = progress.flushing;
     try {
-      await operation;
+      await operation.catch((error: unknown) => {
+        // A refused release is dropped, never retried.
+        if (progress.refused === true && pendingReleases.get(progress.owner.nonce) === progress) pendingReleases.delete(progress.owner.nonce);
+        throw error;
+      });
       if (pendingReleases.get(progress.owner.nonce) === progress) pendingReleases.delete(progress.owner.nonce);
     } finally { if (progress.flushing === operation) progress.flushing = undefined; }
   }
@@ -215,6 +230,10 @@ export async function withFileOwnerLock<T>(path: string, key: string, callback: 
     const progress: ReleaseProgress = {lockPath,owner,unlinked:false};
     try { await release(progress); }
     catch (error) {
+      if (progress.refused === true) {
+        process.emitWarning(JSON.stringify({key_digest:basename(lockPath,'.json.lock'),nonce:owner.nonce}), {code:'file_lock_release_refused'});
+        throw error;
+      }
       pendingReleases.set(owner.nonce,progress);
       process.emitWarning(JSON.stringify({key_digest:basename(lockPath,'.json.lock'),nonce:owner.nonce}), {code:'file_lock_release_pending'});
       throw error;
