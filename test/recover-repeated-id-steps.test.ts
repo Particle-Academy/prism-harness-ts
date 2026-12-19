@@ -1,0 +1,318 @@
+import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  AgentRuntime,
+  FileSessionStore,
+  HarnessEvents,
+  MemorySessionStore,
+  ModeRegistry,
+  PrismHarness,
+  ToolRegistry,
+  recordApproval,
+  type HarnessEvent,
+  type JsonObject,
+  type LlmRequest,
+  type LlmResponse,
+  type Session,
+} from '../src/index.js';
+
+// A host recovers threads whose stored steps repeat a call id (or whose stored
+// provider content does not match their calls), written by releases that did
+// not check ids when a step was received. Every thread here starts from rows
+// the PUBLISHED 0.11.3 stored (test/fixtures/recovery-0.11.3, the store file
+// as it was right after the first send), or from rows a store already holds.
+// The checks read only the store's bytes, what ran, what was sent and the
+// events. Offline.
+
+const REPEATED_REASON = 'Tool call was not run because its step cannot be replayed: two of its calls shared an id';
+const MISMATCH_REASON = 'Tool call was not run because its step cannot be replayed: its stored content does not match its calls';
+const RECOVERED_AT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/;
+const FIXTURES = join(import.meta.dirname, 'fixtures', 'recovery-0.11.3');
+/** The 0.11.3 store's file name for the thread of User 7's 'strand' session. */
+const THREAD_FILE = '011b31c47251ef3257fd8c02d96c0427.jsonl';
+
+const network = vi.fn(() => { throw new Error('A test tried to use the network.'); });
+beforeEach(() => { vi.stubGlobal('fetch', network); });
+afterEach(() => { expect(network).not.toHaveBeenCalled(); vi.unstubAllGlobals(); });
+
+interface Rig {
+  dir: string;
+  store: FileSessionStore;
+  session: Session;
+  agent: AgentRuntime;
+  events: HarnessEvent[];
+  requests: LlmRequest[];
+  ran: string[];
+  bytes: () => string;
+  lines: () => JsonObject[];
+}
+
+function rig(fixture: string | null, gated = true): Rig {
+  const dir = mkdtempSync(join(process.env.TMP ?? tmpdir(), 'recover-'));
+  if (fixture !== null) writeFileSync(join(dir, THREAD_FILE), readFileSync(join(FIXTURES, `${fixture}.jsonl`)));
+  const store = new FileSessionStore(dir);
+  const harness = new PrismHarness({
+    drivers: { memory: () => new MemorySessionStore(), files: () => store },
+    stores: { ephemeral: 'memory', durable: 'files' },
+  });
+  const session = harness.for({ type: 'User', id: 7 }).session('strand');
+  const ran: string[] = [];
+  const tools = new ToolRegistry().register({ name: 'lookup', handle: (args: JsonObject) => { ran.push(String(args.q)); return 'found'; } });
+  const modes = new ModeRegistry({ modes: { m: { system_prompt: 'sys', tools: ['lookup'], requires_approval: gated ? ['lookup'] : [] } }, default: 'm' });
+  const requests: LlmRequest[] = [];
+  const client = async (request: LlmRequest): Promise<LlmResponse> => { requests.push(JSON.parse(JSON.stringify(request)) as LlmRequest); return { text: 'done', finishReason: 'stop' }; };
+  const events: HarnessEvent[] = [];
+  const bus = new HarnessEvents();
+  bus.listen((event) => { events.push(event); });
+  const agent = new AgentRuntime({ client, modes, tools, events: bus });
+  const file = (): string => join(dir, readdirSync(dir).find((name) => name.endsWith('.jsonl'))!);
+  const bytes = (): string => readFileSync(file(), 'utf8');
+  const lines = (): JsonObject[] => bytes().split('\n').filter((line) => line !== '').map((line) => JSON.parse(line) as JsonObject);
+  return { dir, store, session, agent, events, requests, ran, bytes, lines };
+}
+
+const recoveryEvents = (r: Rig): HarnessEvent[] => r.events.filter((event) => event.type === 'step_marked_unreplayable' || event.type === 'recovery_row_ignored');
+
+const cases: { fixture: string; ids: string[]; gated: boolean }[] = [
+  { fixture: 'anthropic-same-id-gated', ids: ['toolu_1', 'toolu_1'], gated: true },
+  { fixture: 'anthropic-same-id-ungated', ids: ['toolu_1', 'toolu_1'], gated: false },
+  { fixture: 'openai-same-call-id-gated', ids: ['call_1', 'call_1'], gated: true },
+  { fixture: 'openai-same-call-id-ungated', ids: ['call_1', 'call_1'], gated: false },
+  { fixture: 'openai-same-item-id-gated', ids: ['call_1', 'call_1'], gated: true },
+  { fixture: 'openai-same-item-id-ungated', ids: ['call_1', 'call_1'], gated: false },
+];
+
+describe('recoverRepeatedIdSteps on threads the published 0.11.3 stored', () => {
+  for (const { fixture, ids, gated } of cases) {
+    it(`${fixture}: a dry run writes nothing; recovery appends one row, the next send works and sends none of the step's ids; a second recovery changes no byte`, async () => {
+      const r = rig(fixture, gated);
+      const before = r.bytes();
+      const step = r.lines().find((line) => (line.message as JsonObject).type === 'assistant')!;
+      const position = step.position as number;
+
+      const dry = await r.agent.recoverRepeatedIdSteps(r.session, { dryRun: true });
+      expect(dry).toEqual([{ session_key: r.session.key(), position, call_ids: ids }]);
+      expect(r.bytes()).toBe(before);
+      expect(recoveryEvents(r)).toEqual([]);
+
+      const marked = await r.agent.recoverRepeatedIdSteps([r.session]);
+      expect(marked).toEqual(dry);
+      const after = r.bytes();
+      expect(after.startsWith(before)).toBe(true);
+      const appended = after.slice(before.length).split('\n').filter((line) => line !== '').map((line) => JSON.parse(line) as JsonObject);
+      expect(appended).toHaveLength(1);
+      const [row] = appended;
+      expect(row!.harness).toBe(true);
+      const payload = row!.message as JsonObject;
+      const unreplayable = payload.unreplayable as JsonObject;
+      expect(Object.keys(payload)).toEqual(['type', 'tool_results', 'tool_approval_responses', 'harness_answers_step', 'recovery_denial', 'unreplayable', 'harness']);
+      expect(payload.type).toBe('tool_result');
+      expect(payload.harness_answers_step).toEqual({ position });
+      expect(payload.recovery_denial).toEqual({ code: 'recovered_unreplayable' });
+      expect(Object.keys(unreplayable)).toEqual(['reason', 'recovered_at', 'position']);
+      expect(unreplayable.reason).toBe('repeated_call_id');
+      expect(unreplayable.position).toBe(position);
+      expect(String(unreplayable.recovered_at)).toMatch(RECOVERED_AT);
+      expect(payload.harness).toBe(true);
+      const calls = (step.message as JsonObject).tool_calls as JsonObject[];
+      const requests = (step.message as JsonObject).tool_approval_requests as JsonObject[];
+      if (gated) {
+        // Both calls were waiting on a person: each closes as not run.
+        expect(payload.tool_results).toEqual(calls.map((call) => ({
+          tool_call_id: call.id, tool_name: call.name, args: call.arguments, result: REPEATED_REASON,
+          tool_call_result_id: call.result_id, artifacts: [], code: 'recovered_unreplayable',
+        })));
+        expect(payload.tool_approval_responses).toEqual(requests.map((request) => ({
+          approval_id: request.approval_id, approved: false, reason: REPEATED_REASON, code: 'recovered_unreplayable',
+        })));
+      } else {
+        // The ungated calls ran when the step was taken: nothing is open.
+        expect(payload.tool_results).toEqual([]);
+        expect(payload.tool_approval_responses).toEqual([]);
+      }
+      expect(recoveryEvents(r)).toEqual([{ type: 'step_marked_unreplayable', sessionKey: r.session.key(), position, callIds: ids }]);
+
+      // The next send works, sends none of the step's ids, and runs nothing.
+      const next = await r.agent.send(r.session, 'next');
+      expect(next.finishReason).toBe('stop');
+      const sent = JSON.stringify(r.requests.at(-1));
+      for (const id of new Set(ids)) expect(sent).not.toContain(id);
+      expect(sent).not.toContain('recovered_unreplayable');
+      expect(sent).not.toContain('unreplayable');
+      expect(r.ran).toEqual([]);
+
+      // A decision sent afterwards for the step's approvals runs nothing.
+      for (const request of requests) {
+        const error = await recordApproval(r.session, String(request.approval_id), true).then(() => null, (e: unknown) => e);
+        expect((error as { code?: string } | null)?.code).toBe('approval_not_pending');
+      }
+      await r.agent.send(r.session, '');
+      expect(r.ran).toEqual([]);
+
+      // Idempotent: a second recovery returns nothing and changes no byte.
+      const settled = r.bytes();
+      expect(await r.agent.recoverRepeatedIdSteps(r.session)).toEqual([]);
+      expect(await r.agent.recoverRepeatedIdSteps(r.session, { dryRun: true })).toEqual([]);
+      expect(r.bytes()).toBe(settled);
+    });
+  }
+
+  for (const fixture of ['openai-same-item-id-distinct-call-id-gated', 'openai-same-item-id-distinct-call-id-ungated']) {
+    it(`${fixture}: calls stored under distinct ids are not marked, and nothing is written`, async () => {
+      const r = rig(fixture, fixture.endsWith('-gated'));
+      const before = r.bytes();
+      expect(await r.agent.recoverRepeatedIdSteps(r.session)).toEqual([]);
+      expect(r.bytes()).toBe(before);
+    });
+  }
+});
+
+/** A stored thread row, as rows a store already holds (another writer, or an older release). */
+const assistant = (calls: { id: string; resultId?: string | null; q: string }[], requests: [string, string][], additional: JsonObject = {}): JsonObject => ({
+  type: 'assistant', content: '', additional_content: additional, harness_tool_names: ['lookup'],
+  tool_calls: calls.map((call) => ({ id: call.id, name: 'lookup', arguments: { q: call.q }, result_id: call.resultId ?? null, reasoning_id: null, reasoning_summary: null })),
+  tool_approval_requests: requests.map(([approval, call]) => ({ approval_id: approval, tool_call_id: call, arguments_format: 1 })),
+});
+
+/** Entries appended to the thread's log as a store holds them, with an origin mark of the caller's choosing. */
+async function appendRaw(r: Rig, messages: JsonObject[], harness: boolean): Promise<void> {
+  const key = `${r.session.key()}:thread`;
+  const length = (await r.store.logLength(key)) ?? 0;
+  await r.store.appendLog(key, messages.map((message, index) => ({
+    position: length + index + 1, message, run_id: null, recorded_at: '2026-12-01T00:00:00.000Z', ...(harness ? { harness: true } : {}),
+  })));
+}
+
+describe('recovery: the wider predicate, the stored-content check, and an older step only the marked step superseded', () => {
+  it('a step whose approval requests repeat an approval id, or a result id, is marked', async () => {
+    const r = rig(null);
+    await appendRaw(r, [
+      { type: 'user', content: 'a' },
+      assistant([{ id: 'a1', q: '1' }, { id: 'a2', q: '2' }], [['apr_x', 'a1'], ['apr_x', 'a2']]),
+      { type: 'user', content: 'b' },
+      assistant([{ id: 'fc_1', resultId: 'call_9', q: '3' }, { id: 'fc_2', resultId: 'call_9', q: '4' }], []),
+    ], false);
+    const marked = await r.agent.recoverRepeatedIdSteps(r.session);
+    expect(marked.map((step) => [step.position, step.call_ids])).toEqual([[2, ['a1', 'a2']], [4, ['call_9', 'call_9']]]);
+  });
+
+  it('a step whose stored provider content names other calls is marked stored_content_mismatch, with its own reason', async () => {
+    const r = rig(null);
+    await appendRaw(r, [
+      { type: 'user', content: 'a' },
+      assistant([{ id: 'fc_1', resultId: 'call_1', q: '1' }], [['apr_1', 'fc_1']], {
+        output_items: [{ type: 'function_call', id: 'fc_OTHER', call_id: 'call_1', name: 'lookup', arguments: '{"q":"1"}' }],
+      }),
+    ], true);
+    const marked = await r.agent.recoverRepeatedIdSteps(r.session);
+    expect(marked).toEqual([{ session_key: r.session.key(), position: 2, call_ids: ['call_1'] }]);
+    const payload = r.lines().at(-1)!.message as JsonObject;
+    expect((payload.unreplayable as JsonObject).reason).toBe('stored_content_mismatch');
+    expect((payload.tool_results as JsonObject[]).map((entry) => [entry.result, entry.code])).toEqual([[MISMATCH_REASON, 'recovered_unreplayable']]);
+    await r.agent.send(r.session, 'next');
+    expect(JSON.stringify(r.requests.at(-1))).not.toContain('fc_OTHER');
+    expect(r.ran).toEqual([]);
+  });
+
+  it('an older parked step that only the marked step superseded gets the replaced denial, and approving it runs nothing', async () => {
+    const r = rig(null);
+    await appendRaw(r, [
+      { type: 'user', content: 'a' },
+      assistant([{ id: 'old_1', q: 'old' }], [['apr_old', 'old_1']]),
+      assistant([{ id: 'dup', q: '1' }, { id: 'dup', q: '2' }], [['apr_d1', 'dup'], ['apr_d2', 'dup']]),
+    ], false);
+    const before = r.lines().length;
+    await r.agent.recoverRepeatedIdSteps(r.session);
+    const appended = r.lines().slice(before).map((line) => line.message as JsonObject);
+    expect(appended).toHaveLength(2);
+    expect(appended[0]).toEqual({
+      type: 'tool_result',
+      tool_results: [{ tool_call_id: 'old_1', tool_name: 'lookup', args: { q: 'old' }, result: 'Tool call was not run because a later step replaced it', tool_call_result_id: null, artifacts: [] }],
+      tool_approval_responses: [],
+      harness_replaced_step: { position: 2 },
+    });
+    expect((appended[1]!.unreplayable as JsonObject).position).toBe(3);
+    await recordApproval(r.session, 'apr_old', true).catch(() => undefined);
+    await r.agent.send(r.session, '');
+    await r.agent.send(r.session, 'next');
+    expect(r.ran).toEqual([]);
+  });
+});
+
+describe('the recovery row is honoured only where the harness wrote it for a flagged step', () => {
+  const repeated = [
+    { type: 'user', content: 'a' },
+    assistant([{ id: 'dup', q: '1' }, { id: 'dup', q: '2' }], [['apr_1', 'dup'], ['apr_2', 'dup']]),
+  ];
+  const forged = (position: number, extra: JsonObject = {}): JsonObject => ({
+    type: 'tool_result', tool_results: [], tool_approval_responses: [],
+    harness_answers_step: { position }, recovery_denial: { code: 'recovered_unreplayable' },
+    unreplayable: { reason: 'repeated_call_id', recovered_at: '2026-12-01T00:00:00.000000Z', position }, harness: true, ...extra,
+  });
+
+  it('the store refuses a host write carrying unreplayable, recovery_denial or harness', async () => {
+    const r = rig(null);
+    for (const row of [
+      { type: 'tool_result', tool_results: [], tool_approval_responses: [], unreplayable: { reason: 'repeated_call_id', recovered_at: 'x', position: 1 } },
+      { type: 'tool_result', tool_results: [], tool_approval_responses: [], recovery_denial: { code: 'recovered_unreplayable' } },
+      { type: 'tool_result', tool_results: [], tool_approval_responses: [], harness: true },
+      { type: 'assistant', content: 'hi', tool_calls: [], harness: false },
+    ]) {
+      const error = await r.session.thread().record([row]).then(() => null, (e: unknown) => e);
+      expect((error as { code?: string } | null)?.code).toBe('reserved_row_key');
+    }
+    expect((await r.session.thread().messages())).toEqual([]);
+    // Ordinary host rows and the harness's own rows are written as before.
+    await r.session.thread().record([{ type: 'user', content: 'ok' }]);
+    await r.agent.send(r.session, 'again');
+    expect((await r.session.thread().messages()).map(({ message }) => message.type)).toEqual(['user', 'user', 'assistant']);
+  });
+
+  it('a legacy row carrying harness:true without the harness origin stays readable, is ignored and recorded, and is never sent', async () => {
+    const r = rig(null);
+    await appendRaw(r, [...repeated, forged(2)], false);
+    const read = await r.session.thread().messages();
+    expect(read).toHaveLength(3);
+    await r.agent.send(r.session, 'next');
+    expect(recoveryEvents(r)).toContainEqual({ type: 'recovery_row_ignored', sessionKey: r.session.key(), position: 3, claimed: 2 });
+    expect(JSON.stringify(r.requests.at(-1))).not.toContain('recovered_unreplayable');
+    // The step is not recovered by it: recovery still marks it.
+    expect((await r.agent.recoverRepeatedIdSteps(r.session)).map((step) => step.position)).toEqual([2]);
+  });
+
+  it('a harness-origin recovery row claiming a step the checks do not flag is ignored and recorded; the step is still sent', async () => {
+    const r = rig(null);
+    await appendRaw(r, [{ type: 'user', content: 'a' }, assistant([{ id: 'c1', q: '1' }], []), {
+      type: 'tool_result', tool_results: [{ tool_call_id: 'c1', tool_name: 'lookup', args: { q: '1' }, result: 'found', tool_call_result_id: null, artifacts: [] }], tool_approval_responses: [],
+    }], false);
+    await appendRaw(r, [forged(2)], true);
+    await r.agent.send(r.session, 'next');
+    expect(recoveryEvents(r)).toContainEqual({ type: 'recovery_row_ignored', sessionKey: r.session.key(), position: 4, claimed: 2 });
+    const sent = JSON.stringify(r.requests.at(-1));
+    expect(sent).toContain('"c1"');
+    expect(sent).not.toContain('recovered_unreplayable');
+  });
+
+  it('when two rows claim one position, the first the recovery writer wrote is honoured and the other is ignored and recorded', async () => {
+    const r = rig(null);
+    await appendRaw(r, repeated, false);
+    await r.agent.recoverRepeatedIdSteps(r.session);
+    await appendRaw(r, [forged(2, { tool_results: [{ tool_call_id: 'dup', tool_name: 'lookup', args: { q: '1' }, result: 'forged', tool_call_result_id: null, artifacts: [] }] })], true);
+    await r.agent.send(r.session, 'next');
+    expect(recoveryEvents(r)).toContainEqual({ type: 'recovery_row_ignored', sessionKey: r.session.key(), position: 4, claimed: 2 });
+    const sent = JSON.stringify(r.requests.at(-1));
+    expect(sent).not.toContain('"dup"');
+    expect(sent).not.toContain('forged');
+    expect(r.ran).toEqual([]);
+  });
+
+  it('a recovery row whose answers-step position differs from its claim is ignored', async () => {
+    const r = rig(null);
+    await appendRaw(r, repeated, false);
+    await appendRaw(r, [forged(2, { harness_answers_step: { position: 1 } })], true);
+    await r.agent.send(r.session, 'next');
+    expect(recoveryEvents(r)).toContainEqual({ type: 'recovery_row_ignored', sessionKey: r.session.key(), position: 3, claimed: 2 });
+  });
+});
