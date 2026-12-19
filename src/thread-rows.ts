@@ -503,13 +503,21 @@ export function answeringStep<T extends JsonObject | ToolResultRow>(row: T, posi
 /** The step position a harness result row names, if it names one. */
 /**
  * The step a stored row's mark says it answers, read as the outcome readers
- * read it: only on a row the harness recorded, and only when it names an
- * earlier position; otherwise none, and the row answers its segment's step.
+ * read it: only on a row the harness recorded, only when it names an earlier
+ * tool-call step (`steps`, by position), and only when every result on it
+ * has the id and tool name of a call of that step; otherwise none, and the
+ * row answers its segment's step.
  */
-function trustedAnsweredStep(row: StoredRow): number | undefined {
+function trustedAnsweredStep(row: StoredRow, steps: ReadonlyMap<number, JsonObject>): number | undefined {
   if (row.harness !== true) return undefined;
   const named = answeredStep(row.message);
-  return named !== undefined && named < row.position ? named : undefined;
+  if (named === undefined || named >= row.position) return undefined;
+  const step = steps.get(named);
+  if (step === undefined) return undefined;
+  const calls = list(step.tool_calls);
+  const entries = isReplacedStepRow(row.message) ? list(row.message.tool_results)
+    : threadView([row.message]).filter((view) => view.type === 'tool_result').flatMap((view) => list(view.tool_results));
+  return entries.every((entry) => calls.some((call) => text(call.id) === text(entry.tool_call_id) && text(call.name) === text(entry.tool_name))) ? named : undefined;
 }
 
 function answeredStep(row: JsonObject): number | undefined {
@@ -737,39 +745,48 @@ const PROVIDER_CONTENT_KEYS = ['output_items', 'content_blocks', ...REASONING_KE
  */
 function itemsAreCalls(items: readonly JsonObject[], calls: readonly JsonObject[], argumentsKey: 'arguments' | 'input', exact: boolean): boolean {
   if (exact && items.length !== calls.length) return false;
-  // Calls by id and name, in order, so each item looks only at its own
-  // candidates: the cost grows with the step, not with the step squared.
-  const byIdentity = new Map<string, number[]>();
-  calls.forEach((call, place) => {
-    const key = JSON.stringify([text(call.id), text(call.name)]);
-    const places = byIdentity.get(key);
-    if (places === undefined) byIdentity.set(key, [place]); else places.push(place);
-  });
   // An item's arguments are its call's as the harness records them (a call
   // whose arguments cannot be read is recorded with none), both read as the
   // harness reads arguments; an item whose arguments cannot be read is never
   // the call's.
-  const recorded = new Map<number, string>();
-  const recordedArguments = (place: number): string => {
-    let value = recorded.get(place);
-    if (value === undefined) { value = canonicalJson(usableArguments(calls[place]!.arguments) ?? {}); recorded.set(place, value); }
-    return value;
+  const recorded = calls.map((call) => canonicalJson(usableArguments(call.arguments) ?? {}));
+  // Calls indexed by the fields an item carries (id and name, and arguments
+  // and call id where it carries them), each list in call order with a cursor
+  // past the calls already taken: each item takes the first call it matches
+  // that no earlier item took, and the cost grows with the step, not with the
+  // step squared, however many calls share an id.
+  const indexes = new Map<string, Map<string, { places: number[]; at: number }>>();
+  const keyOf = (id: string, name: string, args: string | null, callId: string | null): string => JSON.stringify([id, name, args, callId]);
+  const index = (withArguments: boolean, withCallId: boolean): Map<string, { places: number[]; at: number }> => {
+    const shape = `${withArguments}:${withCallId}`;
+    let built = indexes.get(shape);
+    if (built === undefined) {
+      built = new Map();
+      calls.forEach((call, place) => {
+        const key = keyOf(text(call.id), text(call.name), withArguments ? recorded[place]! : null, withCallId ? pairingKey(call) : null);
+        const entry = built!.get(key);
+        if (entry === undefined) built!.set(key, { places: [place], at: 0 }); else entry.places.push(place);
+      });
+      indexes.set(shape, built);
+    }
+    return built;
   };
   const used = new Set<number>();
   return items.every((item) => {
-    const candidates = byIdentity.get(JSON.stringify([text(item.id), text(item.name)])) ?? [];
     const itemArguments = Object.hasOwn(item, argumentsKey) ? usableArguments(item[argumentsKey]) : undefined;
     if (itemArguments === null) return false;
-    const itemKey = itemArguments === undefined ? undefined : canonicalJson(itemArguments);
-    const at = candidates.find((place) => !used.has(place)
-      && (itemKey === undefined || itemKey === recordedArguments(place))
-      && (argumentsKey === 'arguments'
-        // A function_call is sent and answered under its call_id: one without
-        // a call id that is a non-empty string is no call's item.
-        ? typeof item.call_id === 'string' && item.call_id !== '' && item.call_id === pairingKey(calls[place]!)
-        : typeof item.call_id !== 'string' || item.call_id === pairingKey(calls[place]!)));
-    if (at === undefined) return false;
-    used.add(at);
+    // A function_call is sent and answered under its call_id: one without a
+    // call id that is a non-empty string is no call's item. A tool_use block's
+    // call id is checked where it carries one.
+    if (argumentsKey === 'arguments' && (typeof item.call_id !== 'string' || item.call_id === '')) return false;
+    const callId = typeof item.call_id === 'string' ? item.call_id : null;
+    const entry = index(itemArguments !== undefined, callId !== null)
+      .get(keyOf(text(item.id), text(item.name), itemArguments === undefined ? null : canonicalJson(itemArguments), callId));
+    if (entry === undefined) return false;
+    while (entry.at < entry.places.length && used.has(entry.places[entry.at]!)) entry.at++;
+    if (entry.at === entry.places.length) return false;
+    used.add(entry.places[entry.at]!);
+    entry.at++;
     return true;
   });
 }
@@ -1173,15 +1190,16 @@ export function replayableRows<T extends StoredRow>(messages: readonly T[]): { r
   const { marked, honoured, ignored } = recoveryMarks(messages);
   if (marked.size === 0) return { rows: [...messages], marked, ignored };
   const rows: T[] = [];
+  const steps = new Map<number, JsonObject>();
   let segment: number | null = null;
   for (const row of messages) {
     const { position, message } = row;
-    if (isToolCallStep(message)) segment = position;
+    if (isToolCallStep(message)) { segment = position; steps.set(position, message); }
     else if (message.type !== 'tool_result') segment = null;
     if (honoured.has(position)) continue;
     if (message.type === 'assistant' && marked.has(position)) continue;
     if (message.type === 'tool_result') {
-      const named = trustedAnsweredStep(row);
+      const named = trustedAnsweredStep(row, steps);
       if (named !== undefined ? marked.has(named) : segment !== null && marked.has(segment)) continue;
     }
     rows.push(row);
@@ -1197,9 +1215,17 @@ export function replayableRows<T extends StoredRow>(messages: readonly T[]): { r
 export function markedApprovalIds(messages: readonly StoredRow[]): Set<string> {
   const { marked } = recoveryMarks(messages);
   const ids = new Set<string>();
+  const steps = new Map<number, JsonObject>();
   for (const { position, message, harness } of messages) {
+    if (isToolCallStep(message)) steps.set(position, message);
     if (harness === true && message.type === 'tool_result' && Object.hasOwn(message, REPLACED_STEP_KEY)) {
-      for (const response of list(message.tool_approval_responses)) if (response.approved === false) ids.add(text(response.approval_id));
+      // Only approvals the step it ends asked for.
+      const mark = message[REPLACED_STEP_KEY];
+      const step = isObject(mark) && typeof mark.position === 'number' && mark.position < position ? steps.get(mark.position) : undefined;
+      const asked = new Set(list(step?.tool_approval_requests).map((request) => text(request.approval_id)));
+      for (const response of list(message.tool_approval_responses)) {
+        if (response.approved === false && asked.has(text(response.approval_id))) ids.add(text(response.approval_id));
+      }
     }
     if (!isToolCallStep(message) || !marked.has(position)) continue;
     for (const request of list(message.tool_approval_requests)) ids.add(text(request.approval_id));
@@ -1368,14 +1394,15 @@ function askedPlaces(calls: readonly JsonObject[], requests: readonly JsonObject
  */
 function withoutSteps<T extends StoredRow>(rows: readonly T[], positions: ReadonlySet<number>): T[] {
   const kept: T[] = [];
+  const steps = new Map<number, JsonObject>();
   let segment: number | null = null;
   for (const row of rows) {
     const { position, message } = row;
-    if (isToolCallStep(message)) segment = position;
+    if (isToolCallStep(message)) { segment = position; steps.set(position, message); }
     else if (message.type !== 'tool_result') segment = null;
     if (message.type === 'assistant' && positions.has(position)) continue;
     if (message.type === 'tool_result') {
-      const named = trustedAnsweredStep(row);
+      const named = trustedAnsweredStep(row, steps);
       if (named !== undefined ? positions.has(named) : segment !== null && positions.has(segment)) continue;
     }
     kept.push(row);

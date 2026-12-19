@@ -85,7 +85,9 @@ Security release on the 0.11 line. Nothing else from main is included.
   keys that the harness did not write as the recovery row of a flagged step
   is not taken as one, and emits `recovery_row_ignored` when it is a
   `tool_result` row; it is read as the ordinary row it is, so a result or a
-  decision on it stands as on any other row. It is never run
+  decision on it stands as on any other row. So a call recovery denied never
+  runs later: a recovery row not taken as a mark still denies what it
+  denied, and the step it names is sent with those denials. It is never run
   automatically. Each session is held as a turn holds it, a dry run writes
   and emits nothing, and a second call changes nothing.
 

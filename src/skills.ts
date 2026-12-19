@@ -101,8 +101,10 @@ export class SkillRegistry {
       }
       let same = false;
       try {
-        const now = statSync(file);
-        same = realpathSync.native(file) === file && now.ino === opened.ino && now.dev === opened.dev;
+        // As big integers: a file id read as a number can lose precision.
+        const now = statSync(file, { bigint: true });
+        const was = fstatSync(fd, { bigint: true });
+        same = realpathSync.native(file) === file && now.ino === was.ino && now.dev === was.dev;
       } catch {
         same = false;
       }
