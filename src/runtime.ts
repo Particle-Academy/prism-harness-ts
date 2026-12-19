@@ -19,6 +19,7 @@ import {
   replayableRows,
   markedApprovalIds,
   recoveryPlan,
+  unreplayableReason,
   REPEATED_CALL_ID_RESULT,
   replacedStepCalls,
   supersededAt,
@@ -493,6 +494,7 @@ export class AgentRuntime {
   async #replayed(session: Session, thread: Thread): Promise<ThreadMessage[]> {
     const { rows, ignored } = replayableRows(await thread.messages());
     for (const { position, claimed } of ignored) this.#events?.emit({ type: 'recovery_row_ignored', sessionKey: session.key(), position, claimed });
+    assertReplayable(rows);
     return rows;
   }
 
@@ -643,6 +645,8 @@ export class AgentRuntime {
         offered = this.#authorizer ? await this.#authorizer.allowed(session, resolved) : [...resolved.values()];
       } else offered = (await this.#offer(session, mode, toolNames)).tools;
       const storedMessages = replayableRows(await thread.messages()).rows;
+      // Refused before anything is resolved, recorded or sent.
+      assertReplayable(storedMessages);
       const stored = storedMessages.map(entry => entry.message);
       const scope = approvalToolScope(stored);
       // A resume continues the paused run's step count; it never opens a new
@@ -1289,6 +1293,11 @@ export interface RecoveredStep {
   session_key: string;
   position: number;
   call_ids: string[];
+}
+
+/** Refuse rows holding a step whose stored provider content names other calls than its own. */
+function assertReplayable(rows: readonly ThreadMessage[]): void {
+  if (rows.some(({ message }) => unreplayableReason(message) === 'stored_content_mismatch')) throw HarnessError.unreplayableStoredContent();
 }
 
 /** UTC, ISO 8601, microseconds, Z: the same format in every port (JavaScript keeps milliseconds). */

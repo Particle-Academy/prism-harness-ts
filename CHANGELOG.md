@@ -14,6 +14,10 @@ Security release on the 0.11 line. Nothing else from main is included.
   any tool; tools a client runs itself are outside the harness. No call of the
   step runs, gated or not, nothing of the step is stored, and the session's
   next send works. Earlier steps of the same turn are kept.
+- A stored step whose provider content does not match its calls is refused
+  instead of being sent or silently trimmed; recoverRepeatedIdSteps clears it.
+  The send is refused with code `unreplayable_stored_content` before anything
+  is resolved, recorded or sent. This changes what a 0.11.3 thread sends.
 - A thread row recorded through `Thread.record()` may not carry the keys
   `unreplayable`, `recovery_denial` or `harness`: such a write is refused
   with code `reserved_row_key` and nothing is written. Rows the harness wrote

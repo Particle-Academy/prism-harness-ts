@@ -297,7 +297,10 @@ the harness writes. The step, its results and that row are never sent again
 and none of its calls runs; a call waiting on a person closes as not run, and
 its approval as a denial, with the code `recovered_unreplayable`. One
 `step_marked_unreplayable` event is emitted per step. A second call marks
-nothing. `Thread.record()` refuses a row carrying `unreplayable`,
+nothing. A stored step whose provider content (OpenAI `output_items`,
+Anthropic `content_blocks`) names other calls than its own is refused at the
+next send with `unreplayable_stored_content` until recovery marks it.
+`Thread.record()` refuses a row carrying `unreplayable`,
 `recovery_denial` or `harness` (`reserved_row_key`).
 
 ## Approvals

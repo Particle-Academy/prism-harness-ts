@@ -26,6 +26,8 @@ export type HarnessErrorCode =
   | 'duplicate_tool_call_id'
   /** A row was recorded carrying a key only the harness's own writers may store. */
   | 'reserved_row_key'
+  /** A stored step cannot be sent as stored: its provider content names other calls than its own. Recovery clears it. */
+  | 'unreplayable_stored_content'
   /** A stored payload could not be mapped back into a value object. */
   | 'unmappable_content'
   /** A session was asked to do something that needs a runtime it does not have. */
@@ -184,6 +186,15 @@ export class HarnessError extends Error {
   /** A row carrying `key`, which only the harness's own writers may store, was recorded through another path. */
   static reservedRowKey(key: string): HarnessError {
     return new HarnessError('reserved_row_key', `A thread row may not carry the key "${key}": only the harness records it.`);
+  }
+
+  /**
+   * A stored step whose provider content names other calls than its own: it
+   * is refused rather than sent, or sent with that content trimmed.
+   * `recoverRepeatedIdSteps()` clears it.
+   */
+  static unreplayableStoredContent(): HarnessError {
+    return new HarnessError('unreplayable_stored_content', 'A stored step cannot be replayed: its provider content does not match its calls. Recover the thread to go on.');
   }
 
   static modelStepFailed(finishReason: 'error' | 'unknown'): HarnessError {

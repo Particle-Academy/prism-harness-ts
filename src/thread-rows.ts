@@ -983,6 +983,8 @@ export const HARNESS_ROW_KEY = 'harness';
 export const RECOVERED_CODE = 'recovered_unreplayable';
 /** Keys only the recovery writer may store on a row. @internal */
 export const RECOVERY_ONLY_KEYS = [UNREPLAYABLE_KEY, RECOVERY_DENIAL_KEY] as const;
+/** The code on a recovery answer for a call that may have run (a started call, or one no request names, with no result). @internal */
+export const PRIOR_RUN_UNCONFIRMED_CODE = 'prior_run_unconfirmed';
 
 /** Why a stored step cannot be replayed, and the text each of its open calls is answered with. @internal */
 export const RECOVERED_REASONS = {
@@ -1098,6 +1100,16 @@ export function markedApprovalIds(messages: readonly StoredRow[]): Set<string> {
   return ids;
 }
 
+/** The approval ids the harness's started rows for the step at `index` name. */
+function startedApprovalIds(messages: readonly StoredRow[], index: number): string[] {
+  const position = messages[index]?.position;
+  return messages.slice(index + 1).flatMap(({ message, harness }) => {
+    if (harness !== true || !isStartedRow(message)) return [];
+    const answers = message[ANSWERS_STEP_KEY];
+    return isObject(answers) && answers.position === position ? [text((message[STARTED_KEY] as JsonObject).approval_id)] : [];
+  });
+}
+
 /** One step recovery marks, and what it writes for it. @internal */
 export type RecoveryPlan = { position: number; callIds: string[]; rows: JsonObject[] };
 
@@ -1126,10 +1138,17 @@ export function recoveryPlan(messages: readonly StoredRow[], recoveredAt: string
     const asked = new Set(requests.map((request) => text(request.tool_call_id)));
     const done = owners.get(index) ?? new Set<number>();
     const started = startedCalls(messages, index);
-    const open = calls.filter((call, at) => !done.has(at) && !started.has(at) && asked.has(text(call.id)));
+    // A call with no result that may have run (started, or asked of nobody)
+    // reads interrupted; one asked of a person that never started is not run.
+    const unanswered = calls.map((call, at) => ({ call, at })).filter(({ at }) => !done.has(at));
+    const mayHaveRun = (at: number, call: JsonObject): boolean => started.has(at) || !asked.has(text(call.id));
+    const open = unanswered.filter(({ call, at }) => !mayHaveRun(at, call)).map(({ call }) => call);
     const openIds = new Set(open.map((call) => text(call.id)));
     const denied = new Set<string>();
-    const responses = requests.filter((request) => openIds.has(text(request.tool_call_id)) && !denied.has(text(request.approval_id)) && denied.add(text(request.approval_id)));
+    // A started call's own approval stands: it is the decision the call started under.
+    const startedApprovals = new Set(startedApprovalIds(messages, index));
+    const responses = requests.filter((request) => openIds.has(text(request.tool_call_id)) && !startedApprovals.has(text(request.approval_id))
+      && !denied.has(text(request.approval_id)) && denied.add(text(request.approval_id)));
     const REASON = RECOVERED_REASONS[reason];
     // An older step this one alone superseded would read as pending again
     // once this step is left out: its open calls get the replaced denial.
@@ -1142,9 +1161,10 @@ export function recoveryPlan(messages: readonly StoredRow[], recoveredAt: string
       callIds: calls.map((call) => (typeof call.result_id === 'string' ? call.result_id : text(call.id))),
       rows: [...olderRows, {
         type: 'tool_result',
-        tool_results: open.map((call) => ({
-          ...toolResultEntry({ id: text(call.id), name: text(call.name), arguments: usableArguments(call.arguments) ?? {}, resultId: typeof call.result_id === 'string' ? call.result_id : null }, REASON),
-          code: RECOVERED_CODE,
+        tool_results: unanswered.map(({ call, at }) => ({
+          ...toolResultEntry({ id: text(call.id), name: text(call.name), arguments: usableArguments(call.arguments) ?? {}, resultId: typeof call.result_id === 'string' ? call.result_id : null },
+            mayHaveRun(at, call) ? INTERRUPTED_RESULT : REASON),
+          code: mayHaveRun(at, call) ? PRIOR_RUN_UNCONFIRMED_CODE : RECOVERED_CODE,
         })),
         tool_approval_responses: responses.map((request) => ({ approval_id: text(request.approval_id), approved: false, reason: REASON, code: RECOVERED_CODE })),
         [ANSWERS_STEP_KEY]: { position },

@@ -322,6 +322,13 @@ function providerCopy(c: Case): ProviderCopy | null {
   return rng.chance(0.75) ? rng.pick<ProviderCopy>(['openai', 'anthropic', 'fallback']) : null;
 }
 
+/** `content` with its tool item(s) renamed to the call `id` of the free tool. */
+function ownCall(content: JsonObject, id: string): JsonObject {
+  const rename = (items: unknown): unknown => (Array.isArray(items) ? items.map((item) => (typeof item === 'object' && item !== null && ((item as JsonObject).type === 'function_call' || (item as JsonObject).type === 'tool_use')
+    ? { ...(item as JsonObject), id, name: 'free' } : item)) : items);
+  return { ...content, ...(content.output_items === undefined ? {} : { output_items: rename(content.output_items) as JsonObject[] }), ...(content.content_blocks === undefined ? {} : { content_blocks: rename(content.content_blocks) as JsonObject[] }) };
+}
+
 function copiedContent(copy: ProviderCopy | null): JsonObject {
   switch (copy) {
     case null: return {};
@@ -338,7 +345,10 @@ function insertedRow(c: Case): JsonObject {
   const copied = copiedContent(providerCopy(c));
   switch (insert.kind) {
     case 'assistant_text': return { type: 'assistant', content: 'A note.', tool_calls: [], tool_approval_requests: [], ...(providerCopy(c) === null ? {} : { additional_content: copied }) };
-    case 'assistant_call': return { type: 'assistant', content: '', tool_calls: [{ id: call.id, name: 'free', arguments: { n: 900 }, ...(providerCopy(c) === null ? {} : { reasoning_id: 'rs_copied', reasoning_summary: [{ type: 'summary_text', text: 'copied' }] }) }], tool_approval_requests: [], ...(providerCopy(c) === null ? {} : { additional_content: copied }) };
+    // The copied tool item names the row's own call: a stored step whose
+    // provider content names other calls is refused (tested on its own), so
+    // here the copy differs in its reasoning and text, which are trimmed.
+    case 'assistant_call': return { type: 'assistant', content: '', tool_calls: [{ id: call.id, name: 'free', arguments: { n: 900 }, ...(providerCopy(c) === null ? {} : { reasoning_id: 'rs_copied', reasoning_summary: [{ type: 'summary_text', text: 'copied' }] }) }], tool_approval_requests: [], ...(providerCopy(c) === null ? {} : { additional_content: ownCall(copied, call.id) }) };
     case 'user': return { type: 'user', content: 'Something else.' };
     case 'system': return { type: 'system', content: 'A system note.' };
     case 'tool_empty': return toolResultRow([]);

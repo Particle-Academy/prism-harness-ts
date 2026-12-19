@@ -91,17 +91,18 @@ describe('G-415: a host row\'s provider content is sent only when it is that row
     expect(additional(sent)).toEqual({});
   });
 
-  it('A1 OpenAI: a host row WITH tool calls carrying another step\'s function_call: output_items are dropped', async () => {
-    const { sent } = await sendWith(hostRow('', { output_items: [openaiCall('fc_other')] }, [call('fc_own')]));
-    expect(additional(sent)).toEqual({});
-    expect((sent.tool_calls as JsonObject[]).map((entry) => entry.id)).toEqual(['fc_own']);
+  // A stored step whose provider content names other calls than its own is
+  // refused rather than sent or trimmed; recoverRepeatedIdSteps() clears it.
+  it('A1 OpenAI: a host row WITH tool calls carrying another step\'s function_call: the send is refused, nothing is sent', async () => {
+    const error = await sendWith(hostRow('', { output_items: [openaiCall('fc_other')] }, [call('fc_own')])).then(() => null, (e: unknown) => e);
+    expect((error as { code?: string } | null)?.code).toBe('unreplayable_stored_content');
   });
 
-  it('A1 Anthropic: a host row WITH tool calls carrying another step\'s tool_use, also after a fallback block: content_blocks are dropped', async () => {
-    for (const blocks of [[toolUse('toolu_other')], [{ type: 'fallback' }, toolUse('toolu_own'), toolUse('toolu_other')]]) {
-      const { sent } = await sendWith(hostRow('', { content_blocks: blocks }, [call('toolu_own')]));
-      expect(additional(sent)).toEqual({});
-    }
+  it('A1 Anthropic: a host row WITH tool calls carrying another step\'s tool_use: the send is refused; after a fallback block the blocks are not judged and are dropped', async () => {
+    const error = await sendWith(hostRow('', { content_blocks: [toolUse('toolu_other')] }, [call('toolu_own')])).then(() => null, (e: unknown) => e);
+    expect((error as { code?: string } | null)?.code).toBe('unreplayable_stored_content');
+    const { sent } = await sendWith(hostRow('', { content_blocks: [{ type: 'fallback' }, toolUse('toolu_own'), toolUse('toolu_other')] }, [call('toolu_own')]));
+    expect(additional(sent)).toEqual({});
   });
 
   it('A2 Anthropic: a note whose copied text block is not its own text: content_blocks are dropped, so the note\'s text is what is sent (with and without a fallback block)', async () => {
@@ -219,9 +220,9 @@ describe('G-415: a host row\'s provider content is sent only when it is that row
     expect(additional(sent)).toEqual({});
   });
 
-  it('rows the harness writes from a provider response are sent byte for byte, even when their content would not match', async () => {
+  it('rows the harness writes from a provider response are sent byte for byte, even when their text and reasoning would not match', async () => {
     const returned = {
-      output_items: [{ type: 'reasoning', id: 'rs_9', summary: [] }, openaiCall('fc_9'), message('different text')],
+      output_items: [{ type: 'reasoning', id: 'rs_9', summary: [] }, openaiCall('call_1'), message('different text')],
       content_blocks: [{ type: 'fallback' }, toolUse('toolu_9'), { type: 'text', text: 'other' }],
       thinking: 'kept',
     };
