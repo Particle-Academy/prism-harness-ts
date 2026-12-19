@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { constants, mkdirSync } from 'node:fs';
-import { mkdir, open, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, open, rename, rm, writeFile } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -12,7 +12,7 @@ import { fileLockIdentityStatus } from './file-lock-identity.js';
 import type { FileLockIdentityStatus } from './file-lock-identity.js';
 import type { PendingFileLockRelease } from './file-owner-lock.js';
 import type { AppendLogStore, Durability, SessionStore } from './session-store.js';
-import { matchesLog, readLogIndex, saveLogIndex, scanLog } from './file-session-log.js';
+import { NO_FOLLOW, matchesLog, readLogIndex, saveLogIndex, scanLog } from './file-session-log.js';
 import type { LogIndex } from './file-session-log.js';
 
 /**
@@ -65,9 +65,14 @@ export class FileSessionStore implements SessionStore, AppendLogStore {
     let raw: string;
 
     try {
-      // Node's whole-file helper closes its own handle on both outcomes before
-      // resolving; JSON decoding and expiry housekeeping happen after it closes.
-      raw = await readFile(this.#pathFor(key), 'utf8');
+      // Opened without following a link; the handle is closed before JSON
+      // decoding and expiry housekeeping.
+      const handle = await open(this.#pathFor(key), constants.O_RDONLY | NO_FOLLOW);
+      try {
+        raw = await handle.readFile('utf8');
+      } finally {
+        await handle.close();
+      }
     } catch (error) {
       if (isMissing(error)) return null;
       throw error;
@@ -151,11 +156,14 @@ export class FileSessionStore implements SessionStore, AppendLogStore {
       beforeStat = await handle.stat();
       // At the end the repair left: the thread lock is held for the append.
       if (data !== '') {
+        const progress = { done: 0 };
         try {
-          await writeAll(handle, Buffer.from(data, 'utf8'), before);
+          await writeAll(handle, Buffer.from(data, 'utf8'), before, progress);
         } catch (error) {
-          // A failed append leaves nothing of itself: the lines it wrote are cut.
-          await handle.truncate(before).catch(() => undefined);
+          // A failed append leaves nothing of itself: the bytes it wrote are cut,
+          // but only while the file ends exactly where they end. Bytes past them
+          // are another writer's, and cutting back to `before` would take them too.
+          await cutOwnBytes(handle, before, progress.done).catch(() => undefined);
           throw error;
         }
       }
@@ -207,7 +215,9 @@ export class FileSessionStore implements SessionStore, AppendLogStore {
     let current;
 
     try {
-      current = await stat(this.#logPathFor(key));
+      // The link itself, never what it points at: a log that is a link never
+      // matches an index, so it is scanned, and the scan refuses it.
+      current = await lstat(this.#logPathFor(key));
     } catch (error) {
       if (isMissing(error)) return null;
       throw error;
@@ -232,8 +242,14 @@ export class FileSessionStore implements SessionStore, AppendLogStore {
 
   async clearLog(key: string): Promise<void> {
     await mkdir(this.#directory, { recursive: true });
-    await writeFile(this.#logPathFor(key), '', 'utf8');
-    const current = await stat(this.#logPathFor(key));
+    const handle = await open(this.#logPathFor(key), constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | NO_FOLLOW);
+    let current: Awaited<ReturnType<typeof handle.stat>>;
+    try {
+      await handle.sync();
+      current = await handle.stat();
+    } finally {
+      await handle.close();
+    }
     await this.#rememberLog(key, { size: current.size, mtimeMs: current.mtimeMs,
       ctimeMs: current.ctimeMs, ino: current.ino, dev: current.dev, count: 0 });
   }
@@ -285,9 +301,10 @@ function digestOf(key: string): string {
 /**
  * The log opened for reading and writing in ONE open, created when it does
  * not exist yet and never truncated: no check of the path comes before it.
+ * A log that is a link is refused, not followed.
  */
 function openLog(path: string): Promise<FileHandle> {
-  return open(path, constants.O_RDWR | constants.O_CREAT);
+  return open(path, constants.O_RDWR | constants.O_CREAT | NO_FOLLOW);
 }
 
 /**
@@ -295,13 +312,23 @@ function openLog(path: string): Promise<FileHandle> {
  * bytes than it was given, so the rest is written after it, and a write that
  * takes none fails the append rather than leave the batch cut short.
  */
-async function writeAll(handle: FileHandle, bytes: Buffer, offset: number): Promise<void> {
-  let done = 0;
-  while (done < bytes.length) {
-    const { bytesWritten } = await handle.write(bytes, done, bytes.length - done, offset + done);
+async function writeAll(handle: FileHandle, bytes: Buffer, offset: number, progress: { done: number }): Promise<void> {
+  while (progress.done < bytes.length) {
+    const { bytesWritten } = await handle.write(bytes, progress.done, bytes.length - progress.done, offset + progress.done);
     if (bytesWritten <= 0) throw new Error('The thread log could not be written.');
-    done += bytesWritten;
+    progress.done += bytesWritten;
   }
+}
+
+/**
+ * Cut a failed append's own bytes back off the log, then sync, when the file
+ * ends exactly where those bytes end. Any other size means someone else wrote
+ * after `before`, and the file is left as it is.
+ */
+async function cutOwnBytes(handle: FileHandle, before: number, written: number): Promise<void> {
+  if ((await handle.stat()).size !== before + written) return;
+  await handle.truncate(before);
+  await handle.sync();
 }
 
 /** Cut a torn tail back to the last newline, through `handle`. Returns the file's size afterwards. */

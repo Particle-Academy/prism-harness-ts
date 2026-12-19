@@ -1,6 +1,14 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { constants } from 'node:fs';
 import type { Stats } from 'node:fs';
 import { open, rename, rm, stat, writeFile } from 'node:fs/promises';
+
+/**
+ * Added to every open of a store file: a file that is a link is refused rather
+ * than followed, so the bytes it points at are neither read nor written. Where
+ * the platform has no such flag it is 0 and the open is unchanged.
+ */
+export const NO_FOLLOW: number = constants.O_NOFOLLOW ?? 0;
 
 /** Advisory metadata only. A log remains authoritative if this file is lost. */
 export interface LogIndex {
@@ -28,7 +36,7 @@ function indexFor(snapshot: Stats, count: number): LogIndex {
  * decodes log JSON. Decoding retains at most one serialized record at a time.
  */
 export async function scanLog(path: string, onLine?: (line: string, number: number) => void): Promise<LogIndex> {
-  const handle = await open(path, 'r');
+  const handle = await open(path, constants.O_RDONLY | NO_FOLLOW);
   try {
     const snapshot = await handle.stat();
     const chunk = Buffer.alloc(64 * 1024);
@@ -70,7 +78,7 @@ function checksum(index: LogIndex): string {
 
 export async function readLogIndex(path: string, current: Stats): Promise<LogIndex | null> {
   try {
-    const handle = await open(path + '.index.json', 'r');
+    const handle = await open(path + '.index.json', constants.O_RDONLY | NO_FOLLOW);
     try {
       const { size } = await handle.stat();
       if (size > 1024 || size === 0) return null;
