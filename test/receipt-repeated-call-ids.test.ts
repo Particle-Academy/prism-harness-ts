@@ -168,6 +168,9 @@ describe('a response whose provider content names other calls than its tool call
     ['Anthropic content_blocks naming another call', { content_blocks: [{ type: 'tool_use', id: 'toolu_other', name: 'free', input: { n: 1 } }] }],
     ['OpenAI output_items naming a call id of the step under another tool name', { output_items: [{ type: 'function_call', id: 'f1', call_id: 'c1', name: 'echo', arguments: '{"n":1}' }] }],
     ['Anthropic content_blocks naming a call id of the step under another tool name', { content_blocks: [{ type: 'tool_use', id: 'f1', name: 'echo', input: { n: 1 } }] }],
+    ['OpenAI output_items naming a call with other arguments', { output_items: [{ type: 'function_call', id: 'f1', call_id: 'c1', name: 'free', arguments: '{"n":9}' }] }],
+    ['Anthropic content_blocks naming a call with other input', { content_blocks: [{ type: 'tool_use', id: 'f1', name: 'free', input: { n: 9 } }] }],
+    ['OpenAI output_items naming a call under another call_id', { output_items: [{ type: 'function_call', id: 'f1', call_id: 'c_other', name: 'free', arguments: '{"n":1}' }] }],
     ['OpenAI output_items naming one of its calls twice', { output_items: [{ type: 'function_call', id: 'f1', call_id: 'c1', name: 'free', arguments: '{"n":1}' }, { type: 'function_call', id: 'f1', call_id: 'c1', name: 'free', arguments: '{"n":1}' }] }],
   ];
   for (const [name, additionalContent] of contents) {
@@ -206,6 +209,8 @@ describe('provider content stored without its tool items, as prism-ts stores it,
   const shapes: [string, JsonObject][] = [
     ['OpenAI output_items with reasoning and a message, no function_call', { output_items: [{ type: 'reasoning', id: 'rs_1', summary: [] }, { type: 'message', id: 'msg_1', role: 'assistant', content: [{ type: 'output_text', text: 'Looking.' }] }] }],
     ['OpenAI output_items holding one call of two', { output_items: [{ type: 'function_call', id: 'f1', call_id: 'c1', name: 'free', arguments: '{"n":1}' }] }],
+    ['OpenAI output_items holding both calls, arguments in another key order and spacing', { output_items: [{ type: 'function_call', id: 'f2', call_id: 'c2', name: 'free', arguments: '{ "n" : 2 }' }, { type: 'function_call', id: 'f1', call_id: 'c1', name: 'free', arguments: '{"n":1}' }] }],
+    ['Anthropic content_blocks holding one call with its own input', { content_blocks: [{ type: 'text', text: 'Looking.' }, { type: 'tool_use', id: 'f1', name: 'free', input: { n: 1 } }] }],
     ['Anthropic content_blocks with thinking and text, no tool_use', { content_blocks: [{ type: 'thinking', thinking: 'hm', signature: 's' }, { type: 'text', text: 'Looking.' }], thinking: 'hm', thinking_signature: 's' }],
   ];
   for (const [name, additionalContent] of shapes) {
