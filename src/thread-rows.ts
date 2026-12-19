@@ -1011,14 +1011,38 @@ export function unreplayableReason(row: JsonObject): UnreplayableReason | null {
   return storedContentMismatch(row) ? 'stored_content_mismatch' : null;
 }
 
-function storedContentMismatch(row: JsonObject): boolean {
+/**
+ * Whether an assistant row's provider content names a call that is not one of
+ * its tool calls: a function_call item (OpenAI Responses `output_items`) or a
+ * tool_use block (Anthropic `content_blocks`) that no call of the row is, by
+ * id and name, each call standing for one item at most. Content that leaves
+ * calls out is the row's own: prism-ts stores it without its tool items and
+ * rebuilds them from the calls. Blocks that hold a fallback block are not
+ * judged, as prism-ts does not send them as stored.
+ *
+ * @internal
+ */
+export function storedContentMismatch(row: JsonObject): boolean {
   if (!isObject(row.additional_content)) return false;
-  const own = callPrints(list(row.tool_calls).map((call) => [text(call.id), text(call.name)]));
+  const names = (items: JsonObject[]): boolean => {
+    const free = new Map<string, number>();
+    for (const call of list(row.tool_calls)) {
+      const key = ownerKey(text(call.id), text(call.name));
+      free.set(key, (free.get(key) ?? 0) + 1);
+    }
+    return items.some((item) => {
+      const key = ownerKey(text(item.id), text(item.name));
+      const left = free.get(key) ?? 0;
+      if (left === 0) return true;
+      free.set(key, left - 1);
+      return false;
+    });
+  };
   const items = row.additional_content.output_items;
   const blocks = row.additional_content.content_blocks;
-  if (Array.isArray(items) && callPrints(items.filter(isObject).filter((item) => item.type === 'function_call').map((item) => [text(item.id), text(item.name)])) !== own) return true;
+  if (Array.isArray(items) && names(items.filter(isObject).filter((item) => item.type === 'function_call'))) return true;
   return Array.isArray(blocks) && !blocks.some((block) => isObject(block) && block.type === 'fallback')
-    && callPrints(blocks.filter(isObject).filter((block) => block.type === 'tool_use').map((block) => [text(block.id), text(block.name)])) !== own;
+    && names(blocks.filter(isObject).filter((block) => block.type === 'tool_use'));
 }
 
 /** Whether a stored row is (or claims to be) a recovery row: never replayed as a result. @internal */

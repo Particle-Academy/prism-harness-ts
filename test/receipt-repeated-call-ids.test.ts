@@ -166,7 +166,7 @@ describe('a response whose provider content names other calls than its tool call
   const contents: [string, JsonObject][] = [
     ['OpenAI output_items naming another call', { output_items: [{ type: 'function_call', id: 'fc_other', call_id: 'call_x', name: 'free', arguments: '{"n":1}' }] }],
     ['Anthropic content_blocks naming another call', { content_blocks: [{ type: 'tool_use', id: 'toolu_other', name: 'free', input: { n: 1 } }] }],
-    ['OpenAI output_items naming one call of two', { output_items: [{ type: 'function_call', id: 'f1', call_id: 'c1', name: 'free', arguments: '{"n":1}' }] }],
+    ['OpenAI output_items naming one of its calls twice', { output_items: [{ type: 'function_call', id: 'f1', call_id: 'c1', name: 'free', arguments: '{"n":1}' }, { type: 'function_call', id: 'f1', call_id: 'c1', name: 'free', arguments: '{"n":1}' }] }],
   ];
   for (const [name, additionalContent] of contents) {
     it(`${name}: unreplayable_stored_content, no tool runs, nothing of the step is stored, and the next send works`, async () => {
@@ -195,4 +195,28 @@ describe('a response whose provider content names other calls than its tool call
     const step = (r.requests.at(-1)!.messages as JsonObject[]).find((row) => row.type === 'assistant' && Array.isArray(row.tool_calls) && row.tool_calls.length > 0)!;
     expect(step.additional_content).toEqual(additionalContent);
   });
+});
+
+describe('provider content stored without its tool items, as prism-ts stores it, is received and sent as before', () => {
+  // prism-ts keeps a turn's message and reasoning items and leaves its tool
+  // items out (they are rebuilt from the calls), so content that names no
+  // call, or only some of the calls, is the step's own.
+  const shapes: [string, JsonObject][] = [
+    ['OpenAI output_items with reasoning and a message, no function_call', { output_items: [{ type: 'reasoning', id: 'rs_1', summary: [] }, { type: 'message', id: 'msg_1', role: 'assistant', content: [{ type: 'output_text', text: 'Looking.' }] }] }],
+    ['OpenAI output_items holding one call of two', { output_items: [{ type: 'function_call', id: 'f1', call_id: 'c1', name: 'free', arguments: '{"n":1}' }] }],
+    ['Anthropic content_blocks with thinking and text, no tool_use', { content_blocks: [{ type: 'thinking', thinking: 'hm', signature: 's' }, { type: 'text', text: 'Looking.' }], thinking: 'hm', thinking_signature: 's' }],
+  ];
+  for (const [name, additionalContent] of shapes) {
+    it(`${name}: the calls run, and the next request sends the content as stored`, async () => {
+      const r = rig([{ text: 'Looking.', finishReason: 'tool_calls', toolCalls: [call('free', 'f1', 1, 'c1'), call('free', 'f2', 2, 'c2')], additionalContent }]);
+      expect((await r.agent.send(r.session, 'Go')).finishReason).toBe('stop');
+      expect(r.ran).toEqual(['free:1', 'free:2']);
+      const step = (r.requests.at(-1)!.messages as JsonObject[]).find((row) => row.type === 'assistant' && Array.isArray(row.tool_calls) && row.tool_calls.length > 0)!;
+      expect(step.additional_content).toEqual(additionalContent);
+      // And on the send after that, from the stored rows.
+      await r.agent.send(r.session, 'Again');
+      const again = (r.requests.at(-1)!.messages as JsonObject[]).find((row) => row.type === 'assistant' && Array.isArray(row.tool_calls) && row.tool_calls.length > 0)!;
+      expect(again.additional_content).toEqual(additionalContent);
+    });
+  }
 });

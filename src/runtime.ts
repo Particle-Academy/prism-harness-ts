@@ -20,6 +20,7 @@ import {
   markedApprovalIds,
   recoveryPlan,
   unreplayableReason,
+  storedContentMismatch,
   REPEATED_CALL_ID_RESULT,
   replacedStepCalls,
   supersededAt,
@@ -760,6 +761,9 @@ export class AgentRuntime {
       // step is stored: a step whose calls repeat an id, or a result id, cannot
       // say which result answers which call.
       if (repeatsCallIds((response.toolCalls ?? []).map((call) => ({ id: call.id, result_id: call.resultId ?? null })), [])) throw HarnessError.duplicateToolCallId();
+      // A response whose provider content names other calls than its tool
+      // calls could not be sent back as stored: refused here, the same way.
+      if (storedContentMismatch(assistantRow(response.text, response.toolCalls ?? [], response.additionalContent ?? {}))) throw HarnessError.unreplayableStoredContent();
 
       // A client can hand back arguments it could not parse. Such a call is
       // recorded with none, asks nobody and runs nothing: the model is told.

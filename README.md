@@ -298,8 +298,13 @@ and none of its calls runs; a call waiting on a person closes as not run, and
 its approval as a denial, with the code `recovered_unreplayable`. One
 `step_marked_unreplayable` event is emitted per step. A second call marks
 nothing. A stored step whose provider content (OpenAI `output_items`,
-Anthropic `content_blocks`) names other calls than its own is refused at the
-next send with `unreplayable_stored_content` until recovery marks it.
+Anthropic `content_blocks`) names a call that is not one of its own is refused
+at the next send with `unreplayable_stored_content` until recovery marks it; a
+response like that is refused the same way when it is received, before any
+of its calls runs or anything of it is stored. Content that leaves calls out
+is the step's own. Provider text or reasoning a host writes into a row is not
+sent back as provider content, and a tool item copied onto a host row with no
+tool calls is never sent as a call.
 `Thread.record()` refuses a row carrying `unreplayable`,
 `recovery_denial` or `harness` (`reserved_row_key`).
 
