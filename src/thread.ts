@@ -34,7 +34,7 @@ export interface RecordOptions {
    */
   fence?: { key: string; token: string };
   /**
-   * The tool names offered when the step this write parks was made (G-493):
+   * The tool names offered when the step this write parks was made:
    * which of its calls no source supplies. The runtime passes the answer of
    * the runtime that answers for the session (AgentRuntime #offeredAtPark),
    * never a sending runtime's own wider offer. Honoured only on the
@@ -78,7 +78,7 @@ const ROW_MARKS: readonly string[] = [ANSWERS_STEP_KEY, STARTED_KEY, ENDED_BY_ST
   // the session's own binding and tree, with the legacy tool scope, and none
   // of these is carried onto the runtime's next parked row.
   'harness_binding', 'harness_tool_names', 'harness_tree', 'harness_plan_ledger', 'harness_agent_spend',
-  // The skills the parking run read (G-391.4): only the runtime's own park
+  // The skills the parking run read: only the runtime's own park
   // releases held-back tools through it.
   'harness_skills_read',
   // The reference's own marks (0.26.x replaced, its write-ahead journal):

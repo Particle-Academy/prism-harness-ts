@@ -28,6 +28,15 @@
   0.3.0 wrote.
 - The record of a host step is made against the step as it is read, without
   the copies of earlier calls it carries.
+- An approval is checked against the offer its step was parked with when it
+  is recorded (`recordApproval()`, `recordDecisions()`, `decide()`,
+  `streamDecision()`): when the approved call is no longer the call it was
+  asked for (another tool or other arguments), the step's recorded offer or
+  park mark no longer matches its run's record, or the mode no longer offers
+  the call's tool, the whole batch is refused with `offer_probe_required`
+  and nothing is stored. A denial is always recorded. The resume checks the
+  step again. Upgrading: an approval that was recorded before and acted on
+  only at the resume is now refused when it is recorded.
 - A resume acts only on the paused step it found before taking the session
   lock. When another writer has recorded a different paused step by the
   time the lock is held, the resume refuses with `offer_probe_required` and

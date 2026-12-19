@@ -848,7 +848,7 @@ export class AgentRuntime {
    * Which of `names` are in this session's offer now (G-493): what a step's
    * park write records for each of its calls. Read as a resume reads it (a
    * listed tool no source supplies is not offered), the plan tools included,
-   * with this runtime's holds applied (G-391.4): a tool its mode's skills
+   * with this runtime's holds applied: a tool its mode's skills
    * declare is offered only when `released` (the held-back names a
    * skill_read in the PARKING run released, each with the skills that
    * released it) names it through a skill THIS runtime holds it behind. A
@@ -878,7 +878,7 @@ export class AgentRuntime {
   }
 
   /**
-   * The tools a step this runtime parks records as offered (G-493). Only the
+   * The tools a step this runtime parks records as offered. Only the
    * runtime that ANSWERS for the session says what was offered: the one
    * registered with the harness, or the one the session was bound to by the
    * first runtime that served it (Session.servedBy). When that is this
@@ -908,6 +908,26 @@ export class AgentRuntime {
     const answering = session.planRuntime();
     if (answering === null || answering === this) return null;
     return answering.offersNow(session, [...new Set(names)], released);
+  }
+
+  /**
+   * The names of `names` this runtime's mode for the session offers now,
+   * with the parking run's skill reads (`readAtPark`) released as a resume
+   * releases them; nothing when the offer cannot be read (fail closed).
+   *
+   * @internal Asked by the decision writer before it records an approval.
+   */
+  async offeredForDecision(session: Session, names: readonly string[], readAtPark: ReadonlyMap<string, string>): Promise<Set<string>> {
+    try {
+      const mode = this.#modes.forAgent(session.agent).resolve(await session.mode());
+      const plans = session.planService();
+      const planTools = plans === null ? [] : await plans.tools(session, mode.name);
+      const resolved = (await this.#offer(session, mode, undefined, planTools, true)).tools;
+      const current = new Set(new ToolOffer().settle(resolved, this.#declared(mode), true, readAtPark).map((tool) => tool.name));
+      return new Set(names.filter((name) => current.has(name)));
+    } catch {
+      return new Set();
+    }
   }
 
   /** Inspect the offer without a run/handler or logical mutation; reads may purge expired entries. */
@@ -1173,6 +1193,7 @@ export class AgentRuntime {
       assertDecisions([{ approvalId, approved, reason }]),
       this.#setting(session, 'lock_ttl') ?? RESOLUTION_LOCK_SECONDS,
       this.#setting(session, 'lock_wait') ?? RESOLUTION_WAIT_SECONDS,
+      this,
     );
   }
 
@@ -1197,7 +1218,7 @@ export class AgentRuntime {
         // A resume another run on the session is still live for is refused
         // (run_live) BEFORE its decisions are recorded (G-472 F1).
         await live.refuseWhileRunLive(this.#clock());
-        await writeDecisions(live, decisions, context);
+        await writeDecisions(live, decisions, context, this);
       } finally {
         capture();
       }
@@ -2100,7 +2121,7 @@ export class AgentRuntime {
       // replacement applies from the next call (G-326).
       const autoAllowed = new Set<LlmToolCall>();
       const gated: LlmToolCall[] = [];
-      // A call of a tool this run holds back (G-391.4), made before a skill
+      // A call of a tool this run holds back, made before a skill
       // that releases it was read: the run offers no such tool, so the call
       // is answered here as the reference answers a tool it cannot find. It
       // is never parked, never put to a person, and never runs.
@@ -2156,14 +2177,14 @@ export class AgentRuntime {
         row.tool_calls = (row.tool_calls as ToolCallRow[]).map((call, at) => (unusable.has(toolCalls[at]!) ? unusableCallRecord(call) : call));
       }
       // Nor in the provider-native items kept for the replay (G-472,
-      // thr-0056; G-494): each call item holds what its call runs with. ONE
+      // thr-0056): each call item holds what its call runs with. ONE
       // seal: Thread.record() seals the row as it is written (storedAsRun),
       // and what it stores is what was checked here (sealing is a fixed
       // point, and refusedByItems above is the same seal of the same calls
       // and items), so the runtime does not seal it a second time.
       if (requests.length > 0) {
         row.harness_tool_names = offered.map(tool => tool.name);
-        // The skills this run read (G-391.4), the parking run's a resume
+        // The skills this run read, the parking run's a resume
         // carried included: only these release a held-back tool on its resume.
         const read = toolOffer?.skillsRead() ?? [];
         if (read.length > 0) row[SKILLS_READ_KEY] = read;
@@ -2868,99 +2889,8 @@ export class AgentRuntime {
    * The gated calls of the last tool-calling turn that have no result yet, with
    * what is needed to answer them, or null when there are none.
    */
-  async #unresolved(session: Session, mode: AgentMode): Promise<{
-    calls: AssistantRow['tool_calls'];
-    /** Every result of the step's segment, as the replay view holds them: each occurrence, never one per call id (G-403). */
-    results: ToolResultEntry[];
-    decisions: Map<string, ApprovalDecisionEntry>;
-    /** Each call's own approval id, by position in `calls` (G-392). */
-    approvalIds: (string | undefined)[];
-    /** The step repeats a tool call id: none of its gated calls may run (G-392). */
-    repeated: boolean;
-    scope: ReturnType<typeof approvalToolScope>;
-    unusable: Set<string>;
-    ambiguous: Set<string>;
-    /** The step's thread position: its started rows and its result row name it (round 15). */
-    position: number;
-    /** Each call's index among the step's calls, by position in `calls`. */
-    indices: number[];
-    /** Indices (among the step's calls) of calls whose approval is bound to another call (round 15). */
-    unbound: Set<number>;
-    /** Indices (among the step's calls) of calls whose tool no source supplied when the step parked (G-493). */
-    unsupplied: Set<number>;
-    recorded: boolean;
-  } | null> {
-    // The rows as the readers take them: only the harness's own marks count.
-    const rows = await session.thread().readerRows();
-    // THE paused step (G-397): the one selector every decision reader uses,
-    // and a step only by the one rule (G-408).
-    const stored = pausedStepIndex(rows);
-    if (stored === null || !isToolStep(rows[stored])) return null;
-    // As placed, WITHOUT the replay's synthesised answers (an interrupted or
-    // replaced result for a call with none stored): only stored results are
-    // carried into the resolution row.
-    const view = replayView(rows, false);
-    // The same row in the replay view (which folds a 0.3.0 request row into it).
-    const ordinal = rows.slice(0, stored + 1).filter((row) => row.type === 'assistant').length;
-    const index = view.findIndex((row, at) => row.type === 'assistant' && view.slice(0, at + 1).filter((candidate) => candidate.type === 'assistant').length === ordinal);
-    if (index === -1) return null;
-
-    const assistant = view[index] as AssistantRow;
-    // Every result row of the step's own turn (G-399), not only the first run
-    // of them: what is carried into the resolution row.
-    const next = view.findIndex((row, at) => at > index && row.type === 'assistant');
-    // Each result as the replay view holds it, never folded by call id alone (G-403).
-    const results = view.slice(index + 1, next === -1 ? undefined : next)
-      .filter((row): row is ToolResultRow => row.type === 'tool_result')
-      .flatMap((row) => row.tool_results);
-    // From the stored rows, not the replay view: the FIRST answer to an
-    // approval is the answer, as the plan reads it too.
-    const decisions = turnDecisions(rows);
-    // Each call paired with its OWN request by position, never by a map keyed
-    // by call id, where the last request for a repeated id would decide every
-    // call carrying it (G-392).
-    // Results pair with calls BY POSITION (round 13), never by id: in a step
-    // whose calls share an id, an ungated call's result (or the immediate
-    // result of a call with unusable arguments) must not make the gated call
-    // look finished, nor take its approval.
-    const answeredAt = stepResultsByPosition(rows, stored);
-    // A request pairs only with a call that has no result of its own: the
-    // calls the step ran at once (ungated, or with unusable arguments) never
-    // take an approval. (Not the mode's list: a plan tool gates itself.)
-    // Only the requests this step OWNS: an approval an earlier step asked for
-    // is that step's, never a copy's (G-408, TS 0.11.x #92).
-    const asked = askedBefore(rows, stored);
-    const requests = assistant.tool_approval_requests.filter((request) => !asked.has(request.approval_id));
-    const pairing = pairStepApprovals(assistant.tool_calls, requests, (_call, position) => !answeredAt[position]);
-    // Each approval's request as STORED (the view keeps only known keys): its
-    // binding to the call it was asked for (round 15).
-    const storedRequests = new Map(ownRequests(rows, stored).map((request) => [request.approval_id as string, request]));
-    const storedCalls = stepCalls(rows[stored]);
-    // A step that repeats a call id: its gated calls are open until the
-    // harness settled the step.
-    const settled = pairing.repeated && repeatedStepSettled(rows, stored);
-    const unsupplied = unsuppliedAtPark(rows[stored]);
-
-    // A call that has a result is DONE, whatever its decision says. A call that
-    // needs nobody is not this method's to run.
-    const open = assistant.tool_calls
-      .map((call, index) => ({ call, approvalId: pairing.approvalIds[index], index }))
-      .filter(({ call, approvalId, index }) => (approvalId !== undefined || mode.needsApproval(call.name))
-        && !answeredAt[index] && !settled);
-    const calls = open.map(({ call }) => call);
-    const approvalIds = open.map(({ approvalId }) => approvalId);
-    const indices = open.map(({ index }) => index);
-    // A call its approval was not asked for (another tool or other
-    // arguments under the request's call id) is never run on it.
-    const unbound = new Set(open.filter(({ approvalId, index }) => approvalId !== undefined && storedCalls[index] !== undefined
-      && !bindsCall(storedRequests.get(approvalId), storedCalls[index]!)).map(({ index }) => index));
-
-    // The row at index i is at thread position i + 1 (Thread assigns them so).
-    return calls.length === 0 ? null : { calls, results, decisions, approvalIds, repeated: pairing.repeated, scope: approvalToolScope(rows), unusable: unusableStoredCalls(rows), ambiguous: ambiguousCalls(assistant), position: stored + 1, indices, unbound,
-      // By identity, never by position: the view drops a host's copied calls (G-493).
-      unsupplied: new Set(open.filter(({ call, approvalId }) => unsupplied(call.id, approvalId)).map(({ index }) => index)),
-      // Whether the step carries the record of its unsupplied calls (G-493).
-      recorded: Object.hasOwn(rows[stored]!, UNSUPPLIED_AT_PARK_KEY) };
+  async #unresolved(session: Session, mode: AgentMode): ReturnType<typeof unresolvedStep> {
+    return unresolvedStep(session, (name) => mode.needsApproval(name));
   }
 
   /**
@@ -3232,12 +3162,13 @@ async function writeDecisionsLocked(
   decisions: readonly ApprovalDecision[],
   ttlSeconds?: number,
   waitSeconds?: number,
+  runtime: AgentRuntime | null = null,
 ): Promise<void> {
   // Inside a turn that holds THIS session's lock (a tool deciding on its own
   // session while its turn resolves): the agent's configured settings, never
   // the fixed defaults (round 16, item 6). The refusal names no session.
   const held = (heldLocks.getStore() ?? []).find((lock) => lock.key === session.key());
-  await session.lock(async (live) => { await writeDecisions(live, decisions); },
+  await session.lock(async (live) => { await writeDecisions(live, decisions, undefined, runtime); },
     ttlSeconds ?? held?.ttl ?? RESOLUTION_LOCK_SECONDS, waitSeconds ?? held?.wait ?? RESOLUTION_WAIT_SECONDS);
 }
 
@@ -3254,9 +3185,63 @@ const heldLocks = new AsyncLocalStorage<readonly { key: string; ttl: number; wai
  *
  * Call it holding the session lock: the check and the write are one step.
  */
-async function writeDecisions(session: Session, decisions: readonly ApprovalDecision[], context?: RunContext): Promise<ApprovalDecision[]> {
+async function writeDecisions(session: Session, decisions: readonly ApprovalDecision[], context?: RunContext, runtime: AgentRuntime | null = null): Promise<ApprovalDecision[]> {
   // A decision is never inside a runner start's own view (round 11).
-  return inOwnTurnScope(() => writeDecisionsIn(session, decisions, context));
+  return inOwnTurnScope(() => writeDecisionsIn(session, decisions, context, runtime));
+}
+
+/**
+ * The decisions as they will be recorded: every decision on a step whose
+ * call ids repeat is a denial.
+ */
+function asRecorded(rows: readonly JsonObject[], given: readonly ApprovalDecision[]): ApprovalDecision[] {
+  return pausedStepRepeatsCallIds(rows)
+    ? given.map((decision) => ({ approvalId: decision.approvalId, approved: false, reason: REPEATED_CALL_ID_RESULT }))
+    : [...given];
+}
+
+/**
+ * Refuse a batch with an approval in it whose paused step's offer no longer
+ * matches the step (offer_probe_required), before anything is written:
+ *
+ * - the approved call is no longer the call its approval was asked for
+ *   (another tool, or other arguments);
+ * - the step's offer record or park mark, on a row the runtime wrote, no
+ *   longer matches the record its run kept when it parked;
+ * - the mode no longer offers the approved call's tool, as the runtime that
+ *   answers for the session (or, with none, the one deciding) reads it.
+ *
+ * A batch of denials is never refused here. The resume checks the step again.
+ */
+async function refuseChangedOffer(session: Session, rows: readonly JsonObject[], decisions: readonly ApprovalDecision[], runtime: AgentRuntime | null): Promise<void> {
+  const approvedIds = new Set(decisions.filter((decision) => decision.approved).map((decision) => decision.approvalId));
+  if (approvedIds.size === 0) return;
+  const work = await unresolvedStep(session, () => false);
+  if (work === null || work.repeated) return;
+  const approved = work.calls
+    .map((call, index) => ({ call, at: work.indices[index]!, id: work.approvalIds[index] }))
+    .filter(({ id }) => id !== undefined && approvedIds.has(id));
+  if (approved.length === 0) return;
+  if (approved.some(({ at }) => work.unbound.has(at))) throw HarnessError.offerUnverifiable();
+  if (rows[work.position - 1]?.harness === true) {
+    const entry = (await session.thread().messages()).find((candidate) => candidate.position === work.position);
+    const stored = entry?.message;
+    if (stored !== undefined) {
+      const marked = Object.hasOwn(stored, PARK_MARK_KEY);
+      const recorded = Object.hasOwn(stored, UNSUPPLIED_AT_PARK_KEY);
+      if (marked && !recorded) throw HarnessError.offerUnverifiable();
+      const asked = entry?.runId ?? null;
+      if ((marked || recorded) && asked !== null) {
+        const mark = typeof stored[PARK_MARK_KEY] === 'string' && stored[PARK_MARK_KEY] !== '' ? stored[PARK_MARK_KEY] as string : null;
+        const parked = await session.parkRecord(asked);
+        if (mark === null || parked === null || parked.mark !== mark || parked.offer !== offerDigest(stored)) throw HarnessError.offerUnverifiable();
+      }
+    }
+  }
+  const answering = session.planRuntime() ?? runtime;
+  if (answering === null) return;
+  const served = await answering.offeredForDecision(session, approved.map(({ call }) => call.name), pausedSkillsRead(rows));
+  if (approved.some(({ call }) => !served.has(call.name))) throw HarnessError.offerUnverifiable();
 }
 
 /**
@@ -3276,10 +3261,11 @@ function assertPending(rows: readonly JsonObject[], given: readonly ApprovalDeci
 }
 
 /** Writes the decisions and returns them as RECORDED (a repeated-id step's as denials). */
-async function writeDecisionsIn(session: Session, given: readonly ApprovalDecision[], context?: RunContext): Promise<ApprovalDecision[]> {
-  // Taken under the session lock, before anything is read (G-472): the
-  // decision row lands only while no later holder of the lock has taken a
-  // fence of its own, so a holder whose lock lapsed writes nothing.
+async function writeDecisionsIn(session: Session, given: readonly ApprovalDecision[], context?: RunContext, runtime: AgentRuntime | null = null): Promise<ApprovalDecision[]> {
+  // Taken under the session lock, before anything is read: the decision row
+  // lands only while no later holder of the lock has taken a fence of its
+  // own, so a holder whose lock lapsed writes nothing. (The fence is a
+  // token, not a decision: a refusal below leaves the thread untouched.)
   const fence = await session.takeWriteFence();
   const rows = (await session.thread().readerRows());
   assertPending(rows, given);
@@ -3292,9 +3278,10 @@ async function writeDecisionsIn(session: Session, given: readonly ApprovalDecisi
   // every decision on it is RECORDED as a denial with that reason (round
   // 13, as the PHP reference records it): what the thread says was decided
   // is what was acted on, and no reader can take it for approved work.
-  const decisions: ApprovalDecision[] = pausedStepRepeatsCallIds(rows)
-    ? given.map((decision) => ({ approvalId: decision.approvalId, approved: false, reason: REPEATED_CALL_ID_RESULT }))
-    : [...given];
+  const decisions = asRecorded(rows, given);
+  // An approval whose step's offer no longer matches it is refused before
+  // anything is recorded.
+  await refuseChangedOffer(session, rows, decisions, runtime);
   // No budget, steps or cost, refuses a decision (G-387): acting on an
   // approved call makes no provider call, so the resume runs it and takes no
   // model step. A decision the resuming turn could not act on at all is
@@ -3600,6 +3587,106 @@ async function cancelReallyRequested(session: Session, runId: string, run: RunCo
   } catch {
     return false;
   }
+}
+
+/**
+ * The paused step's calls still waiting on a person (or, by
+ * `needsApproval`, on the mode), with what each was decided, paired and
+ * bound, from one read of the stored rows; null when there are none.
+ */
+async function unresolvedStep(session: Session, needsApproval: (name: string) => boolean): Promise<{
+  calls: AssistantRow['tool_calls'];
+  /** Every result of the step's segment, as the replay view holds them: each occurrence, never one per call id. */
+  results: ToolResultEntry[];
+  decisions: Map<string, ApprovalDecisionEntry>;
+  /** Each call's own approval id, by position in `calls`. */
+  approvalIds: (string | undefined)[];
+  /** The step repeats a tool call id: none of its gated calls may run. */
+  repeated: boolean;
+  scope: ReturnType<typeof approvalToolScope>;
+  unusable: Set<string>;
+  ambiguous: Set<string>;
+  /** The step's thread position: its started rows and its result row name it. */
+  position: number;
+  /** Each call's index among the step's calls, by position in `calls`. */
+  indices: number[];
+  /** Indices (among the step's calls) of calls whose approval is bound to another call. */
+  unbound: Set<number>;
+  /** Indices (among the step's calls) of calls whose tool no source supplied when the step parked. */
+  unsupplied: Set<number>;
+  recorded: boolean;
+} | null> {
+  // The rows as the readers take them: only the harness's own marks count.
+  const rows = await session.thread().readerRows();
+  // THE paused step: the one selector every decision reader uses,
+  // and a step only by the one rule.
+  const stored = pausedStepIndex(rows);
+  if (stored === null || !isToolStep(rows[stored])) return null;
+  // As placed, WITHOUT the replay's synthesised answers (an interrupted or
+  // replaced result for a call with none stored): only stored results are
+  // carried into the resolution row.
+  const view = replayView(rows, false);
+  // The same row in the replay view (which folds a 0.3.0 request row into it).
+  const ordinal = rows.slice(0, stored + 1).filter((row) => row.type === 'assistant').length;
+  const index = view.findIndex((row, at) => row.type === 'assistant' && view.slice(0, at + 1).filter((candidate) => candidate.type === 'assistant').length === ordinal);
+  if (index === -1) return null;
+
+  const assistant = view[index] as AssistantRow;
+  // Every result row of the step's own turn, not only the first run
+  // of them: what is carried into the resolution row.
+  const next = view.findIndex((row, at) => at > index && row.type === 'assistant');
+  // Each result as the replay view holds it, never folded by call id alone.
+  const results = view.slice(index + 1, next === -1 ? undefined : next)
+    .filter((row): row is ToolResultRow => row.type === 'tool_result')
+    .flatMap((row) => row.tool_results);
+  // From the stored rows, not the replay view: the FIRST answer to an
+  // approval is the answer, as the plan reads it too.
+  const decisions = turnDecisions(rows);
+  // Each call paired with its OWN request by position, never by a map keyed
+  // by call id, where the last request for a repeated id would decide every
+  // call carrying it.
+  // Results pair with calls BY POSITION, never by id: in a step
+  // whose calls share an id, an ungated call's result (or the immediate
+  // result of a call with unusable arguments) must not make the gated call
+  // look finished, nor take its approval.
+  const answeredAt = stepResultsByPosition(rows, stored);
+  // A request pairs only with a call that has no result of its own: the
+  // calls the step ran at once (ungated, or with unusable arguments) never
+  // take an approval. (Not the mode's list: a plan tool gates itself.)
+  // Only the requests this step OWNS: an approval an earlier step asked for
+  // is that step's, never a copy's.
+  const asked = askedBefore(rows, stored);
+  const requests = assistant.tool_approval_requests.filter((request) => !asked.has(request.approval_id));
+  const pairing = pairStepApprovals(assistant.tool_calls, requests, (_call, position) => !answeredAt[position]);
+  // Each approval's request as STORED (the view keeps only known keys): its
+  // binding to the call it was asked for.
+  const storedRequests = new Map(ownRequests(rows, stored).map((request) => [request.approval_id as string, request]));
+  const storedCalls = stepCalls(rows[stored]);
+  // A step that repeats a call id: its gated calls are open until the
+  // harness settled the step.
+  const settled = pairing.repeated && repeatedStepSettled(rows, stored);
+  const unsupplied = unsuppliedAtPark(rows[stored]);
+
+  // A call that has a result is DONE, whatever its decision says. A call that
+  // needs nobody is not this method's to run.
+  const open = assistant.tool_calls
+    .map((call, index) => ({ call, approvalId: pairing.approvalIds[index], index }))
+    .filter(({ call, approvalId, index }) => (approvalId !== undefined || needsApproval(call.name))
+      && !answeredAt[index] && !settled);
+  const calls = open.map(({ call }) => call);
+  const approvalIds = open.map(({ approvalId }) => approvalId);
+  const indices = open.map(({ index }) => index);
+  // A call its approval was not asked for (another tool or other
+  // arguments under the request's call id) is never run on it.
+  const unbound = new Set(open.filter(({ approvalId, index }) => approvalId !== undefined && storedCalls[index] !== undefined
+    && !bindsCall(storedRequests.get(approvalId), storedCalls[index]!)).map(({ index }) => index));
+
+  // The row at index i is at thread position i + 1 (Thread assigns them so).
+  return calls.length === 0 ? null : { calls, results, decisions, approvalIds, repeated: pairing.repeated, scope: approvalToolScope(rows), unusable: unusableStoredCalls(rows), ambiguous: ambiguousCalls(assistant), position: stored + 1, indices, unbound,
+    // By identity, never by position: the view drops a host's copied calls.
+    unsupplied: new Set(open.filter(({ call, approvalId }) => unsupplied(call.id, approvalId)).map(({ index }) => index)),
+    // Whether the step carries the record of its unsupplied calls.
+    recorded: Object.hasOwn(rows[stored]!, UNSUPPLIED_AT_PARK_KEY) };
 }
 
 /** The paused step a resume judges: its place and its row, as stored. */

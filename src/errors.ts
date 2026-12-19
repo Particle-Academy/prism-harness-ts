@@ -294,7 +294,7 @@ export class HarnessError extends Error {
   }
 
   /**
-   * A resume of a step with no offer record the harness can verify (G-493):
+   * A resume of a step with no offer record the harness can verify:
    * an approved call refuses before anything runs or is written. The
    * reference's text, exactly.
    */
