@@ -13,6 +13,17 @@ import { supportsAppendLog } from './stores/session-store.js';
  */
 export const HARNESS_RECORDING: unique symbol = Symbol('prism-harness recording');
 
+/**
+ * The recovery writer's path: rows recorded with it are the harness's own, and
+ * only it may store a row carrying `unreplayable` or `recovery_denial`.
+ *
+ * @internal
+ */
+export const RECOVERY_RECORDING: unique symbol = Symbol('prism-harness recovery');
+
+/** Keys a row may carry only when the recovery writer records it. */
+const RECOVERY_ONLY_KEYS = ['unreplayable', 'recovery_denial'] as const;
+
 export interface ThreadMessage {
   /** Position in the conversation, from 1. Assigned by the thread, never by the caller. */
   position: number;
@@ -87,9 +98,17 @@ export class Thread {
    *
    * Read-and-write inside ONE lock. See the class docblock.
    */
-  async record(messages: readonly JsonObject[], runId: string | null = null, origin?: typeof HARNESS_RECORDING): Promise<ThreadMessage[]> {
+  async record(messages: readonly JsonObject[], runId: string | null = null, origin?: typeof HARNESS_RECORDING | typeof RECOVERY_RECORDING): Promise<ThreadMessage[]> {
+    // Refused before anything is written: a row carrying a recovery key from
+    // any writer but recovery, or a `harness` key from any caller.
+    for (const message of messages) {
+      if (!isJsonObject(message)) continue;
+      const reserved = origin === RECOVERY_RECORDING ? undefined : RECOVERY_ONLY_KEYS.find((key) => Object.hasOwn(message, key));
+      if (reserved !== undefined) throw HarnessError.reservedRowKey(reserved);
+      if (origin === undefined && Object.hasOwn(message, 'harness')) throw HarnessError.reservedRowKey('harness');
+    }
     if (messages.length === 0) return [];
-    const harness = origin === HARNESS_RECORDING;
+    const harness = origin === HARNESS_RECORDING || origin === RECOVERY_RECORDING;
 
     const store = this.store;
 

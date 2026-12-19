@@ -970,3 +970,211 @@ function text(value: JsonValue | undefined): string {
 function nullableText(value: JsonValue | undefined): string | null {
   return typeof value === 'string' ? value : null;
 }
+
+// -- Recovery of steps that cannot be replayed -------------------------------
+
+/** The payload key of the mark a recovery row carries: `{reason, recovered_at, position}`. @internal */
+export const UNREPLAYABLE_KEY = 'unreplayable';
+/** The payload key of the code a recovery row's denials carry: `{code}`. @internal */
+export const RECOVERY_DENIAL_KEY = 'recovery_denial';
+/** The payload key saying the harness wrote a recovery row. @internal */
+export const HARNESS_ROW_KEY = 'harness';
+/** The code on a recovery row and on every not-run result and denial it holds. @internal */
+export const RECOVERED_CODE = 'recovered_unreplayable';
+/** Keys only the recovery writer may store on a row. @internal */
+export const RECOVERY_ONLY_KEYS = [UNREPLAYABLE_KEY, RECOVERY_DENIAL_KEY] as const;
+
+/** Why a stored step cannot be replayed, and the text each of its open calls is answered with. @internal */
+export const RECOVERED_REASONS = {
+  repeated_call_id: 'Tool call was not run because its step cannot be replayed: two of its calls shared an id',
+  stored_content_mismatch: 'Tool call was not run because its step cannot be replayed: its stored content does not match its calls',
+} as const;
+
+export type UnreplayableReason = keyof typeof RECOVERED_REASONS;
+
+/**
+ * Why the stored tool-call step `row` cannot be replayed, or null when it can.
+ *
+ * - `repeated_call_id`: its calls repeat an id or a non-null result id, or its
+ *   approval requests repeat a tool call id or an approval id (`repeatsCallIds`).
+ * - `stored_content_mismatch`: its stored provider content (OpenAI Responses
+ *   `output_items` function calls, Anthropic `content_blocks` tool_use
+ *   blocks) names other calls than the step's own, by id and name.
+ *
+ * @internal
+ */
+export function unreplayableReason(row: JsonObject): UnreplayableReason | null {
+  if (!isToolCallStep(row)) return null;
+  if (repeatsCallIds(list(row.tool_calls), list(row.tool_approval_requests))) return 'repeated_call_id';
+  return storedContentMismatch(row) ? 'stored_content_mismatch' : null;
+}
+
+function storedContentMismatch(row: JsonObject): boolean {
+  if (!isObject(row.additional_content)) return false;
+  const own = callPrints(list(row.tool_calls).map((call) => [text(call.id), text(call.name)]));
+  const items = row.additional_content.output_items;
+  const blocks = row.additional_content.content_blocks;
+  if (Array.isArray(items) && callPrints(items.filter(isObject).filter((item) => item.type === 'function_call').map((item) => [text(item.id), text(item.name)])) !== own) return true;
+  return Array.isArray(blocks) && !blocks.some((block) => isObject(block) && block.type === 'fallback')
+    && callPrints(blocks.filter(isObject).filter((block) => block.type === 'tool_use').map((block) => [text(block.id), text(block.name)])) !== own;
+}
+
+/** Whether a stored row is (or claims to be) a recovery row: never replayed as a result. @internal */
+export function isRecoveryRow(row: JsonObject): boolean {
+  return Object.hasOwn(row, UNREPLAYABLE_KEY) || Object.hasOwn(row, RECOVERY_DENIAL_KEY) || Object.hasOwn(row, HARNESS_ROW_KEY);
+}
+
+/** A recovery row read and not honoured: its own position, and the position it claims (null when it claims none). @internal */
+export type IgnoredRecoveryRow = { position: number; claimed: number | null };
+
+/**
+ * The steps recovery has marked, by thread position, and the recovery rows
+ * read and not honoured. A row is honoured only when the harness recorded it
+ * (the entry's origin AND the payload's `harness: true`), it is a tool_result
+ * row, its `unreplayable.position` equals its `harness_answers_step.position`,
+ * that position holds an EARLIER tool-call step the checks above flag, and no
+ * earlier row was honoured for that position. Every other recovery row is
+ * ignored: it is never trusted, and never replayed.
+ *
+ * @internal
+ */
+export function recoveryMarks(messages: readonly StoredRow[]): { marked: Map<number, UnreplayableReason>; ignored: IgnoredRecoveryRow[] } {
+  const steps = new Map<number, JsonObject>();
+  const marked = new Map<number, UnreplayableReason>();
+  const ignored: IgnoredRecoveryRow[] = [];
+  for (const { position, message, harness } of messages) {
+    if (isToolCallStep(message)) { steps.set(position, message); continue; }
+    if (!isRecoveryRow(message)) continue;
+    const mark = message[UNREPLAYABLE_KEY];
+    const claimed = isObject(mark) && Number.isSafeInteger(mark.position) ? mark.position as number : null;
+    const answers = message[ANSWERS_STEP_KEY];
+    const step = claimed === null ? undefined : steps.get(claimed);
+    const reason = step === undefined ? null : unreplayableReason(step);
+    const honoured = harness === true && message[HARNESS_ROW_KEY] === true && message.type === 'tool_result'
+      && claimed !== null && isObject(answers) && answers.position === claimed
+      && reason !== null && !marked.has(claimed);
+    if (honoured) marked.set(claimed, reason);
+    else ignored.push({ position, claimed });
+  }
+  return { marked, ignored };
+}
+
+/**
+ * The stored rows every reader works from: without each marked step, without
+ * every row that answers it (its segment's result rows, and any row a mark
+ * names it in), and without every recovery row, honoured or not. Nothing of a
+ * marked step is ever sent again, run, or paired with a later call.
+ *
+ * @internal
+ */
+export function replayableRows<T extends StoredRow>(messages: readonly T[]): { rows: T[]; marked: Map<number, UnreplayableReason>; ignored: IgnoredRecoveryRow[] } {
+  const { marked, ignored } = recoveryMarks(messages);
+  if (marked.size === 0 && !messages.some(({ message }) => isRecoveryRow(message))) return { rows: [...messages], marked, ignored };
+  const rows: T[] = [];
+  let segment: number | null = null;
+  for (const row of messages) {
+    const { position, message } = row;
+    if (isToolCallStep(message)) segment = position;
+    else if (message.type !== 'tool_result') segment = null;
+    if (isRecoveryRow(message)) continue;
+    if (isToolCallStep(message) && marked.has(position)) continue;
+    if (message.type === 'tool_result') {
+      const named = answeredStep(message);
+      if (named !== undefined ? marked.has(named) : segment !== null && marked.has(segment)) continue;
+    }
+    rows.push(row);
+  }
+  return { rows, marked, ignored };
+}
+
+/** The approval ids of every marked step's requests. @internal */
+export function markedApprovalIds(messages: readonly StoredRow[]): Set<string> {
+  const { marked } = recoveryMarks(messages);
+  const ids = new Set<string>();
+  for (const { position, message } of messages) {
+    if (!isToolCallStep(message) || !marked.has(position)) continue;
+    for (const request of list(message.tool_approval_requests)) ids.add(text(request.approval_id));
+  }
+  return ids;
+}
+
+/** One step recovery marks, and what it writes for it. @internal */
+export type RecoveryPlan = { position: number; callIds: string[]; rows: JsonObject[] };
+
+/**
+ * What recovering `messages` writes, step by step, in thread order: for each
+ * tool-call step the checks flag that no honoured row marks yet, first the
+ * replaced denial of every older step only it superseded (`replaced`, the
+ * same rows a resume writes), then its one recovery row.
+ *
+ * The recovery row answers, as not run, each call of the step that has no
+ * result, was asked about, and never started (a started call may have run),
+ * and closes each approval request naming such a call as a denial. Every
+ * entry carries the code, and so does the row.
+ *
+ * @internal
+ */
+export function recoveryPlan(messages: readonly StoredRow[], recoveredAt: string): RecoveryPlan[] {
+  const { marked } = recoveryMarks(messages);
+  const owners = resultOwners(messages);
+  const plans: RecoveryPlan[] = [];
+  for (const [index, { position, message }] of messages.entries()) {
+    const reason = unreplayableReason(message);
+    if (reason === null || marked.has(position)) continue;
+    const calls = list(message.tool_calls);
+    const requests = list(message.tool_approval_requests);
+    const asked = new Set(requests.map((request) => text(request.tool_call_id)));
+    const done = owners.get(index) ?? new Set<number>();
+    const started = startedCalls(messages, index);
+    const open = calls.filter((call, at) => !done.has(at) && !started.has(at) && asked.has(text(call.id)));
+    const openIds = new Set(open.map((call) => text(call.id)));
+    const denied = new Set<string>();
+    const responses = requests.filter((request) => openIds.has(text(request.tool_call_id)) && !denied.has(text(request.approval_id)) && denied.add(text(request.approval_id)));
+    const REASON = RECOVERED_REASONS[reason];
+    // An older step this one alone superseded would read as pending again
+    // once this step is left out: its open calls get the replaced denial.
+    const without = messages.filter((_row, at) => at !== index);
+    const older = messages.flatMap((row, at) => (at < index && isToolCallStep(row.message) && supersededAt(messages, at) === index
+      && supersededAt(without, at) === -1 ? [row.position] : []));
+    const olderRows = older.length === 0 ? [] : replacedStepRows(replacedStepCalls(messages, () => false).filter((step) => older.includes(step.position)));
+    plans.push({
+      position,
+      callIds: calls.map((call) => (typeof call.result_id === 'string' ? call.result_id : text(call.id))),
+      rows: [...olderRows, {
+        type: 'tool_result',
+        tool_results: open.map((call) => ({
+          ...toolResultEntry({ id: text(call.id), name: text(call.name), arguments: usableArguments(call.arguments) ?? {}, resultId: typeof call.result_id === 'string' ? call.result_id : null }, REASON),
+          code: RECOVERED_CODE,
+        })),
+        tool_approval_responses: responses.map((request) => ({ approval_id: text(request.approval_id), approved: false, reason: REASON, code: RECOVERED_CODE })),
+        [ANSWERS_STEP_KEY]: { position },
+        [RECOVERY_DENIAL_KEY]: { code: RECOVERED_CODE },
+        [UNREPLAYABLE_KEY]: { reason, recovered_at: recoveredAt, position },
+        [HARNESS_ROW_KEY]: true,
+      }],
+    });
+  }
+  return plans;
+}
+
+/**
+ * The rows answering replaced steps' open calls, each with the replaced
+ * denial, one row per step, marked with the step it answers (G-397).
+ *
+ * @internal
+ */
+export function replacedStepRows(steps: readonly { position: number; calls: JsonObject[] }[]): JsonObject[] {
+  return steps.map(({ position, calls }) => ({
+    ...toolResultRow(calls.map((call) => toolResultEntry(
+      {
+        id: typeof call.id === 'string' ? call.id : '',
+        name: typeof call.name === 'string' ? call.name : '',
+        // Parsed, as every result records its call's arguments.
+        arguments: usableArguments(call.arguments) ?? {},
+        resultId: typeof call.result_id === 'string' ? call.result_id : null,
+      },
+      REPLACED_STEP_RESULT,
+    ))),
+    [REPLACED_STEP_KEY]: { position },
+  }) as JsonObject);
+}

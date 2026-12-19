@@ -44,7 +44,7 @@ export type {
 } from './tools.js';
 
 export { HarnessEvents } from './events.js';
-export type { HarnessEvent, HarnessListener, RunFailed, RunFinished, RunResumed, RunStarted, RunStepped, ToolApprovalExpired } from './events.js';
+export type { HarnessEvent, HarnessListener, RunFailed, RunFinished, RunResumed, RunStarted, RunStepped, ToolApprovalExpired, StepMarkedUnreplayable, RecoveryRowIgnored } from './events.js';
 
 export { RUN_STEP_CONTRACT_VERSION, RUN_STEP_ERROR_MESSAGE } from './steps.js';
 export type {
@@ -68,6 +68,7 @@ export { diagnose } from './doctor.js';
 export type { DoctorFinding, DoctorReport, DoctorSubjects } from './doctor.js';
 
 export { AgentRuntime, recordApproval, recordDecisions } from './runtime.js';
+export type { RecoveredStep } from './runtime.js';
 export { assistantRow, threadView, toolResultEntry, toolResultRow } from './thread-rows.js';
 export type {
   ApprovalDecisionEntry,

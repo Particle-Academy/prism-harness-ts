@@ -24,6 +24,8 @@ export type HarnessErrorCode =
   | 'model_step_failed'
   /** A model response gave two of one step's tool calls the same id or result id: refused before anything of the step is stored or run. */
   | 'duplicate_tool_call_id'
+  /** A row was recorded carrying a key only the harness's own writers may store. */
+  | 'reserved_row_key'
   /** A stored payload could not be mapped back into a value object. */
   | 'unmappable_content'
   /** A session was asked to do something that needs a runtime it does not have. */
@@ -177,6 +179,11 @@ export class HarnessError extends Error {
    */
   static duplicateToolCallId(): HarnessError {
     return new HarnessError('duplicate_tool_call_id', 'A provider step gave two of its tool calls the same id, so the step was refused and nothing of the step was stored.');
+  }
+
+  /** A row carrying `key`, which only the harness's own writers may store, was recorded through another path. */
+  static reservedRowKey(key: string): HarnessError {
+    return new HarnessError('reserved_row_key', `A thread row may not carry the key "${key}": only the harness records it.`);
   }
 
   static modelStepFailed(finishReason: 'error' | 'unknown'): HarnessError {

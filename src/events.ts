@@ -20,7 +20,23 @@ import type { RunStep } from './steps.js';
  * The one exception is `run.stepped`, which carries a run step whole and is
  * therefore OFF unless the runtime is built with `stepEvents: true`.
  */
-export type HarnessEvent = RunStarted | RunResumed | RunFinished | RunFailed | RunStepped | ToolApprovalExpired;
+export type HarnessEvent = RunStarted | RunResumed | RunFinished | RunFailed | RunStepped | ToolApprovalExpired | StepMarkedUnreplayable | RecoveryRowIgnored;
+
+/** Recovery marked a stored step unreplayable: its thread position and its calls' ids (result id, else id), in stored order. */
+export interface StepMarkedUnreplayable {
+  type: 'step_marked_unreplayable';
+  sessionKey: string;
+  position: number;
+  callIds: string[];
+}
+
+/** A row claiming to be a recovery row was read and not honoured: its own position, and the position it claims (null for none). */
+export interface RecoveryRowIgnored {
+  type: 'recovery_row_ignored';
+  sessionKey: string;
+  position: number;
+  claimed: number | null;
+}
 
 /**
  * A person approved the call, but the approval was stored by 0.11.1 or earlier
