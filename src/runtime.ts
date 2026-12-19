@@ -2126,6 +2126,13 @@ export class AgentRuntime {
       // is answered here as the reference answers a tool it cannot find. It
       // is never parked, never put to a person, and never runs.
       const withheld = new Set<LlmToolCall>();
+      // A call to a tool this turn did not offer (no source supplies it, the
+      // mode does not list it, or the turn's own tool list left it out) is
+      // answered UNOFFERED_RESULT: never asked about, never started, never
+      // run, and the model gets its next step. Parking it would put a person
+      // to a tool the model was never given; starting it would leave a row
+      // that reads "it may have run".
+      const unoffered = new Set<LlmToolCall>();
       for (const call of failedFinish === null ? toolCalls : []) {
         if (unusable.has(call)) continue;
         if (toolOffer?.withheld(call.name) === true) {
@@ -2133,6 +2140,10 @@ export class AgentRuntime {
           continue;
         }
         const tool = offered.find((candidate) => candidate.name === call.name);
+        if (tool === undefined) {
+          unoffered.add(call);
+          continue;
+        }
         // A plan tool gates itself (G-360), in place of the mode's list and
         // the host policy: neither can ask about it or let it through.
         const own = planApprovalGate(tool);
@@ -2305,7 +2316,7 @@ export class AgentRuntime {
       // runs. And when the write fails (TS run20 F3b), nothing of the batch
       // has run: each call is answered "not run" (best effort), so it never
       // reads as a call with no outcome.
-      const ungated = toolCalls.filter((candidate) => !gated.includes(candidate) && !unusable.has(candidate) && !withheld.has(candidate));
+      const ungated = toolCalls.filter((candidate) => !gated.includes(candidate) && !unusable.has(candidate) && !withheld.has(candidate) && !unoffered.has(candidate));
       let runnable = new Set<LlmToolCall>(ungated);
       if (ungated.length > 0 && recordedStep !== undefined) {
         const open: LlmToolCall[] = [];
@@ -2345,6 +2356,14 @@ export class AgentRuntime {
         }
         if (withheld.has(call)) {
           const entry = toolResultEntry(call, toolNotFoundResult(call.name));
+          steps?.toolResult(call.id, entry.result, { ok: false, code: 'tool_not_available', refused: true });
+          results.push({ entry, at, started: false });
+          continue;
+        }
+        if (unoffered.has(call)) {
+          // Its one outcome, unless a row recorded since the step already gave it one.
+          if (stepIndex !== -1 && stepAnswers(await thread.settledReaderRows(), stepIndex)[at] !== null) continue;
+          const entry = toolResultEntry(call, UNOFFERED_RESULT);
           steps?.toolResult(call.id, entry.result, { ok: false, code: 'tool_not_available', refused: true });
           results.push({ entry, at, started: false });
           continue;
@@ -3700,6 +3719,13 @@ function judgedStep(rows: readonly JsonObject[]): JudgedStep {
 function sameStep(a: JudgedStep, b: JudgedStep): boolean {
   return a.at === b.at && a.row === b.row;
 }
+
+/**
+ * The one result a model's call to a tool its turn did not offer gets: a
+ * fixed text naming no tool, so a name the model made up is never echoed
+ * back as a tool.
+ */
+const UNOFFERED_RESULT = 'Not run: tool not available.';
 
 /** What the reference answers a call of a tool it cannot find (PrismException::toolNotFound()), byte for byte. */
 function toolNotFoundResult(name: string): string {

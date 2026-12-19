@@ -46,6 +46,16 @@
   that skill was read, is answered in the same run with the PHP reference's
   text "Tool (<name>) not found". It is never parked or put to a person,
   never runs, and the run continues.
+- A model's call to a tool its turn did not offer (no source supplies it,
+  the mode does not list it, or the turn's own tool list left it out) is
+  answered in the same run with the tool result "Not run: tool not
+  available.", a fixed text that names no tool. It is never parked or put to
+  a person, never started, never runs, and the run goes on to the model's
+  next step; an offered call in the same step still runs. Upgrading: such a
+  call no longer fails the run with `tool_not_available` raised to the host,
+  and a call to a gated tool the turn did not offer is no longer parked for
+  approval. A tool list that names a tool no source supplies is still
+  refused with `tool_not_available` before anything is sent.
 - Host-supplied values are copied once, as plain data, where they enter: a
   model client's response (each tool call's fields, its arguments, its
   provider content), a turn's attachments (checked as they will be stored),
