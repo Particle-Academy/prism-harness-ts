@@ -644,7 +644,7 @@ export function replayRows(messages: readonly StoredRow[]): JsonObject[] {
  * that can be checked against the row (OpenAI Responses: message and
  * function_call items; Anthropic: text and tool_use blocks), its tool items
  * are the row's tool calls exactly (each item one call, by id, name and
- * arguments, and an item's call id the call's result id), its text is the
+ * arguments, and an item's call id the call's pairing key), its text is the
  * row's content,
  * read as prism-ts reads it, its content_blocks hold no 'fallback' block
  * (prism-ts sends a different set of blocks from one on), and it carries no
@@ -721,9 +721,9 @@ const PROVIDER_CONTENT_KEYS = ['output_items', 'content_blocks', ...REASONING_KE
  * at most: the same id and name, the same arguments where the item carries
  * them (both read as the harness reads arguments, compared canonically), and
  * the same call id where the item carries one. With `exact`, the items must
- * also be ALL the calls, and an item's call id must be its call's result id
- * even when the call has none; otherwise a call id is compared only when the
- * call has a result id too.
+ * also be ALL the calls, and an item's call id must be its call's pairing key
+ * (its result id, or its id when it has none); otherwise a call id is
+ * compared only when the call has a result id too.
  */
 function itemsAreCalls(items: readonly JsonObject[], calls: readonly JsonObject[], argumentsKey: 'arguments' | 'input', exact: boolean): boolean {
   if (exact && items.length !== calls.length) return false;
@@ -732,7 +732,7 @@ function itemsAreCalls(items: readonly JsonObject[], calls: readonly JsonObject[
     const at = calls.findIndex((call, place) => !used.has(place)
       && text(call.id) === text(item.id) && text(call.name) === text(item.name)
       && (!Object.hasOwn(item, argumentsKey) || sameArguments(item[argumentsKey], call.arguments))
-      && (typeof item.call_id !== 'string' || (exact ? item.call_id === call.result_id : typeof call.result_id !== 'string' || item.call_id === call.result_id)));
+      && (typeof item.call_id !== 'string' || (exact ? item.call_id === (typeof call.result_id === 'string' ? call.result_id : text(call.id)) : typeof call.result_id !== 'string' || item.call_id === call.result_id)));
     if (at === -1) return false;
     used.add(at);
     return true;

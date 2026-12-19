@@ -32,7 +32,7 @@ Security release on the 0.11 line. Nothing else from main is included.
   it can be checked against the row: every entry an object of a kind the
   harness checks (OpenAI Responses `message` and `function_call` items,
   Anthropic `text` and `tool_use` blocks), its tool items exactly the row's
-  calls, with their arguments, and an item's call id its call's `result_id`.
+  calls, with their arguments, and an item's call id its call's pairing key.
   Otherwise the client is given the row without it, built from `content` and
   `tool_calls`. Rows the harness writes are sent as stored.
 - A stored step whose calls repeat a result id or a pairing key now approves

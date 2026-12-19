@@ -316,7 +316,7 @@ content, and a tool item copied onto a host row with no tool calls is never
 sent as a call. A host row keeps its provider content only when every entry
 is an object of a kind checked against the row (OpenAI `message` and
 `function_call` items, Anthropic `text` and `tool_use` blocks) and its
-tool items are exactly its calls, with their arguments and result ids;
+tool items are exactly its calls, with their arguments and pairing keys;
 otherwise the client gets the row without it.
 `Thread.record()` refuses a row carrying `unreplayable`,
 `recovery_denial` or `harness` (`reserved_row_key`).
