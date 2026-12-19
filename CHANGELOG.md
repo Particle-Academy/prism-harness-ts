@@ -88,7 +88,8 @@ Security release on the 0.11 line. Nothing else from main is included.
   new, readable and writable by their owner only, synced, and never through
   a link: a file or link already at the name is neither written into nor
   replaced. A lock release whose temporary name is taken again while it
-  runs fails and is not retried; the lock stays held until it expires. A
+  runs fails and is not retried; the lock stays held until the process that
+  holds it exits. A
   local writer to the lock directory can block a lock release; it can never
   redirect a write.
 

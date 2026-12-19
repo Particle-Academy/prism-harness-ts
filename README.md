@@ -349,7 +349,8 @@ that fails cuts back only its own bytes, and only while the file ends where
 they end. Its temporary files are created new, readable by their owner only,
 and never through a link: a file or link already at the name is neither
 written into nor replaced. A local writer to the lock directory can block a
-lock release (it then fails and the lock is held until it expires); it can
+lock release (it then fails and the lock is held until the process that holds
+it exits); it can
 never redirect a write.
 
 `Thread.record()` refuses a row carrying `unreplayable`,
