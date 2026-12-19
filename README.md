@@ -271,6 +271,35 @@ The step, cost, and assistant response are recorded before the error is raised.
 Tools requested by that response are refused, with no pending approval authority,
 so approving or resuming later cannot execute them. A new turn can still be sent.
 
+## Steps whose calls repeat an id
+
+A result names its call only by id, so a step whose tool calls share one
+cannot say which result belongs to which call. The harness checks each
+response its LlmClient returns, before running any tool; tools a client runs
+itself are outside the harness. A response whose calls repeat an id (the
+empty id is an id) or a non-null `resultId` is refused with `HarnessError`
+code `duplicate_tool_call_id`: no call of it runs, nothing of the step is
+stored, and the next send works.
+
+A thread stored by an earlier release can still hold such a step. Recover it
+once, at a time no run holds the session:
+
+```ts
+const wouldMark = await agent.recoverRepeatedIdSteps(sessions, { dryRun: true });
+const marked = await agent.recoverRepeatedIdSteps(sessions);
+// [{ session_key, position, call_ids }]
+```
+
+Recovery marks every stored step whose calls repeat an id or a result id,
+whose approval requests repeat a tool call id or an approval id, or whose
+stored provider content names other calls than its own, by appending one row
+the harness writes. The step, its results and that row are never sent again
+and none of its calls runs; a call waiting on a person closes as not run, and
+its approval as a denial, with the code `recovered_unreplayable`. One
+`step_marked_unreplayable` event is emitted per step. A second call marks
+nothing. `Thread.record()` refuses a row carrying `unreplayable`,
+`recovery_denial` or `harness` (`reserved_row_key`).
+
 ## Approvals
 
 A mode names the tools a person must approve:

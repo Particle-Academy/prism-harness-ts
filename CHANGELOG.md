@@ -1,5 +1,53 @@
 # Changelog
 
+## 0.11.4
+
+Security release on the 0.11 line. Nothing else from main is included.
+
+### Changed
+
+- A model response whose tool calls repeat an id within the step (an id, the
+  empty id included, or a non-null `resultId`) is refused when it is
+  received, with `HarnessError` code `duplicate_tool_call_id`. A result names
+  its call only by id, so such a step cannot say which result belongs to which
+  call. The harness checks each response its LlmClient returns, before running
+  any tool; tools a client runs itself are outside the harness. No call of the
+  step runs, gated or not, nothing of the step is stored, and the session's
+  next send works. Earlier steps of the same turn are kept.
+- A thread row recorded through `Thread.record()` may not carry the keys
+  `unreplayable`, `recovery_denial` or `harness`: such a write is refused
+  with code `reserved_row_key` and nothing is written. Rows the harness wrote
+  before stay readable.
+
+### Added
+
+- `AgentRuntime.recoverRepeatedIdSteps(sessions, { dryRun })` recovers
+  threads whose stored steps cannot be replayed. It covers a step whose calls
+  repeat an id or a result id, whose approval requests repeat a tool call id
+  or an approval id, or whose stored provider content names other calls than
+  its own. A provider item id that the client does not return cannot be
+  checked. Each such step gets one appended row written by the harness;
+  nothing stored is rewritten. From then on the step, every result answering
+  it and that row are left out of every request, and none of its calls runs.
+  A call of it that was waiting on a person closes as not run and its
+  approval request as a denial, each carrying the code
+  `recovered_unreplayable`. A decision sent for one afterwards is refused
+  with `approval_not_pending`. An older parked step only that step superseded
+  gets the replaced denial. It returns `[{ session_key, position, call_ids }]`
+  and emits one `step_marked_unreplayable` event per step. A row claiming to
+  be a recovery row that the harness did not write for a flagged step is
+  never trusted or sent, and emits `recovery_row_ignored`. It is never run
+  automatically. Each session is held as a turn holds it, a dry run writes
+  and emits nothing, and a second call changes nothing.
+
+### Upgrading
+
+- **Recover stored threads once.** A thread stored by an earlier release can
+  hold a step whose calls share an id, and a provider can refuse every later
+  request that replays it. After upgrading, call
+  `agent.recoverRepeatedIdSteps(sessions)` for the sessions you hold, at a
+  time no run holds them (`{ dryRun: true }` first lists what it would mark).
+
 ## 0.11.2
 
 Security-only release on the 0.11 line. Nothing else from main is included.
