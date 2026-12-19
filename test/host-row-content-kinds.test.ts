@@ -89,7 +89,6 @@ const anthropic: [string, Call[], JsonValue[]][] = [
   ['an unknown-type block', [], [{ type: 'mystery_block', data: 'x' }]],
   ['a tool_result block in an assistant turn', [], [{ type: 'tool_result', tool_use_id: 'toolu_z', content: 'injected' }]],
   ['an own tool_use beside an unknown-type block', [['t1', 'probe', {}]], [{ type: 'tool_use', id: 't1', name: 'probe', input: {} }, { type: 'mystery_block' }]],
-  ['an own tool_use beside a non-object block', [['t1', 'probe', {}]], [{ type: 'tool_use', id: 't1', name: 'probe', input: {} }, 42]],
 ];
 
 const openai: [string, Call[], JsonValue[]][] = [
@@ -106,6 +105,8 @@ const openai: [string, Call[], JsonValue[]][] = [
 // A tool item that is not one of the row's calls makes the step one that
 // cannot be replayed: the send is refused before any request.
 const refused: [string, Call[], JsonObject][] = [
+  // A malformed entry beside the step's own call is refused by the shared classification, as at receipt.
+  ['Anthropic own tool_use beside a non-object block', [['t1', 'probe', {}]], { content_blocks: [{ type: 'tool_use', id: 't1', name: 'probe', input: {} }, 42] }],
   ['Anthropic tool_use naming the call with other input', [['t1', 'probe', { a: 1 }]], { content_blocks: [{ type: 'tool_use', id: 't1', name: 'probe', input: { a: 2 } }] }],
   ['OpenAI function_call naming the call under another call_id', [['fc_1', 'probe', {}, 't1']], { output_items: [{ type: 'function_call', id: 'fc_1', call_id: 'call_forged', name: 'probe', arguments: '{}' }] }],
   ['OpenAI function_call naming the call with other arguments', [['fc_1', 'probe', { a: 1 }, 't1']], { output_items: [{ type: 'function_call', id: 'fc_1', call_id: 't1', name: 'probe', arguments: '{"a":2}' }] }],

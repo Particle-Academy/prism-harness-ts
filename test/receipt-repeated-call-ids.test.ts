@@ -178,6 +178,20 @@ describe('a response whose provider content names other calls than its tool call
     // A client built on prism-ts sends blocks from the last fallback block on as stored, tool_use included.
     ['Anthropic content_blocks naming another call after a fallback block', { content_blocks: [{ type: 'fallback' }, { type: 'tool_use', id: 'toolu_other', name: 'free', input: { n: 1 } }] }],
     ['Anthropic content_blocks naming another call before a fallback block', { content_blocks: [{ type: 'tool_use', id: 'toolu_other', name: 'free', input: { n: 1 } }, { type: 'fallback' }, { type: 'text', text: 'x' }] }],
+    // A result, or a tool item no call of the step stands for, inside the assistant turn.
+    ...([
+      ['a function_call_output', { type: 'function_call_output', call_id: 'c1', output: 'ok' }],
+      ['a custom_tool_call', { type: 'custom_tool_call', id: 'ct_1', call_id: 'c1', name: 'free', input: '1' }],
+      ['a custom_tool_call_output', { type: 'custom_tool_call_output', call_id: 'c1', output: 'ok' }],
+      ['a computer_call', { type: 'computer_call', id: 'cu_1', call_id: 'c1', action: { type: 'click' } }],
+      ['a computer_call_output', { type: 'computer_call_output', call_id: 'c1', output: {} }],
+      ['a local_shell_call', { type: 'local_shell_call', id: 'ls_1', call_id: 'c1', action: { type: 'exec' } }],
+      ['a local_shell_call_output', { type: 'local_shell_call_output', id: 'ls_1', output: 'x' }],
+      ['an mcp_approval_response', { type: 'mcp_approval_response', approval_request_id: 'm1', approve: true }],
+    ] as [string, JsonObject][]).map(([kind, item]): [string, JsonObject] => [`OpenAI output_items holding ${kind} beside the step's own items`, { output_items: [
+      { type: 'function_call', id: 'f1', call_id: 'c1', name: 'free', arguments: '{"n":1}' }, item,
+    ] }]),
+    ['Anthropic content_blocks holding a tool_result beside the step\'s own block', { content_blocks: [{ type: 'tool_use', id: 'f1', name: 'free', input: { n: 1 } }, { type: 'tool_result', tool_use_id: 'f1', content: 'ok' }] }],
   ];
   for (const [name, additionalContent] of contents) {
     it(`${name}: unreplayable_stored_content, no tool runs, nothing of the step is stored, and the next send works`, async () => {
@@ -194,6 +208,26 @@ describe('a response whose provider content names other calls than its tool call
       expect(JSON.stringify(r.requests.at(-1)!.messages)).not.toContain('other');
     });
   }
+
+  it('control: items the provider ran itself, and their results, beside the step\'s own items are received and run as before', async () => {
+    for (const additionalContent of [
+      { output_items: [
+        { type: 'web_search_call', id: 'ws_1', status: 'completed' }, { type: 'file_search_call', id: 'fs_1' }, { type: 'code_interpreter_call', id: 'ci_1' },
+        { type: 'image_generation_call', id: 'ig_1' }, { type: 'mcp_call', id: 'mc_1' }, { type: 'mcp_list_tools', id: 'ml_1' },
+        { type: 'reasoning', id: 'rs_1', summary: [] }, { type: 'message', id: 'msg_1', content: [] },
+        { type: 'function_call', id: 'f1', call_id: 'c1', name: 'free', arguments: '{"n":1}' },
+      ] },
+      { content_blocks: [
+        { type: 'thinking', thinking: 't', signature: 's' }, { type: 'server_tool_use', id: 'srv_1', name: 'web_search', input: {} },
+        { type: 'web_search_tool_result', tool_use_id: 'srv_1', content: [] }, { type: 'text', text: 'x' },
+        { type: 'tool_use', id: 'f1', name: 'free', input: { n: 1 } },
+      ] },
+    ]) {
+      const r = rig([{ text: '', finishReason: 'tool_calls', toolCalls: [call('free', 'f1', 1, 'c1')], additionalContent }]);
+      expect((await r.agent.send(r.session, 'Go')).finishReason).toBe('stop');
+      expect(r.ran).toEqual(['free:1']);
+    }
+  });
 
   it('control: provider content naming exactly the tool calls is received, run and stored as before', async () => {
     const additionalContent = { output_items: [

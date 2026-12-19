@@ -526,6 +526,28 @@ describe('recovery answers a call that may have run as interrupted, never as not
   });
 });
 
+describe('a stored step whose provider content holds a result or a call no call of it stands for is refused, and recovery marks it', () => {
+  for (const [kind, additional] of [
+    ['a function_call_output', { output_items: [{ type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'lookup', arguments: '{"q":"1"}' }, { type: 'function_call_output', call_id: 'call_1', output: 'STORED_OUTPUT' }] }],
+    ['a custom_tool_call', { output_items: [{ type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'lookup', arguments: '{"q":"1"}' }, { type: 'custom_tool_call', id: 'ct_1', call_id: 'call_9', name: 'lookup', input: 'STORED_OUTPUT' }] }],
+    ['a tool_result block', { content_blocks: [{ type: 'tool_use', id: 'fc_1', name: 'lookup', input: { q: '1' } }, { type: 'tool_result', tool_use_id: 'fc_1', content: 'STORED_OUTPUT' }] }],
+  ] as [string, JsonObject][]) {
+    it(`${kind}: the send is refused and nothing is sent or run; recovery marks it stored_content_mismatch and the next send works`, async () => {
+      const r = rig(null, false);
+      await appendRaw(r, [{ type: 'user', content: 'a' }, assistant([{ id: 'fc_1', resultId: 'call_1', q: '1' }], [], additional)], true);
+      const error = await r.agent.send(r.session, 'next').then(() => null, (e: unknown) => e);
+      expect((error as { code?: string } | null)?.code).toBe('unreplayable_stored_content');
+      expect(r.requests).toEqual([]);
+      expect(r.ran).toEqual([]);
+      expect(await r.agent.recoverRepeatedIdSteps(r.session)).toEqual([{ session_key: r.session.key(), position: 2, call_ids: ['call_1'] }]);
+      expect(((r.lines().at(-1)!.message as JsonObject).unreplayable as JsonObject).reason).toBe('stored_content_mismatch');
+      expect((await r.agent.send(r.session, 'next')).finishReason).toBe('stop');
+      expect(JSON.stringify(r.requests.at(-1))).not.toContain('STORED_OUTPUT');
+      expect(r.ran).toEqual([]);
+    });
+  }
+});
+
 describe('replay refuses a stored step whose provider content does not match its calls, until recovery clears it', () => {
   const foreign = { output_items: [{ type: 'function_call', id: 'fc_OTHER', call_id: 'call_1', name: 'lookup', arguments: '{"q":"1"}' }] };
   const own = { output_items: [{ type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'lookup', arguments: '{"q":"1"}' }] };
