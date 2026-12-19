@@ -316,3 +316,76 @@ describe('the recovery row is honoured only where the harness wrote it for a fla
     expect(recoveryEvents(r)).toContainEqual({ type: 'recovery_row_ignored', sessionKey: r.session.key(), position: 3, claimed: 2 });
   });
 });
+
+describe('recovery answers a call that may have run as interrupted, never as not run', () => {
+  it('a started call with no result reads interrupted with prior_run_unconfirmed and its approval gets no denial; the other closes as not run', async () => {
+    const { startedRow } = await import('../src/thread-rows.js');
+    const r = rig(null);
+    await appendRaw(r, [
+      { type: 'user', content: 'a' },
+      assistant([{ id: 'dup', q: '1' }, { id: 'dup', q: '2' }], [['apr_1', 'dup'], ['apr_2', 'dup']]),
+    ], false);
+    await appendRaw(r, [
+      { type: 'tool_result', tool_results: [], tool_approval_responses: [{ approval_id: 'apr_1', approved: true, reason: null }] },
+      startedRow({ id: 'dup', name: 'lookup' }, 'apr_1', 2),
+    ], true);
+    await r.agent.recoverRepeatedIdSteps(r.session);
+    const payload = r.lines().at(-1)!.message as JsonObject;
+    expect(payload.tool_results).toEqual([
+      { tool_call_id: 'dup', tool_name: 'lookup', args: { q: '1' }, result: 'Tool call was interrupted, it may have run', tool_call_result_id: null, artifacts: [], code: 'prior_run_unconfirmed' },
+      { tool_call_id: 'dup', tool_name: 'lookup', args: { q: '2' }, result: REPEATED_REASON, tool_call_result_id: null, artifacts: [], code: 'recovered_unreplayable' },
+    ]);
+    expect(payload.tool_approval_responses).toEqual([{ approval_id: 'apr_2', approved: false, reason: REPEATED_REASON, code: 'recovered_unreplayable' }]);
+  });
+
+  it('an ungated call of a marked step with no result reads interrupted with prior_run_unconfirmed', async () => {
+    const r = rig(null, false);
+    await appendRaw(r, [{ type: 'user', content: 'a' }, assistant([{ id: 'dup', q: '1' }, { id: 'dup', q: '2' }], [])], true);
+    await r.agent.recoverRepeatedIdSteps(r.session);
+    const payload = r.lines().at(-1)!.message as JsonObject;
+    expect((payload.tool_results as JsonObject[]).map((entry) => [entry.args, entry.result, entry.code])).toEqual([
+      [{ q: '1' }, 'Tool call was interrupted, it may have run', 'prior_run_unconfirmed'],
+      [{ q: '2' }, 'Tool call was interrupted, it may have run', 'prior_run_unconfirmed'],
+    ]);
+    expect(payload.tool_approval_responses).toEqual([]);
+  });
+});
+
+describe('replay refuses a stored step whose provider content does not match its calls, until recovery clears it', () => {
+  const foreign = { output_items: [{ type: 'function_call', id: 'fc_OTHER', call_id: 'call_1', name: 'lookup', arguments: '{"q":"1"}' }] };
+  const own = { output_items: [{ type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'lookup', arguments: '{"q":"1"}' }] };
+  const result = { type: 'tool_result', tool_approval_responses: [], tool_results: [{ tool_call_id: 'fc_1', tool_name: 'lookup', args: { q: '1' }, result: 'found', tool_call_result_id: 'call_1', artifacts: [] }] };
+
+  for (const [shape, harness] of [['a host row', false], ['a harness row', true]] as const) {
+    it(`${shape}: the send is refused with unreplayable_stored_content, nothing is sent, stored or run; after recovery the next send works`, async () => {
+      const r = rig(null, false);
+      await appendRaw(r, [{ type: 'user', content: 'a' }, assistant([{ id: 'fc_1', resultId: 'call_1', q: '1' }], [], foreign), result], harness);
+      const before = r.bytes();
+      const error = await r.agent.send(r.session, 'next').then(() => null, (e: unknown) => e);
+      expect((error as { code?: string } | null)?.code).toBe('unreplayable_stored_content');
+      expect(r.requests).toEqual([]);
+      expect(r.ran).toEqual([]);
+      expect(r.bytes()).toBe(before);
+
+      expect((await r.agent.recoverRepeatedIdSteps(r.session)).map((step) => step.position)).toEqual([2]);
+      const next = await r.agent.send(r.session, 'next');
+      expect(next.finishReason).toBe('stop');
+      const sent = JSON.stringify(r.requests.at(-1));
+      expect(sent).not.toContain('fc_OTHER');
+      expect(sent).not.toContain('"fc_1"');
+    });
+  }
+
+  for (const [shape, harness] of [['a host row', false], ['a harness row', true]] as const) {
+    it(`control, ${shape}: a step whose provider content matches its calls is sent as stored`, async () => {
+      const r = rig(null, false);
+      const step = assistant([{ id: 'fc_1', resultId: 'call_1', q: '1' }], [], own);
+      await appendRaw(r, [{ type: 'user', content: 'a' }, step, result], harness);
+      await r.agent.send(r.session, 'next');
+      const sent = r.requests.at(-1)!.messages as JsonObject[];
+      const assistantSent = sent.find((row) => row.type === 'assistant')!;
+      expect(assistantSent.additional_content).toEqual(own);
+      expect(assistantSent.tool_calls).toEqual(step.tool_calls);
+    });
+  }
+});
