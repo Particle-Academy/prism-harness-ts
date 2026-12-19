@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdirSync } from 'node:fs';
+import { constants, mkdirSync } from 'node:fs';
 import { mkdir, open, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -274,20 +274,12 @@ function digestOf(key: string): string {
   return createHash('sha256').update(key).digest('hex').slice(0, 32);
 }
 
-/** The log opened for reading and writing, created when it does not exist yet. */
-async function openLog(path: string): Promise<FileHandle> {
-  try {
-    return await open(path, 'r+');
-  } catch (error) {
-    if (!isMissing(error)) throw error;
-  }
-  try {
-    return await open(path, 'wx+');
-  } catch (error) {
-    // Another writer created it first: open the one it made.
-    if ((error as { code?: string }).code !== 'EEXIST') throw error;
-    return open(path, 'r+');
-  }
+/**
+ * The log opened for reading and writing in ONE open, created when it does
+ * not exist yet and never truncated: no check of the path comes before it.
+ */
+function openLog(path: string): Promise<FileHandle> {
+  return open(path, constants.O_RDWR | constants.O_CREAT);
 }
 
 /** Cut a torn tail back to the last newline, through `handle`. Returns the file's size afterwards. */
