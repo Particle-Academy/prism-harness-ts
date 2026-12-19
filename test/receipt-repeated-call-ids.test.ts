@@ -161,3 +161,38 @@ describe('control: distinct ids are received as before', () => {
     expect(r.ran).toEqual(['free:1', 'free:2']);
   });
 });
+
+describe('a response whose provider content names other calls than its tool calls is refused at receipt', () => {
+  const contents: [string, JsonObject][] = [
+    ['OpenAI output_items naming another call', { output_items: [{ type: 'function_call', id: 'fc_other', call_id: 'call_x', name: 'free', arguments: '{"n":1}' }] }],
+    ['Anthropic content_blocks naming another call', { content_blocks: [{ type: 'tool_use', id: 'toolu_other', name: 'free', input: { n: 1 } }] }],
+    ['OpenAI output_items naming one call of two', { output_items: [{ type: 'function_call', id: 'f1', call_id: 'c1', name: 'free', arguments: '{"n":1}' }] }],
+  ];
+  for (const [name, additionalContent] of contents) {
+    it(`${name}: unreplayable_stored_content, no tool runs, nothing of the step is stored, and the next send works`, async () => {
+      const r = rig([{ text: '', finishReason: 'tool_calls', toolCalls: [call('free', 'f1', 1, 'c1'), call('echo', 'f2', 2, 'c2')], additionalContent }]);
+      const error = await refusal(r.agent.send(r.session, 'Weather?'));
+      expect((error as HarnessError).code).toBe('unreplayable_stored_content');
+      expect(r.ran).toEqual([]);
+      for (const bytes of r.store.writes) {
+        expect(bytes).not.toContain('"type":"assistant"');
+        expect(bytes).not.toContain('"type":"tool_result"');
+      }
+      const next = await r.agent.send(r.session, 'Again?');
+      expect(next.finishReason).toBe('stop');
+      expect(JSON.stringify(r.requests.at(-1)!.messages)).not.toContain('other');
+    });
+  }
+
+  it('control: provider content naming exactly the tool calls is received, run and stored as before', async () => {
+    const additionalContent = { output_items: [
+      { type: 'function_call', id: 'f1', call_id: 'c1', name: 'free', arguments: '{"n":1}' },
+      { type: 'function_call', id: 'f2', call_id: 'c2', name: 'free', arguments: '{"n":2}' },
+    ] };
+    const r = rig([{ text: '', finishReason: 'tool_calls', toolCalls: [call('free', 'f1', 1, 'c1'), call('free', 'f2', 2, 'c2')], additionalContent }]);
+    expect((await r.agent.send(r.session, 'Go')).finishReason).toBe('stop');
+    expect(r.ran).toEqual(['free:1', 'free:2']);
+    const step = (r.requests.at(-1)!.messages as JsonObject[]).find((row) => row.type === 'assistant' && Array.isArray(row.tool_calls) && row.tool_calls.length > 0)!;
+    expect(step.additional_content).toEqual(additionalContent);
+  });
+});

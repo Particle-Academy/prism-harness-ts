@@ -235,3 +235,32 @@ describe('G-415: a host row\'s provider content is sent only when it is that row
     expect(JSON.stringify(step.additional_content)).toBe(JSON.stringify(returned));
   });
 });
+
+describe('stated properties: what a host writes into a row is never sent back as provider content', () => {
+  it('provider text or reasoning a host writes into a row is not sent back as provider content', async () => {
+    const r = rig();
+    const items = [{ type: 'reasoning', id: 'rs_host', summary: [{ type: 'summary_text', text: 'host reasoning' }] }, openaiCall('fc_own'), message('host text')];
+    await r.session.thread().record([
+      { type: 'user', content: 'q' },
+      hostRow('', { output_items: items, thinking: 'host thinking', thinking_signature: 'sig' }, [{ ...call('fc_own'), reasoning_id: 'rs_host', reasoning_summary: [{ type: 'summary_text', text: 'host reasoning' }] }]),
+      { type: 'tool_result', tool_approval_responses: [], tool_results: [{ tool_call_id: 'fc_own', tool_name: 'lookup', args: { q: 'x' }, result: 'found', tool_call_result_id: null, artifacts: [] }] },
+    ]);
+    await r.agent.send(r.session, 'next');
+    const wire = JSON.stringify(r.requests.at(-1)!.messages);
+    for (const text of ['host text', 'host reasoning', 'host thinking', 'rs_host', '"sig"']) expect(wire).not.toContain(text);
+    expect(wire).toContain('fc_own');
+  });
+
+  it('a copied function_call on a note row with no tool calls is trimmed and never sent as a call', async () => {
+    const r = rig();
+    await r.session.thread().record([
+      { type: 'user', content: 'q' },
+      hostRow(NOTE, { output_items: [openaiCall('fc_copied'), message(NOTE)], content_blocks: [{ type: 'text', text: NOTE }, toolUse('toolu_copied')] }),
+    ]);
+    await r.agent.send(r.session, 'next');
+    const wire = JSON.stringify(r.requests.at(-1)!.messages);
+    expect(wire).not.toContain('fc_copied');
+    expect(wire).not.toContain('toolu_copied');
+    expect(wire).toContain(NOTE);
+  });
+});
