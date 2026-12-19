@@ -145,6 +145,7 @@ describe('control: a host row\'s own provider content is sent as recorded', () =
     ['Anthropic own text and tool_use', [['t1', 'probe', { a: 1 }]], { content_blocks: [{ type: 'text', text: 'Looking.' }, { type: 'tool_use', id: 't1', name: 'probe', input: { a: 1 } }] }, 'Looking.'],
     ['OpenAI own function_call, item id fc_1 and call id t1 (as prism-ts stores the call)', [['fc_1', 'probe', {}, 't1']], { output_items: [{ type: 'function_call', id: 'fc_1', call_id: 't1', name: 'probe', arguments: '{}' }] }, ''],
     ['OpenAI own function_call with no call_id', [['fc_1', 'probe', { a: 1 }]], { output_items: [{ type: 'function_call', id: 'fc_1', name: 'probe', arguments: '{"a":1}' }] }, ''],
+    ['OpenAI own function_call whose call id is the id of a call with no result id', [['t1', 'probe', {}]], { output_items: [{ type: 'function_call', id: 't1', call_id: 't1', name: 'probe', arguments: '{}' }] }, ''],
     ['OpenAI own message', [], { output_items: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Hello.' }] }] }, 'Hello.'],
   ];
   for (const [name, calls, additional, content] of own) {
