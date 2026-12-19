@@ -562,3 +562,25 @@ describe('an assistant row the harness wrote with no tool calls, whose stored co
     });
   }
 });
+
+describe('recovery reads supersession as every reader reads it', () => {
+  it('a recovery row of another run does not make a later row of that run stop superseding the parked step: no ending row is written for it', async () => {
+    const r = rig(null);
+    const key = `${r.session.key()}:thread`;
+    const rows: [JsonObject, string | null][] = [
+      [{ type: 'user', content: 'a' }, null],
+      [assistant([{ id: 'old_1', q: 'old' }], [['apr_old', 'old_1']]), 'run_a'],
+      [assistant([{ id: 'dup', q: '1' }, { id: 'dup', q: '2' }], []), 'run_x'],
+      [{ type: 'tool_result', tool_results: [{ tool_call_id: 'z', tool_name: 'lookup', args: {}, result: 'r', tool_call_result_id: null, artifacts: [] }], tool_approval_responses: [], unreplayable: { reason: 'repeated_call_id', recovered_at: '2026-12-01T00:00:00.000000Z', position: 9 }, harness: true }, 'run_y'],
+      [{ type: 'assistant', content: 'later', tool_calls: [], tool_approval_requests: [] }, 'run_y'],
+    ];
+    await r.store.appendLog(key, rows.map(([message, runId], index) => ({ position: index + 1, message, run_id: runId, recorded_at: '2026-12-01T00:00:00.000Z', harness: true })));
+    const before = r.lines().length;
+    await r.agent.recoverRepeatedIdSteps(r.session);
+    const appended = r.lines().slice(before).map((line) => line.message as JsonObject);
+    expect(appended.filter((row) => Object.hasOwn(row, 'harness_replaced_step'))).toEqual([]);
+    await recordApproval(r.session, 'apr_old', true).catch(() => undefined);
+    await r.agent.send(r.session, '');
+    expect(r.ran).toEqual([]);
+  });
+});
