@@ -166,6 +166,8 @@ describe('a response whose provider content names other calls than its tool call
   const contents: [string, JsonObject][] = [
     ['OpenAI output_items naming another call', { output_items: [{ type: 'function_call', id: 'fc_other', call_id: 'call_x', name: 'free', arguments: '{"n":1}' }] }],
     ['Anthropic content_blocks naming another call', { content_blocks: [{ type: 'tool_use', id: 'toolu_other', name: 'free', input: { n: 1 } }] }],
+    ['OpenAI output_items naming a call id of the step under another tool name', { output_items: [{ type: 'function_call', id: 'f1', call_id: 'c1', name: 'echo', arguments: '{"n":1}' }] }],
+    ['Anthropic content_blocks naming a call id of the step under another tool name', { content_blocks: [{ type: 'tool_use', id: 'f1', name: 'echo', input: { n: 1 } }] }],
     ['OpenAI output_items naming one of its calls twice', { output_items: [{ type: 'function_call', id: 'f1', call_id: 'c1', name: 'free', arguments: '{"n":1}' }, { type: 'function_call', id: 'f1', call_id: 'c1', name: 'free', arguments: '{"n":1}' }] }],
   ];
   for (const [name, additionalContent] of contents) {
