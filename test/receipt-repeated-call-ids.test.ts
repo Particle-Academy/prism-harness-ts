@@ -97,6 +97,7 @@ describe('a response whose calls repeat an id is refused at receipt', () => {
   const entries: [string, (r: Rig) => Promise<unknown>][] = [
     ['send', (r) => r.agent.send(r.session, 'Weather?')],
     ['sendStructured', (r) => r.agent.sendStructured(r.session, 'Weather?', { type: 'object' })],
+    ['streamSteps', async (r) => { const stream = r.agent.streamSteps(r.session, 'Weather?'); for (;;) { if ((await stream.next()).done === true) return; } }],
   ];
 
   for (const [entry, start] of entries) {

@@ -22,6 +22,8 @@ export type HarnessErrorCode =
   | 'approval_not_pending'
   /** A model returned a terminal error/unknown finish; its tools must not run. */
   | 'model_step_failed'
+  /** A model response gave two of one step's tool calls the same id or result id: refused before anything of the step is stored or run. */
+  | 'duplicate_tool_call_id'
   /** A stored payload could not be mapped back into a value object. */
   | 'unmappable_content'
   /** A session was asked to do something that needs a runtime it does not have. */
@@ -164,6 +166,17 @@ export class HarnessError extends Error {
 
   static runNotPermitted(reason: string): HarnessError {
     return new HarnessError('run_not_permitted', reason);
+  }
+
+  /**
+   * A model response whose tool calls repeat an id within the step: an id
+   * (the empty id is an id) or a non-null result id. A result names its call
+   * only by id, so such a step cannot say which result belongs to which call.
+   * Refused when the harness receives it, before any of its calls runs and
+   * before anything of the step is stored.
+   */
+  static duplicateToolCallId(): HarnessError {
+    return new HarnessError('duplicate_tool_call_id', 'A provider step gave two of its tool calls the same id, so the step was refused and nothing of the step was stored.');
   }
 
   static modelStepFailed(finishReason: 'error' | 'unknown'): HarnessError {

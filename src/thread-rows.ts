@@ -436,7 +436,9 @@ export const REPEATED_CALL_ID_RESULT = 'Tool call was not run because another ca
 
 /**
  * Whether one assistant step repeats a tool call id, among its calls (an
- * empty id is an id like any other) or among its approval requests, or
+ * empty id is an id like any other), a non-null result id among its calls
+ * (the id a provider pairs results by), or a tool call id among its
+ * approval requests, or
  * whose approval requests repeat an APPROVAL id. A decision reaches a call
  * through the approval id and the call id its request names, so such a step
  * cannot say which call a decision belongs to (G-392, G-397).
@@ -445,10 +447,11 @@ export const REPEATED_CALL_ID_RESULT = 'Tool call was not run because another ca
  */
 export function repeatsCallIds(calls: readonly JsonObject[], requests: readonly JsonObject[]): boolean {
   const ids = calls.map((call) => text(call.id));
+  const resultIds = calls.flatMap((call) => (typeof call.result_id === 'string' ? [call.result_id] : []));
   const asked = requests.map((request) => text(request.tool_call_id));
   const approvals = requests.map((request) => text(request.approval_id));
 
-  return new Set(ids).size !== ids.length || new Set(asked).size !== asked.length || new Set(approvals).size !== approvals.length;
+  return new Set(ids).size !== ids.length || new Set(resultIds).size !== resultIds.length || new Set(asked).size !== asked.length || new Set(approvals).size !== approvals.length;
 }
 
 /**

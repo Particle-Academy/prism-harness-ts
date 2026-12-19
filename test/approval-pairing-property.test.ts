@@ -859,6 +859,22 @@ async function runCase(c: Case): Promise<void> {
     recorded.push({ calls: history.map((h, index) => ({ key: `h${index}`, id: h.id, name: 'echo', args: h.args })) });
   }
   recorded.push(parkedStep);
+  if (c.source === 'model' && new Set(c.calls.map((call) => call.id)).size !== c.calls.length) {
+    // A model step whose call ids repeat is refused as received: no call runs,
+    // gated or not, nothing of the step is stored, and the next send works.
+    const before = (await rows(r.session)).length;
+    const error = await turn(r, c.initial, 'go').then(() => null, (e: unknown) => e);
+    check((error as { code?: string } | null)?.code === 'duplicate_tool_call_id', 'R: a step whose call ids repeat is refused at receipt', error);
+    check(r.ran.length === 0 && r.freeRan.length === 0, 'R: no call of a refused step runs', { ran: r.ran, free: r.freeRan });
+    const after = await rows(r.session);
+    check(after.length === before + 1 && after.at(-1)!.type === 'user', 'R: nothing of a refused step is stored', after.slice(before));
+    // A scripted model failure, when the case has one, comes first.
+    if (c.failOnce) check(await turn(r, c.resume, 'next').then(() => false, () => true), 'the scripted model failure reaches the caller');
+    const next = await turn(r, c.resume, 'next');
+    check(next.response.finishReason === 'stop', 'R: the next send works', next.response.finishReason);
+    check(r.ran.length === 0 && r.freeRan.length === 0, 'R: no call of a refused step runs later', { ran: r.ran, free: r.freeRan });
+    return;
+  }
   if (c.source === 'model') {
     const parked = await turn(r, c.initial, 'go');
     check(parked.response.finishReason === 'awaiting_approval', 'the step parks for a person', parked.response.finishReason);

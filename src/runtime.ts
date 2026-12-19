@@ -696,6 +696,11 @@ export class AgentRuntime {
       text = response.text;
       finishReason = response.finishReason;
 
+      // Checked as received, before any call runs and before anything of the
+      // step is stored: a step whose calls repeat an id, or a result id, cannot
+      // say which result answers which call.
+      if (repeatsCallIds((response.toolCalls ?? []).map((call) => ({ id: call.id, result_id: call.resultId ?? null })), [])) throw HarnessError.duplicateToolCallId();
+
       // A client can hand back arguments it could not parse. Such a call is
       // recorded with none, asks nobody and runs nothing: the model is told.
       const unusable = new Set<LlmToolCall>();
