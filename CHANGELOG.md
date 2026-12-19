@@ -49,10 +49,14 @@ Security release on the 0.11 line. Nothing else from main is included.
   such a write is refused with code `reserved_row_key` and nothing is
   written. Rows the harness wrote before stay readable.
 - The file session store appends to a thread log, and repairs a cut-off last
-  line, through one open handle of the file, and a skill file is checked and
-  read through one open handle: neither reads a path again between checking a
-  file and using it. A skill file that cannot be opened as a file is refused
-  with `skill_path_refused`, and opening one never waits.
+  line, through one open handle of the file, and writes every byte of an
+  append or fails it. A skill file is read through the same handle its file
+  check is made on, opened without following a link in its last path
+  component where the platform supports it; the folders above it are
+  checked by path before it is opened. A skill file that cannot be opened as
+  a file is refused with `skill_path_refused`, and opening one never waits.
+- Matching a step's provider items to its calls costs in proportion to the
+  step, not to its square.
 
 ### Added
 
@@ -67,17 +71,21 @@ Security release on the 0.11 line. Nothing else from main is included.
   A call of it that was waiting on a person closes as not run and its
   approval request as a denial, each carrying the code
   `recovered_unreplayable`. A call of it that may have run (a run started
-  it, or it needed nobody) is answered as interrupted with the code
-  `prior_run_unconfirmed`, and its approval is left as decided. A decision
-  sent for one afterwards is refused with `approval_not_pending`. A parked
-  step that only such steps superseded has every call without a result
-  ended in one row: a call that may have run as interrupted with
-  `prior_run_unconfirmed`, any other as replaced. It returns `[{ session_key, position, call_ids }]`
-  and emits one `step_marked_unreplayable` event per step. A row claiming to
-  be a recovery row (a `tool_result` row carrying one of those keys) that
-  the harness did not write for a flagged step is never trusted or sent, and
-  emits `recovery_row_ignored`; a row of another type carrying one is read
-  as an ordinary row. It is never run
+  it, or it is not known to have been asked of a person, as when fewer
+  approval requests name an id than calls carry it) is answered as
+  interrupted with the code `prior_run_unconfirmed`, and its approval is
+  left as decided. A decision sent for one afterwards is refused with
+  `approval_not_pending`. A parked step that only such steps superseded has
+  every call without a result ended in one row: a call that may have run as
+  interrupted with `prior_run_unconfirmed`, any other as replaced with its
+  approval denied, and a decision sent for that approval afterwards is
+  refused with `approval_not_pending`. It returns
+  `[{ session_key, position, call_ids }]` and emits one
+  `step_marked_unreplayable` event per step. A row carrying one of those
+  keys that the harness did not write as the recovery row of a flagged step
+  is not taken as one, and emits `recovery_row_ignored` when it is a
+  `tool_result` row; it is read as the ordinary row it is, so a result or a
+  decision on it stands as on any other row. It is never run
   automatically. Each session is held as a turn holds it, a dry run writes
   and emits nothing, and a second call changes nothing.
 

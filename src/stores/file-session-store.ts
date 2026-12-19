@@ -150,7 +150,7 @@ export class FileSessionStore implements SessionStore, AppendLogStore {
       before = await repairTail(handle);
       beforeStat = await handle.stat();
       // At the end the repair left: the thread lock is held for the append.
-      if (data !== '') await handle.write(data, before, 'utf8');
+      if (data !== '') await writeAll(handle, Buffer.from(data, 'utf8'), before);
       await handle.sync();
       after = await handle.stat();
     } finally {
@@ -280,6 +280,20 @@ function digestOf(key: string): string {
  */
 function openLog(path: string): Promise<FileHandle> {
   return open(path, constants.O_RDWR | constants.O_CREAT);
+}
+
+/**
+ * Write all of `bytes` at `offset` through `handle`: a write may take fewer
+ * bytes than it was given, so the rest is written after it, and a write that
+ * takes none fails the append rather than leave the batch cut short.
+ */
+async function writeAll(handle: FileHandle, bytes: Buffer, offset: number): Promise<void> {
+  let done = 0;
+  while (done < bytes.length) {
+    const { bytesWritten } = await handle.write(bytes, done, bytes.length - done, offset + done);
+    if (bytesWritten <= 0) throw new Error('The thread log could not be written.');
+    done += bytesWritten;
+  }
 }
 
 /** Cut a torn tail back to the last newline, through `handle`. Returns the file's size afterwards. */

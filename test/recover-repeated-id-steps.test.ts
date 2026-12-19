@@ -337,8 +337,10 @@ describe('a legacy host row carrying a recovery key is read as the ordinary row 
     await appendRaw(r, [...parked, {
       type: 'tool_result', tool_results: [], tool_approval_responses: [{ approval_id: 'apr_1', approved: false, reason: 'No.' }], harness: 'host-metadata',
     }], false);
-    const decision = await recordApproval(r.session, 'apr_1', true).then(() => null, (e: unknown) => (e as { code?: string }).code);
-    expect(decision).toBe('approval_not_pending');
+    // The denial stands: an approval after it changes nothing stored.
+    const stored = r.bytes();
+    await recordApproval(r.session, 'apr_1', true);
+    expect(r.bytes()).toBe(stored);
     await r.agent.send(r.session, '');
     await r.agent.send(r.session, 'next');
     expect(r.ran).toEqual([]);
@@ -392,14 +394,33 @@ describe('a legacy host row carrying a recovery key is read as the ordinary row 
     });
   }
 
+  it('a host result row whose mark names a marked step answers the step whose segment holds it, as every outcome reader reads it', async () => {
+    const r = rig(null);
+    await appendRaw(r, [{ type: 'user', content: 'a' }, assistant([{ id: 'dup', q: '1' }, { id: 'dup', q: '2' }], [])], true);
+    await r.agent.recoverRepeatedIdSteps(r.session);
+    const at = r.lines().length;
+    await appendRaw(r, [assistant([{ id: 'c1', q: 'clean' }], [['apr_c1', 'c1']]), {
+      type: 'tool_result',
+      tool_results: [{ tool_call_id: 'c1', tool_name: 'lookup', args: { q: 'clean' }, result: 'HOST_ANSWER', tool_call_result_id: null, artifacts: [] }],
+      tool_approval_responses: [{ approval_id: 'apr_c1', approved: true }],
+      harness_answers_step: { position: 2 },
+    }], false);
+    expect(at).toBe(3);
+    await r.agent.send(r.session, '');
+    await r.agent.send(r.session, 'next');
+    expect(r.ran).toEqual([]);
+    expect(JSON.stringify(r.requests.at(-1)).split('HOST_ANSWER')).toHaveLength(2);
+  });
+
   for (const key of ['unreplayable', 'recovery_denial'] as const) {
     it(`a host denial row carrying ${key} that claims no flagged step keeps its denial`, async () => {
       const r = rig(null);
       await appendRaw(r, [...parked, {
         type: 'tool_result', tool_results: [], tool_approval_responses: [{ approval_id: 'apr_1', approved: false, reason: 'No.' }], [key]: { note: 'host' },
       }], false);
-      const decision = await recordApproval(r.session, 'apr_1', true).then(() => null, (e: unknown) => (e as { code?: string }).code);
-      expect(decision).toBe('approval_not_pending');
+      const stored = r.bytes();
+      await recordApproval(r.session, 'apr_1', true);
+      expect(r.bytes()).toBe(stored);
       await r.agent.send(r.session, '');
       expect(r.ran).toEqual([]);
     });
@@ -518,7 +539,7 @@ describe('an older parked step whose every later step is marked', () => {
       expect(replaced).toEqual([{
         type: 'tool_result',
         tool_results: [{ tool_call_id: 'old_1', tool_name: 'lookup', args: { q: 'old' }, result: 'Tool call was not run because a later step replaced it', tool_call_result_id: null, artifacts: [] }],
-        tool_approval_responses: [],
+        tool_approval_responses: [{ approval_id: 'apr_old', approved: false, reason: 'Tool call was not run because a later step replaced it' }],
         harness_replaced_step: { position: 2 },
       }]);
       expect(appended.filter((row) => Object.hasOwn(row, 'unreplayable'))).toHaveLength(count);
@@ -557,17 +578,18 @@ describe('an older parked step whose every later step is marked', () => {
         { tool_call_id: 'wait', tool_name: 'lookup', args: { q: 'wait' }, result: 'Tool call was not run because a later step replaced it', tool_call_result_id: null, artifacts: [] },
         { tool_call_id: 'free', tool_name: 'lookup', args: { q: 'free' }, result: 'Tool call was interrupted, it may have run', tool_call_result_id: null, artifacts: [], code: 'prior_run_unconfirmed' },
       ],
-      tool_approval_responses: [],
+      tool_approval_responses: [{ approval_id: 'apr_wait', approved: false, reason: 'Tool call was not run because a later step replaced it' }],
       harness_replaced_step: { position: 2 },
     });
-    await recordApproval(r.session, 'apr_wait', true).catch(() => undefined);
+    const decision = await recordApproval(r.session, 'apr_wait', true).then(() => null, (e: unknown) => (e as { code?: string }).code);
+    expect(decision).toBe('approval_not_pending');
     await r.agent.send(r.session, '');
     expect(r.ran).toEqual([]);
   });
 });
 
 describe('a recovery row that is not honoured never acts on a clean step', () => {
-  it('a row claiming recovery, carrying an approval and a result for a clean step\'s pending call: the call does not run on that approval, and neither is sent', async () => {
+  it('a row claiming recovery, carrying an approval and a result for a clean step\'s pending call, is read as the result row it is: the call does not run, and its result is sent once', async () => {
     const r = rig(null);
     await appendRaw(r, [{ type: 'user', content: 'a' }, assistant([{ id: 'c1', q: 'clean' }], [['apr_c1', 'c1']])], true);
     await appendRaw(r, [{
@@ -579,8 +601,7 @@ describe('a recovery row that is not honoured never acts on a clean step', () =>
     }], true);
     await r.agent.send(r.session, '');
     expect(r.ran).toEqual([]);
-    const sent = JSON.stringify(r.requests);
-    expect(sent).not.toContain('UNHONOURED_RESULT');
+    expect(JSON.stringify(r.requests.at(-1)).split('UNHONOURED_RESULT')).toHaveLength(2);
     expect(recoveryEvents(r)).toContainEqual({ type: 'recovery_row_ignored', sessionKey: r.session.key(), position: 3, claimed: 2 });
   });
 });

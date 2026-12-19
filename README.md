@@ -297,12 +297,15 @@ stored provider content names other calls than its own, by appending one row
 the harness writes. The step, its results and that row are never sent again
 and none of its calls runs; a call waiting on a person closes as not run, and
 its approval as a denial, with the code `recovered_unreplayable`; a call
-that may have run (a run started it, or it needed nobody) is answered as
-interrupted with the code `prior_run_unconfirmed`, and its approval is left
-as decided. A parked step that only such steps superseded has its calls
-without a result ended the same way, any other as replaced. One
-`step_marked_unreplayable` event is emitted per step. A second call marks
-nothing. A stored step whose provider content (OpenAI `output_items`,
+that may have run (a run started it, or it is not known to have been asked
+of a person) is answered as interrupted with the code
+`prior_run_unconfirmed`, and its approval is left as decided. A parked step
+that only such steps superseded has each call without a result ended: one
+that may have run as interrupted with `prior_run_unconfirmed`, any other as
+replaced with its approval denied. One `step_marked_unreplayable` event is
+emitted per step. A second call marks nothing. A row carrying a recovery key
+that the harness did not write as a flagged step's recovery row is read as
+the ordinary row it is. A stored step whose provider content (OpenAI `output_items`,
 Anthropic `content_blocks`) names a call that is not one of its own is refused
 at the next send with `unreplayable_stored_content` until recovery marks it, and
 so is an assistant row the harness stored with no tool calls whose content

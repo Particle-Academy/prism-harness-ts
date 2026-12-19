@@ -1,4 +1,4 @@
-import { closeSync, constants, fstatSync, openSync, readFileSync, realpathSync } from 'node:fs';
+import { closeSync, constants, fstatSync, openSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 import { HarnessError } from './errors.js';
 
@@ -82,10 +82,11 @@ export class SkillRegistry {
       throw HarnessError.skillPathRefused(`[${name}/${relative}] resolves outside the skill`);
     }
 
-    // Opened once, and the opened file is what is checked and read: the path
-    // is never looked at again, so it cannot be swapped between the two. The
-    // resolved path holds no link, so a link put in its place is not followed
-    // where the platform can refuse one.
+    // Opened once, and the opened file is what is checked and read. The
+    // resolved path holds no link, so a link put in its last component is not
+    // followed where the platform can refuse one; a folder above it swapped
+    // between the check and the open is caught after it: the path must still
+    // resolve to itself, inside the skill, and name the very file opened.
     let fd: number;
     try {
       // Non-blocking where the platform has it: opening a pipe never waits.
@@ -94,9 +95,18 @@ export class SkillRegistry {
       throw HarnessError.skillPathRefused(`[${name}/${relative}] could not be opened as a file of the skill`);
     }
     try {
-      if (!fstatSync(fd).isFile()) {
+      const opened = fstatSync(fd);
+      if (!opened.isFile()) {
         throw HarnessError.skillPathRefused(`[${name}/${relative}] is not a file of the skill`);
       }
+      let same = false;
+      try {
+        const now = statSync(file);
+        same = realpathSync.native(file) === file && now.ino === opened.ino && now.dev === opened.dev;
+      } catch {
+        same = false;
+      }
+      if (!same) throw HarnessError.skillPathRefused(`[${name}/${relative}] is not a file of the skill`);
       return readFileSync(fd, 'utf8');
     } finally {
       closeSync(fd);

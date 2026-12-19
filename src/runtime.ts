@@ -458,7 +458,9 @@ export class AgentRuntime {
    * run, and each of its approval requests as a denial, every one carrying the
    * code `recovered_unreplayable`; a decision sent for one afterwards is
    * refused (`approval_not_pending`). An older parked step only this step
-   * superseded gets the replaced denial, as a resume would write it. One
+   * superseded has each call without a result ended (interrupted where it
+   * may have run, else replaced with its approval denied, and a decision sent
+   * for that approval afterwards is refused). One
    * `step_marked_unreplayable` event is emitted per step.
    *
    * Never done automatically: the host decides when. Each session is held as a

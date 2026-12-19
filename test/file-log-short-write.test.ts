@@ -17,10 +17,13 @@ vi.mock('node:fs/promises', async (original) => {
       (handle as unknown as { write: unknown }).write = async (data: unknown, ...rest: unknown[]) => {
         if (shortWrites > 0) {
           shortWrites--;
-          const bytes = typeof data === 'string' ? Buffer.from(data, (typeof rest[1] === 'string' ? rest[1] : 'utf8') as BufferEncoding) : Buffer.from(data as Uint8Array);
+          // write(string, position, encoding) or write(buffer, offset, length, position).
+          const [bytes, position] = typeof data === 'string'
+            ? [Buffer.from(data, (typeof rest[1] === 'string' ? rest[1] : 'utf8') as BufferEncoding), rest[0] as number]
+            : [Buffer.from(data as Uint8Array).subarray(rest[0] as number, (rest[0] as number) + (rest[1] as number)), rest[2] as number];
           // Takes the bytes up to and including the first newline, as a short write can.
           const cut = bytes.indexOf(0x0a) + 1;
-          return write(bytes.subarray(0, cut), 0, cut, typeof rest[0] === 'number' ? rest[0] : null);
+          return write(bytes.subarray(0, cut), 0, cut, position);
         }
         return write(data, ...rest);
       };
