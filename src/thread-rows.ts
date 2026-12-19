@@ -692,9 +692,9 @@ function withoutForeignContent(row: JsonObject): JsonObject {
     only(outputItems, ['message', 'function_call', 'reasoning'])
     && itemsAreCalls(outputItems.filter(isObject).filter((item) => item.type === 'function_call'), calls, 'arguments', true)
     && openaiText(outputItems) === content);
-  // A fallback block changes which blocks prism-ts sends (from the last one
-  // on, every block; before it, no tool_use), so blocks that hold one are not
-  // judged: they are never the host's own content to send.
+  // A fallback block is not a kind checked here: prism-ts sends a different
+  // set of blocks from one on, so blocks that hold one are never the host's
+  // own content to send.
   const anthropicOwn = !Array.isArray(contentBlocks) || (
     only(contentBlocks, ['text', 'tool_use', 'thinking', 'redacted_thinking'])
     && itemsAreCalls(contentBlocks.filter(isObject).filter((block) => block.type === 'tool_use'), calls, 'input', true)
@@ -720,10 +720,9 @@ const PROVIDER_CONTENT_KEYS = ['output_items', 'content_blocks', ...REASONING_KE
  * Whether every tool item is one of `calls`, each call standing for one item
  * at most: the same id and name, the same arguments where the item carries
  * them (both read as the harness reads arguments, compared canonically), and
- * the same call id where the item carries one. With `exact`, the items must
- * also be ALL the calls, and an item's call id must be its call's pairing key
- * (its result id, or its id when it has none); otherwise a call id is
- * compared only when the call has a result id too.
+ * an item's call id, where it carries one, the call's pairing key (its result
+ * id, or its id when it has none). With `exact`, the items must also be ALL
+ * the calls.
  */
 function itemsAreCalls(items: readonly JsonObject[], calls: readonly JsonObject[], argumentsKey: 'arguments' | 'input', exact: boolean): boolean {
   if (exact && items.length !== calls.length) return false;
@@ -732,19 +731,22 @@ function itemsAreCalls(items: readonly JsonObject[], calls: readonly JsonObject[
     const at = calls.findIndex((call, place) => !used.has(place)
       && text(call.id) === text(item.id) && text(call.name) === text(item.name)
       && (!Object.hasOwn(item, argumentsKey) || sameArguments(item[argumentsKey], call.arguments))
-      && (typeof item.call_id !== 'string' || (exact ? item.call_id === (typeof call.result_id === 'string' ? call.result_id : text(call.id)) : typeof call.result_id !== 'string' || item.call_id === call.result_id)));
+      && (typeof item.call_id !== 'string' || item.call_id === (typeof call.result_id === 'string' ? call.result_id : text(call.id))));
     if (at === -1) return false;
     used.add(at);
     return true;
   });
 }
 
-/** Whether two arguments values are the same arguments, read as the harness reads them; two it cannot read are the same only when equal as given. */
-function sameArguments(left: JsonValue | undefined, right: JsonValue | undefined): boolean {
-  const a = usableArguments(left);
-  const b = usableArguments(right);
-  if (a === null || b === null) return a === b && canonicalJson(left ?? null) === canonicalJson(right ?? null);
-  return canonicalJson(a) === canonicalJson(b);
+/**
+ * Whether an item's arguments are its call's arguments as the harness records
+ * them (a call whose arguments cannot be read is recorded with none), both
+ * read as the harness reads arguments. An item whose arguments cannot be read
+ * is never the call's.
+ */
+function sameArguments(item: JsonValue | undefined, call: JsonValue | undefined): boolean {
+  const a = usableArguments(item);
+  return a !== null && canonicalJson(a) === canonicalJson(usableArguments(call) ?? {});
 }
 
 /** An OpenAI reply's text as prism-ts reads it: the first content part of the last output item. */
@@ -1043,8 +1045,11 @@ export type UnreplayableReason = keyof typeof RECOVERED_REASONS;
  *
  * @internal
  */
-export function unreplayableReason(row: JsonObject): UnreplayableReason | null {
-  if (!isToolCallStep(row)) return null;
+export function unreplayableReason(row: JsonObject, harness?: true): UnreplayableReason | null {
+  // An assistant row the harness wrote with no tool calls is judged by its
+  // stored content too: a tool item in it is one no call of the row is. A
+  // host's row like that has the content left out instead (`replayRows`).
+  if (!isToolCallStep(row)) return row.type === 'assistant' && harness === true && storedContentMismatch(row) ? 'stored_content_mismatch' : null;
   if (repeatsCallIds(list(row.tool_calls), list(row.tool_approval_requests))) return 'repeated_call_id';
   return storedContentMismatch(row) ? 'stored_content_mismatch' : null;
 }
@@ -1072,9 +1077,17 @@ export function storedContentMismatch(row: JsonObject): boolean {
   return Array.isArray(blocks) && !itemsAreCalls(blocks.filter(isObject).filter((block) => block.type === 'tool_use'), calls, 'input', false);
 }
 
-/** Whether a stored row is (or claims to be) a recovery row: never replayed as a result. @internal */
+/**
+ * Whether a stored row is (or claims to be) a recovery row: a tool_result row
+ * carrying a recovery key, never replayed as a result. A row of any other type
+ * carrying one is an ordinary row of its type, read as every reader reads it:
+ * left out, it would stop superseding the step before it.
+ *
+ * @internal
+ */
 export function isRecoveryRow(row: JsonObject): boolean {
-  return Object.hasOwn(row, UNREPLAYABLE_KEY) || Object.hasOwn(row, RECOVERY_DENIAL_KEY) || Object.hasOwn(row, HARNESS_ROW_KEY);
+  return row.type === 'tool_result'
+    && (Object.hasOwn(row, UNREPLAYABLE_KEY) || Object.hasOwn(row, RECOVERY_DENIAL_KEY) || Object.hasOwn(row, HARNESS_ROW_KEY));
 }
 
 /** A recovery row read and not honoured: its own position, and the position it claims (null when it claims none). @internal */
@@ -1092,17 +1105,18 @@ export type IgnoredRecoveryRow = { position: number; claimed: number | null };
  * @internal
  */
 export function recoveryMarks(messages: readonly StoredRow[]): { marked: Map<number, UnreplayableReason>; ignored: IgnoredRecoveryRow[] } {
-  const steps = new Map<number, JsonObject>();
+  const steps = new Map<number, StoredRow>();
   const marked = new Map<number, UnreplayableReason>();
   const ignored: IgnoredRecoveryRow[] = [];
-  for (const { position, message, harness } of messages) {
-    if (isToolCallStep(message)) { steps.set(position, message); continue; }
+  for (const row of messages) {
+    const { position, message, harness } = row;
+    if (message.type === 'assistant') { steps.set(position, row); continue; }
     if (!isRecoveryRow(message)) continue;
     const mark = message[UNREPLAYABLE_KEY];
     const claimed = isObject(mark) && Number.isSafeInteger(mark.position) ? mark.position as number : null;
     const answers = message[ANSWERS_STEP_KEY];
     const step = claimed === null ? undefined : steps.get(claimed);
-    const reason = step === undefined ? null : unreplayableReason(step);
+    const reason = step === undefined ? null : unreplayableReason(step.message, step.harness);
     const honoured = harness === true && message[HARNESS_ROW_KEY] === true && message.type === 'tool_result'
       && claimed !== null && isObject(answers) && answers.position === claimed
       && reason !== null && !marked.has(claimed);
@@ -1130,7 +1144,7 @@ export function replayableRows<T extends StoredRow>(messages: readonly T[]): { r
     if (isToolCallStep(message)) segment = position;
     else if (message.type !== 'tool_result') segment = null;
     if (isRecoveryRow(message)) continue;
-    if (isToolCallStep(message) && marked.has(position)) continue;
+    if (message.type === 'assistant' && marked.has(position)) continue;
     if (message.type === 'tool_result') {
       const named = answeredStep(message);
       if (named !== undefined ? marked.has(named) : segment !== null && marked.has(segment)) continue;
@@ -1182,8 +1196,8 @@ export function recoveryPlan(messages: readonly StoredRow[], recoveredAt: string
   const owners = resultOwners(messages);
   const plans: RecoveryPlan[] = [];
   const olderRows = endedOlderStepRows(messages, owners);
-  for (const [index, { position, message }] of messages.entries()) {
-    const reason = unreplayableReason(message);
+  for (const [index, { position, message, harness }] of messages.entries()) {
+    const reason = unreplayableReason(message, harness);
     if (reason === null || marked.has(position)) continue;
     const calls = list(message.tool_calls);
     const requests = list(message.tool_approval_requests);
@@ -1238,13 +1252,16 @@ export function recoveryPlan(messages: readonly StoredRow[], recoveredAt: string
  * Written once: afterwards every call of it has a result.
  */
 function endedOlderStepRows(messages: readonly StoredRow[], owners: Map<number, Set<number>>): JsonObject[] {
-  const flagged = new Set(messages.flatMap(({ message }, at) => (unreplayableReason(message) === null ? [] : [at])));
+  const flagged = new Set(messages.flatMap(({ message, harness }, at) => (unreplayableReason(message, harness) === null ? [] : [at])));
   if (flagged.size === 0) return [];
-  const without = messages.filter((_row, at) => !flagged.has(at));
+  // Supersession read as every reader reads it: without the recovery rows.
+  const view = messages.filter(({ message }) => !isRecoveryRow(message));
+  const without = view.filter((row) => !flagged.has(messages.indexOf(row)));
   return messages.flatMap((row, at) => {
     const step = row.message;
     if (flagged.has(at) || !isToolCallStep(step) || list(step.tool_approval_requests).length === 0) return [];
-    if (!flagged.has(supersededAt(messages, at)) || supersededAt(without, without.indexOf(row)) !== -1) return [];
+    const by = supersededAt(view, view.indexOf(row));
+    if (by === -1 || !flagged.has(messages.indexOf(view[by]!)) || supersededAt(without, without.indexOf(row)) !== -1) return [];
     const done = owners.get(at) ?? new Set<number>();
     const started = startedCalls(messages, at);
     const asked = new Set(list(step.tool_approval_requests).map((request) => text(request.tool_call_id)));

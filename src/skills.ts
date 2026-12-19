@@ -88,15 +88,14 @@ export class SkillRegistry {
     // where the platform can refuse one.
     let fd: number;
     try {
-      fd = openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+      // Non-blocking where the platform has it: opening a pipe never waits.
+      fd = openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
     } catch {
-      // It resolved, so it exists: what cannot be opened as a file (a
-      // directory, on some platforms) is refused as before.
-      throw HarnessError.skillPathRefused(`[${name}/${relative}] resolves outside the skill`);
+      throw HarnessError.skillPathRefused(`[${name}/${relative}] could not be opened as a file of the skill`);
     }
     try {
       if (!fstatSync(fd).isFile()) {
-        throw HarnessError.skillPathRefused(`[${name}/${relative}] resolves outside the skill`);
+        throw HarnessError.skillPathRefused(`[${name}/${relative}] is not a file of the skill`);
       }
       return readFileSync(fd, 'utf8');
     } finally {

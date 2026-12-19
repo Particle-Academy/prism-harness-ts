@@ -28,14 +28,12 @@ import {
   approvalSuperseded,
   startedDecisions,
   requestView,
-  REPLACED_STEP_KEY,
   answeringStep,
   isToolCallStep,
   startedRow,
   startedCalls,
   NOT_OPEN_RESULT,
   turnStepsSoFar,
-  REPLACED_STEP_RESULT,
   ARGUMENTS_AS_SENT,
 } from './thread-rows.js';
 import { usableArguments } from './tool-arguments.js';
@@ -646,7 +644,8 @@ export class AgentRuntime {
         offered = this.#authorizer ? await this.#authorizer.allowed(session, resolved) : [...resolved.values()];
       } else offered = (await this.#offer(session, mode, toolNames)).tools;
       const storedMessages = replayableRows(await thread.messages()).rows;
-      // Refused before anything is resolved, recorded or sent.
+      // Refused before any tool call is resolved and before anything is
+      // stored or sent (the run's start is already reported).
       assertReplayable(storedMessages);
       const stored = storedMessages.map(entry => entry.message);
       const scope = approvalToolScope(stored);
@@ -1305,7 +1304,7 @@ export interface RecoveredStep {
 
 /** Refuse rows holding a step whose stored provider content names other calls than its own. */
 function assertReplayable(rows: readonly ThreadMessage[]): void {
-  if (rows.some(({ message }) => unreplayableReason(message) === 'stored_content_mismatch')) throw HarnessError.unreplayableStoredContent();
+  if (rows.some(({ message, harness }) => unreplayableReason(message, harness) === 'stored_content_mismatch')) throw HarnessError.unreplayableStoredContent();
 }
 
 /** UTC, ISO 8601, microseconds, Z: the same format in every port (JavaScript keeps milliseconds). */

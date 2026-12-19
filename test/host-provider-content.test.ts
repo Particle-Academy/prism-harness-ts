@@ -226,7 +226,7 @@ describe('G-415: a host row\'s provider content is sent only when it is that row
 
   it('rows the harness writes from a provider response are sent byte for byte, even when their text and reasoning would not match', async () => {
     const returned = {
-      output_items: [{ type: 'reasoning', id: 'rs_9', summary: [] }, openaiCall('call_1'), message('different text')],
+      output_items: [{ type: 'reasoning', id: 'rs_9', summary: [] }, { ...openaiCall('call_1'), call_id: 'call_1' }, message('different text')],
       content_blocks: [{ type: 'fallback' }, toolUse('call_1'), { type: 'text', text: 'other' }],
       thinking: 'kept',
     };
@@ -246,8 +246,8 @@ describe('stated properties: what a host writes into a row is never sent back as
     const items = [{ type: 'reasoning', id: 'rs_host', summary: [{ type: 'summary_text', text: 'host reasoning' }] }, openaiCall('fc_own'), message('host text')];
     await r.session.thread().record([
       { type: 'user', content: 'q' },
-      hostRow('', { output_items: items, thinking: 'host thinking', thinking_signature: 'sig' }, [{ ...call('fc_own'), reasoning_id: 'rs_host', reasoning_summary: [{ type: 'summary_text', text: 'host reasoning' }] }]),
-      { type: 'tool_result', tool_approval_responses: [], tool_results: [{ tool_call_id: 'fc_own', tool_name: 'lookup', args: { q: 'x' }, result: 'found', tool_call_result_id: null, artifacts: [] }] },
+      hostRow('', { output_items: items, thinking: 'host thinking', thinking_signature: 'sig' }, [{ ...call('fc_own'), result_id: 'c_fc_own', reasoning_id: 'rs_host', reasoning_summary: [{ type: 'summary_text', text: 'host reasoning' }] }]),
+      { type: 'tool_result', tool_approval_responses: [], tool_results: [{ tool_call_id: 'fc_own', tool_name: 'lookup', args: { q: 'x' }, result: 'found', tool_call_result_id: 'c_fc_own', artifacts: [] }] },
     ]);
     await r.agent.send(r.session, 'next');
     const wire = JSON.stringify(r.requests.at(-1)!.messages);

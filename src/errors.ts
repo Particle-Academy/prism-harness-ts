@@ -174,8 +174,9 @@ export class HarnessError extends Error {
 
   /**
    * A model response whose tool calls repeat an id within the step: an id
-   * (the empty id is an id) or a non-null result id. A result names its call
-   * only by id, so such a step cannot say which result belongs to which call.
+   * (the empty id is an id), a non-null result id, or a pairing key (a call's
+   * result id, or its id when it has none). A result names its call only by
+   * that key, so such a step cannot say which result belongs to which call.
    * Refused when the harness receives it, before any of its calls runs and
    * before anything of the step is stored.
    */

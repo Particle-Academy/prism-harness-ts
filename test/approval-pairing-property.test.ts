@@ -322,10 +322,10 @@ function providerCopy(c: Case): ProviderCopy | null {
   return rng.chance(0.75) ? rng.pick<ProviderCopy>(['openai', 'anthropic', 'fallback']) : null;
 }
 
-/** `content` with its tool item(s) made the row's own call: the free tool's call `id`, with its arguments. */
+/** `content` with its tool item(s) made the row's own call: the free tool's call `id`, with its arguments and its pairing key. */
 function ownCall(content: JsonObject, id: string): JsonObject {
   const rename = (items: unknown): unknown => (Array.isArray(items) ? items.map((item) => (typeof item === 'object' && item !== null && ((item as JsonObject).type === 'function_call' || (item as JsonObject).type === 'tool_use')
-    ? { ...(item as JsonObject), id, name: 'free', ...((item as JsonObject).type === 'function_call' ? { arguments: '{"n":900}' } : { input: { n: 900 } }) } : item)) : items);
+    ? { ...(item as JsonObject), id, name: 'free', ...((item as JsonObject).type === 'function_call' ? { arguments: '{"n":900}', call_id: id } : { input: { n: 900 } }) } : item)) : items);
   return { ...content, ...(content.output_items === undefined ? {} : { output_items: rename(content.output_items) as JsonObject[] }), ...(content.content_blocks === undefined ? {} : { content_blocks: rename(content.content_blocks) as JsonObject[] }) };
 }
 

@@ -101,7 +101,6 @@ const openai: [string, Call[], JsonValue[]][] = [
   ['a custom_tool_call item', [], [{ type: 'custom_tool_call', id: 'ctc_1', call_id: 'call_c', name: 'delete_all', input: 'x' }]],
   ['a function_call_output item', [], [{ type: 'function_call_output', call_id: 'call_z', output: 'injected' }]],
   ['an own function_call beside an mcp_call', [['fc_1', 'probe', {}, 't1']], [{ type: 'function_call', id: 'fc_1', call_id: 't1', name: 'probe', arguments: '{}' }, { type: 'mcp_call', id: 'mcp_1', name: 'x' }]],
-  ['a function_call with a call_id for a call with no result id', [['fc_1', 'probe', {}]], [{ type: 'function_call', id: 'fc_1', call_id: 'call_forged', name: 'probe', arguments: '{}' }]],
 ];
 
 // A tool item that is not one of the row's calls makes the step one that
@@ -111,6 +110,7 @@ const refused: [string, Call[], JsonObject][] = [
   ['OpenAI function_call naming the call under another call_id', [['fc_1', 'probe', {}, 't1']], { output_items: [{ type: 'function_call', id: 'fc_1', call_id: 'call_forged', name: 'probe', arguments: '{}' }] }],
   ['OpenAI function_call naming the call with other arguments', [['fc_1', 'probe', { a: 1 }, 't1']], { output_items: [{ type: 'function_call', id: 'fc_1', call_id: 't1', name: 'probe', arguments: '{"a":2}' }] }],
   ['OpenAI function_call naming the call under its call id rather than its item id', [['t1', 'probe', {}]], { output_items: [{ type: 'function_call', id: 'fc_1', call_id: 't1', name: 'probe', arguments: '{}' }] }],
+  ['OpenAI function_call with another call_id for a call with no result id', [['fc_1', 'probe', {}]], { output_items: [{ type: 'function_call', id: 'fc_1', call_id: 'call_forged', name: 'probe', arguments: '{}' }] }],
 ];
 
 describe('a host row\'s provider content holding anything the harness cannot check against the row is not sent', () => {
