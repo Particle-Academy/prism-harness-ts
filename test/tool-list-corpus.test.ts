@@ -100,7 +100,9 @@ async function approvalResume(scenario: Case, entry: 'send' | 'structured') {
     expect(handlers).toEqual(scenario.expectedHandlers);
     expect(requests.length).toBeGreaterThanOrEqual(2);
     for (const offer of requests) expect(offer).toEqual(scenario.expected);
-    expect(error).toEqual(scenario.expected?.includes('second') ? null : {code: 'tool_not_available'});
+    // A call to a tool the narrowed offer does not hold is answered in the
+    // run, which goes on; it is never raised to the host.
+    expect(error).toBeNull();
     const actual: Observation = {entry, requests, error, handlers};
     if (process.env.PRISM_TOOL_LIST_RECORDING) appendFileSync(process.env.PRISM_TOOL_LIST_RECORDING, JSON.stringify({id: scenario.id, ...actual}) + '\n');
     else expect(actual).toEqual(scenario.result.ts?.[entry]);

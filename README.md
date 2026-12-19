@@ -630,14 +630,21 @@ approval.
 
 A paused call whose tool the mode lists but nothing supplies to the session
 (or your authorizer does not offer) when its step is parked is answered "Tool
-call was not run because its tool is not offered" when the run resumes,
-whatever was decided. That is its one outcome: registering a tool under that
+call was not run because its tool is not offered" when the run resumes
+(on a host's step, once it is denied). That is its one outcome: registering a tool under that
 name later never runs it. The step records which of its calls were not
 offered, by call id and approval id, so the outcome follows the call and not
-its position in the step. A new message instead of the resume is accepted and
-replaces the step. A tool the mode lists that nothing supplies is simply not
-offered, on any turn; a tool you add by name that the mode does not list is
-still refused with `tool_not_available`.
+its position in the step. Approving such a call through `recordApproval()`,
+`recordDecisions()`, `decide()` or `streamDecision()` is refused with
+`offer_probe_required` and nothing is recorded; a denial is recorded. On a
+host's step, such a call can only be denied: while it stands approved (a row
+a host writes included) or undecided, the resume refuses with
+`offer_probe_required` and writes nothing. A new message instead of the
+resume is accepted and replaces the step. A tool the
+mode lists that nothing supplies is simply not offered, on any turn; a tool
+you add by name that the mode does not list is still refused with
+`tool_not_available`. A model's call to a tool its turn did not offer is
+answered "Not run: tool not available." in the same run, and the run goes on.
 
 **Register the runtime with the harness.** A step that asks for approval needs
 the runtime to record which of its tools are offered, and it can only do that
@@ -1042,6 +1049,10 @@ grant.
   unchanged. The offer stored beside a pending approval is the step's,
   activations included, so a resume offers exactly what was offered when it
   asked.
+- A resume releases a held-back tool only through a skill the parking run
+  read and the resuming runtime declares for that tool with the same
+  declaration it had when read; a skill whose declared tools changed in
+  between releases nothing.
 - The mode never changes mid-turn. A changed tool list rebuilds the provider's
   prompt cache.
 - `effectiveTools()` reports the whole resolved offer, nothing held back.
@@ -1361,6 +1372,13 @@ recently.
   events, plan steps or warnings.
 
 ## Drivers
+
+The session store is trusted storage. The harness checks what reaches it
+through its own API, but it reads back whatever the store holds. Anyone who
+can write the store directly can forge what a stored thread records, including
+the tools offered when a step parked and the approvals given, and the harness
+does not defend against that. Give the store the same access controls as the
+data it holds.
 
 - **`MemorySessionStore`** — volatile, and says so. Right for the ephemeral slot
   in a test or a single-process tool. Its lock is real but process-local.

@@ -2,6 +2,98 @@
 
 ## Unreleased
 
+### Changed: stored row forms and the registered runtime are checked when parking approvals
+
+- `thread().record()` classifies, records and stores each row in its JSON
+  form, taken once, the form every reader reads. A row holding a value with
+  no JSON form (a BigInt, a cycle, a `toJSON()` that throws) is refused with
+  `unserialisable_value` and the text "A value in this message cannot be
+  stored as JSON, so the message was not recorded."; a row that is not a
+  JSON object once serialised is refused with a `TypeError`. Nothing is
+  written in either case.
+- Which tools were offered when a step parked is answered only by the runtime
+  registered with the harness (or the one the session was bound to by the
+  runtime that first served it), at the park and again at the resume. A
+  runtime that only sends on the session can narrow that answer, never widen
+  it. A parked step with no record of its unsupplied calls resumes within
+  the offer the harness recorded on it, and the resuming runtime's offer is
+  never used in its place.
+- An approved call on a paused step that carries no recorded tool offer now
+  refuses with `offer_probe_required` and the text "This run may not resume
+  (offer_probe_required): the step it resumes has no offer record the
+  harness can verify, so none of its calls may run."; denying it still
+  clears the step. Upgrading: a child parked by a released 0.11.x whose
+  parked row carries no harness flag can no longer be approved after
+  upgrading, only denied. The same holds for approvals recorded in the rows
+  0.3.0 wrote.
+- The record of a host step is made against the step as it is read, without
+  the copies of earlier calls it carries.
+- An approval is checked against the offer its step was parked with when it
+  is recorded (`recordApproval()`, `recordDecisions()`, `decide()`,
+  `streamDecision()`): when the approved call is no longer the call it was
+  asked for (another tool or other arguments), the step's recorded offer or
+  park mark no longer matches its run's record, or the mode no longer offers
+  the call's tool, the whole batch is refused with `offer_probe_required`
+  and nothing is stored. A denial is always recorded. The resume checks the
+  step again. Upgrading: an approval that was recorded before and acted on
+  only at the resume is now refused when it is recorded.
+- A paused step with no offer the runtime recorded (a host's step, or one an
+  earlier version parked) whose own record names a call as not supplied at
+  the park can only be denied. While such a call stands approved, by any
+  route (a decision or a row a host writes), or has no decision, its resume
+  refuses with `offer_probe_required` and writes nothing; a denial answers
+  it "Tool call was not run because its tool is not offered", and a new
+  message replaces the step as before. Upgrading: such a call was answered
+  "not offered" at the resume, whatever was decided.
+- The record of a parking step's calls whose tool was not supplied names a
+  call with no approval request with `approval_id: null` (the key was
+  absent). Records written either way are read the same.
+- A resume acts only on the paused step it found before taking the session
+  lock. When another writer has recorded a different paused step by the
+  time the lock is held, the resume refuses with `offer_probe_required` and
+  writes nothing. The skills the parking run read, recorded on its parked
+  row, are read from the step as the lock holds it.
+- A call of a tool the run holds back until a skill is read, made before
+  that skill was read, is answered in the same run with the PHP reference's
+  text "Tool (<name>) not found". It is never parked or put to a person,
+  never runs, and the run continues.
+- A model's call to a tool its turn did not offer (no source supplies it,
+  the mode does not list it, or the turn's own tool list left it out) is
+  answered in the same run with the tool result "Not run: tool not
+  available.", a fixed text that names no tool. It is never parked or put to
+  a person, never started, never runs, and the run goes on to the model's
+  next step; an offered call in the same step still runs. Upgrading: such a
+  call no longer fails the run with `tool_not_available` raised to the host,
+  and a call to a gated tool the turn did not offer is no longer parked for
+  approval. A tool list that names a tool no source supplies is still
+  refused with `tool_not_available` before anything is sent.
+- Host-supplied values are copied once, as plain data, where they enter: a
+  model client's response (each tool call's fields, its arguments, its
+  provider content), a turn's attachments (checked as they will be stored),
+  and decisions (`recordApproval()`, `recordDecisions()`, `decide()`,
+  `streamDecision()`), whose fields are read once and whose `approved` must
+  be a boolean on every path; anything else is refused with a `TypeError`
+  and nothing is written.
+- A host value object (a tool call, an approval request, a tool result, or
+  a decision, an approval response in a row included) whose fields disagree
+  with its own JSON form, on the fields the harness reads, is refused with
+  the new code `inconsistent_host_value` before anything is recorded, run or
+  evented. Fields the harness does not read are not compared. An
+  identifier (a tool call's id, name, result id or reasoning id; an
+  approval id; a tool call id; a tool result's tool name and call result
+  id), when it is present and not null, must be a primitive string: an
+  object standing in for one (a `String` object included), a Symbol, a
+  number or a boolean is refused the same way. It is checked on the row as
+  it is stored, whatever the value looked like in memory. A model
+  client's tool call with no JSON form is refused the same way, unless only
+  its arguments have none (those are recorded as unusable and never run).
+- A tool result with no JSON form (a BigInt, a cycle, a `toJSON()` that
+  throws) is recorded as the tool failing, with the fixed text "The tool's
+  result could not be serialised, so it was not recorded.", and the run
+  continues. Nothing of the value is stored.
+- When a provider response item's identifiers name both a usable and a
+  refused call, both calls are refused. A step is sealed once, as it is
+  written, and sealing its own output again changes nothing.
 ### Changed: a run's own durable writes are fenced by its lease
 
 - Every durable write a run makes for itself lands only while it still holds
@@ -110,6 +202,22 @@
   name, never normalised. `SkillRegistry.declaredTools()` /
   `SkillRegistry.parseDeclaredTools()`, pinned by the cross-language
   `harness-step-input` corpus.
+- What a parked step records as offered applies the same holds, through one
+  answer for the runtime's own park, a host's park and a park by a runtime
+  that does not answer for the session: a held-back tool counts as offered
+  only when a `skill_read` in the parking run released it, through a skill
+  the runtime that runs it holds that tool behind. A host's park releases
+  nothing.
+- The row a run parks on records the skills that run read
+  (`harness_skills_read`: one `{skill, declaration}` object per skill,
+  sorted by skill, written only when it read any), the declaration being
+  the SHA-256 of the tool names the skill declared when it was read, sorted
+  and de-duplicated, as a JSON array: the PHP reference's form. A resumed
+  run releases a held-back tool only through a skill it declares for that
+  tool among them, with the same declaration, and carries those reads onto
+  the next row it parks on; a skill whose declaration changed between the
+  park and the resume, a step the runtime did not write, or one with no
+  record releases nothing, whatever the step's stored offer holds.
 
 ### Added: durable cross-process cancel (G-285)
 
@@ -665,7 +773,7 @@
 
 ## 0.12.0
 
-Includes every fix released on the 0.11 line in 0.11.1 and 0.11.2.
+Includes every fix released on the 0.11 line in 0.11.1, 0.11.2 and 0.11.3.
 
 ### Changed: one authority for a run's step allowance (G-387)
 

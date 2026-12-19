@@ -51,6 +51,12 @@ interface PairingCase {
     rounds: [number, boolean][][];
     resumes: number;
   };
+  /**
+   * How the row's own approvals are recorded: `decision` through the decision
+   * API (`recordDecisions()`, the default), `host_row` as a raw decision row a
+   * host writes through the thread.
+   */
+  approval_route?: 'decision' | 'host_row';
   expected: unknown;
 }
 
@@ -145,8 +151,16 @@ async function record(row: PairingCase): Promise<unknown> {
   const session = harness.for({ type: 'User', id: 1 }).session('corpus');
   const runtime = new AgentRuntime({ client, modes, tools });
 
+  /** The row's approvals, recorded by its `approval_route`. */
+  const decideRow = async (decisions: { approvalId: string; approved: boolean }[]): Promise<void> => {
+    if (row.approval_route === 'host_row') {
+      await session.thread().record([toolResultRow([], decisions.map(({ approvalId, approved }) => ({ approval_id: approvalId, approved, reason: null })))]);
+    } else {
+      await recordDecisions(session, decisions);
+    }
+  };
   if (inWindow) {
-    durable.decide = async (ids) => { await recordDecisions(session, ids.map((approvalId) => ({ approvalId, approved: row.supersede === 'approved_in_window' }))); };
+    durable.decide = async (ids) => { await decideRow(ids.map((approvalId) => ({ approvalId, approved: row.supersede === 'approved_in_window' }))); };
   }
   const parked = await runtime.send(session, 'go');
   // In the window the approvals are decided before the turn returns: the
@@ -236,13 +250,27 @@ async function record(row: PairingCase): Promise<unknown> {
     await recordDecisions(session, pending.map((approval) => ({ approvalId: approval.id, approved: false })));
     await runtime.send(session, '');
   }
-  // 0.9.0 (G-493): every pending approval recorded approved through the
-  // decision path with no resume, echo registered, then one resume or a new
-  // message.
+  // 0.9.0: every pending approval recorded approved by the row's route with
+  // no resume, echo registered, then one resume or a new message. 0.10.0: a
+  // record the harness refuses is swallowed and its code is the row's first
+  // refusal; a resume the harness refuses is swallowed and its code kept in
+  // `resume_refusals`.
+  const refusals: (string | null)[] = [];
+  const resumeRefusals: string[] = [];
   if (unsupplied) {
-    await recordDecisions(session, pending.map((approval) => ({ approvalId: approval.id, approved: true })));
+    try {
+      await decideRow(pending.map((approval) => ({ approvalId: approval.id, approved: true })));
+    } catch (error) {
+      if (!(error instanceof HarnessError && error.code === 'offer_probe_required')) throw error;
+      refusals.push(error.code);
+    }
     registerEcho();
-    await runtime.send(session, row.supersede === 'unsupplied_at_park_new_message' ? 'Something else.' : '');
+    try {
+      await runtime.send(session, row.supersede === 'unsupplied_at_park_new_message' ? 'Something else.' : '');
+    } catch (error) {
+      if (!(error instanceof HarnessError)) throw error;
+      resumeRefusals.push(error.code);
+    }
   }
   const later = row.later;
   const laterIds: string[] = [];
@@ -262,7 +290,6 @@ async function record(row: PairingCase): Promise<unknown> {
   }
   // The code each round was refused with, or null (0.2.0, rows with
   // `supersede` or `later`): the later step's rounds first, then the row's.
-  const refusals: (string | null)[] = [];
   const rounds: [[number, boolean][], string[]][] = [
     ...(later?.rounds ?? []).map((round): [[number, boolean][], string[]] => [round, laterIds]),
     ...row.rounds.map((round): [[number, boolean][], string[]] => [round, pending.map((approval) => approval.id)]),
@@ -310,6 +337,7 @@ async function record(row: PairingCase): Promise<unknown> {
     outcome.outcomes = segmentOutcomes(row.calls, steps[afterCopy ? 1 : 0] ?? []);
     if (later !== undefined) outcome.later_outcomes = segmentOutcomes(later.calls, steps[1] ?? []);
     outcome.refusals = refusals;
+    if (resumeRefusals.length > 0) outcome.resume_refusals = resumeRefusals;
   }
   // 0.6.0: every request the fake model received answers every call of
   // every step it carries, exactly once, in that step's own result run.

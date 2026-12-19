@@ -29,6 +29,7 @@ beforeEach(() => { vi.stubGlobal('fetch', network); });
 afterEach(() => { expect(network).not.toHaveBeenCalled(); vi.unstubAllGlobals(); });
 
 const NOT_OFFERED = 'Tool call was not run because its tool is not offered';
+const REPLACED = 'Tool call was not run because a later step replaced it';
 
 class Store extends MemorySessionStore {
   constructor(private readonly kind: Durability) { super(); }
@@ -61,23 +62,42 @@ async function outcomes(session: Session, id: string): Promise<string[]> {
 
 describe('E2: a paused call whose tool is listed but not offered', () => {
   for (const source of ['not registered', 'refused by the authorizer'] as const) {
-    for (const resume of ['an approval', 'an empty resume'] as const) {
-      it(`${source}, resumed by ${resume}: its one outcome is "not offered", and it never runs`, async () => {
+    for (const resume of ['an approval', 'a host row approval', 'an empty resume'] as const) {
+      it(`${source}, then ${resume}: the resume is refused with nothing written, a new message replaces the step, and it never runs`, async () => {
         const r = rig(source === 'not registered' ? [] : ['phantom']);
         await r.session().thread().record([{ type: 'user', content: 'Weather?' },
           { type: 'assistant', content: '', additional_content: {}, tool_calls: [{ id: 'h1', name: 'phantom', arguments: { city: 'Paris' } }],
             tool_approval_requests: [{ approval_id: 'apr_h', tool_call_id: 'h1', arguments_format: 1 }] }]);
-        if (resume === 'an approval') await recordApproval(r.session(), 'apr_h', true).catch(() => undefined);
-        await r.runtime.send(r.session(), '').catch(() => undefined);
+        if (resume === 'an approval') await expect(recordApproval(r.session(), 'apr_h', true)).rejects.toMatchObject({ code: 'offer_probe_required' });
+        if (resume === 'a host row approval') await r.session().thread().record([{ type: 'tool_result', tool_results: [], tool_approval_responses: [{ approval_id: 'apr_h', approved: true, reason: null }] }]);
+        // The step's own record names the call as not supplied: it can only be denied.
+        const before = JSON.stringify(await r.session().thread().messages());
+        await expect(r.runtime.send(r.session(), '')).rejects.toMatchObject({ code: 'offer_probe_required' });
+        expect(JSON.stringify(await r.session().thread().messages())).toBe(before);
         // Registered under that name later: still never run.
         if (source === 'not registered') r.tools.register({ name: 'phantom', handle: async () => { r.ran.push('phantom'); return 'boo'; } });
         await r.runtime.send(r.session(), 'Next question.');
 
-        expect(await outcomes(r.session(), 'h1')).toEqual([NOT_OFFERED]);
+        expect(await outcomes(r.session(), 'h1')).toEqual([REPLACED]);
         expect(pendingApprovalIds(await r.session().thread().readerRows())).toEqual([]);
         expect(r.ran).toEqual([]);
         for (const request of r.requests) for (const provider of PROVIDERS) expect(unanswered(provider, body(provider, request.messages as JsonObject[])), provider).toEqual([]);
       });
     }
+
+    it(`${source}, then a denial: its one outcome is "not offered", and it never runs`, async () => {
+      const r = rig(source === 'not registered' ? [] : ['phantom']);
+      await r.session().thread().record([{ type: 'user', content: 'Weather?' },
+        { type: 'assistant', content: '', additional_content: {}, tool_calls: [{ id: 'h1', name: 'phantom', arguments: { city: 'Paris' } }],
+          tool_approval_requests: [{ approval_id: 'apr_h', tool_call_id: 'h1', arguments_format: 1 }] }]);
+      await recordApproval(r.session(), 'apr_h', false);
+      if (source === 'not registered') r.tools.register({ name: 'phantom', handle: async () => { r.ran.push('phantom'); return 'boo'; } });
+      await r.runtime.send(r.session(), '');
+
+      expect(await outcomes(r.session(), 'h1')).toEqual([NOT_OFFERED]);
+      expect(pendingApprovalIds(await r.session().thread().readerRows())).toEqual([]);
+      expect(r.ran).toEqual([]);
+      for (const request of r.requests) for (const provider of PROVIDERS) expect(unanswered(provider, body(provider, request.messages as JsonObject[])), provider).toEqual([]);
+    });
   }
 });

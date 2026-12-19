@@ -783,13 +783,14 @@ describe('added: an approval binds to the exact call the person was shown', () =
     ['another tool', { tool_name: 'free', args_digest: `sha256:${createHash('sha256').update('{"n":1}').digest('hex')}` }],
     ['a malformed binding', 'sha256:abc'],
   ] as [string, JsonValue][]) {
-    it(`a stored request bound to ${label}: approved and resumed, the call is denied fail-closed with ONE outcome and never runs`, async () => {
+    it(`a stored request bound to ${label}: its approval is refused (offer_probe_required), nothing is recorded, and the call never runs`, async () => {
       const r = new Rig();
       await stored(r, { approval_id: 'apr_s', tool_call_id: 'c1', arguments_format: ARGUMENTS_AS_SENT, harness_call: binding });
-      await recordApproval(r.session(), 'apr_s', true);
-      for (let i = 0; i < 3; i += 1) await r.runtime.send(r.session(), '');
+      const before = (await r.rows()).length;
+      await expect(recordApproval(r.session(), 'apr_s', true)).rejects.toMatchObject({ code: 'offer_probe_required' });
+      expect((await r.rows()).length).toBe(before);
+      for (let i = 0; i < 3; i += 1) await r.runtime.send(r.session(), '').catch(() => undefined);
       expect(r.echoed).toEqual([]);
-      expect(echoOutcomes(await r.rows(), 1)).toEqual(['Not run: this call is not the one that was approved, or it is no longer open.']);
     });
   }
 
