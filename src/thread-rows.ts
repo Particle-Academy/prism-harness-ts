@@ -1290,7 +1290,7 @@ export function unsuppliedAtPark(row: JsonObject | undefined): (callId: string, 
   if (row === undefined || !Object.hasOwn(row, UNSUPPLIED_AT_PARK_KEY)) return () => false;
   const flag = row[UNSUPPLIED_AT_PARK_KEY];
   const named = (entry: JsonValue): entry is JsonObject => isObject(entry) && typeof entry.tool_call_id === 'string'
-    && (!Object.hasOwn(entry, 'approval_id') || typeof entry.approval_id === 'string');
+    && (!Object.hasOwn(entry, 'approval_id') || entry.approval_id === null || typeof entry.approval_id === 'string');
   if (!Array.isArray(flag) || !flag.every(named)) return () => true;
   const names = flag as JsonObject[];
   return (callId, approvalId) => names.some((entry) => entry.tool_call_id === callId
@@ -1316,7 +1316,8 @@ export function unsuppliedNames(message: JsonObject, served: ReadonlySet<string>
     if (at !== -1) taken.add(at);
     if (typeof call.name === 'string' && call.name !== '' && served.has(call.name)) continue;
     const approval = at === -1 ? undefined : requests[at]!.approval_id;
-    out.push(typeof approval === 'string' ? { tool_call_id: id, approval_id: approval } : { tool_call_id: id });
+    // The reference's entry shape: the approval its request asks, or null.
+    out.push({ tool_call_id: id, approval_id: typeof approval === 'string' ? approval : null });
   }
   return out;
 }

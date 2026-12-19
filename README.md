@@ -630,14 +630,17 @@ approval.
 
 A paused call whose tool the mode lists but nothing supplies to the session
 (or your authorizer does not offer) when its step is parked is answered "Tool
-call was not run because its tool is not offered" when the run resumes,
-whatever was decided. That is its one outcome: registering a tool under that
+call was not run because its tool is not offered" when the run resumes
+(on a host's step, once it is denied). That is its one outcome: registering a tool under that
 name later never runs it. The step records which of its calls were not
 offered, by call id and approval id, so the outcome follows the call and not
 its position in the step. Approving such a call through `recordApproval()`,
 `recordDecisions()`, `decide()` or `streamDecision()` is refused with
-`offer_probe_required` and nothing is recorded; a denial is recorded. A new
-message instead of the resume is accepted and replaces the step. A tool the
+`offer_probe_required` and nothing is recorded; a denial is recorded. On a
+host's step, such a call can only be denied: while it stands approved (a row
+a host writes included) or undecided, the resume refuses with
+`offer_probe_required` and writes nothing. A new message instead of the
+resume is accepted and replaces the step. A tool the
 mode lists that nothing supplies is simply not offered, on any turn; a tool
 you add by name that the mode does not list is still refused with
 `tool_not_available`. A model's call to a tool its turn did not offer is

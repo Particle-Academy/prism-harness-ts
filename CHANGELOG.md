@@ -37,6 +37,17 @@
   and nothing is stored. A denial is always recorded. The resume checks the
   step again. Upgrading: an approval that was recorded before and acted on
   only at the resume is now refused when it is recorded.
+- A paused step with no offer the runtime recorded (a host's step, or one an
+  earlier version parked) whose own record names a call as not supplied at
+  the park can only be denied. While such a call stands approved, by any
+  route (a decision or a row a host writes), or has no decision, its resume
+  refuses with `offer_probe_required` and writes nothing; a denial answers
+  it "Tool call was not run because its tool is not offered", and a new
+  message replaces the step as before. Upgrading: such a call was answered
+  "not offered" at the resume, whatever was decided.
+- The record of a parking step's calls whose tool was not supplied names a
+  call with no approval request with `approval_id: null` (the key was
+  absent). Records written either way are read the same.
 - A resume acts only on the paused step it found before taking the session
   lock. When another writer has recorded a different paused step by the
   time the lock is held, the resume refuses with `offer_probe_required` and

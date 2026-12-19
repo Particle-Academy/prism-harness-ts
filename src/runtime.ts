@@ -2624,6 +2624,18 @@ export class AgentRuntime {
         && work.approvalIds.some((id) => id !== undefined && work.decisions.get(id)?.approved === true)) {
         throw HarnessError.offerRecordMissing();
       }
+      // A step with no offer the runtime recorded (a host's step, or one an
+      // older version parked) whose own record names an open call as not
+      // supplied at the park: that call can only be denied. An approval of it
+      // (however it was written), or no decision at all, refuses the resume
+      // (offer_probe_required) before anything runs or is written.
+      if (work.scope?.legacy !== false && work.calls.some((_call, index) => {
+        if (!work.unsupplied.has(work.indices[index]!)) return false;
+        const id = work.approvalIds[index];
+        return id === undefined || work.decisions.get(id)?.approved !== false;
+      })) {
+        throw HarnessError.offerRecordMissing();
+      }
 
       // Work can change while waiting. Its calls, decisions AND scope must
       // come from the same locked snapshot, and bound the continuation too.
