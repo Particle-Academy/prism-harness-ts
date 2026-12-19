@@ -115,7 +115,8 @@ async function exercise(options: {
 describe('durable approval tool scope', () => {
   it('keeps a fresh narrowed offer closed', async () => {
     const row = await exercise({requested: ['scope_safe']});
-    expect(row.counts.scope_ceiling).toBe(0); expect(row.offers[0]).toEqual(['scope_safe']); expect(row.refusal).toBe('tool_not_available');
+    // The call to the tool the narrowed offer left out is answered in the run, never raised.
+    expect(row.counts.scope_ceiling).toBe(0); expect(row.offers[0]).toEqual(['scope_safe']); expect(row.refusal).toBeNull();
   });
   it('keeps a positive full-ceiling control reachable', async () => {
     const row = await exercise({});

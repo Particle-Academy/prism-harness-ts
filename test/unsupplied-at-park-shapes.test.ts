@@ -212,7 +212,8 @@ describe('a host copy of an unsupplied call beside a new supplied call', () => {
     it(`the supplied call (id ${id}) runs once and the copied unsupplied call never`, async () => {
       const r = copyRig();
       r.queue.push({ text: '', finishReason: 'tool_calls', toolCalls: [C0] });
-      expect((await r.runtime.send(r.session(), 'go')).finishReason).toBe('awaiting_approval');
+      // No source supplies phantom: the model's call is answered in the run, never parked.
+      expect((await r.runtime.send(r.session(), 'go')).finishReason).toBe('stop');
       await r.session().thread().record([{ type: 'assistant', content: '', tool_calls: [{ ...C0 }, { id, name: 'later', arguments: { n: 1 } }], tool_approval_requests: [{ approval_id: 'a1', tool_call_id: id }] }]);
       await approveAll(r.session);
       r.register();
