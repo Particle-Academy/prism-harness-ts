@@ -16,6 +16,7 @@ import {
   type RunStep,
   type Session,
 } from '../src/index.js';
+import { ARGUMENTS_AS_SENT, assistantRow, toolResultEntry, toolResultRow } from '../src/thread-rows.js';
 
 // G-392 / G-397: the step whose repeated ids are checked must be exactly the
 // step whose decisions are resolved, whatever rows were recorded between the
@@ -81,7 +82,7 @@ function rig(calls: LlmToolCall[]): Rig {
     .register({ name: 'free', handle: () => 'free ok' });
   let served = false;
   const client = async (_request: LlmRequest): Promise<LlmResponse> => {
-    if (served) return { text: 'done', finishReason: 'stop' };
+    if (served || calls.length === 0) return { text: 'done', finishReason: 'stop' };
     served = true;
     return { text: '', finishReason: 'tool_calls', toolCalls: calls };
   };
@@ -90,6 +91,24 @@ function rig(calls: LlmToolCall[]): Rig {
 }
 
 const echo = (id: string, n: number): LlmToolCall => ({ id, name: 'echo', arguments: { n } });
+
+/**
+ * A parked step whose calls repeat an id, as rows a store already holds: such
+ * a response is refused when received, so the step only exists in a thread
+ * written before that check. Each gated call has its own request; an ungated
+ * call's result is stored. The approvals, in call order, as pending.
+ */
+async function parkStored(r: Rig, calls: LlmToolCall[]): Promise<{ pendingApprovals: { id: string }[] }> {
+  const gated = calls.filter((call) => call.name === 'echo');
+  const requests = gated.map((call, at) => ({ approval_id: `apr_${at + 1}`, tool_call_id: call.id, arguments_format: ARGUMENTS_AS_SENT }));
+  const free = calls.filter((call) => call.name === 'free');
+  await r.session.thread().record([
+    { type: 'user', content: 'go' },
+    { ...assistantRow('', calls, {}, requests), harness_tool_names: ['echo', 'free'] },
+    ...(free.length > 0 ? [toolResultRow(free.map((call) => toolResultEntry(call, 'free ok')))] : []),
+  ]);
+  return { pendingApprovals: requests.map((request) => ({ id: request.approval_id })) };
+}
 
 async function drain(stream: AsyncGenerator<RunStep, AgentResponse, undefined>): Promise<AgentResponse> {
   for (;;) {
@@ -144,9 +163,8 @@ describe('G-397: a row between the park and the decision never makes a repeated-
     for (const [how, where] of PLACES) {
       for (const verdicts of [[true, true], [false, true], [true, false]]) {
         it(`${label} ${where} the decisions (${how}, ${verdicts.map((v) => (v ? 'approve' : 'deny')).join('/')}): neither same-id call runs, each is denied once`, async () => {
-          const r = rig([echo('weather', 1), echo('weather', 2)]);
-          const parked = await r.agent.send(r.session, 'go');
-          expect(parked.finishReason).toBe('awaiting_approval');
+          const r = rig([]);
+          const parked = await parkStored(r, [echo('weather', 1), echo('weather', 2)]);
           expect(parked.pendingApprovals).toHaveLength(2);
           const decisions = parked.pendingApprovals.map((p, i) => ({ approvalId: p.id, approved: verdicts[i]!, reason: verdicts[i] ? null : 'no' }));
 
@@ -166,8 +184,8 @@ describe('G-397: a row between the park and the decision never makes a repeated-
   }
 
   it('empty ids, with an ungated call sharing the id, and a user row between: no gated call runs', async () => {
-    const r = rig([{ id: '', name: 'free', arguments: {} }, echo('', 1), echo('', 2)]);
-    const parked = await r.agent.send(r.session, 'go');
+    const r = rig([]);
+    const parked = await parkStored(r, [{ id: '', name: 'free', arguments: {} }, echo('', 1), echo('', 2)]);
     await r.session.thread().record([INTERPOSED['a user row']!]);
     await expect(recordDecisions(r.session, parked.pendingApprovals.map((p) => ({ approvalId: p.id, approved: true }))))
       .rejects.toMatchObject({ code: 'approval_not_pending' });

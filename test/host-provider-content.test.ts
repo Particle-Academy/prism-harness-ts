@@ -91,16 +91,19 @@ describe('G-415: a host row\'s provider content is sent only when it is that row
     expect(additional(sent)).toEqual({});
   });
 
-  it('A1 OpenAI: a host row WITH tool calls carrying another step\'s function_call: output_items are dropped', async () => {
-    const { sent } = await sendWith(hostRow('', { output_items: [openaiCall('fc_other')] }, [call('fc_own')]));
-    expect(additional(sent)).toEqual({});
-    expect((sent.tool_calls as JsonObject[]).map((entry) => entry.id)).toEqual(['fc_own']);
+  // A stored step whose provider content names other calls than its own is
+  // refused rather than sent or trimmed; recoverRepeatedIdSteps() clears it.
+  it('A1 OpenAI: a host row WITH tool calls carrying another step\'s function_call: the send is refused, nothing is sent', async () => {
+    const error = await sendWith(hostRow('', { output_items: [openaiCall('fc_other')] }, [call('fc_own')])).then(() => null, (e: unknown) => e);
+    expect((error as { code?: string } | null)?.code).toBe('unreplayable_stored_content');
   });
 
-  it('A1 Anthropic: a host row WITH tool calls carrying another step\'s tool_use, also after a fallback block: content_blocks are dropped', async () => {
+  it('A1 Anthropic: a host row WITH tool calls carrying another step\'s tool_use: the send is refused, with or without a fallback block', async () => {
+    // Every tool_use block is judged, wherever it sits: a client built on
+    // prism-ts sends the blocks from the last fallback block on as stored.
     for (const blocks of [[toolUse('toolu_other')], [{ type: 'fallback' }, toolUse('toolu_own'), toolUse('toolu_other')]]) {
-      const { sent } = await sendWith(hostRow('', { content_blocks: blocks }, [call('toolu_own')]));
-      expect(additional(sent)).toEqual({});
+      const error = await sendWith(hostRow('', { content_blocks: blocks }, [call('toolu_own')])).then(() => null, (e: unknown) => e);
+      expect((error as { code?: string } | null)?.code).toBe('unreplayable_stored_content');
     }
   });
 
@@ -120,7 +123,8 @@ describe('G-415: a host row\'s provider content is sent only when it is that row
   it('a host row whose provider content IS its own (same calls, same text, no reasoning) is sent as recorded, on both providers', async () => {
     const own = { output_items: [message('Looking.'), openaiCall('fc_1')], content_blocks: [{ type: 'text', text: 'Looking.' }, toolUse('fc_1')] };
     // OpenAI's text is the first part of the last output item: here the call, so empty.
-    const openai = await sendWith(hostRow('', { output_items: [message('Looking.'), openaiCall('fc_1')] }, [call('fc_1')]));
+    // The item's call id is its call's result id, as prism-ts stores the call.
+    const openai = await sendWith(hostRow('', { output_items: [message('Looking.'), openaiCall('fc_1')] }, [{ ...call('fc_1'), result_id: 'c_fc_1' }]));
     expect(additional(openai.sent).output_items).toEqual(own.output_items);
     const anthropic = await sendWith(hostRow('Looking.', { content_blocks: own.content_blocks }, [call('fc_1')]));
     expect(additional(anthropic.sent).content_blocks).toEqual(own.content_blocks);
@@ -131,7 +135,8 @@ describe('G-415: a host row\'s provider content is sent only when it is that row
       [{ type: 'reasoning', id: 'rs_copied', summary: [] }, message(NOTE)],
       [{ type: 'reasoning', id: 'rs_copied', summary: [{ type: 'summary_text', text: 'thought' }], encrypted_content: 'x' }, openaiCall('fc_1')],
     ]) {
-      const calls = items.some((item) => item.type === 'function_call') ? [call('fc_1')] : [];
+      // The calls match (the item's call id is the call's result id): only the reasoning drops the content.
+      const calls = items.some((item) => item.type === 'function_call') ? [{ ...call('fc_1'), result_id: 'c_fc_1' }] : [];
       const { sent, stored } = await sendWith(hostRow(calls.length > 0 ? '' : NOTE, { output_items: items, keep: 'me' }, calls));
       expect(additional(sent)).toEqual({ keep: 'me' });
       expect(additional(stored).output_items).toEqual(items);
@@ -198,7 +203,7 @@ describe('G-415: a host row\'s provider content is sent only when it is that row
               { id: 'fc_1', name: 'lookup', arguments: { q: 'x' }, resultId: 'call_1', reasoningId: 'rs_1', reasoningSummary: summary },
               { id: 'fc_2', name: 'lookup', arguments: { q: 'y' }, resultId: 'call_2', reasoningId: 'rs_1', reasoningSummary: summary },
             ],
-            ...(withItems ? { additionalContent: { output_items: [{ type: 'reasoning', id: 'rs_1', summary }, openaiCall('fc_1'), openaiCall('fc_2')] } } : {}),
+            ...(withItems ? { additionalContent: { output_items: [{ type: 'reasoning', id: 'rs_1', summary }, { ...openaiCall('fc_1'), call_id: 'call_1' }, { ...openaiCall('fc_2'), call_id: 'call_2', arguments: '{"q":"y"}' }] } } : {}),
           },
           { text: 'done', finishReason: 'stop' },
         ]);
@@ -219,10 +224,10 @@ describe('G-415: a host row\'s provider content is sent only when it is that row
     expect(additional(sent)).toEqual({});
   });
 
-  it('rows the harness writes from a provider response are sent byte for byte, even when their content would not match', async () => {
+  it('rows the harness writes from a provider response are sent byte for byte, even when their text and reasoning would not match', async () => {
     const returned = {
-      output_items: [{ type: 'reasoning', id: 'rs_9', summary: [] }, openaiCall('fc_9'), message('different text')],
-      content_blocks: [{ type: 'fallback' }, toolUse('toolu_9'), { type: 'text', text: 'other' }],
+      output_items: [{ type: 'reasoning', id: 'rs_9', summary: [] }, { ...openaiCall('call_1'), call_id: 'call_1' }, message('different text')],
+      content_blocks: [{ type: 'fallback' }, toolUse('call_1'), { type: 'text', text: 'other' }],
       thinking: 'kept',
     };
     const r = rig([
@@ -232,5 +237,34 @@ describe('G-415: a host row\'s provider content is sent only when it is that row
     await r.agent.send(r.session, 'go');
     const step = (r.requests.at(-1)!.messages as JsonObject[]).find((row) => row.type === 'assistant' && Array.isArray(row.tool_calls) && row.tool_calls.length > 0)!;
     expect(JSON.stringify(step.additional_content)).toBe(JSON.stringify(returned));
+  });
+});
+
+describe('stated properties: what a host writes into a row is never sent back as provider content', () => {
+  it('provider text or reasoning a host writes into a row is not sent back as provider content', async () => {
+    const r = rig();
+    const items = [{ type: 'reasoning', id: 'rs_host', summary: [{ type: 'summary_text', text: 'host reasoning' }] }, openaiCall('fc_own'), message('host text')];
+    await r.session.thread().record([
+      { type: 'user', content: 'q' },
+      hostRow('', { output_items: items, thinking: 'host thinking', thinking_signature: 'sig' }, [{ ...call('fc_own'), result_id: 'c_fc_own', reasoning_id: 'rs_host', reasoning_summary: [{ type: 'summary_text', text: 'host reasoning' }] }]),
+      { type: 'tool_result', tool_approval_responses: [], tool_results: [{ tool_call_id: 'fc_own', tool_name: 'lookup', args: { q: 'x' }, result: 'found', tool_call_result_id: 'c_fc_own', artifacts: [] }] },
+    ]);
+    await r.agent.send(r.session, 'next');
+    const wire = JSON.stringify(r.requests.at(-1)!.messages);
+    for (const text of ['host text', 'host reasoning', 'host thinking', 'rs_host', '"sig"']) expect(wire).not.toContain(text);
+    expect(wire).toContain('fc_own');
+  });
+
+  it('a copied function_call on a note row with no tool calls is trimmed and never sent as a call', async () => {
+    const r = rig();
+    await r.session.thread().record([
+      { type: 'user', content: 'q' },
+      hostRow(NOTE, { output_items: [openaiCall('fc_copied'), message(NOTE)], content_blocks: [{ type: 'text', text: NOTE }, toolUse('toolu_copied')] }),
+    ]);
+    await r.agent.send(r.session, 'next');
+    const wire = JSON.stringify(r.requests.at(-1)!.messages);
+    expect(wire).not.toContain('fc_copied');
+    expect(wire).not.toContain('toolu_copied');
+    expect(wire).toContain(NOTE);
   });
 });

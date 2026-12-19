@@ -6,6 +6,9 @@ import {
   PrismHarness,
   ToolRegistry,
   recordDecisions,
+  assistantRow,
+  toolResultEntry,
+  toolResultRow,
   type JsonObject,
   type LlmRequest,
   type LlmResponse,
@@ -15,6 +18,9 @@ import {
 // are folded by call id, tool name and arguments, occurrence by occurrence,
 // never by call id alone, so two calls that share an id keep a result each.
 // Offline; every store is in memory.
+//
+// A response whose calls share an id is refused when received, so the step
+// enters as rows a store already holds (written before that check).
 
 const network = vi.fn(() => { throw new Error('A test tried to use the network.'); });
 beforeEach(() => { vi.stubGlobal('fetch', network); });
@@ -43,11 +49,17 @@ describe('G-402: the replay keeps a result for each call that shares an id', () 
         tools: new ToolRegistry().register({ name: 'echo', handle: () => 'ok' }).register({ name: 'free', handle: (args: JsonObject) => `free:${String(args.n)}` }),
         client: async (request: LlmRequest): Promise<LlmResponse> => {
           requests.push(request);
-          return requests.length === 1 ? { text: '', finishReason: 'tool_calls', toolCalls: calls as never } : { text: 'done', finishReason: 'stop' };
+          return { text: 'done', finishReason: 'stop' };
         },
       });
-      const parked = await agent.send(session, 'go');
-      await recordDecisions(session, parked.pendingApprovals.map((p) => ({ approvalId: p.id, approved: true })));
+      const typed = calls as unknown as { id: string; name: string; arguments: JsonObject }[];
+      const gated = typed.filter((call) => call.name === 'echo');
+      await session.thread().record([
+        { type: 'user', content: 'go' },
+        { ...assistantRow('', typed, {}, gated.map((call, at) => ({ approval_id: `apr_${at}`, tool_call_id: call.id, arguments_format: 1 }))), harness_tool_names: ['echo', 'free'] },
+        ...(typed.some((call) => call.name === 'free') ? [toolResultRow(typed.filter((call) => call.name === 'free').map((call) => toolResultEntry(call, `free:${String(call.arguments.n)}`)))] : []),
+      ]);
+      await recordDecisions(session, gated.map((_call, at) => ({ approvalId: `apr_${at}`, approved: true })));
       await agent.send(session, '');
 
       const sent = requests.at(-1)!.messages as JsonObject[];

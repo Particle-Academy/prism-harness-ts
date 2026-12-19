@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { lstat, mkdir, readdir, readFile, rename, rmdir, unlink, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import { HarnessError } from '../errors.js';
+import { writeNewFile } from './file-session-log.js';
 import { nativeLockIdentity, sameLockIdentity, lockPidIsDead } from './file-lock-identity.js';
 import type { LockIdentity } from './file-lock-identity.js';
 
@@ -18,6 +19,8 @@ interface ReleaseProgress {
   owner: FileLockOwner;
   unlinked: boolean;
   flushing?: Promise<void>;
+  /** The release temporary's name was taken again after it was cleared: never retried. */
+  refused?: boolean;
 }
 // Failed release is observable, then retried by this process's next lock call.
 // Key by nonce: old and replacement owners of one path must never overwrite
@@ -139,8 +142,22 @@ async function release(progress: ReleaseProgress): Promise<void> {
   const temporary = join(lockPath, 'owner-' + owner.nonce + '.release.tmp');
   // The callback has finished; close the full release record before publishing it.
   // While this exact live owner is still unreleased, nobody may reclaim it.
-  // Retrying its own known nonce temporary can safely replace a partial write.
-  await writeFile(temporary, payload({ ...owner, released: true }), { encoding: 'utf8', flag: 'w' });
+  // The name is fixed by the lock protocol every port reads (only an owner
+  // record and its release temporary may be in the directory), so it cannot be
+  // random. Retrying replaces a partial write of it: whatever is at the name is
+  // unlinked, never written into, and the temporary is created anew
+  // (writeNewFile()), so neither a link nor a file planted there is written through.
+  await unlink(temporary).catch((error: unknown) => { if (code(error) !== 'ENOENT') throw error; });
+  try {
+    await writeNewFile(temporary, payload({ ...owner, released: true }));
+  } catch (error) {
+    // Something took the name again between the unlink and the create: a
+    // writer racing the release. It fails closed and is never retried; the
+    // lock stays held as an unreleased owner's does. A local writer to the
+    // lock directory can block a release this way, never redirect a write.
+    if (code(error) === 'EEXIST' || code(error) === 'ELOOP') progress.refused = true;
+    throw error;
+  }
   for (let attempt = 0; ; attempt++) {
     try { await rename(temporary, join(lockPath, name)); break; }
     catch (error) {
@@ -157,7 +174,11 @@ async function flushPendingReleases(): Promise<void> {
     if (!progress.flushing) progress.flushing = release(progress);
     const operation = progress.flushing;
     try {
-      await operation;
+      await operation.catch((error: unknown) => {
+        // A refused release is dropped, never retried.
+        if (progress.refused === true && pendingReleases.get(progress.owner.nonce) === progress) pendingReleases.delete(progress.owner.nonce);
+        throw error;
+      });
       if (pendingReleases.get(progress.owner.nonce) === progress) pendingReleases.delete(progress.owner.nonce);
     } finally { if (progress.flushing === operation) progress.flushing = undefined; }
   }
@@ -209,6 +230,10 @@ export async function withFileOwnerLock<T>(path: string, key: string, callback: 
     const progress: ReleaseProgress = {lockPath,owner,unlinked:false};
     try { await release(progress); }
     catch (error) {
+      if (progress.refused === true) {
+        process.emitWarning(JSON.stringify({key_digest:basename(lockPath,'.json.lock'),nonce:owner.nonce}), {code:'file_lock_release_refused'});
+        throw error;
+      }
       pendingReleases.set(owner.nonce,progress);
       process.emitWarning(JSON.stringify({key_digest:basename(lockPath,'.json.lock'),nonce:owner.nonce}), {code:'file_lock_release_pending'});
       throw error;

@@ -1,5 +1,139 @@
 # Changelog
 
+## 0.11.4
+
+Security release on the 0.11 line. Nothing else from main is included.
+
+### Changed
+
+- A model response whose tool calls repeat an id within the step (an id, the
+  empty id included, a non-null `resultId`, or a pairing key: a call's
+  `resultId`, or its id when it has none) is refused when it is received,
+  with `HarnessError` code `duplicate_tool_call_id`. A result names its call
+  only by that key, so such a step cannot say which result belongs to which
+  call. The harness checks each response its LlmClient returns, before running
+  any tool; tools a client runs itself are outside the harness. No call of the
+  step runs, gated or not, nothing of the step is stored, and the session's
+  next send works. Earlier steps of the same turn are kept.
+- A stored step whose provider content does not match its calls is refused
+  instead of being sent or silently trimmed; recoverRepeatedIdSteps clears it.
+  The send is refused with code `unreplayable_stored_content` before any
+  tool call is resolved and before anything is stored or sent; the run's
+  start is still reported. This changes what a 0.11.3 thread sends.
+  A model response like that (provider content naming a call that is not one
+  of its tool calls) is refused the same way when it is received: no call of
+  it runs and nothing of it is stored. A tool item is one of the calls only
+  with the call's id and tool name, its arguments where the item carries them
+  (compared with the arguments the call is recorded with, both read as the
+  harness reads arguments) and, where the item carries a call id, the call's
+  pairing key (an OpenAI `function_call` item must carry one), each call
+  standing for one item at most. A call whose arguments cannot be read is
+  recorded with none, so an item carrying them is not its item, and such a
+  response is refused rather than run with none. Every tool_use block
+  is checked, wherever it sits among the blocks. Content that leaves calls
+  out, as prism-ts stores it, is the step's own and is sent as before. An
+  assistant row the harness stored with no tool calls whose content holds a
+  tool item is refused the same way, and recovery marks it.
+- An assistant row a host records keeps its provider content only when all of
+  it can be checked against the row: every entry an object of a kind the
+  harness checks (OpenAI Responses `message` and `function_call` items,
+  Anthropic `text` and `tool_use` blocks), its tool items exactly the row's
+  calls, with their arguments, and an item's call id its call's pairing key.
+  Otherwise the client is given the row without it, built from `content` and
+  `tool_calls`. Rows the harness writes are sent as stored.
+- A stored step whose calls repeat a result id or a pairing key now approves
+  nothing when it is resumed, as a step whose calls repeat an id already did;
+  its gated calls stay open until it is recovered.
+- A thread row recorded through `Thread.record()` may not carry the keys
+  `unreplayable`, `recovery_denial` or `harness`, whatever else is passed:
+  such a write is refused with code `reserved_row_key` and nothing is
+  written. Rows the harness wrote before stay readable.
+- The file session store appends to a thread log, and repairs a cut-off last
+  line, through one open handle of the file, and writes every byte of an
+  append or fails it, leaving none of its lines. A skill file is read
+  through the same handle its file check is made on, opened without
+  following a link in its last path component where the platform supports
+  it. Its folders are checked by path before it is opened and again after:
+  on Linux the open file's own path must be the one checked; elsewhere the
+  path must still resolve to itself and name the file opened. A skill file that cannot be opened as
+  a file is refused with `skill_path_refused`, and opening one never waits.
+- Matching a step's provider items to its calls, and pairing stored results
+  with their calls, cost in proportion to the step, not to its square.
+- Every entry of a step's stored provider content is classified by the shared
+  classification of stored provider content, `stored-item-kinds.json`,
+  shipped in the package and read only when its bytes are the ones this
+  release was built with; any other copy refuses every entry. A response
+  holding an entry it refuses is refused when received with
+  `unreplayable_stored_content`, and recovery marks a stored step holding
+  one. Refused: a call or result the client runs or answers (an OpenAI
+  `function_call_output`, `custom_tool_call`, `computer_call`,
+  `local_shell_call`, `apply_patch_call`, a `shell_call` outside a hosted
+  container, an
+  `mcp_approval_response`, their outputs, or an Anthropic `tool_result`
+  block), content only a user turn carries, a malformed entry, an OpenAI
+  Responses kind the file does not list, and an Anthropic block of an
+  unlisted type that could carry a call or result at any depth. Stored item
+  keys and types must be ASCII; others are refused. Values (text,
+  arguments, names) are never refused for their characters. Items the
+  provider ran itself are accepted as stored. A new provider-run Responses
+  output kind is refused until a release adds it. A provider-run item with
+  its paired result is taken as stored: it can be shown to the model, and
+  nothing of it runs on the client.
+- The file session store opens its log, its index and its stored documents
+  without following a link where the platform supports it (not on Windows):
+  a store file that is a link is refused, and the file it points at is
+  neither read nor written. A failed append cuts back only its own bytes,
+  and only while the file ends where they end; it then syncs. Its temporary
+  files (a stored document's, an index's and a lock release's) are created
+  new, readable and writable by their owner only, synced, and never through
+  a link: a file or link already at the name is neither written into nor
+  replaced. A lock release whose temporary name is taken again while it
+  runs fails and is not retried; the lock stays held until the process that
+  holds it exits. A
+  local writer to the lock directory can block a lock release; it can never
+  redirect a write.
+
+### Added
+
+- `AgentRuntime.recoverRepeatedIdSteps(sessions, { dryRun })` recovers
+  threads whose stored steps cannot be replayed. It covers a step whose calls
+  repeat an id or a result id, whose approval requests repeat a tool call id
+  or an approval id, or whose stored provider content names other calls than
+  its own. A provider item id that the client does not return cannot be
+  checked. Each such step gets one appended row written by the harness;
+  nothing stored is rewritten. From then on the step, every result answering
+  it and that row are left out of every request, and none of its calls runs.
+  A call of it that was waiting on a person closes as not run and its
+  approval request as a denial, each carrying the code
+  `recovered_unreplayable`. A call of it that may have run (a run started
+  it, or it is not known to have been asked of a person, as when fewer
+  approval requests name an id than calls carry it) is answered as
+  interrupted with the code `prior_run_unconfirmed`, and its approval is
+  left as decided. A decision sent for one afterwards is refused with
+  `approval_not_pending`. A parked step that only such steps superseded has
+  every call without a result ended in one row: a call that may have run as
+  interrupted with `prior_run_unconfirmed`, any other as replaced with its
+  approval denied, and a decision sent for that approval afterwards is
+  refused with `approval_not_pending`. It returns
+  `[{ session_key, position, call_ids }]` and emits one
+  `step_marked_unreplayable` event per step. A row carrying one of those
+  keys that the harness did not write as the recovery row of a flagged step
+  is not taken as one, and emits `recovery_row_ignored` when it is a
+  `tool_result` row; it is read as the ordinary row it is, so a result or a
+  decision on it stands as on any other row. So a call recovery denied never
+  runs later: a recovery row not taken as a mark still denies what it
+  denied, and the step it names is sent with those denials. It is never run
+  automatically. Each session is held as a turn holds it, a dry run writes
+  and emits nothing, and a second call changes nothing.
+
+### Upgrading
+
+- **Recover stored threads once.** A thread stored by an earlier release can
+  hold a step whose calls share an id, and a provider can refuse every later
+  request that replays it. After upgrading, call
+  `agent.recoverRepeatedIdSteps(sessions)` for the sessions you hold, at a
+  time no run holds them (`{ dryRun: true }` first lists what it would mark).
+
 ## 0.11.2
 
 Security-only release on the 0.11 line. Nothing else from main is included.

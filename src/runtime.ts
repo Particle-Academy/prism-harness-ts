@@ -15,6 +15,12 @@ import {
   unusableStoredCalls,
   ambiguousCalls,
   repeatsCallIds,
+  replacedStepRows,
+  replayableRows,
+  markedApprovalIds,
+  recoveryPlan,
+  unreplayableReason,
+  storedContentMismatch,
   REPEATED_CALL_ID_RESULT,
   replacedStepCalls,
   supersededAt,
@@ -22,18 +28,16 @@ import {
   approvalSuperseded,
   startedDecisions,
   requestView,
-  REPLACED_STEP_KEY,
   answeringStep,
   isToolCallStep,
   startedRow,
   startedCalls,
   NOT_OPEN_RESULT,
   turnStepsSoFar,
-  REPLACED_STEP_RESULT,
   ARGUMENTS_AS_SENT,
 } from './thread-rows.js';
 import { usableArguments } from './tool-arguments.js';
-import { HARNESS_RECORDING } from './thread.js';
+import { HARNESS_RECORDING, RECOVERY_RECORDING, type Thread, type ThreadMessage } from './thread.js';
 import { admitAttachments } from './attachments.js';
 import { HarnessError } from './errors.js';
 import type { HarnessEvents } from './events.js';
@@ -441,6 +445,61 @@ export class AgentRuntime {
   }
 
   /**
+   * Recover threads whose stored steps cannot be replayed, so their
+   * conversations can go on: a step whose calls repeat an id or a result id,
+   * whose approval requests repeat a tool call id or an approval id, or whose
+   * stored provider content names other calls than its own. Releases before
+   * 0.11.4 stored such steps without checking them when they were received.
+   *
+   * Each such step gets ONE appended row, written by the harness, and nothing
+   * stored is rewritten. From then on the step, every result that answers it
+   * and the row itself are left out of every request; none of its calls runs,
+   * now or later. Each call of it that was waiting on a person closes as not
+   * run, and each of its approval requests as a denial, every one carrying the
+   * code `recovered_unreplayable`; a decision sent for one afterwards is
+   * refused (`approval_not_pending`). An older parked step only this step
+   * superseded has each call without a result ended (interrupted where it
+   * may have run, else replaced with its approval denied, and a decision sent
+   * for that approval afterwards is refused). One
+   * `step_marked_unreplayable` event is emitted per step.
+   *
+   * Never done automatically: the host decides when. Each session is held as a
+   * turn holds it, so this throws `session_locked` while a run holds it. A
+   * dry run returns the same list and writes and emits nothing. A step already
+   * marked is not marked again, so a second call returns an empty list and
+   * changes nothing stored.
+   */
+  async recoverRepeatedIdSteps(
+    sessions: Session | readonly Session[],
+    options: { dryRun?: boolean } = {},
+  ): Promise<RecoveredStep[]> {
+    if (options === null || typeof options !== 'object') throw new TypeError('Recovery options must be an object.');
+    if (options.dryRun !== undefined && typeof options.dryRun !== 'boolean') throw new TypeError('dryRun must be a boolean.');
+    const dryRun = options.dryRun === true;
+    const recovered: RecoveredStep[] = [];
+    for (const session of Array.isArray(sessions) ? sessions as readonly Session[] : [sessions as Session]) {
+      const plans = await this.#holdingTurnLock(session, async (live) => {
+        const plans = recoveryPlan(await live.thread().messages(), recoveredAt());
+        if (!dryRun && plans.length > 0) await live.thread().record(plans.flatMap((plan) => plan.rows), null, RECOVERY_RECORDING);
+        return plans;
+      });
+      for (const plan of plans) {
+        recovered.push({ session_key: session.key(), position: plan.position, call_ids: plan.callIds });
+        if (!dryRun) this.#events?.emit({ type: 'step_marked_unreplayable', sessionKey: session.key(), position: plan.position, callIds: plan.callIds });
+      }
+    }
+    return recovered;
+  }
+
+  /** The stored rows a request is built from; each recovery row read and not honoured is reported. */
+  async #replayed(session: Session, thread: Thread): Promise<ThreadMessage[]> {
+    const { rows, ignored } = replayableRows(await thread.messages());
+    for (const { position, claimed } of ignored) this.#events?.emit({ type: 'recovery_row_ignored', sessionKey: session.key(), position, claimed });
+    assertReplayable(rows);
+    return rows;
+  }
+
+  /**
    * One streamed turn under the session lock, released in `finally` by the
    * store on every path — including a turn that throws, and a stream whose
    * reader stopped early (the turn still runs to its end, then releases).
@@ -465,7 +524,7 @@ export class AgentRuntime {
 
     if (run === null || run.status === 'failed') return null;
 
-    const entries = await session.thread().messages();
+    const entries = replayableRows(await session.thread().messages()).rows;
 
     for (let index = entries.length - 1; index >= 0; index -= 1) {
       const entry = entries[index]!;
@@ -586,7 +645,10 @@ export class AgentRuntime {
         const resolved = await this.#tools.resolve(toolNames ?? mode.tools, session);
         offered = this.#authorizer ? await this.#authorizer.allowed(session, resolved) : [...resolved.values()];
       } else offered = (await this.#offer(session, mode, toolNames)).tools;
-      const storedMessages = await thread.messages();
+      const storedMessages = replayableRows(await thread.messages()).rows;
+      // Refused before any tool call is resolved and before anything is
+      // stored or sent (the run's start is already reported).
+      assertReplayable(storedMessages);
       const stored = storedMessages.map(entry => entry.message);
       const scope = approvalToolScope(stored);
       // A resume continues the paused run's step count; it never opens a new
@@ -682,7 +744,7 @@ export class AgentRuntime {
       const response = await this.#client({
         systemPrompt: mode.systemPrompt,
         // Every result directly after its own step, a replaced step's too (G-412).
-        messages: requestView(await thread.messages(), (name) => mode.needsApproval(name)),
+        messages: requestView(await this.#replayed(session, thread), (name) => mode.needsApproval(name)),
         tools: offered,
         provider,
         model,
@@ -695,6 +757,18 @@ export class AgentRuntime {
       run.ledger.recordCost(response.costUsd ?? null);
       text = response.text;
       finishReason = response.finishReason;
+
+      // Checked as received, before any call runs and before anything of the
+      // step is stored: a step whose calls repeat an id, or a result id, cannot
+      // say which result answers which call.
+      if (repeatsCallIds((response.toolCalls ?? []).map((call) => ({ id: call.id, result_id: call.resultId ?? null })), [])) throw HarnessError.duplicateToolCallId();
+      // A response whose provider content names other calls than its tool
+      // calls could not be sent back as stored: refused here, the same way.
+      // (Read as given: the calls are not copied, so arguments of any size cost nothing here.)
+      if (response.additionalContent !== undefined && storedContentMismatch({
+        tool_calls: (response.toolCalls ?? []).map((call) => ({ id: call.id, name: call.name, arguments: call.arguments, result_id: call.resultId ?? null })),
+        additional_content: response.additionalContent as JsonObject,
+      } as unknown as JsonObject)) throw HarnessError.unreplayableStoredContent();
 
       // A client can hand back arguments it could not parse. Such a call is
       // recorded with none, asks nobody and runs nothing: the model is told.
@@ -922,19 +996,7 @@ export class AgentRuntime {
 
       // A replaced step's calls are answered with their own rows, kept out of
       // this step's results (G-397).
-      const replaced = work.replaced.map(({ position, calls }) => ({
-        ...toolResultRow(calls.map((call) => toolResultEntry(
-          {
-            id: typeof call.id === 'string' ? call.id : '',
-            name: typeof call.name === 'string' ? call.name : '',
-            // Parsed, as every result records its call's arguments.
-            arguments: usableArguments(call.arguments) ?? {},
-            resultId: typeof call.result_id === 'string' ? call.result_id : null,
-          },
-          REPLACED_STEP_RESULT,
-        ))),
-        [REPLACED_STEP_KEY]: { position },
-      }) as JsonObject);
+      const replaced = replacedStepRows(work.replaced);
       await live.thread().record([
         ...replaced,
         ...(work.calls.length === 0 ? [] : [answeringStep(toolResultRow([...work.results, ...resolved], [...work.decisions.values()]), work.position)]),
@@ -975,7 +1037,7 @@ export class AgentRuntime {
     unusable: Set<string>;
     ambiguous: Set<string>;
   } | null> {
-    const messages = await session.thread().messages();
+    const messages = replayableRows(await session.thread().messages()).rows;
     const rows = messages.map((entry) => entry.message);
     const view = threadView(rows);
     const replaced = replacedStepCalls(messages, (name) => mode.needsApproval(name));
@@ -1064,7 +1126,7 @@ export class AgentRuntime {
    * and its approval's decision still an approval.
    */
   async #stillOpen(session: Session, stepIndex: number, at: number, approvalId: string): Promise<boolean> {
-    const messages = await session.thread().messages();
+    const messages = replayableRows(await session.thread().messages()).rows;
     if (resultOwners(messages).get(stepIndex)?.has(at) === true || startedCalls(messages, stepIndex).has(at)) return false;
     let approved = false;
     let seen = false;
@@ -1235,6 +1297,23 @@ function narrowedTools(ceiling: readonly string[], requested?: readonly string[]
   return requested;
 }
 
+/** A step recovery marked unreplayable: the session, the step's thread position, and its calls' ids (result id, else id) in stored order. */
+export interface RecoveredStep {
+  session_key: string;
+  position: number;
+  call_ids: string[];
+}
+
+/** Refuse rows holding a step whose stored provider content names other calls than its own. */
+function assertReplayable(rows: readonly ThreadMessage[]): void {
+  if (rows.some(({ message, harness }) => unreplayableReason(message, harness) === 'stored_content_mismatch')) throw HarnessError.unreplayableStoredContent();
+}
+
+/** UTC, ISO 8601, microseconds, Z: the same format in every port (JavaScript keeps milliseconds). */
+function recoveredAt(): string {
+  return new Date().toISOString().replace(/\.(\d{3})Z$/, '.$1000Z');
+}
+
 export async function recordApproval(
   session: Session,
   approvalId: string,
@@ -1277,9 +1356,13 @@ function standingDecision<T extends { approved: boolean }>(previous: T | undefin
 async function writeDecisions(session: Session, decisions: readonly ApprovalDecision[]): Promise<ApprovalDecision[]> {
   // A decision for a step that was superseded is refused before anything is
   // written: it could never run anything (G-397).
-  const messages = await session.thread().messages();
+  const stored = await session.thread().messages();
+  // A decision for a step recovery marked unreplayable is refused too: that
+  // step is never sent or run again.
+  const unreplayable = markedApprovalIds(stored);
+  const messages = replayableRows(stored).rows;
   for (const decision of decisions) {
-    if (approvalSuperseded(messages, decision.approvalId)) throw HarnessError.approvalNotPending(decision.approvalId);
+    if (unreplayable.has(decision.approvalId) || approvalSuperseded(messages, decision.approvalId)) throw HarnessError.approvalNotPending(decision.approvalId);
   }
   const standing = new Map<string, ApprovalDecision>();
   for (const { message } of messages) {

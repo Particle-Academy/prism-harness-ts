@@ -1,4 +1,4 @@
-import { readFileSync, realpathSync, statSync } from 'node:fs';
+import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync, readlinkSync, realpathSync, statSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 import { HarnessError } from './errors.js';
 
@@ -78,10 +78,48 @@ export class SkillRegistry {
 
     // The check the lexical ones cannot make: a symlink inside the skill that
     // points out of it is lexically innocent and resolves elsewhere.
-    if (!file.startsWith(skillRoot + sep) || !statSync(file).isFile()) {
+    if (!file.startsWith(skillRoot + sep)) {
       throw HarnessError.skillPathRefused(`[${name}/${relative}] resolves outside the skill`);
     }
 
-    return readFileSync(file, 'utf8');
+    // Opened once, and the opened file is what is checked and read. The
+    // resolved path holds no link, so a link put in its last component is not
+    // followed where the platform can refuse one. A folder above it swapped
+    // between the check and the open is caught after it: where the platform
+    // names an open file's path (Linux), that path must be the one checked;
+    // elsewhere the path must still resolve to itself and name the very file
+    // opened, which a folder swapped and swapped back between those two reads
+    // can still pass.
+    let fd: number;
+    try {
+      // Non-blocking where the platform has it: opening a pipe never waits.
+      fd = openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+    } catch {
+      throw HarnessError.skillPathRefused(`[${name}/${relative}] could not be opened as a file of the skill`);
+    }
+    try {
+      const opened = fstatSync(fd);
+      if (!opened.isFile()) {
+        throw HarnessError.skillPathRefused(`[${name}/${relative}] is not a file of the skill`);
+      }
+      let same = false;
+      try {
+        const handlePath = `/proc/self/fd/${fd}`;
+        if (process.platform === 'linux' && existsSync(handlePath)) {
+          same = readlinkSync(handlePath) === file;
+        } else {
+          // As big integers: a file id read as a number can lose precision.
+          const now = statSync(file, { bigint: true });
+          const was = fstatSync(fd, { bigint: true });
+          same = realpathSync.native(file) === file && now.ino === was.ino && now.dev === was.dev;
+        }
+      } catch {
+        same = false;
+      }
+      if (!same) throw HarnessError.skillPathRefused(`[${name}/${relative}] is not a file of the skill`);
+      return readFileSync(fd, 'utf8');
+    } finally {
+      closeSync(fd);
+    }
   }
 }

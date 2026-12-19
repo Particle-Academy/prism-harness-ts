@@ -1,6 +1,14 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { constants } from 'node:fs';
 import type { Stats } from 'node:fs';
-import { open, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { open, rename, rm, stat } from 'node:fs/promises';
+
+/**
+ * Added to every open of a store file: a file that is a link is refused rather
+ * than followed, so the bytes it points at are neither read nor written. Where
+ * the platform has no such flag it is 0 and the open is unchanged.
+ */
+export const NO_FOLLOW: number = constants.O_NOFOLLOW ?? 0;
 
 /** Advisory metadata only. A log remains authoritative if this file is lost. */
 export interface LogIndex {
@@ -28,7 +36,7 @@ function indexFor(snapshot: Stats, count: number): LogIndex {
  * decodes log JSON. Decoding retains at most one serialized record at a time.
  */
 export async function scanLog(path: string, onLine?: (line: string, number: number) => void): Promise<LogIndex> {
-  const handle = await open(path, 'r');
+  const handle = await open(path, constants.O_RDONLY | NO_FOLLOW);
   try {
     const snapshot = await handle.stat();
     const chunk = Buffer.alloc(64 * 1024);
@@ -70,7 +78,7 @@ function checksum(index: LogIndex): string {
 
 export async function readLogIndex(path: string, current: Stats): Promise<LogIndex | null> {
   try {
-    const handle = await open(path + '.index.json', 'r');
+    const handle = await open(path + '.index.json', constants.O_RDONLY | NO_FOLLOW);
     try {
       const { size } = await handle.stat();
       if (size > 1024 || size === 0) return null;
@@ -97,18 +105,42 @@ export async function readLogIndex(path: string, current: Stats): Promise<LogInd
   }
 }
 
+/**
+ * Create `path` as a new file holding `data`, readable and writable by its
+ * owner only, and sync it. It is created only when nothing is at the name
+ * (O_EXCL) and never through a link (O_NOFOLLOW where the platform has it), so
+ * a file or link planted at the name is neither written through nor replaced:
+ * the call fails instead. A write that fails removes the file this call made.
+ */
+export async function writeNewFile(path: string, data: string): Promise<void> {
+  const handle = await open(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | NO_FOLLOW, 0o600);
+  try {
+    await handle.writeFile(data, 'utf8');
+    await handle.sync();
+  } catch (error) {
+    await handle.close().catch(() => undefined);
+    await rm(path, { force: true }).catch(() => undefined);
+    throw error;
+  }
+  await handle.close();
+}
+
 export async function saveLogIndex(path: string, index: LogIndex): Promise<void> {
   const temporary = path + '.' + randomUUID() + '.index.tmp';
+  let created = false;
   try {
     if (!matchesLog(index, await stat(path))) return;
     // Fixed small write cost regardless of the thread's length. No fsync policy
     // change: this cache is disposable; appendLog still syncs the actual log.
     const body = JSON.stringify({ version: 1, ...index, checksum: checksum(index) });
-    await writeFile(temporary, body.padEnd(384, ' '), { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+    await writeNewFile(temporary, body.padEnd(384, ' '));
+    created = true;
     await rename(temporary, path + '.index.json');
+    created = false;
   } catch {
     // A successful durable append must not become a failure due to its cache.
   } finally {
-    await rm(temporary, { force: true }).catch(() => undefined);
+    // Only a file this call made is removed; one planted at the name is left.
+    if (created) await rm(temporary, { force: true }).catch(() => undefined);
   }
 }

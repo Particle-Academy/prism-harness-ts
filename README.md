@@ -271,6 +271,91 @@ The step, cost, and assistant response are recorded before the error is raised.
 Tools requested by that response are refused, with no pending approval authority,
 so approving or resuming later cannot execute them. A new turn can still be sent.
 
+## Steps whose calls repeat an id
+
+A result names its call only by id, so a step whose tool calls share one
+cannot say which result belongs to which call. The harness checks each
+response its LlmClient returns, before running any tool; tools a client runs
+itself are outside the harness. A response whose calls repeat an id (the
+empty id is an id), a non-null `resultId`, or a pairing key (a call's
+`resultId`, or its id when it has none) is refused with `HarnessError`
+code `duplicate_tool_call_id`: no call of it runs, nothing of the step is
+stored, and the next send works.
+
+A thread stored by an earlier release can still hold such a step. Recover it
+once, at a time no run holds the session:
+
+```ts
+const wouldMark = await agent.recoverRepeatedIdSteps(sessions, { dryRun: true });
+const marked = await agent.recoverRepeatedIdSteps(sessions);
+// [{ session_key, position, call_ids }]
+```
+
+Recovery marks every stored step whose calls repeat an id or a result id,
+whose approval requests repeat a tool call id or an approval id, or whose
+stored provider content names other calls than its own, by appending one row
+the harness writes. The step, its results and that row are never sent again
+and none of its calls runs; a call waiting on a person closes as not run, and
+its approval as a denial, with the code `recovered_unreplayable`; a call
+that may have run (a run started it, or it is not known to have been asked
+of a person) is answered as interrupted with the code
+`prior_run_unconfirmed`, and its approval is left as decided. A parked step
+that only such steps superseded has each call without a result ended: one
+that may have run as interrupted with `prior_run_unconfirmed`, any other as
+replaced with its approval denied. One `step_marked_unreplayable` event is
+emitted per step. A second call marks nothing. A row carrying a recovery key
+that the harness did not write as a flagged step's recovery row is read as
+the ordinary row it is. A stored step whose provider content (OpenAI `output_items`,
+Anthropic `content_blocks`) names a call that is not one of its own is refused
+at the next send with `unreplayable_stored_content` until recovery marks it, and
+so is an assistant row the harness stored with no tool calls whose content
+holds a tool item; a response like that is refused the same way when it is received, before any
+of its calls runs or anything of it is stored. A tool item is one of the
+step's calls only when it has the call's id and tool name, the call's
+arguments as recorded where it carries any, and the call's pairing key as
+its call id (an OpenAI `function_call` item must carry one; a `tool_use`
+block is checked where it carries one);
+each call stands for one item at most, and every tool_use block is checked,
+wherever it sits. Content that leaves calls out is the step's own. Provider
+text or reasoning a host writes into a row is not sent back as provider
+content, and a tool item copied onto a host row with no tool calls is never
+sent as a call. A host row keeps its provider content only when every entry
+is an object of a kind checked against the row (OpenAI `message` and
+`function_call` items, Anthropic `text` and `tool_use` blocks) and its
+tool items are exactly its calls, with their arguments and pairing keys;
+otherwise the client gets the row without it.
+
+Every entry of a step's stored provider content is classified by the shared
+classification of stored provider content, shipped in the package as
+`stored-item-kinds.json` and read only when its bytes are the ones the
+release was built with (otherwise every entry is refused). An entry the
+classification refuses makes the step one that cannot be replayed, the same
+way: a call or result the client runs or answers (such as an OpenAI
+`function_call_output` or `custom_tool_call`, or an Anthropic `tool_result`
+block), content only a user turn carries, a malformed entry, an OpenAI
+Responses kind it does not list, and an Anthropic block of an unlisted type
+that could carry a call or result at any depth. Stored item keys and types
+must be ASCII; others are refused. Values (text, arguments, names) are never
+refused for their characters. Items the provider ran itself are accepted as
+stored. A new provider-run Responses output kind is
+refused until a release adds it. A provider-run item with its paired result
+is taken as stored: it can be shown to the model, and nothing of it runs on
+the client.
+
+The file session store opens its files without following a link where the
+platform supports it (not on Windows): a store file that is a link is
+refused, and the file it points at is neither read nor written. An append
+that fails cuts back only its own bytes, and only while the file ends where
+they end. Its temporary files are created new, readable by their owner only,
+and never through a link: a file or link already at the name is neither
+written into nor replaced. A local writer to the lock directory can block a
+lock release (it then fails and the lock is held until the process that holds
+it exits); it can
+never redirect a write.
+
+`Thread.record()` refuses a row carrying `unreplayable`,
+`recovery_denial` or `harness` (`reserved_row_key`).
+
 ## Approvals
 
 A mode names the tools a person must approve:

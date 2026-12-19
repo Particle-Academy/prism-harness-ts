@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
-import { mkdtemp, open, readFile, readdir, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { mkdtemp, open, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -14,7 +15,9 @@ vi.mock('node:fs/promises', async (original) => {
     },
     open: async (...args: Parameters<typeof fs.open>) => {
       const handle = await fs.open(...args);
-      if (String(args[0]).endsWith('.jsonl') && args[1] === 'r') {
+      // A read-only open, by mode string or by flags (the store opens without following links).
+      const readOnly = args[1] === 'r' || (typeof args[1] === 'number' && (args[1] & (constants.O_WRONLY | constants.O_RDWR)) === 0);
+      if (String(args[0]).endsWith('.jsonl') && readOnly) {
         io.logOpens++;
         const read = handle.read.bind(handle);
         return Object.assign(handle, { read: async (...a: Parameters<typeof read>) => {
@@ -89,9 +92,15 @@ describe('streamed file session logs', () => {
     expect(Buffer.byteLength(first)).toBe(Buffer.byteLength(second));
     await writeFile(file, first);
     expect(await store.logLength('large')).toBe(1);
-    const before = await stat(file);
-    await writeFile(file, second);
-    await utimes(file, before.atime, new Date(before.mtimeMs + 2000));
+    // Replaced in place through one handle: the times read are the file's.
+    const handle = await open(file, 'r+');
+    try {
+      const before = await handle.stat();
+      await handle.write(second, 0, 'utf8');
+      await handle.utimes(before.atime, new Date(before.mtimeMs + 2000));
+    } finally {
+      await handle.close();
+    }
     expect(await store.logLength('large')).toBe(2);
     expect(await new FileSessionStore(directory).logLength('large')).toBe(2);
   });

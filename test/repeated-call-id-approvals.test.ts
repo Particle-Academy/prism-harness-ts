@@ -12,7 +12,7 @@ import {
   type LlmToolCall,
   type Session,
 } from '../src/index.js';
-import { ARGUMENTS_AS_SENT, assistantRow } from '../src/thread-rows.js';
+import { ARGUMENTS_AS_SENT, assistantRow, toolResultEntry, toolResultRow } from '../src/thread-rows.js';
 
 class DurableMemory extends MemorySessionStore {
   override durability(): 'durable' {
@@ -82,6 +82,26 @@ async function resolved(session: Session): Promise<JsonObject[]> {
   return (results.at(-1)?.tool_results ?? []) as JsonObject[];
 }
 
+/**
+ * A parked step whose calls repeat an id, as rows a store already holds: a
+ * response like this is refused when received (receipt-repeated-call-ids), so
+ * such a step only exists in a thread written before that check. Each gated
+ * call gets its own request; an ungated call's result is stored as the
+ * harness stored it then. Returns the approval ids, in call order.
+ */
+async function parkStored(r: Rig, calls: LlmToolCall[]): Promise<string[]> {
+  const gated = calls.filter((c) => c.name === 'echo');
+  const requests = gated.map((c, at) => ({ approval_id: `apr_${at + 1}`, tool_call_id: c.id, arguments_format: ARGUMENTS_AS_SENT }));
+  await r.session.thread().record([
+    { type: 'user', content: 'go' },
+    { ...assistantRow('', calls, {}, requests), harness_tool_names: ['echo', 'free'] },
+    ...(calls.some((c) => c.name === 'free')
+      ? [toolResultRow(calls.filter((c) => c.name === 'free').map((c) => toolResultEntry(c, 'free ok')))]
+      : []),
+  ]);
+  return requests.map((request) => request.approval_id);
+}
+
 describe('G-392: a step with a repeated tool call id runs none of its gated calls', () => {
   const orders: [string, boolean, boolean][] = [
     ['deny call 1, approve call 2', false, true],
@@ -91,15 +111,11 @@ describe('G-392: a step with a repeated tool call id runs none of its gated call
 
   for (const [name, first, second] of orders) {
     it(`${name}: neither runs, and each gets its own denial`, async () => {
-      const r = rig([echo('weather', 1), echo('weather', 2)]);
-      const parked = await r.agent.send(r.session, 'go');
-      expect(parked.finishReason).toBe('awaiting_approval');
-      expect(parked.pendingApprovals).toHaveLength(2);
-      const [one, two] = parked.pendingApprovals;
-      expect(one!.id).not.toBe(two!.id);
+      const r = rig([]);
+      const [one, two] = await parkStored(r, [echo('weather', 1), echo('weather', 2)]);
 
-      await recordApproval(r.session, one!.id, first, first ? undefined : 'no');
-      await recordApproval(r.session, two!.id, second, second ? undefined : 'no');
+      await recordApproval(r.session, one!, first, first ? undefined : 'no');
+      await recordApproval(r.session, two!, second, second ? undefined : 'no');
       await r.agent.send(r.session, '');
 
       expect(r.ran).toEqual([]);
@@ -112,16 +128,15 @@ describe('G-392: a step with a repeated tool call id runs none of its gated call
   }
 
   it('no later decision or resume revives a call denied for a repeated id', async () => {
-    const r = rig([echo('weather', 1), echo('weather', 2)]);
-    const parked = await r.agent.send(r.session, 'go');
-    const [one, two] = parked.pendingApprovals;
-    await recordApproval(r.session, one!.id, false, 'no');
+    const r = rig([]);
+    const [one, two] = await parkStored(r, [echo('weather', 1), echo('weather', 2)]);
+    await recordApproval(r.session, one!, false, 'no');
     await r.agent.send(r.session, '');
     expect(r.ran).toEqual([]);
 
     // The second approval was never answered; answering it now, and resuming
     // again, still runs nothing.
-    await recordApproval(r.session, two!.id, true).catch(() => undefined);
+    await recordApproval(r.session, two!, true).catch(() => undefined);
     await r.agent.send(r.session, '');
     await r.agent.send(r.session, '');
 
@@ -132,26 +147,22 @@ describe('G-392: a step with a repeated tool call id runs none of its gated call
   });
 
   it('empty ids count as repeated', async () => {
-    const r = rig([echo('', 1), echo('', 2)]);
-    const parked = await r.agent.send(r.session, 'go');
-    for (const approval of parked.pendingApprovals) await recordApproval(r.session, approval.id, true);
+    const r = rig([]);
+    for (const id of await parkStored(r, [echo('', 1), echo('', 2)])) await recordApproval(r.session, id, true);
     await r.agent.send(r.session, '');
 
     expect(r.ran).toEqual([]);
     expect((await resolved(r.session)).map((entry) => entry.result)).toEqual([REPEATED, REPEATED]);
   });
 
-  it('an ungated call sharing the id still runs at once; the gated calls do not run', async () => {
-    const r = rig([{ id: 'dup', name: 'free', arguments: {} }, echo('dup', 1), echo('dup', 2)]);
-    const parked = await r.agent.send(r.session, 'go');
-    expect(r.free()).toBe(1);
-    expect(parked.pendingApprovals).toHaveLength(2);
-    for (const approval of parked.pendingApprovals) await recordApproval(r.session, approval.id, true);
+  it('an ungated call sharing the id is not run again; the gated calls do not run', async () => {
+    const r = rig([]);
+    for (const id of await parkStored(r, [{ id: 'dup', name: 'free', arguments: {} }, echo('dup', 1), echo('dup', 2)])) await recordApproval(r.session, id, true);
     await r.agent.send(r.session, '');
     await r.agent.send(r.session, '');
 
     expect(r.ran).toEqual([]);
-    expect(r.free()).toBe(1);
+    expect(r.free()).toBe(0);
     const denials = (await rows(r.session)).filter((row) => row.type === 'tool_result')
       .flatMap((row) => row.tool_results as JsonObject[]).filter((entry) => entry.result === REPEATED);
     expect(denials.map((entry) => (entry.args as JsonObject).n)).toEqual([1, 2]);

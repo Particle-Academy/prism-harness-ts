@@ -1,6 +1,7 @@
-import { createHash } from 'node:crypto';
-import { mkdirSync } from 'node:fs';
-import { mkdir, open, readFile, rename, rm, stat, truncate, writeFile } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import { constants, mkdirSync } from 'node:fs';
+import { lstat, mkdir, open, rename, rm } from 'node:fs/promises';
+import type { FileHandle } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { JsonObject } from '../json.js';
@@ -11,7 +12,7 @@ import { fileLockIdentityStatus } from './file-lock-identity.js';
 import type { FileLockIdentityStatus } from './file-lock-identity.js';
 import type { PendingFileLockRelease } from './file-owner-lock.js';
 import type { AppendLogStore, Durability, SessionStore } from './session-store.js';
-import { matchesLog, readLogIndex, saveLogIndex, scanLog } from './file-session-log.js';
+import { NO_FOLLOW, matchesLog, readLogIndex, saveLogIndex, scanLog, writeNewFile } from './file-session-log.js';
 import type { LogIndex } from './file-session-log.js';
 
 /**
@@ -64,9 +65,14 @@ export class FileSessionStore implements SessionStore, AppendLogStore {
     let raw: string;
 
     try {
-      // Node's whole-file helper closes its own handle on both outcomes before
-      // resolving; JSON decoding and expiry housekeeping happen after it closes.
-      raw = await readFile(this.#pathFor(key), 'utf8');
+      // Opened without following a link; the handle is closed before JSON
+      // decoding and expiry housekeeping.
+      const handle = await open(this.#pathFor(key), constants.O_RDONLY | NO_FOLLOW);
+      try {
+        raw = await handle.readFile('utf8');
+      } finally {
+        await handle.close();
+      }
     } catch (error) {
       if (isMissing(error)) return null;
       throw error;
@@ -99,7 +105,9 @@ export class FileSessionStore implements SessionStore, AppendLogStore {
 
   async put(key: string, payload: JsonObject, ttlSeconds: number | null = null): Promise<void> {
     const target = this.#pathFor(key);
-    const temporary = `${target}.${process.pid}.${Date.now()}.tmp`;
+    // A name no one can know ahead, in the target's own directory, created only
+    // when nothing is there and never through a link (writeNewFile()).
+    const temporary = `${target}.${randomUUID()}.tmp`;
     const document = JSON.stringify({
       key,
       payload,
@@ -107,13 +115,14 @@ export class FileSessionStore implements SessionStore, AppendLogStore {
     });
 
     await mkdir(this.#directory, { recursive: true });
-    await writeFile(temporary, document, 'utf8');
+    await writeNewFile(temporary, document);
 
     try {
       // Atomic on both POSIX and Windows. A reader either sees the whole old
       // payload or the whole new one, never half of either.
       await replaceStateFile(temporary, target);
     } catch (error) {
+      // The temporary is this call's own: writeNewFile() created it.
       await rm(temporary, { force: true });
       throw error;
     }
@@ -136,26 +145,41 @@ export class FileSessionStore implements SessionStore, AppendLogStore {
   async appendLog(key: string, entries: readonly JsonObject[]): Promise<void> {
     const path = this.#logPathFor(key);
     await mkdir(this.#directory, { recursive: true });
-    const before = await this.#repairTail(path);
-    const beforeStat = await stat(path).catch((error: unknown) => {
-      if (isMissing(error)) return null;
-      throw error;
-    });
     const data = entries.map((entry) => `${JSON.stringify(entry)}\n`).join('');
-    const handle = await open(path, 'a');
+    // Opened ONCE: the tail repair, the size and identity read, the write and
+    // the size afterwards all go through this handle, never the path again,
+    // so the file cannot be swapped between a check and its use.
+    const handle = await openLog(path);
+    let before: number;
+    let beforeStat: Awaited<ReturnType<typeof handle.stat>>;
+    let after: Awaited<ReturnType<typeof handle.stat>>;
 
     try {
-      if (data !== '') await handle.write(data);
+      before = await repairTail(handle);
+      beforeStat = await handle.stat();
+      // At the end the repair left: the thread lock is held for the append.
+      if (data !== '') {
+        const progress = { done: 0 };
+        try {
+          await writeAll(handle, Buffer.from(data, 'utf8'), before, progress);
+        } catch (error) {
+          // A failed append leaves nothing of itself: the bytes it wrote are cut,
+          // but only while the file ends exactly where they end. Bytes past them
+          // are another writer's, and cutting back to `before` would take them too.
+          await cutOwnBytes(handle, before, progress.done).catch(() => undefined);
+          throw error;
+        }
+      }
       await handle.sync();
+      after = await handle.stat();
     } finally {
       await handle.close();
     }
 
     const known = this.#logs.get(key);
     const previousCount = before === 0 ? 0
-      : known !== undefined && beforeStat !== null && matchesLog(known, beforeStat) ? known.count : null;
+      : known !== undefined && matchesLog(known, beforeStat) ? known.count : null;
     if (previousCount !== null) {
-      const after = await stat(path);
       if (after.size === before + Buffer.byteLength(data)) {
         await this.#rememberLog(key, { size: after.size, mtimeMs: after.mtimeMs, ctimeMs: after.ctimeMs,
           ino: after.ino, dev: after.dev, count: previousCount + entries.length });
@@ -194,7 +218,9 @@ export class FileSessionStore implements SessionStore, AppendLogStore {
     let current;
 
     try {
-      current = await stat(this.#logPathFor(key));
+      // The link itself, never what it points at: a log that is a link never
+      // matches an index, so it is scanned, and the scan refuses it.
+      current = await lstat(this.#logPathFor(key));
     } catch (error) {
       if (isMissing(error)) return null;
       throw error;
@@ -219,8 +245,14 @@ export class FileSessionStore implements SessionStore, AppendLogStore {
 
   async clearLog(key: string): Promise<void> {
     await mkdir(this.#directory, { recursive: true });
-    await writeFile(this.#logPathFor(key), '', 'utf8');
-    const current = await stat(this.#logPathFor(key));
+    const handle = await open(this.#logPathFor(key), constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | NO_FOLLOW);
+    let current: Awaited<ReturnType<typeof handle.stat>>;
+    try {
+      await handle.sync();
+      current = await handle.stat();
+    } finally {
+      await handle.close();
+    }
     await this.#rememberLog(key, { size: current.size, mtimeMs: current.mtimeMs,
       ctimeMs: current.ctimeMs, ino: current.ino, dev: current.dev, count: 0 });
   }
@@ -231,53 +263,6 @@ export class FileSessionStore implements SessionStore, AppendLogStore {
     await saveLogIndex(this.#logPathFor(key), index);
   }
 
-  /** Cut a torn tail back to the last newline. Returns the file's size afterwards. */
-  async #repairTail(path: string): Promise<number> {
-    let size: number;
-
-    try {
-      size = (await stat(path)).size;
-    } catch (error) {
-      if (isMissing(error)) return 0;
-      throw error;
-    }
-
-    if (size === 0) return 0;
-
-    const handle = await open(path, 'r');
-
-    try {
-      const last = Buffer.alloc(1);
-      await handle.read(last, 0, 1, size - 1);
-      if (last[0] === 0x0a) return size;
-
-      // Walk back a chunk at a time: one message can be larger than any chunk.
-      const chunk = Buffer.alloc(64 * 1024);
-      let end = size;
-
-      while (end > 0) {
-        const start = Math.max(0, end - chunk.length);
-        const { bytesRead } = await handle.read(chunk, 0, end - start, start);
-        const newline = chunk.subarray(0, bytesRead).lastIndexOf(0x0a);
-
-        if (newline !== -1) {
-          await handle.close();
-          await truncate(path, start + newline + 1);
-
-          return start + newline + 1;
-        }
-
-        end = start;
-      }
-
-      await handle.close();
-      await truncate(path, 0);
-
-      return 0;
-    } finally {
-      await handle.close().catch(() => undefined);
-    }
-  }
 
   async withLock<T>(
     key: string,
@@ -314,6 +299,69 @@ export class FileSessionStore implements SessionStore, AppendLogStore {
 /** A key's file name. Colons are illegal on Windows and keys run long, so it is digested. */
 function digestOf(key: string): string {
   return createHash('sha256').update(key).digest('hex').slice(0, 32);
+}
+
+/**
+ * The log opened for reading and writing in ONE open, created when it does
+ * not exist yet and never truncated: no check of the path comes before it.
+ * A log that is a link is refused, not followed.
+ */
+function openLog(path: string): Promise<FileHandle> {
+  return open(path, constants.O_RDWR | constants.O_CREAT | NO_FOLLOW);
+}
+
+/**
+ * Write all of `bytes` at `offset` through `handle`: a write may take fewer
+ * bytes than it was given, so the rest is written after it, and a write that
+ * takes none fails the append rather than leave the batch cut short.
+ */
+async function writeAll(handle: FileHandle, bytes: Buffer, offset: number, progress: { done: number }): Promise<void> {
+  while (progress.done < bytes.length) {
+    const { bytesWritten } = await handle.write(bytes, progress.done, bytes.length - progress.done, offset + progress.done);
+    if (bytesWritten <= 0) throw new Error('The thread log could not be written.');
+    progress.done += bytesWritten;
+  }
+}
+
+/**
+ * Cut a failed append's own bytes back off the log, then sync, when the file
+ * ends exactly where those bytes end. Any other size means someone else wrote
+ * after `before`, and the file is left as it is.
+ */
+async function cutOwnBytes(handle: FileHandle, before: number, written: number): Promise<void> {
+  if ((await handle.stat()).size !== before + written) return;
+  await handle.truncate(before);
+  await handle.sync();
+}
+
+/** Cut a torn tail back to the last newline, through `handle`. Returns the file's size afterwards. */
+async function repairTail(handle: FileHandle): Promise<number> {
+  const size = (await handle.stat()).size;
+  if (size === 0) return 0;
+
+  const last = Buffer.alloc(1);
+  await handle.read(last, 0, 1, size - 1);
+  if (last[0] === 0x0a) return size;
+
+  // Walk back a chunk at a time: one message can be larger than any chunk.
+  const chunk = Buffer.alloc(64 * 1024);
+  let end = size;
+
+  while (end > 0) {
+    const start = Math.max(0, end - chunk.length);
+    const { bytesRead } = await handle.read(chunk, 0, end - start, start);
+    const newline = chunk.subarray(0, bytesRead).lastIndexOf(0x0a);
+
+    if (newline !== -1) {
+      await handle.truncate(start + newline + 1);
+      return start + newline + 1;
+    }
+
+    end = start;
+  }
+
+  await handle.truncate(0);
+  return 0;
 }
 
 function isMissing(error: unknown): boolean {

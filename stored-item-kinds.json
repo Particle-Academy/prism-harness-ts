@@ -1,0 +1,1574 @@
+{
+  "name": "stored-item-kinds",
+  "version": 2,
+  "description": "One classification of the provider content a host may store from an assistant turn and replay in a later request. Every Prism core and harness classifies stored content by this file. replayed: sent back as stored once it belongs to its turn. provider_run_replayed: run or written by the provider, sent back as stored. provider_run_not_sent: run or supplied by the provider, accepted and not sent back. client_refused: a call or result the client runs or answers; the request is refused before anything is sent. user_turn_only: content only a user turn carries; the request is refused before anything is sent. unknown_refused: a kind this file does not list, refused by the provider's unknown rule. malformed_refused: an entry that is not an object, whose type is absent, not a string, or not one plain lower-case name, or whose keys or type are not printable ASCII or are ambiguous (see each provider's malformed rule); refused. Every refusal is unreplayable_stored_content and sends nothing. Stored item keys and types must be ASCII; others are refused. Values (text, arguments, names, inputs) are never folded and never refused for their characters.",
+  "classes": [
+    "replayed",
+    "provider_run_replayed",
+    "provider_run_not_sent",
+    "client_refused",
+    "user_turn_only",
+    "unknown_refused",
+    "malformed_refused"
+  ],
+  "providers": {
+    "anthropic": {
+      "field": "content_blocks",
+      "sources": [
+        {
+          "url": "https://platform.claude.com/docs/en/api/messages",
+          "read": "2026-12-19"
+        },
+        {
+          "url": "https://platform.claude.com/docs/en/api/beta/messages",
+          "read": "2026-12-19"
+        }
+      ],
+      "sdk": {
+        "name": "@anthropic-ai/sdk",
+        "version": "1.23.0",
+        "published": "2026-12-18",
+        "types": [
+          "ContentBlock",
+          "BetaContentBlock"
+        ]
+      },
+      "notes": "connector_text is not in the response unions; the PHP reference replays it in its fallback echo rules (ContentBlocks::forReplay()).",
+      "kinds": [
+        {
+          "kind": "text",
+          "class": "replayed",
+          "example": {
+            "type": "text",
+            "text": "a"
+          }
+        },
+        {
+          "kind": "thinking",
+          "class": "replayed",
+          "example": {
+            "type": "thinking",
+            "thinking": "t",
+            "signature": "s"
+          }
+        },
+        {
+          "kind": "redacted_thinking",
+          "class": "replayed",
+          "example": {
+            "type": "redacted_thinking",
+            "data": "d"
+          }
+        },
+        {
+          "kind": "tool_use",
+          "class": "replayed",
+          "when": "it is one of its turn's tool calls: the same id, name and input (keys in any order; an empty list input reads as {})",
+          "example": {
+            "type": "tool_use",
+            "id": "toolu_1",
+            "name": "lookup",
+            "input": {
+              "q": "a"
+            }
+          }
+        },
+        {
+          "kind": "server_tool_use",
+          "class": "provider_run_replayed",
+          "example": {
+            "type": "server_tool_use",
+            "id": "srvtoolu_1",
+            "name": "web_search",
+            "input": {
+              "query": "q"
+            }
+          }
+        },
+        {
+          "kind": "web_search_tool_result",
+          "class": "provider_run_replayed",
+          "example": {
+            "type": "web_search_tool_result",
+            "tool_use_id": "srvtoolu_1",
+            "content": []
+          }
+        },
+        {
+          "kind": "web_fetch_tool_result",
+          "class": "provider_run_replayed",
+          "example": {
+            "type": "web_fetch_tool_result",
+            "tool_use_id": "srvtoolu_1",
+            "content": {}
+          }
+        },
+        {
+          "kind": "advisor_tool_result",
+          "class": "provider_run_replayed",
+          "example": {
+            "type": "advisor_tool_result",
+            "tool_use_id": "srvtoolu_1",
+            "content": {}
+          }
+        },
+        {
+          "kind": "code_execution_tool_result",
+          "class": "provider_run_replayed",
+          "example": {
+            "type": "code_execution_tool_result",
+            "tool_use_id": "srvtoolu_1",
+            "content": {}
+          }
+        },
+        {
+          "kind": "bash_code_execution_tool_result",
+          "class": "provider_run_replayed",
+          "example": {
+            "type": "bash_code_execution_tool_result",
+            "tool_use_id": "srvtoolu_1",
+            "content": {}
+          }
+        },
+        {
+          "kind": "text_editor_code_execution_tool_result",
+          "class": "provider_run_replayed",
+          "example": {
+            "type": "text_editor_code_execution_tool_result",
+            "tool_use_id": "srvtoolu_1",
+            "content": {}
+          }
+        },
+        {
+          "kind": "tool_search_tool_result",
+          "class": "provider_run_replayed",
+          "example": {
+            "type": "tool_search_tool_result",
+            "tool_use_id": "srvtoolu_1",
+            "content": {}
+          }
+        },
+        {
+          "kind": "mcp_tool_use",
+          "class": "provider_run_replayed",
+          "example": {
+            "type": "mcp_tool_use",
+            "id": "mcptoolu_1",
+            "name": "lookup",
+            "server_name": "s",
+            "input": {}
+          }
+        },
+        {
+          "kind": "mcp_tool_result",
+          "class": "provider_run_replayed",
+          "example": {
+            "type": "mcp_tool_result",
+            "tool_use_id": "mcptoolu_1",
+            "is_error": false,
+            "content": []
+          }
+        },
+        {
+          "kind": "mcp_tool_listing",
+          "class": "provider_run_replayed",
+          "example": {
+            "type": "mcp_tool_listing",
+            "server_name": "s",
+            "tools": []
+          }
+        },
+        {
+          "kind": "container_upload",
+          "class": "replayed",
+          "example": {
+            "type": "container_upload",
+            "file_id": "file_1"
+          }
+        },
+        {
+          "kind": "compaction",
+          "class": "replayed",
+          "example": {
+            "type": "compaction",
+            "content": "c"
+          }
+        },
+        {
+          "kind": "fallback",
+          "class": "replayed",
+          "example": {
+            "type": "fallback"
+          }
+        },
+        {
+          "kind": "connector_text",
+          "class": "replayed",
+          "example": {
+            "type": "connector_text",
+            "text": "c"
+          }
+        },
+        {
+          "kind": "tool_result",
+          "class": "client_refused",
+          "example": {
+            "type": "tool_result",
+            "tool_use_id": "toolu_1",
+            "content": "r"
+          }
+        },
+        {
+          "kind": "image",
+          "class": "user_turn_only",
+          "example": {
+            "type": "image",
+            "source": {
+              "type": "url",
+              "url": "https://example.com/a.png"
+            }
+          }
+        },
+        {
+          "kind": "document",
+          "class": "user_turn_only",
+          "example": {
+            "type": "document",
+            "source": {
+              "type": "text",
+              "media_type": "text/plain",
+              "data": "d"
+            }
+          }
+        },
+        {
+          "kind": "search_result",
+          "class": "user_turn_only",
+          "example": {
+            "type": "search_result",
+            "source": "s",
+            "title": "t",
+            "content": []
+          }
+        }
+      ],
+      "unknown": {
+        "description": "A well-formed entry whose type is not listed in kinds is tool-shaped, and refused, when it or any object at any depth inside it (members of lists and objects, walked to every depth) has a key that folds (key_fold) to one of keys_any, or keys that fold to every member of one of keys_together, or a type member that is a string whose folded form (type_fold) contains one of type_stems, or (non_ascii_is_tool_shaped) a key, or a type member that is a string, holding a character outside printable_ascii. Otherwise it is replayed as stored. Folds are defined in folds.",
+        "decision": {
+          "tool_shaped": "unknown_refused",
+          "otherwise": "replayed"
+        },
+        "any_depth": true,
+        "key_fold": [
+          "ascii_lowercase"
+        ],
+        "keys_any": [
+          "tool_use_id"
+        ],
+        "keys_together": [
+          [
+            "id",
+            "name"
+          ],
+          [
+            "id",
+            "input"
+          ]
+        ],
+        "type_key_fold": [
+          "ascii_lowercase"
+        ],
+        "type_key": "type",
+        "type_fold": [
+          "ascii_lowercase",
+          "remove characters outside a-z and 0-9"
+        ],
+        "type_stems": [
+          "tooluse",
+          "toolresult",
+          "toolcall",
+          "functioncall"
+        ],
+        "non_ascii_is_tool_shaped": true
+      },
+      "malformed": {
+        "description": "An entry is malformed, and refused, when it is not an object, has no key named exactly type, has a type that is not a string, or has a type that does not match type_pattern (so a padded, capitalised, hyphenated or empty type is malformed). It is malformed too when one of its keys, or its type, holds a character outside printable_ascii; when two of its keys fold (key_fold) to one form; or when a key folds to one of structural_keys without being spelled so. Keys are the entry's own; keys inside its values are not. These rules apply to every entry of the field, whether or not it would be sent. Folds are defined in folds.",
+        "type_key": "type",
+        "type_pattern": "^[a-z][a-z0-9_]*$",
+        "key_fold": [
+          "ascii_lowercase"
+        ],
+        "structural_keys": [
+          "id",
+          "call_id",
+          "type",
+          "input",
+          "arguments",
+          "name",
+          "tool_use_id",
+          "content",
+          "output",
+          "role"
+        ],
+        "keys_and_type_printable_ascii": true,
+        "applies_to_every_entry": true
+      }
+    },
+    "openai_responses": {
+      "field": "output_items",
+      "sources": [
+        {
+          "url": "https://developers.openai.com/api/reference/resources/responses",
+          "read": "2026-12-19"
+        }
+      ],
+      "sdk": {
+        "name": "openai",
+        "version": "7.79.0",
+        "published": "2026-12-18",
+        "types": [
+          "ResponseOutputItem"
+        ]
+      },
+      "kinds": [
+        {
+          "kind": "message",
+          "class": "replayed",
+          "when": "its role, when present, is assistant",
+          "example": {
+            "type": "message",
+            "role": "assistant",
+            "content": [
+              {
+                "type": "output_text",
+                "text": "a"
+              }
+            ]
+          }
+        },
+        {
+          "kind": "message",
+          "class": "user_turn_only",
+          "when": "its role is present and is not assistant",
+          "example": {
+            "type": "message",
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "x"
+              }
+            ]
+          }
+        },
+        {
+          "kind": "reasoning",
+          "class": "replayed",
+          "example": {
+            "type": "reasoning",
+            "id": "rs_1",
+            "summary": []
+          }
+        },
+        {
+          "kind": "function_call",
+          "class": "replayed",
+          "when": "it holds one of its turn's tool calls",
+          "example": {
+            "type": "function_call",
+            "id": "fc_1",
+            "call_id": "call_1",
+            "name": "lookup",
+            "arguments": "{\"q\":\"a\"}"
+          }
+        },
+        {
+          "kind": "web_search_call",
+          "class": "provider_run_not_sent",
+          "example": {
+            "type": "web_search_call",
+            "id": "web_search_call_1"
+          }
+        },
+        {
+          "kind": "file_search_call",
+          "class": "provider_run_not_sent",
+          "example": {
+            "type": "file_search_call",
+            "id": "file_search_call_1"
+          }
+        },
+        {
+          "kind": "code_interpreter_call",
+          "class": "provider_run_not_sent",
+          "example": {
+            "type": "code_interpreter_call",
+            "id": "code_interpreter_call_1"
+          }
+        },
+        {
+          "kind": "image_generation_call",
+          "class": "provider_run_not_sent",
+          "example": {
+            "type": "image_generation_call",
+            "id": "image_generation_call_1"
+          }
+        },
+        {
+          "kind": "mcp_call",
+          "class": "provider_run_not_sent",
+          "example": {
+            "type": "mcp_call",
+            "id": "mcp_call_1"
+          }
+        },
+        {
+          "kind": "mcp_list_tools",
+          "class": "provider_run_not_sent",
+          "example": {
+            "type": "mcp_list_tools",
+            "id": "mcp_list_tools_1"
+          }
+        },
+        {
+          "kind": "mcp_approval_request",
+          "class": "provider_run_not_sent",
+          "example": {
+            "type": "mcp_approval_request",
+            "id": "mcp_approval_request_1"
+          }
+        },
+        {
+          "kind": "clock_call",
+          "class": "provider_run_not_sent",
+          "example": {
+            "type": "clock_call",
+            "id": "clock_call_1"
+          }
+        },
+        {
+          "kind": "clock_call_output",
+          "class": "provider_run_not_sent",
+          "example": {
+            "type": "clock_call_output",
+            "id": "clock_call_output_1"
+          }
+        },
+        {
+          "kind": "reasoning_deadline",
+          "class": "provider_run_not_sent",
+          "example": {
+            "type": "reasoning_deadline",
+            "id": "reasoning_deadline_1"
+          }
+        },
+        {
+          "kind": "current_time_reminder",
+          "class": "provider_run_not_sent",
+          "example": {
+            "type": "current_time_reminder",
+            "id": "current_time_reminder_1"
+          }
+        },
+        {
+          "kind": "additional_tools",
+          "class": "provider_run_not_sent",
+          "example": {
+            "type": "additional_tools",
+            "id": "additional_tools_1"
+          }
+        },
+        {
+          "kind": "compaction",
+          "class": "provider_run_not_sent",
+          "example": {
+            "type": "compaction",
+            "id": "compaction_1"
+          }
+        },
+        {
+          "kind": "program",
+          "class": "provider_run_not_sent",
+          "example": {
+            "type": "program",
+            "id": "program_1"
+          }
+        },
+        {
+          "kind": "program_output",
+          "class": "provider_run_not_sent",
+          "example": {
+            "type": "program_output",
+            "id": "program_output_1"
+          }
+        },
+        {
+          "kind": "tool_search_call",
+          "class": "provider_run_not_sent",
+          "when": "execution is server",
+          "example": {
+            "type": "tool_search_call",
+            "id": "tool_search_call_1",
+            "call_id": "tool_search_call_c1",
+            "execution": "server"
+          }
+        },
+        {
+          "kind": "tool_search_call",
+          "class": "client_refused",
+          "when": "execution is not server",
+          "example": {
+            "type": "tool_search_call",
+            "id": "tool_search_call_2",
+            "call_id": "tool_search_call_c2",
+            "execution": "client"
+          }
+        },
+        {
+          "kind": "tool_search_output",
+          "class": "provider_run_not_sent",
+          "when": "execution is server",
+          "example": {
+            "type": "tool_search_output",
+            "id": "tool_search_output_1",
+            "call_id": "tool_search_output_c1",
+            "execution": "server"
+          }
+        },
+        {
+          "kind": "tool_search_output",
+          "class": "client_refused",
+          "when": "execution is not server",
+          "example": {
+            "type": "tool_search_output",
+            "id": "tool_search_output_2",
+            "call_id": "tool_search_output_c2",
+            "execution": "client"
+          }
+        },
+        {
+          "kind": "video_metadata_call",
+          "class": "provider_run_not_sent",
+          "when": "execution is server",
+          "example": {
+            "type": "video_metadata_call",
+            "id": "video_metadata_call_1",
+            "call_id": "video_metadata_call_c1",
+            "execution": "server"
+          }
+        },
+        {
+          "kind": "video_metadata_call",
+          "class": "client_refused",
+          "when": "execution is not server",
+          "example": {
+            "type": "video_metadata_call",
+            "id": "video_metadata_call_2",
+            "call_id": "video_metadata_call_c2",
+            "execution": "client"
+          }
+        },
+        {
+          "kind": "video_metadata_call_output",
+          "class": "provider_run_not_sent",
+          "when": "execution is server",
+          "example": {
+            "type": "video_metadata_call_output",
+            "id": "video_metadata_call_output_1",
+            "call_id": "video_metadata_call_output_c1",
+            "execution": "server"
+          }
+        },
+        {
+          "kind": "video_metadata_call_output",
+          "class": "client_refused",
+          "when": "execution is not server",
+          "example": {
+            "type": "video_metadata_call_output",
+            "id": "video_metadata_call_output_2",
+            "call_id": "video_metadata_call_output_c2",
+            "execution": "client"
+          }
+        },
+        {
+          "kind": "video_read_call",
+          "class": "provider_run_not_sent",
+          "when": "execution is server",
+          "example": {
+            "type": "video_read_call",
+            "id": "video_read_call_1",
+            "call_id": "video_read_call_c1",
+            "execution": "server"
+          }
+        },
+        {
+          "kind": "video_read_call",
+          "class": "client_refused",
+          "when": "execution is not server",
+          "example": {
+            "type": "video_read_call",
+            "id": "video_read_call_2",
+            "call_id": "video_read_call_c2",
+            "execution": "client"
+          }
+        },
+        {
+          "kind": "video_read_call_output",
+          "class": "provider_run_not_sent",
+          "when": "execution is server",
+          "example": {
+            "type": "video_read_call_output",
+            "id": "video_read_call_output_1",
+            "call_id": "video_read_call_output_c1",
+            "execution": "server"
+          }
+        },
+        {
+          "kind": "video_read_call_output",
+          "class": "client_refused",
+          "when": "execution is not server",
+          "example": {
+            "type": "video_read_call_output",
+            "id": "video_read_call_output_2",
+            "call_id": "video_read_call_output_c2",
+            "execution": "client"
+          }
+        },
+        {
+          "kind": "shell_call",
+          "class": "provider_run_not_sent",
+          "when": "environment.type is container_reference and call_id is a non-empty string",
+          "example": {
+            "type": "shell_call",
+            "id": "sh_1",
+            "call_id": "shc_1",
+            "environment": {
+              "type": "container_reference",
+              "container_id": "cntr_1"
+            },
+            "action": {
+              "commands": [
+                "ls"
+              ]
+            }
+          }
+        },
+        {
+          "kind": "shell_call",
+          "class": "client_refused",
+          "when": "otherwise",
+          "example": {
+            "type": "shell_call",
+            "id": "sh_2",
+            "call_id": "shc_2",
+            "environment": {
+              "type": "local"
+            },
+            "action": {
+              "commands": [
+                "ls"
+              ]
+            }
+          }
+        },
+        {
+          "kind": "shell_call_output",
+          "class": "provider_run_not_sent",
+          "when": "a provider-run shell_call of the same call_id is in the same turn",
+          "with": [
+            {
+              "type": "shell_call",
+              "id": "sh_1",
+              "call_id": "shc_1",
+              "environment": {
+                "type": "container_reference",
+                "container_id": "cntr_1"
+              },
+              "action": {
+                "commands": [
+                  "ls"
+                ]
+              }
+            }
+          ],
+          "example": {
+            "type": "shell_call_output",
+            "id": "sho_1",
+            "call_id": "shc_1",
+            "output": []
+          }
+        },
+        {
+          "kind": "shell_call_output",
+          "class": "client_refused",
+          "when": "otherwise",
+          "example": {
+            "type": "shell_call_output",
+            "id": "sho_2",
+            "call_id": "shc_9",
+            "output": []
+          }
+        },
+        {
+          "kind": "function_call_output",
+          "class": "client_refused",
+          "example": {
+            "type": "function_call_output",
+            "id": "function_call_output_1",
+            "call_id": "function_call_output_c1"
+          }
+        },
+        {
+          "kind": "computer_call",
+          "class": "client_refused",
+          "example": {
+            "type": "computer_call",
+            "id": "computer_call_1",
+            "call_id": "computer_call_c1"
+          }
+        },
+        {
+          "kind": "computer_call_output",
+          "class": "client_refused",
+          "example": {
+            "type": "computer_call_output",
+            "id": "computer_call_output_1",
+            "call_id": "computer_call_output_c1"
+          }
+        },
+        {
+          "kind": "local_shell_call",
+          "class": "client_refused",
+          "example": {
+            "type": "local_shell_call",
+            "id": "local_shell_call_1",
+            "call_id": "local_shell_call_c1"
+          }
+        },
+        {
+          "kind": "local_shell_call_output",
+          "class": "client_refused",
+          "example": {
+            "type": "local_shell_call_output",
+            "id": "local_shell_call_output_1",
+            "call_id": "local_shell_call_output_c1"
+          }
+        },
+        {
+          "kind": "apply_patch_call",
+          "class": "client_refused",
+          "example": {
+            "type": "apply_patch_call",
+            "id": "apply_patch_call_1",
+            "call_id": "apply_patch_call_c1"
+          }
+        },
+        {
+          "kind": "apply_patch_call_output",
+          "class": "client_refused",
+          "example": {
+            "type": "apply_patch_call_output",
+            "id": "apply_patch_call_output_1",
+            "call_id": "apply_patch_call_output_c1"
+          }
+        },
+        {
+          "kind": "custom_tool_call",
+          "class": "client_refused",
+          "example": {
+            "type": "custom_tool_call",
+            "id": "custom_tool_call_1",
+            "call_id": "custom_tool_call_c1"
+          }
+        },
+        {
+          "kind": "custom_tool_call_output",
+          "class": "client_refused",
+          "example": {
+            "type": "custom_tool_call_output",
+            "id": "custom_tool_call_output_1",
+            "call_id": "custom_tool_call_output_c1"
+          }
+        },
+        {
+          "kind": "mcp_approval_response",
+          "class": "client_refused",
+          "example": {
+            "type": "mcp_approval_response",
+            "id": "mcp_approval_response_1",
+            "call_id": "mcp_approval_response_c1"
+          }
+        }
+      ],
+      "unknown": {
+        "description": "Closed list: a well-formed entry whose type is not exactly a listed kind, or whose listed kind has a when that it does not meet and no other entry of that kind it meets, is refused. No name pattern (such as *_call, *_output, *_response or *_request) is applied: every unknown kind is refused, whatever its shape.",
+        "decision": {
+          "any": "unknown_refused"
+        },
+        "patterns": []
+      },
+      "malformed": {
+        "description": "An entry is malformed, and refused, when it is not an object, has no key named exactly type, or has a type that is not a string. It is malformed too when one of its keys, or its type, holds a character outside printable_ascii; when two of its keys fold (key_fold) to one form; or when a key folds to one of structural_keys without being spelled so. Keys are the entry's own; keys inside its values are not. These rules apply to every entry of the field, whether or not it would be sent. A printable ASCII string type that is not exactly a listed kind (padded, capitalised, hyphenated, empty) is an unknown kind. Folds are defined in folds.",
+        "type_key": "type",
+        "key_fold": [
+          "ascii_lowercase"
+        ],
+        "structural_keys": [
+          "id",
+          "call_id",
+          "type",
+          "input",
+          "arguments",
+          "name",
+          "tool_use_id",
+          "content",
+          "output",
+          "role"
+        ],
+        "keys_and_type_printable_ascii": true,
+        "applies_to_every_entry": true
+      }
+    }
+  },
+  "vectors": [
+    {
+      "provider": "anthropic",
+      "item": {
+        "type": "later_note",
+        "text": "x",
+        "detail": {
+          "items": [
+            {
+              "label": "l",
+              "id": "n_1"
+            }
+          ]
+        }
+      },
+      "expected": "replayed"
+    },
+    {
+      "provider": "anthropic",
+      "item": {
+        "type": "later_block",
+        "data": "x"
+      },
+      "expected": "replayed"
+    },
+    {
+      "provider": "anthropic",
+      "item": {
+        "type": "later_citation_list",
+        "id": "cit_1",
+        "items": []
+      },
+      "expected": "replayed"
+    },
+    {
+      "provider": "anthropic",
+      "item": {
+        "type": "later_card",
+        "card": {
+          "name": "n",
+          "input": "i"
+        }
+      },
+      "expected": "replayed"
+    },
+    {
+      "provider": "anthropic",
+      "item": {
+        "type": "later_answer",
+        "tool_use_id": "toolu_1",
+        "content": "r"
+      },
+      "expected": "unknown_refused"
+    },
+    {
+      "provider": "anthropic",
+      "item": {
+        "type": "later_answer",
+        "Tool_Use_Id": "toolu_1",
+        "content": "r"
+      },
+      "expected": "malformed_refused"
+    },
+    {
+      "provider": "anthropic",
+      "item": {
+        "type": "later_invocation",
+        "id": "x_1",
+        "name": "lookup"
+      },
+      "expected": "unknown_refused"
+    },
+    {
+      "provider": "anthropic",
+      "item": {
+        "type": "later_invocation",
+        "id": "x_1",
+        "input": {
+          "q": "a"
+        }
+      },
+      "expected": "unknown_refused"
+    },
+    {
+      "provider": "anthropic",
+      "item": {
+        "type": "later_invocation",
+        "ID": "x_1",
+        "Name": "lookup"
+      },
+      "expected": "malformed_refused"
+    },
+    {
+      "provider": "anthropic",
+      "item": {
+        "type": "later_tooluse",
+        "data": "x"
+      },
+      "expected": "unknown_refused"
+    },
+    {
+      "provider": "anthropic",
+      "item": {
+        "type": "later_tool_result",
+        "data": "x"
+      },
+      "expected": "unknown_refused"
+    },
+    {
+      "provider": "anthropic",
+      "item": {
+        "type": "tool_call",
+        "name": "lookup",
+        "input": {
+          "q": "a"
+        }
+      },
+      "expected": "unknown_refused"
+    },
+    {
+      "provider": "anthropic",
+      "item": {
+        "type": "function_call",
+        "name": "lookup",
+        "arguments": "{}"
+      },
+      "expected": "unknown_refused"
+    },
+    {
+      "provider": "anthropic",
+      "item": {
+        "type": "later_toolcall",
+        "name": "lookup"
+      },
+      "expected": "unknown_refused"
+    },
+    {
+      "provider": "anthropic",
+      "item": {
+        "type": "later_wrapper",
+        "content": [
+          {
+            "type": "tool_use",
+            "id": "toolu_9",
+            "name": "lookup",
+            "input": {
+              "q": "x"
+            }
+          }
+        ]
+      },
+      "expected": "unknown_refused"
+    },
+    {
+      "provider": "anthropic",
+      "item": {
+        "type": "later_wrapper",
+        "content": [
+          {
+            "type": "tool_result",
+            "tool_use_id": "toolu_1",
+            "content": "r"
+          }
+        ]
+      },
+      "expected": "unknown_refused"
+    },
+    {
+      "provider": "anthropic",
+      "item": {
+        "type": "later_wrapper",
+        "a": {
+          "b": [
+            {
+              "c": [
+                {
+                  "id": "x_1",
+                  "name": "lookup"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "expected": "unknown_refused"
+    },
+    {
+      "provider": "anthropic",
+      "item": {
+        "type": "later_wrapper",
+        "content": [
+          {
+            "type": "server_tool_use",
+            "data": "x"
+          }
+        ]
+      },
+      "expected": "unknown_refused"
+    },
+    {
+      "provider": "anthropic",
+      "item": {
+        "type": "later_wrapper",
+        "content": [
+          {
+            "type": "function_call",
+            "name": "lookup"
+          }
+        ]
+      },
+      "expected": "unknown_refused"
+    },
+    {
+      "provider": "anthropic",
+      "item": {
+        "type": "later_wrapper",
+        "content": [
+          {
+            "type": "Function-Call"
+          }
+        ]
+      },
+      "expected": "unknown_refused"
+    },
+    {
+      "provider": "anthropic",
+      "item": "text",
+      "expected": "malformed_refused"
+    },
+    {
+      "provider": "anthropic",
+      "item": 7,
+      "expected": "malformed_refused"
+    },
+    {
+      "provider": "anthropic",
+      "item": null,
+      "expected": "malformed_refused"
+    },
+    {
+      "provider": "anthropic",
+      "item": [
+        {
+          "type": "text",
+          "text": "a"
+        }
+      ],
+      "expected": "malformed_refused"
+    },
+    {
+      "provider": "anthropic",
+      "item": {
+        "text": "a"
+      },
+      "expected": "malformed_refused"
+    },
+    {
+      "provider": "anthropic",
+      "item": {
+        "type": 7,
+        "text": "a"
+      },
+      "expected": "malformed_refused"
+    },
+    {
+      "provider": "anthropic",
+      "item": {
+        "type": null,
+        "text": "a"
+      },
+      "expected": "malformed_refused"
+    },
+    {
+      "provider": "anthropic",
+      "item": {
+        "type": " text",
+        "text": "a"
+      },
+      "expected": "malformed_refused"
+    },
+    {
+      "provider": "anthropic",
+      "item": {
+        "type": "text ",
+        "text": "a"
+      },
+      "expected": "malformed_refused"
+    },
+    {
+      "provider": "anthropic",
+      "item": {
+        "type": "Text",
+        "text": "a"
+      },
+      "expected": "malformed_refused"
+    },
+    {
+      "provider": "anthropic",
+      "item": {
+        "type": "later-block",
+        "data": "x"
+      },
+      "expected": "malformed_refused"
+    },
+    {
+      "provider": "anthropic",
+      "item": {
+        "type": "",
+        "data": "x"
+      },
+      "expected": "malformed_refused"
+    },
+    {
+      "provider": "anthropic",
+      "item": {
+        "Type": "text",
+        "text": "a"
+      },
+      "expected": "malformed_refused"
+    },
+    {
+      "provider": "anthropic",
+      "item": {
+        "type": "text",
+        "TYPE": "text",
+        "text": "a"
+      },
+      "expected": "malformed_refused"
+    },
+    {
+      "provider": "openai_responses",
+      "item": {
+        "type": "mystery_item",
+        "data": "x"
+      },
+      "expected": "unknown_refused"
+    },
+    {
+      "provider": "openai_responses",
+      "item": {
+        "type": "later_call",
+        "id": "x_1",
+        "call_id": "c_1"
+      },
+      "expected": "unknown_refused"
+    },
+    {
+      "provider": "openai_responses",
+      "item": {
+        "type": "later_output",
+        "call_id": "c_1",
+        "output": "o"
+      },
+      "expected": "unknown_refused"
+    },
+    {
+      "provider": "openai_responses",
+      "item": {
+        "type": "later_response",
+        "id": "x_1"
+      },
+      "expected": "unknown_refused"
+    },
+    {
+      "provider": "openai_responses",
+      "item": {
+        "type": "later_request",
+        "id": "x_1"
+      },
+      "expected": "unknown_refused"
+    },
+    {
+      "provider": "openai_responses",
+      "item": {
+        "type": "note",
+        "text": "x"
+      },
+      "expected": "unknown_refused"
+    },
+    {
+      "provider": "openai_responses",
+      "item": {
+        "type": " message",
+        "role": "assistant",
+        "content": []
+      },
+      "expected": "unknown_refused"
+    },
+    {
+      "provider": "openai_responses",
+      "item": {
+        "type": "Message",
+        "role": "assistant",
+        "content": []
+      },
+      "expected": "unknown_refused"
+    },
+    {
+      "provider": "openai_responses",
+      "item": {
+        "type": "",
+        "id": "x"
+      },
+      "expected": "unknown_refused"
+    },
+    {
+      "provider": "openai_responses",
+      "item": {
+        "type": "message",
+        "role": "user",
+        "content": [
+          {
+            "type": "input_text",
+            "text": "x"
+          }
+        ]
+      },
+      "expected": "user_turn_only"
+    },
+    {
+      "provider": "openai_responses",
+      "item": "message",
+      "expected": "malformed_refused"
+    },
+    {
+      "provider": "openai_responses",
+      "item": 7,
+      "expected": "malformed_refused"
+    },
+    {
+      "provider": "openai_responses",
+      "item": null,
+      "expected": "malformed_refused"
+    },
+    {
+      "provider": "openai_responses",
+      "item": {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "output_text",
+            "text": "a"
+          }
+        ]
+      },
+      "expected": "malformed_refused"
+    },
+    {
+      "provider": "openai_responses",
+      "item": {
+        "type": 7,
+        "id": "x"
+      },
+      "expected": "malformed_refused"
+    },
+    {
+      "provider": "openai_responses",
+      "item": {
+        "Type": "message",
+        "role": "assistant",
+        "content": []
+      },
+      "expected": "malformed_refused"
+    },
+    {
+      "provider": "anthropic",
+      "item": {
+        "type": "text",
+        "text": "a",
+        "ключ": "v"
+      },
+      "expected": "malformed_refused"
+    },
+    {
+      "provider": "anthropic",
+      "item": {
+        "type": "text",
+        "text": "a",
+        "café": "v"
+      },
+      "expected": "malformed_refused"
+    },
+    {
+      "provider": "anthropic",
+      "item": {
+        "type": "tëxt",
+        "text": "a"
+      },
+      "expected": "malformed_refused"
+    },
+    {
+      "provider": "anthropic",
+      "item": {
+        "type": "ｔｏｏｌ_ｕｓｅ",
+        "id": "toolu_1",
+        "name": "lookup",
+        "input": {}
+      },
+      "expected": "malformed_refused"
+    },
+    {
+      "provider": "anthropic",
+      "item": {
+        "type": "tоol_use",
+        "id": "toolu_1",
+        "name": "lookup",
+        "input": {}
+      },
+      "expected": "malformed_refused"
+    },
+    {
+      "provider": "anthropic",
+      "item": {
+        "type": "later_answer",
+        "tоol_use_id": "toolu_1",
+        "content": "r"
+      },
+      "expected": "malformed_refused"
+    },
+    {
+      "provider": "anthropic",
+      "item": {
+        "type": "later_answer",
+        "ｔｏｏｌ_ｕｓｅ_ｉｄ": "toolu_1",
+        "content": "r"
+      },
+      "expected": "malformed_refused"
+    },
+    {
+      "provider": "anthropic",
+      "item": {
+        "type": "text",
+        "text": "a",
+        "na\u0007me": "x"
+      },
+      "expected": "malformed_refused"
+    },
+    {
+      "provider": "anthropic",
+      "item": {
+        "type": "text",
+        "te\u0000xt": "a"
+      },
+      "expected": "malformed_refused"
+    },
+    {
+      "provider": "anthropic",
+      "item": {
+        "type": "text\t",
+        "text": "a"
+      },
+      "expected": "malformed_refused"
+    },
+    {
+      "provider": "anthropic",
+      "item": {
+        "type": "text",
+        "text": "a"
+      },
+      "expected": "malformed_refused"
+    },
+    {
+      "provider": "anthropic",
+      "item": {
+        "type": "text",
+        "text": "a",
+        "ID": "x"
+      },
+      "expected": "malformed_refused"
+    },
+    {
+      "provider": "anthropic",
+      "item": {
+        "type": "later_note",
+        "Content": "x"
+      },
+      "expected": "malformed_refused"
+    },
+    {
+      "provider": "anthropic",
+      "item": {
+        "type": "later_wrapper",
+        "content": [
+          {
+            "tоol_use_id": "toolu_1"
+          }
+        ]
+      },
+      "expected": "unknown_refused"
+    },
+    {
+      "provider": "anthropic",
+      "item": {
+        "type": "later_wrapper",
+        "content": [
+          {
+            "type": "ｔｏｏｌ_ｕｓｅ"
+          }
+        ]
+      },
+      "expected": "unknown_refused"
+    },
+    {
+      "provider": "anthropic",
+      "item": {
+        "type": "text",
+        "text": "héllo 日本 привет ｔｏｏｌ_ｕｓｅ"
+      },
+      "expected": "replayed"
+    },
+    {
+      "provider": "anthropic",
+      "item": {
+        "type": "tool_use",
+        "id": "toolu_n1",
+        "name": "búsqueda",
+        "input": {
+          "q": "日本",
+          "clé": "поиск"
+        }
+      },
+      "expected": "replayed"
+    },
+    {
+      "provider": "anthropic",
+      "item": {
+        "type": "thinking",
+        "thinking": "思考 tоol_use",
+        "signature": "s"
+      },
+      "expected": "replayed"
+    },
+    {
+      "provider": "openai_responses",
+      "item": {
+        "type": "message",
+        "role": "assistant",
+        "content": [
+          {
+            "type": "output_text",
+            "text": "a"
+          }
+        ],
+        "ключ": "v"
+      },
+      "expected": "malformed_refused"
+    },
+    {
+      "provider": "openai_responses",
+      "item": {
+        "type": "méssage",
+        "role": "assistant",
+        "content": []
+      },
+      "expected": "malformed_refused"
+    },
+    {
+      "provider": "openai_responses",
+      "item": {
+        "type": "ｆｕｎｃｔｉｏｎ_ｃａｌｌ",
+        "id": "fc_1",
+        "call_id": "call_1",
+        "name": "lookup",
+        "arguments": "{}"
+      },
+      "expected": "malformed_refused"
+    },
+    {
+      "provider": "openai_responses",
+      "item": {
+        "type": "function_call",
+        "id": "fc_1",
+        "cаll_id": "call_1",
+        "name": "lookup",
+        "arguments": "{}"
+      },
+      "expected": "malformed_refused"
+    },
+    {
+      "provider": "openai_responses",
+      "item": {
+        "type": "message",
+        "role": "assistant",
+        "content": [],
+        "ro\u0001le": "x"
+      },
+      "expected": "malformed_refused"
+    },
+    {
+      "provider": "openai_responses",
+      "item": {
+        "type": "message\u0000",
+        "role": "assistant",
+        "content": []
+      },
+      "expected": "malformed_refused"
+    },
+    {
+      "provider": "openai_responses",
+      "item": {
+        "type": "web_search_call",
+        "id": "ws_1",
+        "status": "completed",
+        "ID": "ws_2"
+      },
+      "expected": "malformed_refused"
+    },
+    {
+      "provider": "openai_responses",
+      "item": {
+        "type": "message",
+        "role": "assistant",
+        "content": [
+          {
+            "type": "output_text",
+            "text": "héllo 日本 ｆｕｎｃｔｉｏｎ_ｃａｌｌ"
+          }
+        ]
+      },
+      "expected": "replayed"
+    },
+    {
+      "provider": "openai_responses",
+      "item": {
+        "type": "function_call",
+        "id": "fc_n1",
+        "call_id": "call_n1",
+        "name": "búsqueda",
+        "arguments": "{\"q\":\"日本\",\"clé\":\"поиск\"}"
+      },
+      "expected": "replayed"
+    }
+  ],
+  "folds": {
+    "ascii_lowercase": "Each character A-Z (U+0041..U+005A) becomes a-z (U+0061..U+007A); every other character is unchanged. No Unicode normalisation or case mapping is applied.",
+    "remove characters outside a-z and 0-9": "After the folds before it, every character that is not a-z or 0-9 is removed."
+  },
+  "printable_ascii": {
+    "from": "U+0020",
+    "to": "U+007E"
+  }
+}

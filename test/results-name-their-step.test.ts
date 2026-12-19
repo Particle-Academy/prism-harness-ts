@@ -12,7 +12,7 @@ import {
   type LlmToolCall,
   type Session,
 } from '../src/index.js';
-import { ARGUMENTS_AS_SENT } from '../src/thread-rows.js';
+import { ARGUMENTS_AS_SENT, assistantRow } from '../src/thread-rows.js';
 
 // A call's result belongs to the step that asked for it, even when another
 // tool-call step was recorded while the call ran: the harness's result row
@@ -116,9 +116,17 @@ describe('a tool-call step recorded while an approved call runs', () => {
 
 describe('two identical gated calls in one step', () => {
   it('same id, tool and arguments: one outcome each, nothing runs, and a spent run writes nothing on later resumes', async () => {
-    const r = rig([{ id: 'c1', name: 'echo', arguments: { n: 1 } }, { id: 'c1', name: 'echo', arguments: { n: 1 } }], 1);
-    const parked = await r.agent.send(r.session, 'go');
-    await recordDecisions(r.session, parked.pendingApprovals.map((p) => ({ approvalId: p.id, approved: true })));
+    // Refused when received, so the step enters as rows a store already holds.
+    const r = rig([], 1);
+    const twin = { id: 'c1', name: 'echo', arguments: { n: 1 } };
+    await r.session.thread().record([
+      { type: 'user', content: 'go' },
+      { ...assistantRow('', [twin, twin], {}, [
+        { approval_id: 'apr_1', tool_call_id: 'c1', arguments_format: ARGUMENTS_AS_SENT },
+        { approval_id: 'apr_2', tool_call_id: 'c1', arguments_format: ARGUMENTS_AS_SENT },
+      ]), harness_tool_names: ['echo', 'free'] },
+    ]);
+    await recordDecisions(r.session, ['apr_1', 'apr_2'].map((approvalId) => ({ approvalId, approved: true })));
     await r.agent.send(r.session, '');
     const rows = (await r.session.thread().messages()).length;
     for (let i = 0; i < 3; i += 1) await r.agent.send(r.session, '');
