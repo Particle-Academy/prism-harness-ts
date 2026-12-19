@@ -208,6 +208,35 @@ describe('a response whose provider content names other calls than its tool call
   });
 });
 
+describe('a received item is checked against the call as it will be recorded', () => {
+  it('two calls with no result id whose items swap call ids: refused, nothing runs', async () => {
+    const r = rig([{ text: '', finishReason: 'tool_calls', toolCalls: [call('free', 'a', 1), call('free', 'b', 2)], additionalContent: { output_items: [
+      { type: 'function_call', id: 'a', call_id: 'b', name: 'free', arguments: '{"n":1}' },
+      { type: 'function_call', id: 'b', call_id: 'a', name: 'free', arguments: '{"n":2}' },
+    ] } }]);
+    expect(((await refusal(r.agent.send(r.session, 'Go'))) as HarnessError).code).toBe('unreplayable_stored_content');
+    expect(r.ran).toEqual([]);
+  });
+
+  it('control: items whose call ids are the ids of calls with no result id are received', async () => {
+    const r = rig([{ text: '', finishReason: 'tool_calls', toolCalls: [call('free', 'a', 1), call('free', 'b', 2)], additionalContent: { output_items: [
+      { type: 'function_call', id: 'a', call_id: 'a', name: 'free', arguments: '{"n":1}' },
+      { type: 'function_call', id: 'b', call_id: 'b', name: 'free', arguments: '{"n":2}' },
+    ] } }]);
+    expect((await r.agent.send(r.session, 'Go')).finishReason).toBe('stop');
+    expect(r.ran).toEqual(['free:1', 'free:2']);
+  });
+
+  it('a call whose arguments cannot be read, with an item carrying the same text: refused at receipt, nothing runs, the next send works', async () => {
+    const r = rig([{ text: '', finishReason: 'tool_calls', toolCalls: [{ id: 'f1', name: 'free', arguments: 'not json', resultId: 'c1' } as unknown as LlmToolCall], additionalContent: { output_items: [
+      { type: 'function_call', id: 'f1', call_id: 'c1', name: 'free', arguments: 'not json' },
+    ] } }]);
+    expect(((await refusal(r.agent.send(r.session, 'Go'))) as HarnessError).code).toBe('unreplayable_stored_content');
+    expect(r.ran).toEqual([]);
+    expect((await r.agent.send(r.session, 'Again?')).finishReason).toBe('stop');
+  });
+});
+
 describe('an item whose arguments the harness reads as none matches a call with none', () => {
   for (const [name, item, args] of [
     ['OpenAI function_call with arguments ""', { type: 'function_call', id: 'f1', call_id: 'c1', name: 'free', arguments: '' }, {}],

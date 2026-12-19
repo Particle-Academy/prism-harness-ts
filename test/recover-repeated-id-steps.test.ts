@@ -501,3 +501,64 @@ describe('recovery marks a stored step whose calls share a pairing key', () => {
     expect(r.bytes()).toBe(before);
   });
 });
+
+describe('a stored row of any other type carrying a recovery key is an ordinary row', () => {
+  for (const key of ['harness', 'unreplayable', 'recovery_denial']) {
+    it(`a user row carrying ${key} after a parked step still supersedes it: its approval is not pending and nothing runs`, async () => {
+      const r = rig(null);
+      await appendRaw(r, [{ type: 'user', content: 'a' }, assistant([{ id: 'old_1', q: 'old' }], [['apr_old', 'old_1']]), { type: 'user', content: 'moved on', [key]: key === 'harness' ? true : {} }], false);
+      const decision = await recordApproval(r.session, 'apr_old', true).then(() => null, (e: unknown) => (e as { code?: string }).code);
+      expect(decision).toBe('approval_not_pending');
+      await r.agent.send(r.session, '');
+      expect(r.ran).toEqual([]);
+    });
+  }
+
+  it('after recovery of a flagged step between them, the parked step stays superseded by that row, and approving it runs nothing', async () => {
+    const r = rig(null);
+    await appendRaw(r, [
+      { type: 'user', content: 'a' },
+      assistant([{ id: 'old_1', q: 'old' }], [['apr_old', 'old_1']]),
+      assistant([{ id: 'dup', q: '1' }, { id: 'dup', q: '2' }], []),
+      { type: 'user', content: 'moved on', harness: true },
+    ], false);
+    await r.agent.recoverRepeatedIdSteps(r.session);
+    await recordApproval(r.session, 'apr_old', true).catch(() => undefined);
+    await r.agent.send(r.session, '');
+    expect(r.ran).toEqual([]);
+  });
+});
+
+describe('an assistant row the harness wrote with no tool calls, whose stored content holds a tool item', () => {
+  const contents: [string, JsonObject][] = [
+    ['OpenAI function_call item', { output_items: [{ type: 'function_call', id: 'fc_x', call_id: 'call_x', name: 'lookup', arguments: '{"q":"x"}' }, { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'note' }] }] }],
+    ['Anthropic tool_use block', { content_blocks: [{ type: 'text', text: 'note' }, { type: 'tool_use', id: 'toolu_x', name: 'lookup', input: { q: 'x' } }] }],
+  ];
+  for (const [name, additional] of contents) {
+    it(`${name}: the send is refused before any request; recovery marks the row; afterwards the send works and carries none of it`, async () => {
+      const r = rig(null);
+      await appendRaw(r, [{ type: 'user', content: 'a' }, { type: 'assistant', content: 'note', tool_calls: [], tool_approval_requests: [], additional_content: additional }], true);
+      const refused = await r.agent.send(r.session, 'next').then(() => null, (e: unknown) => (e as { code?: string }).code);
+      expect(refused).toBe('unreplayable_stored_content');
+      expect(r.requests).toEqual([]);
+      const marked = await r.agent.recoverRepeatedIdSteps(r.session);
+      expect(marked).toEqual([{ session_key: r.session.key(), position: 2, call_ids: [] }]);
+      expect(((r.lines().at(-1)!.message as JsonObject).unreplayable as JsonObject).reason).toBe('stored_content_mismatch');
+      expect((await r.agent.send(r.session, 'again')).finishReason).toBe('stop');
+      const sent = JSON.stringify(r.requests.at(-1));
+      expect(sent).not.toContain('fc_x');
+      expect(sent).not.toContain('toolu_x');
+      expect(r.ran).toEqual([]);
+    });
+
+    it(`${name}, written by a host: the content is left out, the send works, and recovery marks nothing`, async () => {
+      const r = rig(null);
+      await appendRaw(r, [{ type: 'user', content: 'a' }, { type: 'assistant', content: 'note', tool_calls: [], tool_approval_requests: [], additional_content: additional }], false);
+      expect((await r.agent.send(r.session, 'next')).finishReason).toBe('stop');
+      const sent = JSON.stringify(r.requests.at(-1));
+      expect(sent).not.toContain('fc_x');
+      expect(sent).not.toContain('toolu_x');
+      expect(await r.agent.recoverRepeatedIdSteps(r.session, { dryRun: true })).toEqual([]);
+    });
+  }
+});
