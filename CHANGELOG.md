@@ -50,13 +50,15 @@ Security release on the 0.11 line. Nothing else from main is included.
   written. Rows the harness wrote before stay readable.
 - The file session store appends to a thread log, and repairs a cut-off last
   line, through one open handle of the file, and writes every byte of an
-  append or fails it. A skill file is read through the same handle its file
-  check is made on, opened without following a link in its last path
-  component where the platform supports it; the folders above it are
-  checked by path before it is opened. A skill file that cannot be opened as
+  append or fails it, leaving none of its lines. A skill file is read
+  through the same handle its file check is made on, opened without
+  following a link in its last path component where the platform supports
+  it. Its folders are checked by path before it is opened and again after:
+  on Linux the open file's own path must be the one checked; elsewhere the
+  path must still resolve to itself and name the file opened. A skill file that cannot be opened as
   a file is refused with `skill_path_refused`, and opening one never waits.
-- Matching a step's provider items to its calls costs in proportion to the
-  step, not to its square.
+- Matching a step's provider items to its calls, and pairing stored results
+  with their calls, cost in proportion to the step, not to its square.
 
 ### Added
 

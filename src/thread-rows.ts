@@ -500,7 +500,6 @@ export function answeringStep<T extends JsonObject | ToolResultRow>(row: T, posi
   return position === undefined ? row : { ...row, [ANSWERS_STEP_KEY]: { position } } as T;
 }
 
-/** The step position a harness result row names, if it names one. */
 /**
  * The step a stored row's mark says it answers, read as the outcome readers
  * read it: only on a row the harness recorded, only when it names an earlier
@@ -508,18 +507,39 @@ export function answeringStep<T extends JsonObject | ToolResultRow>(row: T, posi
  * has the id and tool name of a call of that step; otherwise none, and the
  * row answers its segment's step.
  */
-function trustedAnsweredStep(row: StoredRow, steps: ReadonlyMap<number, JsonObject>): number | undefined {
+function trustedAnsweredStep(row: StoredRow, steps: StepIdentities): number | undefined {
   if (row.harness !== true) return undefined;
   const named = answeredStep(row.message);
   if (named === undefined || named >= row.position) return undefined;
-  const step = steps.get(named);
-  if (step === undefined) return undefined;
-  const calls = list(step.tool_calls);
+  const identities = steps.of(named);
+  if (identities === undefined) return undefined;
   const entries = isReplacedStepRow(row.message) ? list(row.message.tool_results)
     : threadView([row.message]).filter((view) => view.type === 'tool_result').flatMap((view) => list(view.tool_results));
-  return entries.every((entry) => calls.some((call) => text(call.id) === text(entry.tool_call_id) && text(call.name) === text(entry.tool_name))) ? named : undefined;
+  return entries.every((entry) => identities.has(JSON.stringify([text(entry.tool_call_id), text(entry.tool_name)]))) ? named : undefined;
 }
 
+/** The tool-call steps read so far, by position, each with its calls' ids and names, built once per step when first asked. */
+class StepIdentities {
+  readonly #steps = new Map<number, JsonObject>();
+  readonly #identities = new Map<number, Set<string>>();
+
+  add(position: number, step: JsonObject): void {
+    this.#steps.set(position, step);
+  }
+
+  of(position: number): Set<string> | undefined {
+    const step = this.#steps.get(position);
+    if (step === undefined) return undefined;
+    let identities = this.#identities.get(position);
+    if (identities === undefined) {
+      identities = new Set(list(step.tool_calls).map((call) => JSON.stringify([text(call.id), text(call.name)])));
+      this.#identities.set(position, identities);
+    }
+    return identities;
+  }
+}
+
+/** The step position a harness result row names, if it names one. */
 function answeredStep(row: JsonObject): number | undefined {
   const mark = row[ANSWERS_STEP_KEY] ?? (isReplacedStepRow(row) ? row[REPLACED_STEP_KEY] : undefined);
   return isObject(mark) && typeof mark.position === 'number' ? mark.position : undefined;
@@ -942,6 +962,13 @@ export function resultOwners(messages: readonly StoredRow[]): Map<number, Set<nu
   const byPosition = new Map<number, number>();
   let segment = -1;
   const args = (value: JsonValue | undefined): string => canonicalJson(usableArguments(value) ?? {});
+  // Each step's calls indexed once, so a result finds its call without a scan.
+  const indexes = new Map<number, CallIndex>();
+  const indexOf = (step: number): CallIndex => {
+    let index = indexes.get(step);
+    if (index === undefined) { index = new CallIndex(list(messages[step]!.message.tool_calls), args); indexes.set(step, index); }
+    return index;
+  };
   for (const [index, { position, message: row, harness }] of messages.entries()) {
     if (isToolCallStep(row)) {
       segment = index;
@@ -966,23 +993,60 @@ export function resultOwners(messages: readonly StoredRow[]): Map<number, Set<nu
     const added = new Map<number, string[]>();
     for (const entry of entries) {
       const id = text(entry.tool_call_id), name = text(entry.tool_name), recorded = args(entry.args);
-      const target = step !== undefined && list(messages[step]!.message.tool_calls).some((call) => text(call.id) === id && text(call.name) === name) ? step : segment;
-      const calls = list(messages[target]!.message.tool_calls);
+      const target = step !== undefined && indexOf(step).has('identity', [id, name]) ? step : segment;
+      const index = indexOf(target);
       const mine = owned.get(target)!;
       const prints = seen.get(target)!;
       const print = canonicalJson([id, name, recorded, text(entry.result)]);
       if (prints.has(print)) continue;
-      added.set(target, [...(added.get(target) ?? []), print]);
-      const exact = (call: JsonObject): boolean => text(call.id) === id && text(call.name) === name && args(call.arguments) === recorded;
-      if (calls.some((call, at) => exact(call) && mine.has(at)) && !calls.some((call, at) => exact(call) && !mine.has(at))) continue;
-      let at = calls.findIndex((call, position) => exact(call) && !mine.has(position));
-      if (at === -1) at = calls.findIndex((call, position) => text(call.id) === id && text(call.name) === name && !mine.has(position));
-      if (at === -1) at = calls.findIndex((call, position) => text(call.id) === id && !mine.has(position));
+      const pending = added.get(target);
+      if (pending === undefined) added.set(target, [print]); else pending.push(print);
+      const exact = [id, name, recorded];
+      // A repeat of a call every exact match of which already has a result answers nothing new.
+      if (index.has('exact', exact) && index.firstFree('exact', exact, mine) === -1) continue;
+      let at = index.firstFree('exact', exact, mine);
+      if (at === -1) at = index.firstFree('identity', [id, name], mine);
+      if (at === -1) at = index.firstFree('id', [id], mine);
       if (at !== -1) mine.add(at);
     }
     for (const [target, prints] of added) for (const print of prints) seen.get(target)!.add(print);
   }
   return owned;
+}
+
+/**
+ * A step's calls by exact id, name and arguments; by id and name; and by id,
+ * each list in call order with a cursor past the calls already answered: the
+ * first call still without a result is found without scanning the step.
+ */
+class CallIndex {
+  readonly #lists = new Map<string, { places: number[]; at: number }>();
+
+  constructor(calls: readonly JsonObject[], args: (value: JsonValue | undefined) => string) {
+    calls.forEach((call, place) => {
+      const id = text(call.id), name = text(call.name);
+      for (const key of [CallIndex.key('exact', [id, name, args(call.arguments)]), CallIndex.key('identity', [id, name]), CallIndex.key('id', [id])]) {
+        const entry = this.#lists.get(key);
+        if (entry === undefined) this.#lists.set(key, { places: [place], at: 0 }); else entry.places.push(place);
+      }
+    });
+  }
+
+  static key(kind: 'exact' | 'identity' | 'id', fields: string[]): string {
+    return JSON.stringify([kind, ...fields]);
+  }
+
+  has(kind: 'exact' | 'identity' | 'id', fields: string[]): boolean {
+    return this.#lists.has(CallIndex.key(kind, fields));
+  }
+
+  /** The first call of the list with no result in `answered`, or -1. `answered` only grows. */
+  firstFree(kind: 'exact' | 'identity' | 'id', fields: string[], answered: ReadonlySet<number>): number {
+    const entry = this.#lists.get(CallIndex.key(kind, fields));
+    if (entry === undefined) return -1;
+    while (entry.at < entry.places.length && answered.has(entry.places[entry.at]!)) entry.at++;
+    return entry.at < entry.places.length ? entry.places[entry.at]! : -1;
+  }
 }
 
 /**
@@ -1190,11 +1254,11 @@ export function replayableRows<T extends StoredRow>(messages: readonly T[]): { r
   const { marked, honoured, ignored } = recoveryMarks(messages);
   if (marked.size === 0) return { rows: [...messages], marked, ignored };
   const rows: T[] = [];
-  const steps = new Map<number, JsonObject>();
+  const steps = new StepIdentities();
   let segment: number | null = null;
   for (const row of messages) {
     const { position, message } = row;
-    if (isToolCallStep(message)) { segment = position; steps.set(position, message); }
+    if (isToolCallStep(message)) { segment = position; steps.add(position, message); }
     else if (message.type !== 'tool_result') segment = null;
     if (honoured.has(position)) continue;
     if (message.type === 'assistant' && marked.has(position)) continue;
@@ -1394,11 +1458,11 @@ function askedPlaces(calls: readonly JsonObject[], requests: readonly JsonObject
  */
 function withoutSteps<T extends StoredRow>(rows: readonly T[], positions: ReadonlySet<number>): T[] {
   const kept: T[] = [];
-  const steps = new Map<number, JsonObject>();
+  const steps = new StepIdentities();
   let segment: number | null = null;
   for (const row of rows) {
     const { position, message } = row;
-    if (isToolCallStep(message)) { segment = position; steps.set(position, message); }
+    if (isToolCallStep(message)) { segment = position; steps.add(position, message); }
     else if (message.type !== 'tool_result') segment = null;
     if (message.type === 'assistant' && positions.has(position)) continue;
     if (message.type === 'tool_result') {

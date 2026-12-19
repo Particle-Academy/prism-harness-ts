@@ -150,7 +150,15 @@ export class FileSessionStore implements SessionStore, AppendLogStore {
       before = await repairTail(handle);
       beforeStat = await handle.stat();
       // At the end the repair left: the thread lock is held for the append.
-      if (data !== '') await writeAll(handle, Buffer.from(data, 'utf8'), before);
+      if (data !== '') {
+        try {
+          await writeAll(handle, Buffer.from(data, 'utf8'), before);
+        } catch (error) {
+          // A failed append leaves nothing of itself: the lines it wrote are cut.
+          await handle.truncate(before).catch(() => undefined);
+          throw error;
+        }
+      }
       await handle.sync();
       after = await handle.stat();
     } finally {
