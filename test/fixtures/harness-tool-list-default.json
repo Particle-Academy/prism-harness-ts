@@ -837,7 +837,7 @@
       "authorize": false,
       "wildcardMode": false,
       "since": "0.1.22",
-      "notes": "A real initial pause, fresh Session and resume are measured. Independent handler counts and offered names must pass before a native observation is recorded. PHP send/stream and port send/structured entrypoints retain their own native refusals. The PHP column is recorded against the reference after its step-limit change: a run's step limit now holds across approval pauses and resumes, so at max_steps 2 the resumed turn makes two requests where it made three. The port columns are unchanged; their fixtures run at max_steps 4.",
+      "notes": "A real initial pause, fresh Session and resume are measured. Independent handler counts and offered names must pass before a native observation is recorded. PHP send/stream and port send/structured entrypoints retain their own native refusals. The PHP column is recorded against the reference after its step-limit change: a run's step limit now holds across approval pauses and resumes, so at max_steps 2 the recording makes two requests where it made three (the resumed turn makes one where it made two). The port columns are unchanged; their fixtures run at max_steps 4.",
       "result": {
         "php": {
           "send": {
@@ -969,7 +969,7 @@
       "authorize": false,
       "wildcardMode": false,
       "since": "0.1.22",
-      "notes": "A real initial pause, fresh Session and resume are measured. Independent handler counts and offered names must pass before a native observation is recorded. PHP send/stream and port send/structured entrypoints retain their own native refusals. The PHP column is recorded against the reference after its step-limit change: a run's step limit now holds across approval pauses and resumes, so at max_steps 2 the resumed turn makes two requests where it made three. The port columns are unchanged; their fixtures run at max_steps 4.",
+      "notes": "A real initial pause, fresh Session and resume are measured. Independent handler counts and offered names must pass before a native observation is recorded. PHP send/stream and port send/structured entrypoints retain their own native refusals. The PHP column is recorded against the reference after its step-limit change: a run's step limit now holds across approval pauses and resumes, so at max_steps 2 the recording makes two requests where it made three (the resumed turn makes one where it made two). The port columns are unchanged; their fixtures run at max_steps 4.",
       "result": {
         "php": {
           "send": {
@@ -1100,7 +1100,7 @@
       "authorize": false,
       "wildcardMode": false,
       "since": "0.1.22",
-      "notes": "A real initial pause, fresh Session and resume are measured. Independent handler counts and offered names must pass before a native observation is recorded. PHP send/stream and port send/structured entrypoints retain their own native refusals. The PHP column is recorded against the reference after its step-limit change: a run's step limit now holds across approval pauses and resumes, so at max_steps 2 the resumed turn makes two requests where it made three. The port columns are unchanged; their fixtures run at max_steps 4.",
+      "notes": "A real initial pause, fresh Session and resume are measured. Independent handler counts and offered names must pass before a native observation is recorded. PHP send/stream and port send/structured entrypoints retain their own native refusals. The PHP column is recorded against the reference after its step-limit change: a run's step limit now holds across approval pauses and resumes, so at max_steps 2 the recording makes two requests where it made three (the resumed turn makes one where it made two). The port columns are unchanged; their fixtures run at max_steps 4.",
       "result": {
         "php": {
           "send": {
