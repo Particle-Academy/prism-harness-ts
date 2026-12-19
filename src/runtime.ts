@@ -763,7 +763,11 @@ export class AgentRuntime {
       if (repeatsCallIds((response.toolCalls ?? []).map((call) => ({ id: call.id, result_id: call.resultId ?? null })), [])) throw HarnessError.duplicateToolCallId();
       // A response whose provider content names other calls than its tool
       // calls could not be sent back as stored: refused here, the same way.
-      if (storedContentMismatch(assistantRow(response.text, response.toolCalls ?? [], response.additionalContent ?? {}))) throw HarnessError.unreplayableStoredContent();
+      // (Read as given: the calls are not copied, so arguments of any size cost nothing here.)
+      if (response.additionalContent !== undefined && storedContentMismatch({
+        tool_calls: (response.toolCalls ?? []).map((call) => ({ id: call.id, name: call.name, arguments: call.arguments, result_id: call.resultId ?? null })),
+        additional_content: response.additionalContent as JsonObject,
+      } as unknown as JsonObject)) throw HarnessError.unreplayableStoredContent();
 
       // A client can hand back arguments it could not parse. Such a call is
       // recorded with none, asks nobody and runs nothing: the model is told.
