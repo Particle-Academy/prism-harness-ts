@@ -98,11 +98,13 @@ describe('G-415: a host row\'s provider content is sent only when it is that row
     expect((error as { code?: string } | null)?.code).toBe('unreplayable_stored_content');
   });
 
-  it('A1 Anthropic: a host row WITH tool calls carrying another step\'s tool_use: the send is refused; after a fallback block the blocks are not judged and are dropped', async () => {
-    const error = await sendWith(hostRow('', { content_blocks: [toolUse('toolu_other')] }, [call('toolu_own')])).then(() => null, (e: unknown) => e);
-    expect((error as { code?: string } | null)?.code).toBe('unreplayable_stored_content');
-    const { sent } = await sendWith(hostRow('', { content_blocks: [{ type: 'fallback' }, toolUse('toolu_own'), toolUse('toolu_other')] }, [call('toolu_own')]));
-    expect(additional(sent)).toEqual({});
+  it('A1 Anthropic: a host row WITH tool calls carrying another step\'s tool_use: the send is refused, with or without a fallback block', async () => {
+    // Every tool_use block is judged, wherever it sits: a client built on
+    // prism-ts sends the blocks from the last fallback block on as stored.
+    for (const blocks of [[toolUse('toolu_other')], [{ type: 'fallback' }, toolUse('toolu_own'), toolUse('toolu_other')]]) {
+      const error = await sendWith(hostRow('', { content_blocks: blocks }, [call('toolu_own')])).then(() => null, (e: unknown) => e);
+      expect((error as { code?: string } | null)?.code).toBe('unreplayable_stored_content');
+    }
   });
 
   it('A2 Anthropic: a note whose copied text block is not its own text: content_blocks are dropped, so the note\'s text is what is sent (with and without a fallback block)', async () => {
@@ -121,7 +123,8 @@ describe('G-415: a host row\'s provider content is sent only when it is that row
   it('a host row whose provider content IS its own (same calls, same text, no reasoning) is sent as recorded, on both providers', async () => {
     const own = { output_items: [message('Looking.'), openaiCall('fc_1')], content_blocks: [{ type: 'text', text: 'Looking.' }, toolUse('fc_1')] };
     // OpenAI's text is the first part of the last output item: here the call, so empty.
-    const openai = await sendWith(hostRow('', { output_items: [message('Looking.'), openaiCall('fc_1')] }, [call('fc_1')]));
+    // The item's call id is its call's result id, as prism-ts stores the call.
+    const openai = await sendWith(hostRow('', { output_items: [message('Looking.'), openaiCall('fc_1')] }, [{ ...call('fc_1'), result_id: 'c_fc_1' }]));
     expect(additional(openai.sent).output_items).toEqual(own.output_items);
     const anthropic = await sendWith(hostRow('Looking.', { content_blocks: own.content_blocks }, [call('fc_1')]));
     expect(additional(anthropic.sent).content_blocks).toEqual(own.content_blocks);
@@ -132,7 +135,8 @@ describe('G-415: a host row\'s provider content is sent only when it is that row
       [{ type: 'reasoning', id: 'rs_copied', summary: [] }, message(NOTE)],
       [{ type: 'reasoning', id: 'rs_copied', summary: [{ type: 'summary_text', text: 'thought' }], encrypted_content: 'x' }, openaiCall('fc_1')],
     ]) {
-      const calls = items.some((item) => item.type === 'function_call') ? [call('fc_1')] : [];
+      // The calls match (the item's call id is the call's result id): only the reasoning drops the content.
+      const calls = items.some((item) => item.type === 'function_call') ? [{ ...call('fc_1'), result_id: 'c_fc_1' }] : [];
       const { sent, stored } = await sendWith(hostRow(calls.length > 0 ? '' : NOTE, { output_items: items, keep: 'me' }, calls));
       expect(additional(sent)).toEqual({ keep: 'me' });
       expect(additional(stored).output_items).toEqual(items);
@@ -223,7 +227,7 @@ describe('G-415: a host row\'s provider content is sent only when it is that row
   it('rows the harness writes from a provider response are sent byte for byte, even when their text and reasoning would not match', async () => {
     const returned = {
       output_items: [{ type: 'reasoning', id: 'rs_9', summary: [] }, openaiCall('call_1'), message('different text')],
-      content_blocks: [{ type: 'fallback' }, toolUse('toolu_9'), { type: 'text', text: 'other' }],
+      content_blocks: [{ type: 'fallback' }, toolUse('call_1'), { type: 'text', text: 'other' }],
       thinking: 'kept',
     };
     const r = rig([

@@ -277,7 +277,8 @@ A result names its call only by id, so a step whose tool calls share one
 cannot say which result belongs to which call. The harness checks each
 response its LlmClient returns, before running any tool; tools a client runs
 itself are outside the harness. A response whose calls repeat an id (the
-empty id is an id) or a non-null `resultId` is refused with `HarnessError`
+empty id is an id), a non-null `resultId`, or a pairing key (a call's
+`resultId`, or its id when it has none) is refused with `HarnessError`
 code `duplicate_tool_call_id`: no call of it runs, nothing of the step is
 stored, and the next send works.
 
@@ -295,7 +296,11 @@ whose approval requests repeat a tool call id or an approval id, or whose
 stored provider content names other calls than its own, by appending one row
 the harness writes. The step, its results and that row are never sent again
 and none of its calls runs; a call waiting on a person closes as not run, and
-its approval as a denial, with the code `recovered_unreplayable`. One
+its approval as a denial, with the code `recovered_unreplayable`; a call
+that may have run (a run started it, or it needed nobody) is answered as
+interrupted with the code `prior_run_unconfirmed`, and its approval is left
+as decided. A parked step that only such steps superseded has its calls
+without a result ended the same way, any other as replaced. One
 `step_marked_unreplayable` event is emitted per step. A second call marks
 nothing. A stored step whose provider content (OpenAI `output_items`,
 Anthropic `content_blocks`) names a call that is not one of its own is refused
@@ -304,10 +309,15 @@ response like that is refused the same way when it is received, before any
 of its calls runs or anything of it is stored. A tool item is one of the
 step's calls only when it has the call's id and tool name, the call's
 arguments where it carries any, and the call's call id where both carry one;
-each call stands for one item at most. Content that leaves calls out is the
-step's own. Provider text or reasoning a host writes into a row is not
-sent back as provider content, and a tool item copied onto a host row with no
-tool calls is never sent as a call.
+each call stands for one item at most, and every tool_use block is checked,
+wherever it sits. Content that leaves calls out is the step's own. Provider
+text or reasoning a host writes into a row is not sent back as provider
+content, and a tool item copied onto a host row with no tool calls is never
+sent as a call. A host row keeps its provider content only when every entry
+is an object of a kind checked against the row (OpenAI `message` and
+`function_call` items, Anthropic `text` and `tool_use` blocks) and its
+tool items are exactly its calls, with their arguments and result ids;
+otherwise the client gets the row without it.
 `Thread.record()` refuses a row carrying `unreplayable`,
 `recovery_denial` or `harness` (`reserved_row_key`).
 

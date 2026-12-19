@@ -105,7 +105,9 @@ export class Thread {
       if (!isJsonObject(message)) continue;
       const reserved = origin === RECOVERY_RECORDING ? undefined : RECOVERY_ONLY_KEYS.find((key) => Object.hasOwn(message, key));
       if (reserved !== undefined) throw HarnessError.reservedRowKey(reserved);
-      if (origin === undefined && Object.hasOwn(message, 'harness')) throw HarnessError.reservedRowKey('harness');
+      // Any origin but the harness's own writers is a public write, whatever
+      // an untyped caller passes.
+      if (origin !== HARNESS_RECORDING && origin !== RECOVERY_RECORDING && Object.hasOwn(message, 'harness')) throw HarnessError.reservedRowKey('harness');
     }
     if (messages.length === 0) return [];
     const harness = origin === HARNESS_RECORDING || origin === RECOVERY_RECORDING;

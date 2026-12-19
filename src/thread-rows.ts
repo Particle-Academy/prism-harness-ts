@@ -437,8 +437,10 @@ export const REPEATED_CALL_ID_RESULT = 'Tool call was not run because another ca
 /**
  * Whether one assistant step repeats a tool call id, among its calls (an
  * empty id is an id like any other), a non-null result id among its calls
- * (the id a provider pairs results by), or a tool call id among its
- * approval requests, or
+ * (the id a provider pairs results by), a pairing key among its calls (a
+ * call's result id, or its id when it has none: one call's result id equal to
+ * another's id leaves them one result between them), or a tool call id among
+ * its approval requests, or
  * whose approval requests repeat an APPROVAL id. A decision reaches a call
  * through the approval id and the call id its request names, so such a step
  * cannot say which call a decision belongs to (G-392, G-397).
@@ -448,10 +450,12 @@ export const REPEATED_CALL_ID_RESULT = 'Tool call was not run because another ca
 export function repeatsCallIds(calls: readonly JsonObject[], requests: readonly JsonObject[]): boolean {
   const ids = calls.map((call) => text(call.id));
   const resultIds = calls.flatMap((call) => (typeof call.result_id === 'string' ? [call.result_id] : []));
+  const keys = calls.map((call) => (typeof call.result_id === 'string' ? call.result_id : text(call.id)));
   const asked = requests.map((request) => text(request.tool_call_id));
   const approvals = requests.map((request) => text(request.approval_id));
 
-  return new Set(ids).size !== ids.length || new Set(resultIds).size !== resultIds.length || new Set(asked).size !== asked.length || new Set(approvals).size !== approvals.length;
+  return new Set(ids).size !== ids.length || new Set(resultIds).size !== resultIds.length || new Set(keys).size !== keys.length
+    || new Set(asked).size !== asked.length || new Set(approvals).size !== approvals.length;
 }
 
 /**
@@ -636,8 +640,12 @@ export function replayRows(messages: readonly StoredRow[]): JsonObject[] {
  * no result, replace the row's own text, or send a reasoning item twice.
  *
  * So an assistant row a host recorded (not the harness) keeps its provider
- * content ONLY when it is that row's own: its tool items are the row's tool
- * calls exactly (id and name, as a multiset), its text is the row's content,
+ * content ONLY when it is that row's own: every entry is an object of a kind
+ * that can be checked against the row (OpenAI Responses: message and
+ * function_call items; Anthropic: text and tool_use blocks), its tool items
+ * are the row's tool calls exactly (each item one call, by id, name and
+ * arguments, and an item's call id the call's result id), its text is the
+ * row's content,
  * read as prism-ts reads it, its content_blocks hold no 'fallback' block
  * (prism-ts sends a different set of blocks from one on), and it carries no
  * reasoning (OpenAI reasoning
@@ -672,20 +680,24 @@ function withoutCallReasoning(row: JsonObject): JsonObject {
 function withoutForeignContent(row: JsonObject): JsonObject {
   if (!isObject(row.additional_content)) return row;
   const additional = row.additional_content;
-  const own = callPrints(list(row.tool_calls).map((call) => [text(call.id), text(call.name)]));
+  const calls = list(row.tool_calls);
   const content = typeof row.content === 'string' ? row.content : '';
   const outputItems = additional.output_items;
   const contentBlocks = additional.content_blocks;
+  // Every entry an object of a kind checked here; anything else (untyped,
+  // unknown, a server or hosted tool, a result in an assistant turn) cannot be
+  // checked against the row, so none of the content is the host's own.
+  const only = (entries: JsonValue[], kinds: readonly string[]): boolean => entries.every((entry) => isObject(entry) && typeof entry.type === 'string' && kinds.includes(entry.type));
   const openaiOwn = !Array.isArray(outputItems) || (
-    !outputItems.some((item) => isObject(item) && item.type === 'function_call_output')
-    && callPrints(outputItems.filter(isObject).filter((item) => item.type === 'function_call').map((item) => [text(item.id), text(item.name)])) === own
+    only(outputItems, ['message', 'function_call', 'reasoning'])
+    && itemsAreCalls(outputItems.filter(isObject).filter((item) => item.type === 'function_call'), calls, 'arguments', true)
     && openaiText(outputItems) === content);
   // A fallback block changes which blocks prism-ts sends (from the last one
   // on, every block; before it, no tool_use), so blocks that hold one are not
   // judged: they are never the host's own content to send.
   const anthropicOwn = !Array.isArray(contentBlocks) || (
-    !contentBlocks.some((block) => isObject(block) && block.type === 'fallback')
-    && callPrints(contentBlocks.filter(isObject).filter((block) => block.type === 'tool_use').map((block) => [text(block.id), text(block.name)])) === own
+    only(contentBlocks, ['text', 'tool_use', 'thinking', 'redacted_thinking'])
+    && itemsAreCalls(contentBlocks.filter(isObject).filter((block) => block.type === 'tool_use'), calls, 'input', true)
     && contentBlocks.filter(isObject).filter((block) => block.type === 'text').map((block) => (typeof block.text === 'string' ? block.text : '')).join('') === content);
   // Reasoning cannot be checked against the row, so a host row carrying any
   // is never the host's own content to send.
@@ -704,9 +716,35 @@ const REASONING_KEYS = ['thinking', 'thinking_signature', 'thinking_blocks'] as 
 /** What a prism client replays from an assistant row as given: left out together (G-415). */
 const PROVIDER_CONTENT_KEYS = ['output_items', 'content_blocks', ...REASONING_KEYS] as const;
 
-/** A multiset of (id, name) pairs, as one comparable string. */
-function callPrints(pairs: [string, string][]): string {
-  return pairs.map(([id, name]) => `${id.length}:${id}${name.length}:${name}`).sort().join('|');
+/**
+ * Whether every tool item is one of `calls`, each call standing for one item
+ * at most: the same id and name, the same arguments where the item carries
+ * them (both read as the harness reads arguments, compared canonically), and
+ * the same call id where the item carries one. With `exact`, the items must
+ * also be ALL the calls, and an item's call id must be its call's result id
+ * even when the call has none; otherwise a call id is compared only when the
+ * call has a result id too.
+ */
+function itemsAreCalls(items: readonly JsonObject[], calls: readonly JsonObject[], argumentsKey: 'arguments' | 'input', exact: boolean): boolean {
+  if (exact && items.length !== calls.length) return false;
+  const used = new Set<number>();
+  return items.every((item) => {
+    const at = calls.findIndex((call, place) => !used.has(place)
+      && text(call.id) === text(item.id) && text(call.name) === text(item.name)
+      && (!Object.hasOwn(item, argumentsKey) || sameArguments(item[argumentsKey], call.arguments))
+      && (typeof item.call_id !== 'string' || (exact ? item.call_id === call.result_id : typeof call.result_id !== 'string' || item.call_id === call.result_id)));
+    if (at === -1) return false;
+    used.add(at);
+    return true;
+  });
+}
+
+/** Whether two arguments values are the same arguments, read as the harness reads them; two it cannot read are the same only when equal as given. */
+function sameArguments(left: JsonValue | undefined, right: JsonValue | undefined): boolean {
+  const a = usableArguments(left);
+  const b = usableArguments(right);
+  if (a === null || b === null) return a === b && canonicalJson(left ?? null) === canonicalJson(right ?? null);
+  return canonicalJson(a) === canonicalJson(b);
 }
 
 /** An OpenAI reply's text as prism-ts reads it: the first content part of the last output item. */
@@ -1019,42 +1057,19 @@ export function unreplayableReason(row: JsonObject): UnreplayableReason | null {
  * comparison) and the same call id where both carry one, each call standing
  * for one item at most. Content that leaves
  * calls out is the row's own: prism-ts stores it without its tool items and
- * rebuilds them from the calls. Blocks that hold a fallback block are not
- * judged, as prism-ts does not send them as stored.
+ * rebuilds them from the calls. Every tool_use block is judged, wherever it
+ * sits: a client built on prism-ts sends the blocks from the last fallback
+ * block on as stored. Arguments are read as the harness reads a call's.
  *
  * @internal
  */
 export function storedContentMismatch(row: JsonObject): boolean {
   if (!isObject(row.additional_content)) return false;
   const calls = list(row.tool_calls);
-  const args = (value: JsonValue | undefined): string | null => {
-    let parsed: JsonValue | undefined = value;
-    if (typeof value === 'string') {
-      try { parsed = JSON.parse(value) as JsonValue; } catch { return null; }
-    }
-    const usable = usableArguments(parsed);
-    return usable === null ? null : canonicalJson(usable);
-  };
-  // Each item must BE a call of the row not yet stood for: the same id and
-  // name, the same arguments where it carries them (canonical comparison),
-  // and the same call id where both carry one.
-  const names = (items: JsonObject[], argumentsKey: 'arguments' | 'input'): boolean => {
-    const used = new Set<number>();
-    return items.some((item) => {
-      const at = calls.findIndex((call, place) => !used.has(place)
-        && text(call.id) === text(item.id) && text(call.name) === text(item.name)
-        && (!Object.hasOwn(item, argumentsKey) || (args(item[argumentsKey]) !== null && args(item[argumentsKey]) === canonicalJson(usableArguments(call.arguments) ?? {})))
-        && (typeof item.call_id !== 'string' || typeof call.result_id !== 'string' || item.call_id === call.result_id));
-      if (at === -1) return true;
-      used.add(at);
-      return false;
-    });
-  };
   const items = row.additional_content.output_items;
   const blocks = row.additional_content.content_blocks;
-  if (Array.isArray(items) && names(items.filter(isObject).filter((item) => item.type === 'function_call'), 'arguments')) return true;
-  return Array.isArray(blocks) && !blocks.some((block) => isObject(block) && block.type === 'fallback')
-    && names(blocks.filter(isObject).filter((block) => block.type === 'tool_use'), 'input');
+  if (Array.isArray(items) && !itemsAreCalls(items.filter(isObject).filter((item) => item.type === 'function_call'), calls, 'arguments', false)) return true;
+  return Array.isArray(blocks) && !itemsAreCalls(blocks.filter(isObject).filter((block) => block.type === 'tool_use'), calls, 'input', false);
 }
 
 /** Whether a stored row is (or claims to be) a recovery row: never replayed as a result. @internal */
@@ -1166,6 +1181,7 @@ export function recoveryPlan(messages: readonly StoredRow[], recoveredAt: string
   const { marked } = recoveryMarks(messages);
   const owners = resultOwners(messages);
   const plans: RecoveryPlan[] = [];
+  const olderRows = endedOlderStepRows(messages, owners);
   for (const [index, { position, message }] of messages.entries()) {
     const reason = unreplayableReason(message);
     if (reason === null || marked.has(position)) continue;
@@ -1186,16 +1202,11 @@ export function recoveryPlan(messages: readonly StoredRow[], recoveredAt: string
     const responses = requests.filter((request) => openIds.has(text(request.tool_call_id)) && !startedApprovals.has(text(request.approval_id))
       && !denied.has(text(request.approval_id)) && denied.add(text(request.approval_id)));
     const REASON = RECOVERED_REASONS[reason];
-    // An older step this one alone superseded would read as pending again
-    // once this step is left out: its open calls get the replaced denial.
-    const without = messages.filter((_row, at) => at !== index);
-    const older = messages.flatMap((row, at) => (at < index && isToolCallStep(row.message) && supersededAt(messages, at) === index
-      && supersededAt(without, at) === -1 ? [row.position] : []));
-    const olderRows = older.length === 0 ? [] : replacedStepRows(replacedStepCalls(messages, () => false).filter((step) => older.includes(step.position)));
     plans.push({
       position,
       callIds: calls.map((call) => (typeof call.result_id === 'string' ? call.result_id : text(call.id))),
-      rows: [...olderRows, {
+      // The older step's row goes before the first recovery row written.
+      rows: [...(plans.length === 0 ? olderRows : []), {
         type: 'tool_result',
         tool_results: unanswered.map(({ call, at }) => ({
           ...toolResultEntry({ id: text(call.id), name: text(call.name), arguments: usableArguments(call.arguments) ?? {}, resultId: typeof call.result_id === 'string' ? call.result_id : null },
@@ -1214,8 +1225,47 @@ export function recoveryPlan(messages: readonly StoredRow[], recoveredAt: string
 }
 
 /**
+ * The row ending the parked step that only flagged steps superseded, or none.
+ *
+ * The flagged steps (every step the checks flag, marked already or not) are
+ * left out of everything once recovery has run. A step that asked for
+ * approval, that a flagged step superseded, and that nothing else supersedes
+ * once every flagged step is left out, would read as pending again: its
+ * approvals could be decided and its calls run. So each of its calls without
+ * a result is ended, in one row marked with the step it answers: a call that
+ * may have run (a started row names it, or no approval request names it)
+ * reads interrupted with prior_run_unconfirmed, and any other reads replaced.
+ * Written once: afterwards every call of it has a result.
+ */
+function endedOlderStepRows(messages: readonly StoredRow[], owners: Map<number, Set<number>>): JsonObject[] {
+  const flagged = new Set(messages.flatMap(({ message }, at) => (unreplayableReason(message) === null ? [] : [at])));
+  if (flagged.size === 0) return [];
+  const without = messages.filter((_row, at) => !flagged.has(at));
+  return messages.flatMap((row, at) => {
+    const step = row.message;
+    if (flagged.has(at) || !isToolCallStep(step) || list(step.tool_approval_requests).length === 0) return [];
+    if (!flagged.has(supersededAt(messages, at)) || supersededAt(without, without.indexOf(row)) !== -1) return [];
+    const done = owners.get(at) ?? new Set<number>();
+    const started = startedCalls(messages, at);
+    const asked = new Set(list(step.tool_approval_requests).map((request) => text(request.tool_call_id)));
+    const open = list(step.tool_calls).map((call, place) => ({ call, place })).filter(({ place }) => !done.has(place));
+    if (open.length === 0) return [];
+    return [{
+      ...toolResultRow(open.map(({ call, place }) => {
+        const entry = toolResultEntry({
+          id: text(call.id), name: text(call.name), arguments: usableArguments(call.arguments) ?? {},
+          resultId: typeof call.result_id === 'string' ? call.result_id : null,
+        }, started.has(place) || !asked.has(text(call.id)) ? INTERRUPTED_RESULT : REPLACED_STEP_RESULT);
+        return started.has(place) || !asked.has(text(call.id)) ? { ...entry, code: PRIOR_RUN_UNCONFIRMED_CODE } as ToolResultEntry : entry;
+      })),
+      [REPLACED_STEP_KEY]: { position: row.position },
+    } as JsonObject];
+  });
+}
+
+/**
  * The rows answering replaced steps' open calls, each with the replaced
- * denial, one row per step, marked with the step it answers (G-397).
+ * denial, one row per step, marked with the step it answers.
  *
  * @internal
  */

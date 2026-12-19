@@ -7,28 +7,45 @@ Security release on the 0.11 line. Nothing else from main is included.
 ### Changed
 
 - A model response whose tool calls repeat an id within the step (an id, the
-  empty id included, or a non-null `resultId`) is refused when it is
-  received, with `HarnessError` code `duplicate_tool_call_id`. A result names
-  its call only by id, so such a step cannot say which result belongs to which
+  empty id included, a non-null `resultId`, or a pairing key: a call's
+  `resultId`, or its id when it has none) is refused when it is received,
+  with `HarnessError` code `duplicate_tool_call_id`. A result names its call
+  only by that key, so such a step cannot say which result belongs to which
   call. The harness checks each response its LlmClient returns, before running
   any tool; tools a client runs itself are outside the harness. No call of the
   step runs, gated or not, nothing of the step is stored, and the session's
   next send works. Earlier steps of the same turn are kept.
 - A stored step whose provider content does not match its calls is refused
   instead of being sent or silently trimmed; recoverRepeatedIdSteps clears it.
-  The send is refused with code `unreplayable_stored_content` before anything
-  is resolved, recorded or sent. This changes what a 0.11.3 thread sends.
+  The send is refused with code `unreplayable_stored_content` before any
+  tool call is resolved and before anything is stored or sent; the run's
+  start is still reported. This changes what a 0.11.3 thread sends.
   A model response like that (provider content naming a call that is not one
   of its tool calls) is refused the same way when it is received: no call of
   it runs and nothing of it is stored. A tool item is one of the calls only
   with the call's id and tool name, its arguments where the item carries them
-  and its call id where both carry one, each call standing for one item at
-  most. Content that leaves calls out, as
-  prism-ts stores it, is the step's own and is sent as before.
+  (read as the harness reads a call's arguments) and its call id where both
+  carry one, each call standing for one item at most. Every tool_use block is
+  checked, wherever it sits among the blocks. Content that leaves calls out,
+  as prism-ts stores it, is the step's own and is sent as before.
+- An assistant row a host records keeps its provider content only when all of
+  it can be checked against the row: every entry an object of a kind the
+  harness checks (OpenAI Responses `message` and `function_call` items,
+  Anthropic `text` and `tool_use` blocks), its tool items exactly the row's
+  calls, with their arguments, and an item's call id its call's `result_id`.
+  Otherwise the client is given the row without it, built from `content` and
+  `tool_calls`. Rows the harness writes are sent as stored.
+- A stored step whose calls repeat a result id or a pairing key now approves
+  nothing when it is resumed, as a step whose calls repeat an id already did;
+  its gated calls stay open until it is recovered.
 - A thread row recorded through `Thread.record()` may not carry the keys
-  `unreplayable`, `recovery_denial` or `harness`: such a write is refused
-  with code `reserved_row_key` and nothing is written. Rows the harness wrote
-  before stay readable.
+  `unreplayable`, `recovery_denial` or `harness`, whatever else is passed:
+  such a write is refused with code `reserved_row_key` and nothing is
+  written. Rows the harness wrote before stay readable.
+- The file session store appends to a thread log, and repairs a cut-off last
+  line, through one open handle of the file, and a skill file is checked and
+  read through one open handle: neither reads a path again between checking a
+  file and using it.
 
 ### Added
 
@@ -42,9 +59,13 @@ Security release on the 0.11 line. Nothing else from main is included.
   it and that row are left out of every request, and none of its calls runs.
   A call of it that was waiting on a person closes as not run and its
   approval request as a denial, each carrying the code
-  `recovered_unreplayable`. A decision sent for one afterwards is refused
-  with `approval_not_pending`. An older parked step only that step superseded
-  gets the replaced denial. It returns `[{ session_key, position, call_ids }]`
+  `recovered_unreplayable`. A call of it that may have run (a run started
+  it, or it needed nobody) is answered as interrupted with the code
+  `prior_run_unconfirmed`, and its approval is left as decided. A decision
+  sent for one afterwards is refused with `approval_not_pending`. A parked
+  step that only such steps superseded has every call without a result
+  ended in one row: a call that may have run as interrupted with
+  `prior_run_unconfirmed`, any other as replaced. It returns `[{ session_key, position, call_ids }]`
   and emits one `step_marked_unreplayable` event per step. A row claiming to
   be a recovery row that the harness did not write for a flagged step is
   never trusted or sent, and emits `recovery_row_ignored`. It is never run

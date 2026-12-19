@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdtemp, open, readFile, readdir, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import { mkdtemp, open, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -89,9 +89,15 @@ describe('streamed file session logs', () => {
     expect(Buffer.byteLength(first)).toBe(Buffer.byteLength(second));
     await writeFile(file, first);
     expect(await store.logLength('large')).toBe(1);
-    const before = await stat(file);
-    await writeFile(file, second);
-    await utimes(file, before.atime, new Date(before.mtimeMs + 2000));
+    // Replaced in place through one handle: the times read are the file's.
+    const handle = await open(file, 'r+');
+    try {
+      const before = await handle.stat();
+      await handle.write(second, 0, 'utf8');
+      await handle.utimes(before.atime, new Date(before.mtimeMs + 2000));
+    } finally {
+      await handle.close();
+    }
     expect(await store.logLength('large')).toBe(2);
     expect(await new FileSessionStore(directory).logLength('large')).toBe(2);
   });

@@ -1,4 +1,4 @@
-import { readFileSync, realpathSync, statSync } from 'node:fs';
+import { closeSync, constants, fstatSync, openSync, readFileSync, realpathSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 import { HarnessError } from './errors.js';
 
@@ -78,10 +78,29 @@ export class SkillRegistry {
 
     // The check the lexical ones cannot make: a symlink inside the skill that
     // points out of it is lexically innocent and resolves elsewhere.
-    if (!file.startsWith(skillRoot + sep) || !statSync(file).isFile()) {
+    if (!file.startsWith(skillRoot + sep)) {
       throw HarnessError.skillPathRefused(`[${name}/${relative}] resolves outside the skill`);
     }
 
-    return readFileSync(file, 'utf8');
+    // Opened once, and the opened file is what is checked and read: the path
+    // is never looked at again, so it cannot be swapped between the two. The
+    // resolved path holds no link, so a link put in its place is not followed
+    // where the platform can refuse one.
+    let fd: number;
+    try {
+      fd = openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    } catch {
+      // It resolved, so it exists: what cannot be opened as a file (a
+      // directory, on some platforms) is refused as before.
+      throw HarnessError.skillPathRefused(`[${name}/${relative}] resolves outside the skill`);
+    }
+    try {
+      if (!fstatSync(fd).isFile()) {
+        throw HarnessError.skillPathRefused(`[${name}/${relative}] resolves outside the skill`);
+      }
+      return readFileSync(fd, 'utf8');
+    } finally {
+      closeSync(fd);
+    }
   }
 }
