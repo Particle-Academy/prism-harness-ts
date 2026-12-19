@@ -59,6 +59,29 @@ Security release on the 0.11 line. Nothing else from main is included.
   a file is refused with `skill_path_refused`, and opening one never waits.
 - Matching a step's provider items to its calls, and pairing stored results
   with their calls, cost in proportion to the step, not to its square.
+- Every entry of a step's stored provider content is classified by the shared
+  classification of stored provider content, `stored-item-kinds.json`,
+  shipped in the package and read only when its bytes are the ones this
+  release was built with; any other copy refuses every entry. A response
+  holding an entry it refuses is refused when received with
+  `unreplayable_stored_content`, and recovery marks a stored step holding
+  one. Refused: a call or result the client runs or answers (an OpenAI
+  `function_call_output`, `custom_tool_call`, `computer_call`,
+  `local_shell_call`, `apply_patch_call`, a `shell_call` outside a hosted
+  container, an
+  `mcp_approval_response`, their outputs, or an Anthropic `tool_result`
+  block), content only a user turn carries, a malformed entry, an OpenAI
+  Responses kind the file does not list, and an Anthropic block of an
+  unlisted type that could carry a call or result at any depth. Items the
+  provider ran itself are accepted as stored. A new provider-run Responses
+  output kind is refused until a release adds it. A provider-run item with
+  its paired result is taken as stored: it can be shown to the model, and
+  nothing of it runs on the client.
+- The file session store opens its log, its index and its stored documents
+  without following a link where the platform supports it (not on Windows):
+  a store file that is a link is refused, and the file it points at is
+  neither read nor written. A failed append cuts back only its own bytes,
+  and only while the file ends where they end; it then syncs.
 
 ### Added
 

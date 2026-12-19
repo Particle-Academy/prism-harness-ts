@@ -324,6 +324,27 @@ is an object of a kind checked against the row (OpenAI `message` and
 `function_call` items, Anthropic `text` and `tool_use` blocks) and its
 tool items are exactly its calls, with their arguments and pairing keys;
 otherwise the client gets the row without it.
+
+Every entry of a step's stored provider content is classified by the shared
+classification of stored provider content, shipped in the package as
+`stored-item-kinds.json` and read only when its bytes are the ones the
+release was built with (otherwise every entry is refused). An entry the
+classification refuses makes the step one that cannot be replayed, the same
+way: a call or result the client runs or answers (such as an OpenAI
+`function_call_output` or `custom_tool_call`, or an Anthropic `tool_result`
+block), content only a user turn carries, a malformed entry, an OpenAI
+Responses kind it does not list, and an Anthropic block of an unlisted type
+that could carry a call or result at any depth. Items the provider ran
+itself are accepted as stored. A new provider-run Responses output kind is
+refused until a release adds it. A provider-run item with its paired result
+is taken as stored: it can be shown to the model, and nothing of it runs on
+the client.
+
+The file session store opens its files without following a link where the
+platform supports it (not on Windows): a store file that is a link is
+refused, and the file it points at is neither read nor written. An append
+that fails cuts back only its own bytes, and only while the file ends where
+they end.
 `Thread.record()` refuses a row carrying `unreplayable`,
 `recovery_denial` or `harness` (`reserved_row_key`).
 

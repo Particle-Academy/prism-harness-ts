@@ -15,6 +15,7 @@
   },
   "files": [
     "dist",
+    "stored-item-kinds.json",
     "LICENSE"
   ],
   "scripts": {

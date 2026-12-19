@@ -1,5 +1,6 @@
 import type { JsonObject, JsonValue } from './json.js';
 import { usableArguments } from './tool-arguments.js';
+import { storedEntriesAccepted } from './stored-item-kinds.js';
 
 /**
  * The rows a run writes to a thread, in the shape the PHP reference stores.
@@ -1176,6 +1177,9 @@ export function unreplayableReason(row: JsonObject, harness?: true): Unreplayabl
  * rebuilds them from the calls. Every tool_use block is judged, wherever it
  * sits: a client built on prism-ts sends the blocks from the last fallback
  * block on as stored. Arguments are read as the harness reads a call's.
+ * Before any of that, every entry is classified by the shared stored-item
+ * classification (stored-item-kinds.ts): an entry of a refused class is never
+ * the step's own.
  *
  * @internal
  */
@@ -1184,6 +1188,11 @@ export function storedContentMismatch(row: JsonObject): boolean {
   const calls = list(row.tool_calls);
   const items = row.additional_content.output_items;
   const blocks = row.additional_content.content_blocks;
+  // Every entry is classified by the shared stored-item classification: a
+  // call or result the client runs or answers, user content, a kind the
+  // classification refuses and a malformed entry are never the step's own.
+  if (Array.isArray(items) && !storedEntriesAccepted('openai_responses', items)) return true;
+  if (Array.isArray(blocks) && !storedEntriesAccepted('anthropic', blocks)) return true;
   if (Array.isArray(items) && !itemsAreCalls(items.filter(isObject).filter((item) => item.type === 'function_call'), calls, 'arguments', false)) return true;
   return Array.isArray(blocks) && !itemsAreCalls(blocks.filter(isObject).filter((block) => block.type === 'tool_use'), calls, 'input', false);
 }
