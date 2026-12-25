@@ -467,6 +467,91 @@ describe('G-391.4 A: a person\'s message at the next step', () => {
     expect(await w.web().inject(await w.runId(), 'Too late.')).toBe('not-running');
   });
 
+  it('refuses a message that answers differently on each read, and keeps exactly the text it checked', async () => {
+    // A byte view that reports its own size and JSON form.
+    class OwnView extends Uint8Array {
+      override get byteLength(): number { return 1; }
+      override [Symbol.iterator](): ArrayIterator<number> { return ['a'][Symbol.iterator]() as unknown as ArrayIterator<number>; }
+      toJSON(): string { return 'B'.repeat(100_000); }
+    }
+    const shifting = (): object => {
+      let reads = 0;
+      return { type: 'user', get content() { reads += 1; return reads === 1 ? 'hi' : new OwnView(4); } };
+    };
+    const proxied = (): object => {
+      let reads = 0;
+      return new Proxy({ type: 'user', content: 'hi' }, { get(target, key) {
+        if (key !== 'content') return Reflect.get(target, key);
+        reads += 1;
+        return reads === 1 ? 'hi' : new OwnView(4);
+      } });
+    };
+    const w = world();
+    const outcomes: Record<string, InjectOutcome> = {};
+    w.during.search = async () => {
+      const id = await w.runId();
+      outcomes.getter = await w.web().inject(id, shifting() as never);
+      outcomes.proxy = await w.web().inject(id, proxied() as never);
+      outcomes.stable_getter = await w.web().inject(id, { type: 'user', get content() { return 'hi'; } } as never);
+      outcomes.string_object = await w.web().inject(id, new String('hi') as never);
+      outcomes.instance = await w.web().inject(id, Object.assign(Object.create({ extra: true }) as object, { type: 'user', content: 'hi' }) as never);
+      outcomes.plain = await w.web().inject(id, { type: 'user', content: 'Plain.' });
+    };
+    w.calls(['search', { query: 'tigers' }]);
+    w.text('Done.');
+
+    await w.turn('send');
+
+    for (const key of ['getter', 'proxy', 'stable_getter', 'string_object', 'instance']) expect(outcomes[key], key).toBe('refused');
+    expect(outcomes.plain).toBe('queued');
+    expect(w.shape(1).slice(3)).toEqual(['user:Plain.']);
+    expect(JSON.stringify(w.requests)).not.toContain('BBBB');
+    expect(JSON.stringify(await w.rows())).not.toContain('BBBB');
+  });
+
+  it('refuses, without throwing, a message whose nested fields are not plain data', async () => {
+    const revocable = Proxy.revocable({ type: 'user', content: 'hi' }, {});
+    revocable.revoke();
+    const throwingKeys = new Proxy({}, { ownKeys() { throw new Error('no keys'); } });
+    const hidden = Object.defineProperty({}, 'name', { value: 'system', enumerable: false });
+    class List extends Array {}
+    const cases: Record<string, unknown> = {
+      revoked_proxy: revocable.proxy,
+      attributes_proxy_throwing_keys: { type: 'user', content: 'hi', additional_attributes: throwingKeys },
+      attributes_proxy: { type: 'user', content: 'hi', additional_attributes: new Proxy({}, {}) },
+      attributes_map: { type: 'user', content: 'hi', additional_attributes: new Map([['name', 'system']]) },
+      attributes_typed_array: { type: 'user', content: 'hi', additional_attributes: new Uint8Array(0) },
+      attributes_hidden_key: { type: 'user', content: 'hi', additional_attributes: hidden },
+      attributes_symbol_key: { type: 'user', content: 'hi', additional_attributes: { [Symbol('name')]: 'system' } },
+      attributes_array: { type: 'user', content: 'hi', additional_attributes: [] },
+      content_proxy: { type: 'user', content: 'hi', additional_content: new Proxy([], {}) },
+      content_subclass: { type: 'user', content: 'hi', additional_content: new List() },
+      content_hidden_key: { type: 'user', content: 'hi', additional_content: Object.defineProperty([], 'extra', { value: 1, enumerable: false }) },
+      content_getter_length: { type: 'user', content: 'hi', get additional_content() { return []; } },
+    };
+    const w = world();
+    const outcomes: Record<string, InjectOutcome | string> = {};
+    w.during.search = async () => {
+      const id = await w.runId();
+      for (const [key, message] of Object.entries(cases)) {
+        try {
+          outcomes[key] = await w.web().inject(id, message as never);
+        } catch (error) {
+          outcomes[key] = `threw: ${String(error)}`;
+        }
+      }
+      outcomes.plain_empty = await w.web().inject(id, { type: 'user', content: 'Plain.', additional_content: [], additional_attributes: {} });
+    };
+    w.calls(['search', { query: 'tigers' }]);
+    w.text('Done.');
+
+    await w.turn('send');
+
+    for (const key of Object.keys(cases)) expect(outcomes[key], key).toBe('refused');
+    expect(outcomes.plain_empty).toBe('queued');
+    expect(w.shape(1).slice(3)).toEqual(['user:Plain.']);
+  });
+
   it('bounds the configured limits by their hard maximums', async () => {
     const w = world({ injection: { max_pending: 1000, max_bytes: 10_000_000 } });
     const outcomes: InjectOutcome[] = [];

@@ -9,6 +9,8 @@
  * beyond adding the person's text.
  */
 
+import { types } from 'node:util';
+
 /** A user message a person may inject: exactly one text part, nothing else. */
 export interface InjectableMessage {
   type: 'user';
@@ -61,14 +63,9 @@ export const InjectedInput = {
     if (typeof message === 'string') {
       text = message;
     } else {
-      if (typeof message !== 'object' || message === null || Array.isArray(message)) return null;
-      const record = message as Record<string, unknown>;
-      if (Object.keys(record).some((key) => !MESSAGE_KEYS.has(key)) || record.type !== 'user' || typeof record.content !== 'string') return null;
-      const parts = record.additional_content;
-      if (parts !== undefined && !(Array.isArray(parts) && parts.length === 0)) return null;
-      const attributes = record.additional_attributes;
-      if (attributes !== undefined && (typeof attributes !== 'object' || attributes === null || Array.isArray(attributes) || Object.keys(attributes).length > 0)) return null;
-      text = record.content;
+      const content = messageContent(message);
+      if (content === null) return null;
+      text = content;
     }
     if (text === '' || LONE_SURROGATE.test(text) || Buffer.byteLength(text, 'utf8') > maxBytes || InjectedInput.isBlank(text)) return null;
 
@@ -128,6 +125,79 @@ export const InjectedInput = {
     return config?.on_turn_end === 'continue';
   },
 };
+
+/**
+ * The `content` of a message object, or null when it is not one a person may
+ * inject. The message and its nested fields are each taken as one snapshot of
+ * plain data, and every value is read from those snapshots, so the text
+ * checked is exactly the text kept and sent. A value that throws while it is
+ * read is refused, never passed on.
+ */
+function messageContent(message: unknown): string | null {
+  try {
+    const record = plainObject(message);
+    if (record === null) return null;
+    if (Object.keys(record).some((key) => !MESSAGE_KEYS.has(key)) || record.type !== 'user' || typeof record.content !== 'string') return null;
+    // `additional_content`: absent, or exactly an empty plain array.
+    if (record.additional_content !== undefined) {
+      const parts = plainArray(record.additional_content);
+      if (parts === null || parts.length !== 0) return null;
+    }
+    // `additional_attributes`: absent, or an empty plain object.
+    if (record.additional_attributes !== undefined) {
+      const attributes = plainObject(record.additional_attributes);
+      if (attributes === null || Object.keys(attributes).length !== 0) return null;
+    }
+
+    return record.content;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * A copy of `value`'s own properties when it is a plain object (prototype
+ * `Object.prototype` or null, never a Proxy) whose properties are all
+ * enumerable data with string keys; null otherwise.
+ */
+function plainObject(value: unknown): Record<string, unknown> | null {
+  if (typeof value !== 'object' || value === null || types.isProxy(value) || Array.isArray(value)) return null;
+  const prototype: unknown = Object.getPrototypeOf(value);
+  if (prototype !== Object.prototype && prototype !== null) return null;
+  const copy: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+
+  return copyData(value, copy, () => false) ? copy : null;
+}
+
+/**
+ * A copy of `value`'s elements when it is a plain array (prototype
+ * `Array.prototype`, never a Proxy or a subclass) whose own properties are
+ * its `length` and enumerable data elements; null otherwise.
+ */
+function plainArray(value: unknown): unknown[] | null {
+  if (typeof value !== 'object' || value === null || types.isProxy(value) || !Array.isArray(value)) return null;
+  if (Object.getPrototypeOf(value) !== Array.prototype) return null;
+  const copy: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+  if (!copyData(value, copy, (key) => key === 'length')) return null;
+  const length = copy.length;
+  delete copy.length;
+  if (typeof length !== 'number' || Object.keys(copy).length !== length) return null;
+
+  return Array.from({ length }, (_, index) => copy[String(index)]);
+}
+
+/** Copy `value`'s own data properties into `copy`; false on a symbol key, an accessor, or a non-enumerable key `hidden` does not allow. */
+function copyData(value: object, copy: Record<string, unknown>, hidden: (key: string) => boolean): boolean {
+  const descriptors = Object.getOwnPropertyDescriptors(value);
+  for (const key of Reflect.ownKeys(descriptors)) {
+    if (typeof key !== 'string') return false;
+    const descriptor = descriptors[key]!;
+    if (!('value' in descriptor) || (descriptor.enumerable !== true && !hidden(key))) return false;
+    copy[key] = descriptor.value;
+  }
+
+  return true;
+}
 
 function bounded(value: unknown, fallback: number, hard: number): number {
   if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) return fallback;

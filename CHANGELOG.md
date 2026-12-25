@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### Changed: `Session.inject()` takes a message object only as plain data
+
+- A message object passed to `Session.inject()` must be a plain object: its
+  prototype is `Object.prototype` or null, it is not a Proxy, and its own
+  properties are enumerable data properties with string keys (no getters,
+  setters, symbol keys or non-enumerable keys). A class instance, a `String`
+  object, a `Map` or a typed array is refused.
+- `additional_content`, when present, must be an empty plain array: not a
+  Proxy, not an `Array` subclass, and with no own property besides `length`.
+- `additional_attributes`, when present, must be an empty plain object, held
+  to the same rule as the message. An array is refused, as before.
+- The message and its nested fields are each copied once, and every check
+  reads that copy, so the text that is size-checked is the text that is
+  queued and sent. A value that throws while it is read is refused (`inject()`
+  returns `refused` and queues nothing); it does not throw.
+
 ### Changed: a run's own durable writes are fenced by its lease
 
 - Every durable write a run makes for itself lands only while it still holds
