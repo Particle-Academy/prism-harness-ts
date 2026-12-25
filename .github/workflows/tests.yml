@@ -37,6 +37,14 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+      # The stored-row replay tests map rows through prism-ts's own request
+      # maps, read from its source at a pinned commit (no package install).
+      - uses: actions/checkout@v4
+        with:
+          repository: Particle-Academy/prism-ts
+          ref: 815c0615837e2980fa41f0d6bf5175c96aa25e45
+          path: .core/prism-ts
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node }}
@@ -45,6 +53,8 @@ jobs:
       - run: npm run typecheck
       - run: npm run build
       - run: npx vitest run
+        env:
+          PRISM_TS_ROOT: ${{ github.workspace }}/.core/prism-ts
       - name: The property nightly's examples validation refuses what it claims to
         run: node --test tools/property/examples-check.mjs
 
@@ -62,6 +72,14 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      # The stored-row replay tests map rows through prism-ts's own request
+      # maps, read from its source at a pinned commit (no package install).
+      - uses: actions/checkout@v4
+        with:
+          repository: Particle-Academy/prism-ts
+          ref: 815c0615837e2980fa41f0d6bf5175c96aa25e45
+          path: .core/prism-ts
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -70,6 +88,8 @@ jobs:
       - run: npm run typecheck
       - run: npm run build
       - run: npx vitest run
+        env:
+          PRISM_TS_ROOT: ${{ github.workspace }}/.core/prism-ts
       - name: Production native ownership including Windows Job contexts
         run: node tools/file-owner-native/gate.mjs ts
       - name: Inspect the actual npm file manifest without lifecycle scripts
