@@ -611,7 +611,11 @@ describe('item 4: a binding on a row the runtime did not write is read as absent
     await r.runtime.send(r.session(), 'Hello');
     const { callArgsDigest } = await import('../src/thread-rows.js');
     await r.durable.raw(r.threadKey(), [{ type: 'assistant', content: '', tool_calls: [{ id: 'h1', name: 'echo', arguments: { n: 4 } }], additional_content: {}, harness_tool_names: ['echo', 'free'],
-      tool_approval_requests: [{ approval_id: 'apr_h', tool_call_id: 'h1', arguments_format: 1, harness_call: { tool_name: 'echo', args_digest: callArgsDigest({ n: 99 }) } }] }]);
+      tool_approval_requests: [{ approval_id: 'apr_h', tool_call_id: 'h1', arguments_format: 1, harness_call: { tool_name: 'echo', args_digest: callArgsDigest({ n: 99 }) } }],
+      // The record of its unsupplied calls (none), as Thread.record() writes
+      // it on a park: a step stored with no record and no recorded offer is
+      // refused at the resume (unsupplied-record-missing.test.ts).
+      harness_unsupplied: [] }]);
     // Written with no run id: a step naming a run the run record does not
     // hold is refused whatever its binding (G-500 backstop), which
     // child-call-revocation-store-fault pins.
@@ -629,6 +633,8 @@ describe('item 4: a binding on a row the runtime did not write is read as absent
   it('the runtime\'s OWN step keeps its binding: a stored copy of it with the binding intact, its call altered, is denied', async () => {
     const r = new Rig();
     const [a1] = await r.parked();
+    // Approved while the call was intact: the resume's own check denies it.
+    await recordApproval(r.session(), a1!, true);
     // The stored entry the runtime wrote, its call altered in storage (the binding still names {n: 1}).
     const thread = r.session().thread() as unknown as { store: MemorySessionStore; key: string };
     const stored = (await thread.store.get(thread.key))!;
@@ -638,7 +644,6 @@ describe('item 4: a binding on a row the runtime did not write is read as absent
       return { ...entry, message: { ...message, tool_calls: [{ ...(message.tool_calls as JsonObject[])[0]!, arguments: { n: 7 } }] } };
     });
     await thread.store.put(thread.key, { ...stored, messages });
-    await recordApproval(r.session(), a1!, true);
     await r.runtime.send(r.session(), '');
     expect(r.echoed).toEqual([]);
   });

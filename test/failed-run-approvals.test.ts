@@ -367,8 +367,9 @@ describe('G-500: approvals decided into a failed run (PHP #181 ChildCallRevocati
 
   it('refuses a step this build parked whose mark was removed, even with its record intact', async () => {
     const r = await rig({revoked: null});
-    await editStep(r, (message) => { delete message[PARK_MARK]; return message; });
+    // Approved while the step was intact: the resume's own check refuses.
     await r.approveAll();
+    await editStep(r, (message) => { delete message[PARK_MARK]; return message; });
     await r.resume();
 
     // Stamped by this build but unmarked: never read as legacy.
@@ -378,9 +379,10 @@ describe('G-500: approvals decided into a failed run (PHP #181 ChildCallRevocati
 
   it('refuses a step this build parked once the asking run lost its record, even when the resume continues it', async () => {
     const r = await rig({revoked: null});
+    // Approved while the step was intact: the resume's own check refuses.
+    await r.approveAll();
     const asked = (await r.session().run())!.id;
     await editRecord(r, s => { delete runsOf(s)[asked]; return s; });
-    await r.approveAll();
     await r.resume();
 
     expect(r.handlers).toEqual({alpha: 0, bravo: 0, charlie: 0});
@@ -389,8 +391,9 @@ describe('G-500: approvals decided into a failed run (PHP #181 ChildCallRevocati
 
   it('refuses a marked step that lost its stamp as tampered (offer_probe_required), never as legacy', async () => {
     const r = await rig({revoked: null});
-    await editStep(r, (message) => { delete message[UNSUPPLIED]; return message; });
+    // Approved while the step was intact: the resume's own check refuses.
     await r.approveAll();
+    await editStep(r, (message) => { delete message[UNSUPPLIED]; return message; });
 
     expect(await r.resume()).toMatchObject({code: 'offer_probe_required', message: OFFER_UNVERIFIABLE});
     expect(r.handlers).toEqual({alpha: 0, bravo: 0, charlie: 0});
@@ -398,17 +401,19 @@ describe('G-500: approvals decided into a failed run (PHP #181 ChildCallRevocati
 
   it('refuses a marked step whose stamp was edited to name no unsupplied call (offer_probe_required)', async () => {
     const r = await rig({revoked: null});
+    // Approved while the step was intact: the resume's own check refuses.
+    await r.approveAll();
     // A parked call no source supplied, edited out of the stamp, the mark kept.
     await editStep(r, (message) => ({...message, [UNSUPPLIED]: [{tool_call_id: 'c-bravo'}]}));
-    await r.approveAll();
     expect(await r.resume()).toMatchObject({code: 'offer_probe_required', message: OFFER_UNVERIFIABLE});
     expect(r.handlers).toEqual({alpha: 0, bravo: 0, charlie: 0});
   });
 
   it('refuses a marked step whose stored tool names were edited (offer_probe_required)', async () => {
     const r = await rig({revoked: null});
-    await editStep(r, (message) => ({...message, harness_tool_names: ['alpha']}));
+    // Approved while the step was intact: the resume's own check refuses.
     await r.approveAll();
+    await editStep(r, (message) => ({...message, harness_tool_names: ['alpha']}));
     expect(await r.resume()).toMatchObject({code: 'offer_probe_required', message: OFFER_UNVERIFIABLE});
     expect(r.handlers).toEqual({alpha: 0, bravo: 0, charlie: 0});
   });
@@ -419,6 +424,8 @@ describe('G-500: approvals decided into a failed run (PHP #181 ChildCallRevocati
 
   it('D9: never lets a caller rewrite the offer digest of a run it continues', async () => {
     const r = await rig({revoked: null});
+    // Approved while the step was intact: the resume's own check refuses.
+    await r.approveAll();
     const step = await stepRow(r.session());
     const asked = step.runId!;
     const edited = {...step.message, harness_tool_names: ['alpha']};
@@ -429,7 +436,6 @@ describe('G-500: approvals decided into a failed run (PHP #181 ChildCallRevocati
     // A caller's values reach nothing.
     await (session as unknown as CallerRecord).rememberParkMark(asked, step.message[PARK_MARK] as string, offerDigest(edited));
     await session.completeRun(asked, 'tool_calls');
-    await r.approveAll();
 
     expect(await r.resume()).toMatchObject({code: 'offer_probe_required', message: OFFER_UNVERIFIABLE});
     expect(r.handlers).toEqual({alpha: 0, bravo: 0, charlie: 0});
@@ -438,6 +444,8 @@ describe('G-500: approvals decided into a failed run (PHP #181 ChildCallRevocati
 
   it("S7: never lets a caller restore a lost park record with the row's own mark and digest", async () => {
     const r = await rig({revoked: null});
+    // Approved while the step was intact: the resume's own check refuses.
+    await r.approveAll();
     const step = await stepRow(r.session());
     const asked = step.runId!;
     await editRecord(r, (stored) => { delete runsOf(stored)[asked]; return stored; });
@@ -447,7 +455,6 @@ describe('G-500: approvals decided into a failed run (PHP #181 ChildCallRevocati
     // A caller's values reach nothing.
     await (session as unknown as CallerRecord).rememberParkMark(asked, step.message[PARK_MARK] as string, offerDigest(step.message));
     await session.completeRun(asked, 'tool_calls');
-    await r.approveAll();
     await r.resume();
 
     expect(r.handlers).toEqual({alpha: 0, bravo: 0, charlie: 0});
@@ -456,6 +463,8 @@ describe('G-500: approvals decided into a failed run (PHP #181 ChildCallRevocati
 
   it('never lets a host-driven begin of a parked run change its park record, so an edited offer still refuses', async () => {
     const r = await rig({revoked: null});
+    // Approved while the step was intact: the resume's own check refuses.
+    await r.approveAll();
     const asked = (await stepRow(r.session())).runId!;
     const before = ((await r.records()) as Record<string, JsonObject>)[asked]!;
     await editStep(r, (message) => ({...message, harness_tool_names: ['alpha']}));
@@ -465,7 +474,6 @@ describe('G-500: approvals decided into a failed run (PHP #181 ChildCallRevocati
     await session.beginRun(asked, 'work', 'anthropic', 'm', 'none', 0);
     await session.completeRun(asked, 'tool_calls');
     const after = ((await r.records()) as Record<string, JsonObject>)[asked]!;
-    await r.approveAll();
 
     expect([after.park_mark, after.park_offer]).toEqual([before.park_mark, before.park_offer]);
     expect(await r.resume()).toMatchObject({code: 'offer_probe_required', message: OFFER_UNVERIFIABLE});

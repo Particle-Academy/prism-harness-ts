@@ -1,6 +1,6 @@
 import { HarnessError } from './errors.js';
 import type { JsonObject } from './json.js';
-import { isJsonObject } from './json.js';
+import { isJsonObject, jsonForm } from './json.js';
 
 /**
  * Something a caller can attach to a turn.
@@ -36,6 +36,18 @@ function carriesBytes(value: unknown): boolean {
   return typeof value === 'string' && Buffer.from(value, 'base64').length > 0;
 }
 
+/** An attachment as plain data, its JSON form taken once; one with no JSON object form is not media. */
+function asStored(value: unknown, index: number): JsonObject {
+  let plain: unknown;
+  try {
+    plain = jsonForm(value);
+  } catch {
+    plain = undefined;
+  }
+  if (!isJsonObject(plain)) throw HarnessError.attachmentNotMedia(index, 'an object with no JSON object form');
+  return plain;
+}
+
 /**
  * Which media a turn will carry, decided before a run starts.
  *
@@ -68,9 +80,11 @@ export function admitAttachments(prompt: string, attachments: readonly unknown[]
         throw HarnessError.attachmentByReference(index, 'a file path');
       }
 
-      serialized = attachment.toObject();
+      serialized = asStored(attachment.toObject(), index);
     } else if (isJsonObject(attachment)) {
-      serialized = attachment;
+      // THE BOUNDARY (json.ts, jsonForm): checked in the form it will be
+      // stored and sent in.
+      serialized = asStored(attachment, index);
     } else {
       throw HarnessError.attachmentNotMedia(index, attachment === null ? 'null' : `a ${typeof attachment}`);
     }

@@ -261,9 +261,10 @@ describe('A2: a tool asked about on a step with no trusted offer needs a person 
     const outcome = await r.runtime.send(r.session(), '').then((response) => response.finishReason, code);
     // free is in the mode but not in the host step's requests, so it is not
     // offered to the resumed run at all (round 17's requested-tools-only
-    // fallback): the call is refused and never runs. (Control: unchanged.)
+    // fallback): the call is answered as a tool not offered, never runs, and
+    // the run goes on.
     expect(r.freed).toEqual([]);
-    expect(outcome).toBe('tool_not_available');
+    expect(outcome).toBe('stop');
   });
 });
 

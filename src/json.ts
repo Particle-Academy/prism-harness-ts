@@ -20,3 +20,22 @@ export function isJsonObject(value: unknown): value is JsonObject {
 export function clone<T extends JsonValue | JsonObject>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;
 }
+
+/**
+ * A host-supplied value as plain data, its JSON form taken ONCE: `toJSON()`
+ * and every getter (a Proxy's traps included) are applied a single time, and
+ * what comes back is a fresh value with nothing left to run. `undefined` when
+ * the value has no JSON form (undefined, a function, a symbol); it throws
+ * what JSON.stringify throws (a cycle, a BigInt, a throwing toJSON).
+ *
+ * THE BOUNDARY RULE: every public entry point that takes host objects
+ * (thread rows, a model client's response, attachments) copies them with
+ * this once, at entry, and every check, event and write after it reads only
+ * the copy. The same form every store holds (clone() above), so what a write
+ * is checked as is what a reader later reads. Decisions take only
+ * their own data properties instead (runtime.ts, assertDecisions).
+ */
+export function jsonForm(value: unknown): JsonValue | undefined {
+  const text = JSON.stringify(value);
+  return text === undefined ? undefined : JSON.parse(text) as JsonValue;
+}

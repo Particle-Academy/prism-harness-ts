@@ -315,15 +315,13 @@ describe('refused versus failed', () => {
     expect(result).toMatchObject({ ok: false, refused: true, error: { code: 'tool_call_refused' } });
   });
 
-  it('fails the run, as send() does, when the model calls a tool the run does not offer', async () => {
-    // A divergence from the reference, where core returns this as a result: the
-    // TS loop refuses the call by failing the run, and the stream says so.
+  it('answers a call to a tool the run does not offer as a refused result, and the run goes on', async () => {
     const session = await sessionOf(harness());
     const stream = runtimeWith(scripted([toolStep([['c1', 'shell_exec']]), FINAL])).streamSteps(session, 'go');
     const seen: RunStep[] = [];
-    await expect((async () => { for await (const step of stream) seen.push(step); })()).rejects.toMatchObject({ code: 'tool_not_available' });
-    expect(seen.map((step) => step.type)).toEqual(['step_start', 'text', 'tool_call']);
-    expect((await session.run())?.status).toBe('failed');
+    for await (const step of stream) seen.push(step);
+    expect(ofType(seen, 'tool_result')).toEqual([expect.objectContaining({ ok: false, refused: true, error: { code: 'tool_not_available', message: 'Not run: tool not available.' } })]);
+    expect((await session.run())?.status).toBe('completed');
   });
 
   it('reports an error step with a FIXED message, never the provider text', async () => {
