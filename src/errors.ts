@@ -141,6 +141,8 @@ export type HarnessErrorCode =
   | 'budget_unpriced'
   /** A named agent reached its `spend_ceiling` in this run tree (G-321 E). */
   | 'agent_spend_ceiling_exceeded'
+  /** A model step did not finish within its own step deadline. Never a run's spent time budget. */
+  | 'step_deadline_exceeded'
   /** An agent plan operation was refused (G-360); the same codes in every language. */
   | import('./plans/refusal.js').PlanRefusalCode
   /** Plans are off for this session: the host config or the mode does not turn them on (G-360). */
@@ -161,7 +163,7 @@ export const HARNESS_ERROR_CODES = [
   'task_lease_invalid', 'task_not_found', 'task_already_terminal', 'task_lease_not_held', 'task_outcome_invalid',
   'attachment_by_reference', 'attachment_not_media', 'attachment_empty', 'attachment_without_prompt',
   'structured_unreadable', 'structured_schema_violation', 'budget_unpriced', 'agent_spend_ceiling_exceeded',
-  'plan.disabled',
+  'step_deadline_exceeded', 'plan.disabled',
 ] as const satisfies readonly HarnessErrorCode[];
 
 // Every non-plan code in the type is in the list: a code added to the type
@@ -177,6 +179,10 @@ export interface HarnessErrorOptions {
   document?: string;
   /** Every way a document missed its schema, on a structured failure. */
   problems?: readonly string[];
+  /** What a model step had delivered when it was stopped. */
+  partialText?: string | null;
+  /** The class label of a client error a step deadline replaced. */
+  deadlineFailure?: string | null;
 }
 
 /** The lease-loss errors the harness itself raised (HarnessError.isLeaseLost). */
@@ -200,6 +206,15 @@ export class HarnessError extends Error {
   /** Every way a document missed its schema, rather than only the first. */
   readonly problems: readonly string[];
 
+  /**
+   * The text a model step had delivered when it was stopped by its step
+   * deadline, when its client said; null otherwise. It is NOT in the
+   * thread: the step never finished, so nothing of it replays as an answer.
+   */
+  readonly partialText: string | null;
+  /** The class label of a client error a step deadline replaced, never its message. */
+  readonly deadlineFailure: string | null;
+
   constructor(code: HarnessErrorCode, message: string, options: HarnessErrorOptions = {}) {
     super(message, options);
     this.name = 'HarnessError';
@@ -210,6 +225,8 @@ export class HarnessError extends Error {
     this.finishReason = options.finishReason;
     this.document = options.document;
     this.problems = options.problems ?? [];
+    this.partialText = options.partialText === undefined || options.partialText === '' ? null : options.partialText;
+    this.deadlineFailure = options.deadlineFailure ?? null;
   }
 
   static sessionLocked(_key: string, waitSeconds: number): HarnessError {
@@ -262,6 +279,12 @@ export class HarnessError extends Error {
 
   static runNotPermitted(reason: string): HarnessError {
     return new HarnessError('run_not_permitted', reason);
+  }
+
+  /** One model step ran past its own deadline; the client's failure is the cause. */
+  static stepDeadlineExceeded(seconds: number, partialText: string | null, cause: unknown, deadlineFailure: string | null = null): HarnessError {
+    const shown = String(Number(seconds.toFixed(3)));
+    return new HarnessError('step_deadline_exceeded', `A model step did not finish within its ${shown}-second step deadline.`, { cause, partialText, deadlineFailure });
   }
 
   /** A stored step already names the run id a run was asked to begin under. */

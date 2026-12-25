@@ -194,7 +194,9 @@ export class RunLedger {
    * instead of quietly failing open.
    */
   recordCost(usd: number | null, agent: string | null = null): void {
-    if (usd === null) {
+    // Only a finite number is a cost: NaN would make every cap comparison
+    // false and Infinity would spend the cap at once, so both are unmetered.
+    if (usd === null || typeof usd !== 'number' || !Number.isFinite(usd)) {
       this.#unmeteredRuns += 1;
       if (agent !== null) this.#agentUnmetered.set(agent, (this.#agentUnmetered.get(agent) ?? 0) + 1);
 

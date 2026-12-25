@@ -69,7 +69,7 @@ import {
 import { usableArguments } from './tool-arguments.js';
 import { admitAttachments } from './attachments.js';
 import { HarnessError } from './errors.js';
-import { errorCode, failureName, runFailure } from './failures.js';
+import { className, errorCode, failureName, runFailure } from './failures.js';
 import type { HarnessEvent, HarnessEvents, ToolDecisionEvent } from './events.js';
 import { ToolPolicy, argsDigest } from './tool-policy.js';
 import type { AgentMode, ModeRegistry } from './modes.js';
@@ -88,6 +88,50 @@ import { planApprovalGate } from './plans/tools.js';
 import { inRunTool, type SkillRegistry } from './skills.js';
 import { ToolOffer } from './tool-offer.js';
 import { InjectedInput, type InjectionConfig } from './injected-input.js';
+import { LateStepAnswer, finiteCostOf, isDeadlineFailure, isLateStepAnswer, partialTextOf, stepDeadlineFor, stepDeadlineSeconds, type StepDeadline } from './step-deadline.js';
+
+/**
+ * The step deadline errors this runtime threw itself, by identity, with the
+ * run that threw each and the label it records on that run's row. An
+ * error a client built (a forged `step_deadline_exceeded`, say) is never in
+ * it, so the row never takes a label from anywhere but the runtime; and one
+ * run's error rethrown by another run's client labels neither.
+ */
+const DEADLINE_LABELS = new WeakMap<object, { runId: string; label: string }>();
+
+function branded(error: HarnessError, runId: string, label: string): HarnessError {
+  DEADLINE_LABELS.set(error, { runId, label });
+
+  return error;
+}
+
+/** The label for `runId`'s own row, read once: the brand goes with the read. */
+function deadlineLabelOf(error: unknown, runId: string): string | null {
+  if (typeof error !== 'object' || error === null) return null;
+  const brand = DEADLINE_LABELS.get(error);
+  DEADLINE_LABELS.delete(error);
+
+  return brand !== undefined && brand.runId === runId ? brand.label : null;
+}
+
+/** The client's answer, or the abort reason once `signal` aborts; a late answer is dropped. */
+function abortableStep<T>(work: T | PromiseLike<T>, signal: AbortSignal): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const aborted = (): void => {
+      // One macrotask of grace: a client that honours the signal rejects
+      // within it, with what it had received (`partialText`), and that wins.
+      // A client that ignores the signal is stopped here regardless.
+      setTimeout(() => { reject(signal.reason); }, 0);
+    };
+    // Promise.resolve: a client may hand back a plain value rather than a promise.
+    Promise.resolve(work).then(
+      (value) => { signal.removeEventListener('abort', aborted); if (signal.aborted) reject(new LateStepAnswer(value)); else resolve(value); },
+      (error: unknown) => { signal.removeEventListener('abort', aborted); reject(error); },
+    );
+    if (signal.aborted) aborted();
+    else signal.addEventListener('abort', aborted, { once: true });
+  });
+}
 
 /**
  * What the runtime needs from a model, and NOTHING MORE.
@@ -124,6 +168,20 @@ export interface LlmRequest {
    * before the caller sees it.
    */
   schema?: Readonly<JsonObject>;
+  /**
+   * The longest this step may take, in seconds, when one applies: the
+   * caller's, the mode's or the app's `step_deadline`, cut to the run's
+   * remaining `maxSeconds`. A client on prism-ts passes it as
+   * `clientOptions: { timeout }`. The harness holds the step to it whether or
+   * not the client does.
+   */
+  stepDeadline?: number;
+  /**
+   * Aborts when `stepDeadline` passes; present exactly when it is. A client
+   * that streams may reject with an error carrying `partialText` (what it had
+   * received); the harness passes that on and never records it.
+   */
+  signal?: AbortSignal;
 }
 
 export interface LlmToolCall {
@@ -179,6 +237,12 @@ export interface AgentResponse {
   pendingApprovals: readonly PendingApproval[];
   /** Set when the run stopped because the tree ran out of budget, or was cancelled. */
   stoppedBecause: string | null;
+  /**
+   * Present only when the run's time ran out DURING a model step whose client
+   * reported what it had received: that text, for a closing call of
+   * the caller's own. Not in the thread; it never replays as an answer.
+   */
+  partialText?: string;
   /**
    * How many injected messages (G-391.4) were still undelivered when the run
    * ended: the turn finished before a step boundary took them. They are not
@@ -378,6 +442,13 @@ export interface RuntimeConfig {
    * agent with a ceiling fails closed (`budget_unpriced`) once one does.
    */
   spend_ceiling?: number | null;
+  /**
+   * The longest one model step may take, in seconds: from 0.001 to
+   * 86400. A mode's `step_deadline` and `session.withStepDeadline()` outrank it;
+   * the run's remaining `maxSeconds` always cuts it. Refused when the runtime
+   * is built if it is anything else.
+   */
+  step_deadline?: number | null;
 }
 
 export interface EffectiveTool {
@@ -1776,25 +1847,21 @@ export class AgentRuntime {
       // cleanup, as the reference's SessionLockLost::afterRejectedWrite.
       // By identity, never by code: only the harness's own lease loss skips
       // the cleanup; a host's error with that code fails the run as any other.
-      const lost = HarnessError.isLeaseLost(error);
+      let lost = HarnessError.isLeaseLost(error);
+      // A lease lost while the step was in flight shows only here: the fenced
+      // end is refused. Then the run is as one whose own error was the lease
+      // loss: it announces nothing, and the caller gets the lease loss, as the
+      // cancel path above.
+      let leaseLost: unknown = null;
 
-      // A failed end the fence refuses (the lease was lost after the error)
-      // is the same lease loss: nothing is announced, and the caller gets it,
-      // as on the cancel path above.
-      let endLost: unknown = null;
       try {
-        if (!lost) await session.failRun(runId, failure);
-      } catch (refusal) {
-        if (HarnessError.isLeaseLost(refusal)) endLost = refusal;
-        // Otherwise the event is still emitted and the error still reaches the caller.
-      }
-      if (endLost !== null) {
-        try {
-          await releaseHolds();
-        } catch {
-          // Each settle reports its own failure.
+        if (!lost) await session.failRun(runId, failure, deadlineLabelOf(error, runId));
+      } catch (refused) {
+        if (HarnessError.isLeaseLost(refused)) {
+          lost = true;
+          leaseLost = refused;
         }
-        throw endLost;
+        // Otherwise the event is still emitted and the error still reaches the caller.
       }
       // A cancel set before the run's end turned it cancelled (G-285): its
       // end is announced as one, never as run.failed.
@@ -1828,6 +1895,7 @@ export class AgentRuntime {
           ...tag,
         });
       }
+      if (leaseLost !== null) throw leaseLost;
 
       throw error;
     } finally {
@@ -1849,6 +1917,48 @@ export class AgentRuntime {
       unwatchPlan();
       this.#childRefs.delete(runId);
       this.#releases.delete(runId);
+    }
+  }
+
+  /** The step deadline this session's run asks for: this object's, the mode's, the agent's or the app's. */
+  #requestedStepDeadline(session: Session, mode: AgentMode): number | null {
+    return session.stepDeadline() ?? mode.stepDeadline ?? stepDeadlineSeconds(this.#setting(session, 'step_deadline'), 'runtime config');
+  }
+
+  /**
+   * One model step held to its deadline: the client gets the deadline
+   * and a signal that aborts when it passes, and is raced against it, so a
+   * client that ignores both is still stopped. A client failure before the
+   * deadline is rethrown as it was.
+   */
+  async #withinDeadline(
+    request: LlmRequest,
+    deadline: StepDeadline,
+  ): Promise<{ response: LlmResponse } | { passed: unknown; partialText: string | null; stoppedBy: string; costUsd: number | null }> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      controller.abort(new DOMException('The model step passed its deadline.', 'TimeoutError'));
+    }, deadline.seconds * 1000);
+    try {
+      const call = this.#client({ ...request, stepDeadline: deadline.seconds, signal: controller.signal });
+      return { response: await abortableStep(call, controller.signal) };
+    } catch (failure) {
+      // Only a failure that SAYS it was the deadline is relabelled: a 401 that
+      // happened to arrive late is still the client's own failure.
+      if (!controller.signal.aborted) throw failure;
+      if (isLateStepAnswer(failure)) {
+        // Answered inside the grace, after the deadline: refused, and charged
+        // what it reports (unmetered when it reports nothing).
+        const cost = failure.costUsd;
+        console.warn(`A model step answered after its ${deadline.bound} deadline; the answer was refused.`);
+        return { passed: failure, partialText: null, stoppedBy: 'late answer', costUsd: cost };
+      }
+      if (!isDeadlineFailure(failure, controller.signal.reason)) throw failure;
+      const stoppedBy = className(failure);
+      console.warn(`A model step was stopped by its ${deadline.bound} deadline (${stoppedBy}).`);
+      return { passed: failure, partialText: partialTextOf(failure), stoppedBy, costUsd: null };
+    } finally {
+      clearTimeout(timer);
     }
   }
 
@@ -1931,7 +2041,7 @@ export class AgentRuntime {
       const request = delivered ? await thread.readerRows() : sent;
 
       steps?.stepStart();
-      const response = await this.#client({
+      const llmRequest: LlmRequest = {
         systemPrompt,
         // G-415: a host row is sent without provider content not its own.
         messages: requestView(request),
@@ -1941,10 +2051,34 @@ export class AgentRuntime {
         providerOptions: mode.providerOptions,
         ...(run.budget.maxOutputTokensPerCall === null ? {} : { maxOutputTokens: run.budget.maxOutputTokensPerCall }),
         ...(schema === undefined ? {} : { schema }),
-      });
+      };
+      // Recomputed before every step: the run's remaining time shrinks.
+      const deadline = stepDeadlineFor(this.#requestedStepDeadline(session, mode), run);
+      let response: LlmResponse;
+      if (deadline === null) {
+        response = await this.#client(llmRequest);
+      } else {
+        const stopped = await this.#withinDeadline(llmRequest, deadline);
+        if ('passed' in stopped) {
+          // The request was sent and ran until it was stopped: it is counted,
+          // and its cost is unknown, so it is charged as unmetered (a cost cap
+          // fails closed on it, as PHP settles a failed call).
+          run.ledger.recordSteps(1);
+          run.ledger.recordCost(stopped.costUsd, session.agent);
+          if (deadline.bound === 'step') throw branded(HarnessError.stepDeadlineExceeded(deadline.seconds, stopped.partialText, stopped.passed, stopped.stoppedBy), runId, stopped.stoppedBy);
+          // The run's own time ran out: exactly the between-steps time stop.
+          // Decided here, never re-derived from the ledger's clock: a timer can
+          // fire a millisecond before Date.now() agrees, and a step just counted
+          // could make the ledger report the step cap instead.
+          const budgetStop = `time budget exhausted (${Math.trunc(run.ledger.elapsedSeconds())}s of ${run.budget.maxSeconds}s used)`;
+          return this.#finish(session, runId, called, 'budget_exhausted', text, run, budgetStop, 'time', stopped.partialText, stopped.stoppedBy);
+        }
+        response = stopped.response;
+      }
 
       run.ledger.recordSteps(1);
-      run.ledger.recordCost(response.costUsd ?? null, session.agent);
+      // The same check as a late answer's: not a finite number is unmetered.
+      run.ledger.recordCost(finiteCostOf(response), session.agent);
       text = response.text;
       finishReason = response.finishReason;
 
@@ -2892,10 +3026,18 @@ export class AgentRuntime {
     text: string,
     run: RunContext,
     stoppedBecause: string | null,
-    /** False when `stoppedBecause` is not a budget stop (DECISION 8: replaced / parked_elsewhere). */
-    budgetStop = true,
+    /**
+     * False when `stoppedBecause` is not a budget stop (DECISION 8: replaced /
+     * parked_elsewhere). A stop code when the caller already knows which stop
+     * it is (a run-bound step deadline is always 'time').
+     */
+    budgetStop: boolean | RunStop = true,
+    /** The text a step stopped by the run's time had delivered. */
+    partialText: string | null = null,
+    /** The class label of the client error that step deadline replaced. */
+    deadlineFailure: string | null = null,
   ): Promise<AgentResponse> {
-    await session.completeRun(runId, finishReason, called);
+    await session.completeRun(runId, finishReason, called, deadlineFailure);
     // G-285: a cancel set before the run's end (its last step included)
     // turned it cancelled, under the cancel lock: the caller's catch
     // announces run.cancelled instead of run.finished. Its answer is kept.
@@ -2907,7 +3049,9 @@ export class AgentRuntime {
     } catch {
       // The hold stays and only over-charges until it expires.
     }
-    const stop = stoppedBecause === null || !budgetStop ? null : run.ledger.stopCode(run.budget);
+    const stop = stoppedBecause === null || budgetStop === false
+      ? null
+      : (typeof budgetStop === 'string' ? budgetStop : run.ledger.stopCode(run.budget));
     // Injected messages the turn ended before delivering (G-391.4): still in
     // the inbox, and the next turn opens with them.
     const carried = (await session.pendingInjections()).length;
@@ -2932,6 +3076,7 @@ export class AgentRuntime {
       finishReason,
       pendingApprovals: [],
       stoppedBecause,
+      ...(partialText === null || partialText === '' ? {} : { partialText }),
       injectionsCarried: carried,
       decidedAwaitingResume: false,
     };
@@ -2969,6 +3114,7 @@ function validateRuntimeConfig(config: RuntimeConfig): void {
     const value = config[key];
     if (value !== undefined && (!Number.isSafeInteger(value) || value < (key === 'lock_ttl' ? 1 : 0))) throw new TypeError('Agent lock settings must be whole seconds with positive TTL and nonnegative wait.');
   }
+  stepDeadlineSeconds(config.step_deadline, 'runtime config');
   const ceiling: unknown = config.spend_ceiling;
   if (ceiling !== undefined && ceiling !== null && (typeof ceiling !== 'number' || !Number.isFinite(ceiling) || ceiling <= 0)) {
     throw new TypeError('Agent spend_ceiling must be a positive finite number of USD or null.');
