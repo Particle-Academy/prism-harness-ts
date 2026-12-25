@@ -141,6 +141,14 @@ export type HarnessErrorCode =
   | 'budget_unpriced'
   /** A named agent reached its `spend_ceiling` in this run tree (G-321 E). */
   | 'agent_spend_ceiling_exceeded'
+  /**
+   * A media part, or the call, has no justified upper bound on its input
+   * tokens, or a media bound in the price entry is invalid. The same
+   * code in the PHP reference and the Python port.
+   */
+  | 'budget_input_unbounded'
+  /** The provider does not accept this kind of media at all. The same code in every language. */
+  | 'media_unsupported'
   /** An agent plan operation was refused (G-360); the same codes in every language. */
   | import('./plans/refusal.js').PlanRefusalCode
   /** Plans are off for this session: the host config or the mode does not turn them on (G-360). */
@@ -161,7 +169,7 @@ export const HARNESS_ERROR_CODES = [
   'task_lease_invalid', 'task_not_found', 'task_already_terminal', 'task_lease_not_held', 'task_outcome_invalid',
   'attachment_by_reference', 'attachment_not_media', 'attachment_empty', 'attachment_without_prompt',
   'structured_unreadable', 'structured_schema_violation', 'budget_unpriced', 'agent_spend_ceiling_exceeded',
-  'plan.disabled',
+  'budget_input_unbounded', 'media_unsupported', 'plan.disabled',
 ] as const satisfies readonly HarnessErrorCode[];
 
 // Every non-plan code in the type is in the list: a code added to the type
@@ -252,6 +260,16 @@ export class HarnessError extends Error {
     return new HarnessError(
       'tool_not_available',
       `The tool [${name}] is not available to this session (has: ${available.join(', ') || 'none'}).`,
+    );
+  }
+
+  /** A media input bound refusal. The text is content-free: it names no part, size or price. */
+  static mediaBound(code: 'budget_input_unbounded' | 'media_unsupported'): HarnessError {
+    return new HarnessError(
+      code,
+      code === 'media_unsupported'
+        ? 'This call was refused (media_unsupported): the provider does not accept this kind of media.'
+        : 'This call was refused (budget_input_unbounded): its input has no justified upper bound under the configured media bounds.',
     );
   }
 
