@@ -85,6 +85,8 @@ import type { HarnessTool, ResolvedTool, ToolAuthorizer, ToolRegistry } from './
 import { settleWithRefusalScope } from './refusals.js';
 import { RunStepTagger, StepChannel, type RunStep, type ToolCallOutcome } from './steps.js';
 import { planApprovalGate } from './plans/tools.js';
+import { toolDescriptors, type LlmToolDescriptor } from './tool-descriptors.js';
+import { plainJsonCopy } from './plain-json.js';
 import { inRunTool, type SkillRegistry } from './skills.js';
 import { ToolOffer } from './tool-offer.js';
 import { InjectedInput, type InjectionConfig } from './injected-input.js';
@@ -106,13 +108,19 @@ export interface LlmRequest {
   systemPrompt: string;
   /** The conversation so far, serialized — oldest first. */
   messages: readonly JsonObject[];
-  tools: readonly HarnessTool[];
+  /**
+   * What each offered tool IS, for the client to describe to its provider:
+   * frozen data, never the tool. A client describes tools and never runs them;
+   * it returns the calls the model asked for, and the harness runs each one
+   * after its gates and approvals.
+   */
+  tools: readonly LlmToolDescriptor[];
   provider: string;
   model: string;
   /**
-   * The mode's `provider_options`, unchanged. A client passes them to its
-   * provider call (for prism-ts, `withProviderOptions()`); the harness does not
-   * interpret them.
+   * The mode's `provider_options`, as a frozen JSON copy shared with no
+   * caller. A client passes them to its provider call (for prism-ts,
+   * `withProviderOptions()`); the harness does not interpret them.
    */
   providerOptions: Readonly<JsonObject>;
   /**
@@ -1231,8 +1239,10 @@ export class AgentRuntime {
     context?: RunContext,
     additionalContent: readonly unknown[] = [],
   ): Promise<StructuredAgentResponse> {
+    // The client is handed this frozen copy, never the caller's object.
+    const copied = plainJsonCopy(schema, 'structured schema');
     const response = await this.#resumeLocked(session, prompt, context, (live, stepping) =>
-      this.#turn(live, prompt, toolNames, context, additionalContent, schema, stepping));
+      this.#turn(live, prompt, toolNames, context, additionalContent, copied, stepping));
 
     // A run that ended with a document carries it (#loop, checked against the
     // schema). One that stopped before any document (parked on approval, or
@@ -1935,7 +1945,7 @@ export class AgentRuntime {
         systemPrompt,
         // G-415: a host row is sent without provider content not its own.
         messages: requestView(request),
-        tools: offered,
+        tools: toolDescriptors(offered),
         provider,
         model,
         providerOptions: mode.providerOptions,
