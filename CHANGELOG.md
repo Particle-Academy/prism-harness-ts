@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Fixed: a mode is found only by a name the configuration defines
+
+- A session's mode, a subagent's mode and an agent's configuration are found
+  only under a name the configuration itself defines. A name every object
+  answers to without defining it (such as `constructor` or `toString`) is
+  refused `mode_not_configured` (`mode_malformed` for a subagent's mode), the
+  same as any other name the configuration does not define.
+
 ### Changed: a run's own durable writes are fenced by its lease
 
 - Every durable write a run makes for itself lands only while it still holds
