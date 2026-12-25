@@ -364,9 +364,13 @@ at once (those that need nobody) get their `started` rows too, before they
 run, so one whose result could not be stored reads interrupted as well, never
 "not run". The replay a provider is sent gives any call of an earlier step
 that has no stored result that interrupted result, so every request answers
-every call. If a newer step on the session (a tool's own `send()`, another
-run, a host) parks for a person while a run is going, that run takes no
-further model step: it fails with `parked_elsewhere` (a `HarnessError` code)
+every call. Every such call runs in this process, one after another: unlike
+PHP, where core runs a `concurrent()` tool in a child process and the parent
+writes its journal row, TypeScript has no worker or child-process path for a
+tool call, and a tool that says `concurrent: true` is run the same way. If a
+newer step on the session (a tool's own `send()`, another run, a host) parks
+for a person while a run is going, that run takes no further model step: it
+fails with `parked_elsewhere` (a `HarnessError` code)
 after recording what it ran, and never replaces a step that was just
 reported as awaiting approval; a step's own run also re-reads what is
 pending once its calls ran, so it never reports an approval that is no
@@ -1359,6 +1363,51 @@ recently.
 - The plan block the model reads each turn is built per run and never stored
   in the thread. Instructions, notes, questions and answers do not appear in
   events, plan steps or warnings.
+
+## Store lock contract
+
+`SessionStore.withLock(key, callback, ttlSeconds, waitSeconds)` is what every
+"must not happen twice" in the harness stands on. What it promises, and what a
+custom store must keep:
+
+- **Inside the lock:** every read-decide-write that must not happen twice. Read
+  the state *after* the lock is acquired; a value read before it may be stale.
+- **Not reentrant.** A `withLock()` on the same key from inside its own callback
+  waits and then fails with `session_locked`; it never runs the inner callback
+  without the lock. Nest only different keys, always in the same order.
+- **Readers stay synchronous.** The thread-row readers work on rows already read
+  and never `await` partway through a read: their per-call index cache is
+  module state that lives until the outermost reader returns, and an `await`
+  inside one would let another call's reads share it. A store is never called
+  from inside a reader; do not make one fetch lazily.
+- **A custom store must:** be exclusive per key across every process that shares
+  it; never run the callback without the lock; bound the wait by `waitSeconds`
+  and then fail `session_locked`; release the lock on every exit, a rejection
+  included; recover a dead holder's lock (by its `ttlSeconds` expiry, or by
+  proving the holder dead); release only its
+  own hold, never a lock another holder took after its own expired; and resolve
+  with the callback's value, or reject with its error, unchanged.
+- **Keys the harness makes up.** `withLock` must accept any key and lock it
+  like any other, including keys no record is stored under:
+  `<sessionKey>:lease-lock` (the run lease's `<leaseKey>-lock`),
+  `<sessionKey>:lease-mirror-lock` and `<sessionKey>:write-fence-lock` among
+  them.
+- **The lease-conditioned writes.** `putIfLease` and `appendLogIfLease`, when
+  a store offers them, check the token at `leaseKey` and write as one step:
+  under `<leaseKey>-lock`, taken through the store's own `withLock`, or in a
+  transaction, as described under "The run lease". `leaseKey` is the lease
+  record (`<sessionKey>:lease`), its copy (`<sessionKey>:lease-mirror`), or
+  a decision's write fence (`<sessionKey>:write-fence`).
+  A run's own writes call them with the written key's own lock held; the
+  reaper's token swap and end-of-run write do not. In every case they take
+  `<leaseKey>-lock` and nothing else.
+- **Lock order.** The harness takes a key's own lock first, then the lease
+  locks: the `<leaseKey>-lock` of each run above the writing run, root first,
+  then the writing run's own (the lease record's, or its copy's). Taking a
+  lease, it holds `<leaseKey>-lock` while it updates the copy under
+  `<sessionKey>:lease-mirror-lock`. It never takes a key's own lock while it
+  holds one of these `-lock` locks, so the two kinds never wait on each other.
+  A custom store keeps to the same order.
 
 ## Drivers
 
