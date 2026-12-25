@@ -1,7 +1,11 @@
 import type { JsonObject, JsonValue } from './json.js';
+import { BlankTurns } from './blank-turns.js';
 import { createHash } from 'node:crypto';
 import { UNUSABLE_ARGUMENTS_RECORD, phpArgumentsJson, usableArguments } from './tool-arguments.js';
 import { canonicalJson } from './tool-policy.js';
+
+const BLANK_PLACEHOLDER = BlankTurns.PLACEHOLDER;
+const BLANK_MARKS: readonly string[] = [BlankTurns.ROW_BLANK, BlankTurns.ROW_ORIGIN, BlankTurns.ROW_REASON];
 
 /**
  * The rows a run writes to a thread, in the shape the PHP reference stores.
@@ -496,7 +500,31 @@ export function threadView(rows: readonly JsonObject[]): JsonObject[] {
  * @internal
  */
 function replayView$(rows: readonly JsonObject[], synthesise = true): JsonObject[] {
-  return threadView(placedRows(rows, synthesise));
+  return threadView(placedRows(rows, synthesise).map(projectBlank)).map(withoutBlankMarks);
+}
+
+/**
+ * The projection: a blank turn THE RUNTIME wrote (an assistant row
+ * flagged `harness_blank` in its own write: `harness: true` in the reader
+ * view) is sent as the fixed placeholder and nothing else, its thinking
+ * included. Live and replay build requests from the same rows, so both send
+ * the same bytes, and a blank last turn of an empty run is covered too. A
+ * row anyone else wrote reads without its marks (readerRows), so it is sent
+ * as its own content. Storage is unchanged.
+ */
+function projectBlank(row: JsonObject): JsonObject {
+  if (row.type !== 'assistant' || row.harness !== true || row.harness_blank !== true) return row;
+
+  return { ...assistantRow(BLANK_PLACEHOLDER, []), harness: true };
+}
+
+/** The blank-turn row marks are the runtime's own, never handed to a client. */
+function withoutBlankMarks(row: JsonObject): JsonObject {
+  if (!BLANK_MARKS.some((key) => Object.hasOwn(row, key))) return row;
+  const view: JsonObject = {};
+  for (const [key, value] of Object.entries(row)) if (!BLANK_MARKS.includes(key)) view[key] = value;
+
+  return view;
 }
 
 /**
@@ -538,7 +566,12 @@ export function turnSteps(rows: readonly JsonObject[]): number {
  * @internal
  */
 function requestView$(rows: readonly JsonObject[]): JsonObject[] {
-  return threadView(withoutRepeatedItemIds(placedRows(rows).filter((row) => !isNoRow(row)).map((row) => (row.harness === true || row.type !== 'assistant' ? row : withoutHostToolItems(row)))));
+  // The blank-turn projection, as replayView() applies it. After the
+  // repeated-item pass, which reads the blank row's ORIGINAL items: a host
+  // row reusing an item id of a blank turn the runtime wrote is read as a
+  // copy and sent without its provider items (pinned in the blank-end-turn
+  // tests).
+  return threadView(withoutRepeatedItemIds(placedRows(rows).filter((row) => !isNoRow(row)).map((row) => (row.harness === true || row.type !== 'assistant' ? row : withoutHostToolItems(row)))).map(projectBlank)).map(withoutBlankMarks);
 }
 
 /**

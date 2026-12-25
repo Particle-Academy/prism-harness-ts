@@ -88,6 +88,7 @@ import { planApprovalGate } from './plans/tools.js';
 import { inRunTool, type SkillRegistry } from './skills.js';
 import { ToolOffer } from './tool-offer.js';
 import { InjectedInput, type InjectionConfig } from './injected-input.js';
+import { BlankTurns, RunOutcome } from './blank-turns.js';
 
 /**
  * What the runtime needs from a model, and NOTHING MORE.
@@ -195,6 +196,36 @@ export interface AgentResponse {
    * wait for approvals to appear. False otherwise.
    */
   decidedAwaitingResume: boolean;
+  /**
+   * What the host must do with the run: `completed`, `empty`,
+   * `awaiting_approval`, `max_steps`, `max_tokens`, `refusal` or `failed`.
+   * A host MUST read this (or `empty`): an empty run's text is empty and it
+   * is not success.
+   */
+  outcome: string;
+  /** Normalised provider truth: `end_turn`, `max_tokens`, `max_turn_requests`, `refusal`; null when there is none. */
+  stopReason: string | null;
+  /**
+   * The provider's own stop reason, a short token, or null. Always null from
+   * this runtime: the LlmClient contract carries no raw provider response.
+   */
+  providerStopReason: string | null;
+  /** Blank end_turn continuations the run took. */
+  blankContinuations: number;
+  /**
+   * The run ended EMPTY: its last step was a blank end_turn and the
+   * bounded continuations did not recover it. `finishReason` then reads
+   * `empty`, never `stop`.
+   */
+  empty: boolean;
+  /** True only for a run whose model step failed; an empty run is not an error. */
+  isError: boolean;
+}
+
+/** A run's blank end_turn settings, decided once before it begins. */
+interface BlankSettings {
+  limit: number;
+  text: string;
 }
 
 /**
@@ -1287,6 +1318,10 @@ export class AgentRuntime {
     // child only once the start has committed (G-387 round 7).
     const start = context != null && RunTrees.contextKind(context) === 'runner' ? RunStarts.startOf(context) : null;
     const mode = this.#modes.forAgent(session.agent).resolve(start?.mode ?? await session.mode());
+    // The mode's blank end_turn limit, lowered (never raised) by
+    // what the session asked for. A run asking for more is refused here,
+    // before a run exists and before any request.
+    const blank: BlankSettings = { limit: BlankTurns.limitFor(mode.blankContinuations, await session.blankContinuations()), text: mode.continuationText };
     // A turnId/actor-only context is METADATA: the run takes exactly the path
     // and budget it would take with no context at all.
     const execution = executionContext(context);
@@ -1713,7 +1748,7 @@ export class AgentRuntime {
           }
         }
 
-        return this.#loop(session, mode, turn, runId, provider, model, offered, called, systemPrompt, schema, steps, stored.length, toolOffer);
+        return this.#loop(session, mode, turn, runId, provider, model, offered, called, systemPrompt, blank, schema, steps, stored.length, toolOffer);
       });
     } catch (error) {
       // THE MODEL'S OWN WORDS DO NOT BELONG IN A RUN ROW OR AN EVENT. A schema
@@ -1862,6 +1897,7 @@ export class AgentRuntime {
     initialOffer: readonly HarnessTool[],
     called: string[],
     systemPrompt: string,
+    blank: BlankSettings,
     schema?: Readonly<JsonObject>,
     steps?: RunStepTagger,
     history = Number.POSITIVE_INFINITY,
@@ -1875,6 +1911,8 @@ export class AgentRuntime {
     let continued = false;
     let text = '';
     let finishReason = 'stop';
+    // Blank end_turn continuations this run has taken.
+    let blankContinued = 0;
 
     for (;;) {
       // G-285: a person's cancel, from this process or another, is read
@@ -1887,7 +1925,7 @@ export class AgentRuntime {
       const exhausted = run.ledger.exhaustion(run.budget);
 
       if (exhausted !== null) {
-        return await this.#finish(session, runId, called, 'budget_exhausted', text, run, exhausted);
+        return await this.#finish(session, runId, called, 'budget_exhausted', text, run, exhausted, true, { continued: blankContinued, empty: false });
       }
 
       // A named agent's ceiling, on the same root ledger: refused before the
@@ -1908,11 +1946,7 @@ export class AgentRuntime {
       // host step with an ungated call and no request): this run's next step
       // would replace it.
       const sent = await thread.readerRows();
-      const pausedAt = pausedStepIndex(sent);
-      if (pausedAt !== null && pausedAt >= history && isToolStep(sent[pausedAt]) && unresolvedApprovalIds(sent).length > 0) throw HarnessError.parkedElsewhere();
-      let newest = -1;
-      for (let at = sent.length - 1; at >= history; at -= 1) if (isToolStep(sent[at])) { newest = at; break; }
-      if (newest !== -1 && answeredCalls(sent, newest).some((answered) => answered === false)) throw HarnessError.parkedElsewhere();
+      if (parkedSince(sent, history)) throw HarnessError.parkedElsewhere();
 
       // Renewed before every model step (round 18): a run that lost its
       // lease takes no further step, and delivers nothing.
@@ -2026,6 +2060,12 @@ export class AgentRuntime {
       // Nor in the provider-native items kept for the replay (G-472,
       // thr-0056; G-494): each call item holds what its call runs with.
       Object.assign(row, storedAsRun(row));
+      // A step that ended cleanly with nothing in it. Kept, and
+      // flagged beside the message for audit, in the runtime's own write:
+      // thread.ts honours the mark only on a row the runtime wrote.
+      const blankStep = failedFinish === null && BlankTurns.isBlank(finishReason, response.text, toolCalls, response.additionalContent,
+        schema === undefined ? undefined : (response.structured ?? null));
+      if (blankStep) row[BlankTurns.ROW_BLANK] = true;
       if (requests.length > 0) {
         row.harness_tool_names = offered.map(tool => tool.name);
         // The steps this run has used, its children's included, which its
@@ -2096,19 +2136,69 @@ export class AgentRuntime {
       if (toolCalls.length === 0 && schema === undefined && !continued && finishReason === 'stop'
         && !(await run.ledger.cancelRequested()) && run.ledger.exhaustion(run.budget) === null && await this.#moreInput(session)) {
         continued = true;
-        steps?.stepFinish(response.text);
+        steps?.stepFinish(response.text, blankStep);
         continue;
       }
 
       if (toolCalls.length === 0) {
-        steps?.stepFinish(response.text);
+        steps?.stepFinish(response.text, blankStep);
+        if (blankStep) {
+          // A cancel wins over a continuation. Then the bound, then
+          // every budget (steps, time, cost): every continuation is a real step.
+          // Cancel FIRST, before the bound and the step budget: the run ends
+          // as a cancelled run ends at any step boundary today (the pre-step
+          // gate's stop), never as a plain `empty`, and takes no continuation.
+          if (await this.#cancelWaiting(run)) {
+            const finished = await this.#finish(session, runId, called, 'budget_exhausted', text, run, run.ledger.exhaustion(run.budget), true, { continued: blankContinued, empty: false });
+
+            return schema === undefined ? finished : { ...finished, structured: null } as StructuredAgentResponse;
+          }
+          // Every budget, not only steps (as the late-input step reads it): a
+          // run with no time or money left writes no continuation it would
+          // never send.
+          if (blankContinued < blank.limit && run.ledger.exhaustion(run.budget) === null) {
+            // The text is the mode's constant, never anything from the turn.
+            const continuation: JsonObject = {
+              type: 'user',
+              content: blank.text,
+              [BlankTurns.ROW_ORIGIN]: 'harness',
+              [BlankTurns.ROW_REASON]: BlankTurns.REASON,
+            };
+            // Written only while the blank row is still the thread's LAST row,
+            // decided inside the thread lock. A row another writer recorded
+            // since (a host, a tool's own send, another run) is never followed
+            // by the harness's own user row, which would supersede a step it
+            // parked and deny its calls: nothing is written.
+            const blankAt = recordedStep?.position;
+            const written = await recordingInRun(runId, () => thread.record([continuation], runId, {
+              build: (stored) => (blankAt !== undefined && stored.length === blankAt ? [continuation] : []),
+            }));
+            if (written.length > 0) {
+              blankContinued += 1;
+              this.#announceContinued(session, runId, run, blankContinued, blank.limit);
+              // The next step passes every pre-step gate (cancel, steps, time, cost).
+              continue;
+            }
+            // Nothing written: the model is NOT asked again, so a writer that
+            // lands a row after every blank step never takes the run past
+            // 1 + limit requests for blank answers. A newer step waiting on
+            // approval stops the run as the pre-step gate stops it; anything
+            // else ends it EMPTY below.
+            if (parkedSince(await thread.readerRows(), history)) throw HarnessError.parkedElsewhere();
+          }
+          // EMPTY: never a clean stop, and for a structured turn no document
+          // and no schema check on the blank text.
+          const finished = await this.#finish(session, runId, called, RunOutcome.legacyFinish(finishReason, true), text, run, null, true, { continued: blankContinued, empty: true });
+
+          return schema === undefined ? finished : { ...finished, structured: null } as StructuredAgentResponse;
+        }
         if (schema !== undefined) {
           // Recorded first, then checked: the exchange happened either way, and
           // a failure here fails the run through the caller's catch.
           this.#assertDocument(schema, response);
         }
 
-        const finished = await this.#finish(session, runId, called, finishReason, text, run, null);
+        const finished = await this.#finish(session, runId, called, finishReason, text, run, null, true, { continued: blankContinued, empty: false });
 
         if (schema === undefined) return finished;
 
@@ -2254,7 +2344,7 @@ export class AgentRuntime {
         // (round 18, Lane C A15: pending, or decided and not yet started).
         if (pausedStepIndex(after) !== stepIndex) {
           const stopped = unresolvedApprovalIds(after).length > 0 ? 'parked_elsewhere' : 'replaced';
-          return await this.#finish(session, runId, called, stopped, text, run, stopped, false);
+          return await this.#finish(session, runId, called, stopped, text, run, stopped, false, { continued: blankContinued, empty: false });
         }
         const own = new Set(pending);
         waiting = requests.filter((request) => own.has(request.approval_id));
@@ -2278,6 +2368,10 @@ export class AgentRuntime {
           steps: run.ledger.steps,
           toolCalls: called,
           finishReason: 'awaiting_approval',
+          ...RunOutcome.ofRun('awaiting_approval', false),
+          providerStopReason: null,
+          blankContinuations: blankContinued,
+          empty: false,
           pendingApprovals: gated.flatMap((call, index) => (waiting.includes(requests[index]!) ? [{
             id: requests[index]!.approval_id,
             toolCallId: call.id,
@@ -2884,6 +2978,44 @@ export class AgentRuntime {
     }
   }
 
+  /**
+   * Whether a cancel is waiting for this run, read before a blank end_turn
+   * continuation: the run tree's ledger, and a person's durable
+   * cancel from this process or another, through the ledger's own
+   * cancelRequested() read.
+   */
+  async #cancelWaiting(run: RunContext): Promise<boolean> {
+    return run.ledger.cancelled || await run.ledger.cancelRequested();
+  }
+
+  /**
+   * `run.continued`, before the continuation is sent. No text of any
+   * kind. Observation only: whatever a host's own HarnessEvents throws is
+   * reported by class name and the run carries on.
+   */
+  #announceContinued(session: Session, runId: string, run: RunContext, attempt: number, max: number): void {
+    try {
+      this.#events?.emit({
+        type: 'run.continued',
+        runId,
+        sessionKey: session.key(),
+        reason: BlankTurns.REASON,
+        attempt,
+        max,
+        parentRunId: run.parentRunId,
+        rootRunId: run.rootRunId,
+        at: new Date().toISOString(),
+        ...(session.agent === null ? {} : { harnessAgent: session.agent }),
+      });
+    } catch (failure) {
+      try {
+        process.emitWarning(`A prism-harness event listener threw while handling [run.continued]: ${failureName(failure)}.`);
+      } catch {
+        // A host's warning handler that throws is the host's; the run goes on.
+      }
+    }
+  }
+
   async #finish(
     session: Session,
     runId: string,
@@ -2894,6 +3026,8 @@ export class AgentRuntime {
     stoppedBecause: string | null,
     /** False when `stoppedBecause` is not a budget stop (DECISION 8: replaced / parked_elsewhere). */
     budgetStop = true,
+    /** Continuations taken, and whether the run ended empty. */
+    blank: { continued: number; empty: boolean } = { continued: 0, empty: false },
   ): Promise<AgentResponse> {
     await session.completeRun(runId, finishReason, called);
     // G-285: a cancel set before the run's end (its last step included)
@@ -2908,6 +3042,7 @@ export class AgentRuntime {
       // The hold stays and only over-charges until it expires.
     }
     const stop = stoppedBecause === null || !budgetStop ? null : run.ledger.stopCode(run.budget);
+    const reported = RunOutcome.ofRun(finishReason, blank.empty, stop);
     // Injected messages the turn ended before delivering (G-391.4): still in
     // the inbox, and the next turn opens with them.
     const carried = (await session.pendingInjections()).length;
@@ -2920,6 +3055,11 @@ export class AgentRuntime {
       steps: run.ledger.steps,
       costUsd: run.ledger.unmeteredRuns > 0 ? null : run.ledger.costUsd,
       at: new Date().toISOString(),
+      outcome: reported.outcome,
+      stopReason: reported.stopReason,
+      // The LlmClient contract carries no raw provider response to read it from.
+      providerStopReason: null,
+      blankContinuations: blank.continued,
       injectionsCarried: carried,
       ...(session.agent === null ? {} : { harnessAgent: session.agent }),
     });
@@ -2932,6 +3072,12 @@ export class AgentRuntime {
       finishReason,
       pendingApprovals: [],
       stoppedBecause,
+      outcome: reported.outcome,
+      stopReason: reported.stopReason,
+      providerStopReason: null,
+      blankContinuations: blank.continued,
+      empty: blank.empty,
+      isError: reported.isError,
       injectionsCarried: carried,
       decidedAwaitingResume: false,
     };
@@ -3383,4 +3529,20 @@ async function cancelReallyRequested(session: Session, runId: string, run: RunCo
   } catch {
     return false;
   }
+}
+
+/**
+ * Whether a step NEWER than a run's history (`history`, the row index its
+ * own rows start at) is parked: it waits on an unresolved approval, or the
+ * newest such tool-call step has a call with no result. The run's next model
+ * step would replace it, so the run takes none (round 16, item 3; round 18).
+ */
+function parkedSince(rows: readonly JsonObject[], history: number): boolean {
+  const pausedAt = pausedStepIndex(rows);
+  if (pausedAt !== null && pausedAt >= history && isToolStep(rows[pausedAt]) && unresolvedApprovalIds(rows).length > 0) return true;
+  for (let at = rows.length - 1; at >= history; at -= 1) {
+    if (isToolStep(rows[at])) return answeredCalls(rows, at).some((answered) => answered === false);
+  }
+
+  return false;
 }

@@ -53,6 +53,7 @@ export type {
   RunCancelRequested,
   RunCancelled,
   RunFailed,
+  RunContinued,
   RunFinished,
   RunReaped,
   RunResumed,
@@ -107,6 +108,7 @@ export { diagnose } from './doctor.js';
 export type { DoctorFinding, DoctorReport, DoctorSubjects } from './doctor.js';
 
 export { AgentRuntime, recordApproval, recordDecisions } from './runtime.js';
+export { BlankTurns, RunOutcome } from './blank-turns.js';
 export { assistantRow, threadView, toolResultEntry, toolResultRow } from './thread-rows.js';
 export type {
   ApprovalDecisionEntry,
