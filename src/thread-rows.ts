@@ -66,6 +66,9 @@ export type ApprovalRequestEntry = {
  */
 export const CALL_BINDING_KEY = 'harness_call';
 
+/** The skills the parking run read, on the row the runtime parked on (sorted, unique, written only when any). */
+export const SKILLS_READ_KEY = 'harness_skills_read';
+
 /** The digest a binding holds for a call's arguments, as stored (a JSON string decoded first). @internal */
 export function callArgsDigest(args: JsonValue | undefined): string {
   return `sha256:${createHash('sha256').update(canonicalJson(usableArguments(args) ?? {}), 'utf8').digest('hex')}`;
@@ -257,6 +260,8 @@ export function sealedCalls<T extends SealCall>(calls: readonly T[], content: Js
   };
   const claimed = new Set<number>();
   const slots: { list: string; at: number; path: string[]; owner: number | null; value: JsonValue; usable: JsonObject | null; names: number[] }[] = [];
+  // Every call each item names (crossed or not), call items and others alike.
+  const naming: number[][] = [];
   const others: { list: string; at: number; item: JsonObject }[] = [];
   for (const list of ITEM_LISTS) {
     const items = content[list];
@@ -267,6 +272,7 @@ export function sealedCalls<T extends SealCall>(calls: readonly T[], content: Js
       const type = item.type;
       const owner = itemOwner(item, type, calls, claimed);
       const names = named(item);
+      naming.push(names);
       const fields: [string[], JsonValue, boolean][] = [];
       for (const field of ARGUMENT_FIELDS) {
         if (Object.hasOwn(item, field) && item[field] !== null) fields.push([[field], item[field]!, CALL_ITEMS[type]!.includes(field)]);
@@ -286,6 +292,22 @@ export function sealedCalls<T extends SealCall>(calls: readonly T[], content: Js
       }
     });
   }
+  // CROSSED ITEMS, closed over (fail closed; one algorithm in every
+  // language): an item that names a refused call under any identity refuses
+  // EVERY call it names, repeated until no item adds a call. So a sealed
+  // item (its marker is unusable and names only refused calls) refuses
+  // nothing new when its own output is sealed again: sealing is a FIXED
+  // POINT, the stored row is the row checked, and the result does not
+  // depend on the order of the items or the calls.
+  for (const { item } of others) naming.push(named(item));
+  for (let grew = true; grew;) {
+    grew = false;
+    for (const names of naming) {
+      if (!names.some((k) => refused.has(k))) continue;
+      for (const k of names) if (!refused.has(k)) { refused.add(k); grew = true; }
+    }
+  }
+
   // Identity beats the label for a refused call (G-503).
   for (const { list, at, item } of others) {
     const names = named(item);
@@ -1723,6 +1745,69 @@ function revocableApprovalIds$(rows: readonly JsonObject[]): string[] {
 }
 
 /** Stored approval authority, kept separate from the provider replay view. */
+/**
+ * The skills the run that parked the paused step read, as the runtime
+ * recorded them on the row it parked on (SKILLS_READ_KEY): by skill, the
+ * digest of its declaration when it was read (declarationDigest). Empty for
+ * a row the runtime did not write (its marks read as absent) or a row with
+ * no record; only well-formed entries are kept (skillReads).
+ *
+ * @internal
+ */
+export function pausedSkillsRead(rows: readonly JsonObject[]): Map<string, string> {
+  const step = pausedStepIndex(rows);
+  if (step === null) return new Map();
+  const row = rows[step]!;
+  if (row.harness !== true) return new Map();
+  return skillReads(row[SKILLS_READ_KEY]);
+}
+
+/**
+ * The digest of a skill's declaration, as the reference computes it
+ * (Thread::declarationDigest): the tool names it declares, de-duplicated and
+ * sorted by byte value, as a JSON array with no whitespace, slashes and
+ * non-ASCII unescaped (U+2028 and U+2029 escaped, as json_encode() writes
+ * them; a name that is not well-formed UTF-16 encodes to nothing); SHA-256
+ * of those bytes, lowercase hex.
+ *
+ * @internal
+ */
+export function declarationDigest(tools: readonly string[]): string {
+  const names = [...new Set(tools)].sort(byteOrder);
+  const text = names.every((name) => !LONE_SURROGATE.test(name))
+    ? JSON.stringify(names).replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029')
+    : '';
+  return createHash('sha256').update(text, 'utf8').digest('hex');
+}
+
+/** Compares two strings by the bytes of their UTF-8 form (PHP's strcmp). @internal */
+export function byteOrder(a: string, b: string): number {
+  return Buffer.compare(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8'));
+}
+
+const DECLARATION = /^[0-9a-f]{64}$/;
+
+/**
+ * A stored skills-read record as the reference reads it (Thread::skillReads):
+ * a list of `{skill, declaration}` objects; an entry with an empty or
+ * non-string skill, or a declaration that is not 64 lowercase hex
+ * characters, is dropped, and so is a skill named twice with different
+ * declarations. By skill, sorted by skill.
+ */
+function skillReads(raw: unknown): Map<string, string> {
+  const by = new Map<string, string>();
+  const conflicted = new Set<string>();
+  for (const entry of Array.isArray(raw) ? raw : []) {
+    if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) continue;
+    const { skill, declaration } = entry as Record<string, unknown>;
+    if (typeof skill !== 'string' || skill === '' || typeof declaration !== 'string' || !DECLARATION.test(declaration)) continue;
+    if (by.has(skill) && by.get(skill) !== declaration) conflicted.add(skill);
+    by.set(skill, declaration);
+  }
+  for (const skill of conflicted) by.delete(skill);
+  return new Map([...by].sort(([a], [b]) => byteOrder(a, b)));
+}
+
 function approvalToolScope$(rows: readonly JsonObject[]): { names: string[]; legacy: boolean; requested: string[] } | null {
   // The paused step (G-397), as stored, and the same row in the view (which
   // folds a 0.3.0 request row into the assistant row before it).

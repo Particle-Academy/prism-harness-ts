@@ -318,16 +318,19 @@ describe('a child a released version parked (item 3)', () => {
     return new Rig({ declared: { worker: 2 }, directory });
   }
 
-  it('fails closed on the approval: the call runs, no model step', async () => {
+  it('fails closed on the approval: nothing runs, no model step', async () => {
+    // v0.11.2 wrote no entry `harness` flag, so its parked row is read as a
+    // host's, with no record of the tools offered at the park: an approved
+    // call refuses (offer_probe_required, G-493) before anything runs.
     const r = await released();
     const child = r.child('worker');
     const [id] = await r.pending(child);
     expect(id).toBeDefined();
     const echoes = r.ran.echo ?? 0;
 
-    await r.approveLoop(() => r.child('worker'), none);
+    await expect(r.approveLoop(() => r.child('worker'), none)).rejects.toMatchObject({ code: 'offer_probe_required' });
 
-    expect(r.ran.echo).toBe(echoes + 1);
+    expect(r.ran.echo ?? 0).toBe(echoes);
     expect(r.requests).toHaveLength(0);
   });
 

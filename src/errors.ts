@@ -129,6 +129,14 @@ export type HarnessErrorCode =
   | 'attachment_empty'
   /** Attachments were offered with an empty prompt, which sends no user message. */
   | 'attachment_without_prompt'
+  /**
+   * A host value object (a tool call, approval request, tool result, or
+   * decision, an approval response included) whose own fields disagree with its JSON
+   * form, on the fields the harness reads. Refused before anything is
+   * recorded, run or evented; the same code in every language.
+   */
+  | 'inconsistent_host_value'
+  | 'unserialisable_value'
   /** A structured turn came back with text holding no readable document. */
   | 'structured_unreadable'
   /** A structured turn returned a document its schema refuses. */
@@ -160,7 +168,7 @@ export const HARNESS_ERROR_CODES = [
   'tool_policy_refused', 'skill_path_refused', 'approval_not_pending', 'duplicate_task_id', 'task_identifier_blank',
   'task_lease_invalid', 'task_not_found', 'task_already_terminal', 'task_lease_not_held', 'task_outcome_invalid',
   'attachment_by_reference', 'attachment_not_media', 'attachment_empty', 'attachment_without_prompt',
-  'structured_unreadable', 'structured_schema_violation', 'budget_unpriced', 'agent_spend_ceiling_exceeded',
+  'inconsistent_host_value', 'unserialisable_value', 'structured_unreadable', 'structured_schema_violation', 'budget_unpriced', 'agent_spend_ceiling_exceeded',
   'plan.disabled',
 ] as const satisfies readonly HarnessErrorCode[];
 
@@ -283,6 +291,16 @@ export class HarnessError extends Error {
   static offerProbeRequired(): HarnessError {
     return new HarnessError('offer_probe_required',
       'offer_probe_required: a step that asks for approval needs the runtime to record which of its tools are offered. Register it: new PrismHarness({ ..., runtime }). Nothing was written.');
+  }
+
+  /**
+   * A resume of a step with no offer record the harness can verify (G-493):
+   * an approved call refuses before anything runs or is written. The
+   * reference's text, exactly.
+   */
+  static offerRecordMissing(): HarnessError {
+    return new HarnessError('offer_probe_required',
+      'This run may not resume (offer_probe_required): the step it resumes has no offer record the harness can verify, so none of its calls may run.');
   }
 
   /**
@@ -616,6 +634,26 @@ export class HarnessError extends Error {
       'attachment_empty',
       `Attachment [${index}] carries nothing to send: no bytes, no file id and no chunks.`,
     );
+  }
+
+  /**
+   * A host value whose fields disagree with its JSON form (see the code). The
+   * message names the kind of value only, never a value it holds.
+   */
+  static inconsistentHostValue(kind: string): HarnessError {
+    return new HarnessError(
+      'inconsistent_host_value',
+      `The ${kind} passed to the harness does not match its own serialised form, so it was refused.`,
+    );
+  }
+
+  /**
+   * A value in a message a host records has no JSON form (a BigInt, a cycle,
+   * a toJSON() that throws): nothing was written. The reference's text,
+   * exactly; it names no value.
+   */
+  static unserialisableValue(): HarnessError {
+    return new HarnessError('unserialisable_value', 'A value in this message cannot be stored as JSON, so the message was not recorded.');
   }
 
   /** An empty prompt resumes a paused run and sends no user message, so attachments would vanish. */
