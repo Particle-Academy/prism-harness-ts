@@ -71,7 +71,7 @@ async function drain<T>(gen: AsyncGenerator<unknown, T, undefined>): Promise<T> 
 const toolStep = (id: string): LlmResponse => ({ text: '', finishReason: 'tool_calls', toolCalls: [{ id, name: 'step', arguments: {} }] });
 
 describe('liveness is judged from the renewed run lease', () => {
-  it('a run renewing for longer than one ttl is still held: a resume by another worker is refused run_live, and the run completes', async () => {
+  it('a run renewing for longer than one ttl is still held: a resume by another worker is refused, and the run completes', async () => {
     const w = rig();
     let calls = 0;
     const a = w.make(async () => {
@@ -91,7 +91,10 @@ describe('liveness is judged from the renewed run lease', () => {
 
     const response = await a.send(w.session(), 'go');
 
-    expect(seen).toEqual(['run_live', 'run_live']);
+    // The unlocked resume is refused by the lease; a streamed decision takes
+    // the session lock first, which the live run's turn holds for its whole
+    // turn, so it is refused there. Neither records anything.
+    expect(seen).toEqual(['run_live', 'session_locked']);
     expect(response.text).toBe('done');
     expect((await w.session().run())?.status).toBe('completed');
   });
