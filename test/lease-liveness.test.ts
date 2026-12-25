@@ -39,10 +39,35 @@ class Store extends MemorySessionStore {
     if (this.beforePut !== null) await this.beforePut(key);
     return super.put(key, payload, ttlSeconds);
   }
+  /**
+   * Runs once, after a read of `state` that directly follows a read of
+   * `lease` in this store (the reaper's second look at the run, as it bumps
+   * the lease), with the value already read.
+   */
+  afterLeaseThenState: { lease: string; state: string; run: () => Promise<void> } | null = null;
+  /** Called when a lock is asked for while another holder has it. */
+  onContended: ((key: string) => void) | null = null;
+  #last = '';
+  readonly #held = new Set<string>();
+  /** Forget the reads and locks seen so far. */
+  resetTrace(): void { this.#last = ''; }
+  override async get(key: string): Promise<JsonObject | null> {
+    const previous = this.#last;
+    this.#last = `get:${key}`;
+    const value = await super.get(key);
+    const hook = this.afterLeaseThenState;
+    if (hook !== null && key === hook.state && previous === `get:${hook.lease}`) { this.afterLeaseThenState = null; await hook.run(); }
+    return value;
+  }
   override async withLock<T>(key: string, callback: () => Promise<T>, ttl?: number, wait?: number): Promise<T> {
+    this.#last = `lock:${key}`;
     const hook = this.beforeLock !== null && this.beforeLock.key === key ? this.beforeLock : null;
     if (hook !== null) { this.beforeLock = null; await hook.run(); }
-    return super.withLock(key, callback, ttl, wait);
+    if (this.#held.has(key)) this.onContended?.(key);
+    return super.withLock(key, async () => {
+      this.#held.add(key);
+      try { return await callback(); } finally { this.#held.delete(key); }
+    }, ttl, wait);
   }
 }
 
@@ -303,6 +328,36 @@ describe('the run reaper judges the lease end again under its locks', () => {
     expect((run.owner as JsonObject).lease_until).toBe(w.clock.now + TTL);
     expect(await session.holdsRunLease(token, 'run_a', w.clock.now)).toBe(true);
     expect(await settle(session.renewRunLease('run_a', token, TTL, w.clock.now))).toBe('ok');
+  });
+
+  it('a run is never reaped after a renewal of its lease has landed: a renewal racing the reap is refused once the run is reaped', async () => {
+    const w = reaping();
+    const session = w.session();
+    const token = await session.takeRunLease('run_a', TTL, w.clock.now, false, () => w.clock.now);
+    await session.beginRun('run_a', 'm', 'openai', 'gpt-5', undefined, undefined, false, {}, TTL);
+    w.clock.now += 10;
+    // The reaper's clock runs 85 s ahead of the owner's: before a renewal
+    // the run is past its lease end and the skew; after it, within them.
+    // The renewal starts once the reaper has read the run as dead, the second
+    // time, and before it changes anything.
+    let renewing = null as Promise<string> | null;
+    w.ephemeral.afterLeaseThenState = { lease: w.leaseKey, state: w.stateKey, run: async () => {
+      const contended = new Promise<void>((resolve) => { w.ephemeral.onContended = (key) => { if (key === `${w.leaseKey}-lock`) resolve(); }; });
+      renewing = settle(session.renewRunLease('run_a', token, TTL, w.clock.now));
+      // Either the renewal has landed, or it is waiting for the lease's lock.
+      await Promise.race([renewing, contended]);
+    } };
+    w.ephemeral.resetTrace();
+
+    const decisions = await w.reaper(85).sweep();
+    const renewed = await renewing;
+    w.ephemeral.onContended = null;
+
+    expect(renewing).not.toBeNull();
+    expect(decisions.map((d) => d.verdict)).toEqual(['reaped']);
+    expect(renewed).toBe('session_lock_lost');
+    expect(((await w.ephemeral.get(w.stateKey))!.run as JsonObject).status).toBe('failed');
+    expect(await session.holdsRunLease(token, 'run_a', w.clock.now)).toBe(false);
   });
 
   it('control: the same reaper with no renewal reaps the run, and a late renewal brings nothing back', async () => {

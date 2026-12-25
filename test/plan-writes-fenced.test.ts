@@ -37,6 +37,8 @@ interface Hook { match: (key: string) => boolean; skip: number; run: (key: strin
 class Store extends MemorySessionStore {
   readonly hooks: Hook[] = [];
   readonly locked: string[] = [];
+  /** One-shot hooks run AFTER a read of a matching key, before the value is returned. */
+  readonly afterRead: Hook[] = [];
   constructor(private readonly kind: Durability) { super(); }
   override durability(): Durability { return this.kind; }
   hook(match: (key: string) => boolean, run: (key: string) => Promise<void>, skip = 0): void { this.hooks.push({ match, skip, run }); }
@@ -50,6 +52,16 @@ class Store extends MemorySessionStore {
     }
     return super.withLock(key, callback, ttlSeconds, waitSeconds);
   }
+  override async get(key: string): Promise<JsonObject | null> {
+    const value = await super.get(key);
+    const index = this.afterRead.findIndex((hook) => hook.match(key));
+    if (index !== -1) {
+      const hook = this.afterRead[index]!;
+      if (hook.skip > 0) hook.skip -= 1;
+      else { this.afterRead.splice(index, 1); await hook.run(key); }
+    }
+    return value;
+  }
 }
 
 const steps = (count: number): JsonObject[] => Array.from({ length: count }, (_, i) => ({ title: `Step ${i + 1}`, instruction: `Do part ${i + 1}.`, owner: 'agent' }));
@@ -60,6 +72,8 @@ function rig() {
   const ephemeral = new Store('volatile');
   const durable = new Store('durable');
   const queue: LlmResponse[] = [];
+  /** Runs before each model call, in the run's own process. */
+  const model: { before: (() => void) | null } = { before: null };
   const modes = new ModeRegistry({ default: 'chat', modes: { chat: { system_prompt: 'Plan.', tools: [], plans: true, max_steps: 6 } as ModeConfig } });
   const make = () => {
     const events: HarnessEvent[] = [];
@@ -72,7 +86,7 @@ function rig() {
       events: bus,
       modes,
       tools: new ToolRegistry(),
-      client: async () => queue.shift() ?? { text: 'done', finishReason: 'stop' },
+      client: async () => { model.before?.(); return queue.shift() ?? { text: 'done', finishReason: 'stop' }; },
     } as ConstructorParameters<typeof AgentRuntime>[0]);
     const harness = new PrismHarness({ drivers: { e: () => ephemeral, d: () => durable }, stores: { ephemeral: 'e', durable: 'd' }, runtime, plans });
     const session = (): Session => harness.for({ type: 'User', id: 1 }).session('chat');
@@ -85,7 +99,7 @@ function rig() {
     clock.now += TTL + 5;
     await make().session().takeRunLease('run_b', TTL, clock.now, false, () => clock.now);
   };
-  return { clock, ephemeral, durable, queue, a, make, key, takeover };
+  return { clock, ephemeral, durable, queue, a, make, key, takeover, model };
 }
 
 const bytes = async (store: Store, key: string): Promise<string> => JSON.stringify(await store.get(key));
@@ -164,5 +178,45 @@ describe('a run that lost its lease writes no plan', () => {
     const handle = await w.a.session().plan();
     await handle.cancel(RunContext.metadata(null, 'user:ada'));
     expect(await bytes(w.durable, w.key)).toContain('cancelled');
+  });
+});
+
+describe('a run\'s plan write is fenced by the lease of the run writing it', () => {
+  /** Arms `run` for the first read of the plan once the model has asked for the plan tool. */
+  const onPlanToolRead = (w: ReturnType<typeof rig>, run: () => Promise<void>): void => {
+    w.model.before = () => {
+      w.model.before = null;
+      w.durable.afterRead.push({ match: (k) => k === w.key, skip: 0, run });
+    };
+  };
+
+  it('a run that holds its own lease writes its plan, whatever another run on the session holds', async () => {
+    const w = rig();
+    w.queue.push(draft());
+    const session = w.a.session();
+    // Another run on the session, its lease not held.
+    onPlanToolRead(w, async () => { await session.takeRunLease('run_sibling', 1, w.clock.now - 10, false, () => w.clock.now); });
+
+    const response = await w.a.runtime.send(session, 'Plan the trip');
+
+    expect(response.finishReason).toBe('awaiting_approval');
+    expect(await bytes(w.durable, w.key)).toContain('Plan the trip');
+    expect(await bytes(w.durable, INDEX)).toContain(session.key());
+  });
+
+  it('a run that no longer holds its own lease writes no plan, whatever another run on the session holds', async () => {
+    const w = rig();
+    w.queue.push(draft());
+    const session = w.a.session();
+    // The run's own lease lapses; another run on the session holds one.
+    onPlanToolRead(w, async () => {
+      w.clock.now += TTL + 5;
+      await session.takeRunLease('run_sibling', TTL, w.clock.now, false, () => w.clock.now);
+    });
+
+    expect(await outcome(w.a.runtime.send(session, 'Plan the trip'))).toBe('session_lock_lost');
+    expect(await bytes(w.durable, w.key)).toBe('null');
+    expect(await bytes(w.durable, INDEX)).toBe('null');
+    expect(w.a.events.map((event) => event.type)).not.toContain('plan.updated');
   });
 });

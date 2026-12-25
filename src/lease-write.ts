@@ -64,8 +64,11 @@ export async function underAncestors<T>(fence: RunWriteFence, work: () => Promis
  *   The order is always the key's lock, then the condition's lock; nothing
  *   holding a condition lock waits for a key lock, so the two cannot deadlock.
  * - A store where the fence session keeps neither, or one with no putIfLease
- *   for a payload, is told once (warnUnconditioned) and gets the lease checked
- *   just before an ordinary write.
+ *   for a payload, is told once (warnUnconditioned), and its ordinary write is
+ *   made under the run's own lease lock with the lease found held there
+ *   (holdingRunLease): no take, renewal or retake of the lease can land
+ *   between the check and the write. The order is still the key's lock, then
+ *   every ancestor's lease lock, then the run's own; no new store method.
  *
  * Every fenced write first asserts, on the clock the lease was written with,
  * that the run's own entry is unexpired: a lapsed lease is refused even when
@@ -102,7 +105,9 @@ export async function writeAsRun(store: SessionStore, key: string, write: JsonOb
       return;
     }
     warnUnconditioned(store);
-    if (write === 'forget') await store.forget(key);
-    else await store.put(key, write, ttlSeconds);
+    await fence.session.holdingRunLease(fence.token, fence.runId, fence.clock, async () => {
+      if (write === 'forget') await store.forget(key);
+      else await store.put(key, write, ttlSeconds);
+    });
   });
 }

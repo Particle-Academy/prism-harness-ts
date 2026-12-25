@@ -22,6 +22,7 @@ import {
   type ModeConfig,
   type TaskOutcome,
   type Session,
+  type SessionStore,
 } from '../src/index.js';
 
 // Every durable write a run makes on its own behalf lands only while the run
@@ -48,9 +49,22 @@ class Store extends MemorySessionStore {
   constructor(private readonly kind: Durability) { super(); }
   override durability(): Durability { return this.kind; }
   hook(match: (key: string) => boolean, run: (key: string) => Promise<void>, skip = 0): void { this.hooks.push({ match, skip, run }); }
+  /** One-shot hooks run before a put on a matching key. */
+  readonly beforePut: Hook[] = [];
+  /** Called when a lock is asked for while another holder has it. */
+  onContended: ((key: string) => void) | null = null;
+  readonly #held = new Set<string>();
   override async withLock<T>(key: string, callback: () => T | Promise<T>, ttlSeconds = 10, waitSeconds = 5): Promise<T> {
     await fire(this.hooks, key);
-    return super.withLock(key, callback, ttlSeconds, waitSeconds);
+    if (this.#held.has(key)) this.onContended?.(key);
+    return super.withLock(key, async () => {
+      this.#held.add(key);
+      try { return await callback(); } finally { this.#held.delete(key); }
+    }, ttlSeconds, waitSeconds);
+  }
+  override async put(key: string, payload: JsonObject, ttlSeconds: number | null = null): Promise<void> {
+    await fire(this.beforePut, key);
+    return super.put(key, payload, ttlSeconds);
   }
   override async putIfLease(key: string, payload: JsonObject, leaseKey: string, token: string, ttlSeconds: number | null = null): Promise<boolean> {
     await fire(this.beforeConditioned, key);
@@ -534,6 +548,83 @@ describe('the model\'s task tool, against a task source of the host\'s own', () 
     expect(asked).toBe(1);
     expect((await base.find(task.id()))?.state()).toBe('claimed');
   });
+});
+
+describe('the model\'s task tool, against a task store of the host\'s own', () => {
+  const complete: LlmResponse = { text: '', finishReason: 'tool_calls', toolCalls: [{ id: 't1', name: 'complete_task', arguments: { outcome: 'done' } }] };
+
+  /** A durable store with only the required methods. */
+  const bare = (inner: Store): SessionStore => ({
+    durability: () => 'durable',
+    get: (key) => inner.get(key),
+    put: (key, payload, ttl) => inner.put(key, payload, ttl),
+    forget: (key) => inner.forget(key),
+    withLock: (key, callback, ttl, wait) => inner.withLock(key, callback, ttl, wait),
+  });
+
+  for (const kind of ['plain', 'minimal'] as const) {
+    it(`a task store of the host's own (${kind}): a task is closed only while the run holds its lease, and a retake waits for the close`, async () => {
+      vi.spyOn(console, 'warn').mockImplementation(() => {});
+      let calls = 0;
+      const w = rig(async () => (calls++ === 0 ? complete : { text: 'after', finishReason: 'stop' }));
+      const a = w.make('A');
+      const inner = new Store('durable');
+      const source = new StoreTaskSource(kind === 'plain' ? inner : bare(inner), 'host:tasks');
+      await source.add('do it');
+      const task = (await source.claim('w-1'))!;
+      const leaseKey = `${a.session().key()}:lease`;
+      let retaken = false;
+      let retaking: Promise<void> | null = null;
+      let retakenBeforeClose: boolean | null = null;
+      inner.beforePut.push({ match: (k) => k === 'host:tasks', skip: 0, run: async () => {
+        // Another worker retakes this run's lease, as a takeover does.
+        const contended = new Promise<void>((resolve) => { w.ephemeral.onContended = (k) => { if (k === `${leaseKey}-lock`) resolve(); }; });
+        retaking = w.ephemeral.withLock(`${leaseKey}-lock`, async () => {
+          await w.ephemeral.put(leaseKey, { token: 'b'.repeat(32), until: w.clock.now + TTL, runs: { run_b: w.clock.now + TTL } });
+        }).then(() => { retaken = true; });
+        await Promise.race([retaking, contended]);
+        retakenBeforeClose = retaken;
+      } });
+      toolsOf(a).registerFactory('complete_task', agentCompletionTool({ source, task, worker: 'w-1', authorizer: w.authorizer() }));
+
+      await outcome(a.runtime.send(a.session(), 'from A'));
+      await retaking;
+      w.ephemeral.onContended = null;
+      expect(retakenBeforeClose).toBe(false);
+      expect(retaken).toBe(true);
+      expect((await source.find(task.id()))?.state()).toBe('done');
+    });
+  }
+
+  it('a sibling run that needs the lease while a host source\'s release outlasts the lock wait is refused session_locked within that wait, and the release still lands', async () => {
+    let calls = 0;
+    const w = rig(async (name) => (name === 'B' ? { text: 'B done', finishReason: 'stop' } : calls++ === 0 ? complete : { text: 'after', finishReason: 'stop' }));
+    const a = w.make('A');
+    const b = w.make('B');
+    const store = a.session().tasks();
+    await store.add('do it');
+    const task = (await store.claim('w-1'))!;
+    let sibling = '';
+    let waited = -1;
+    const source = {
+      claim: (worker: string, leaseSeconds?: number) => store.claim(worker, leaseSeconds),
+      find: (id: string) => store.find(id),
+      release: async (t: AgentTask, worker: string, ended: TaskOutcome) => {
+        // A second run on the same session starts while the release is in flight.
+        const started = Date.now();
+        sibling = await outcome(b.runtime.send(b.session(), 'from B'));
+        waited = Date.now() - started;
+        await store.release(t, worker, ended);
+      },
+    } as unknown as AgentTaskSource;
+    toolsOf(a).registerFactory('complete_task', agentCompletionTool({ source, task, worker: 'w-1', authorizer: w.authorizer() }));
+
+    expect(await outcome(a.runtime.send(a.session(), 'from A'))).toBe('ok');
+    expect(sibling).toBe('session_locked');
+    expect(waited).toBeGreaterThanOrEqual(4000);
+    expect(waited).toBeLessThan(10_000);
+    expect((await store.find(task.id()))?.state()).toBe('done');
+  }, 30_000);
 });
 
 describe('Session.forget() against a run\'s fenced state write', () => {
