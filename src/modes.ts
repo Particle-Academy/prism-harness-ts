@@ -77,7 +77,7 @@ export class ModeRegistry {
     if (agent === null) return root;
     let view = root.#agents.get(agent);
     if (!view) {
-      const configured = root.config.agents?.[agent] ?? {};
+      const configured = own(root.config.agents, agent) ?? {};
       view = new ModeRegistry({ ...structuredClone(configured), refuseDuplicates:root.config.refuseDuplicates, default: configured.default ?? root.default() }, agent, root);
       root.#agents.set(agent, view);
     }
@@ -100,7 +100,7 @@ export class ModeRegistry {
 
   #set(name: string, mode: ModeConfig, owner: string): void {
     this.config.modes ??= {};
-    this.config.modes[name] = structuredClone(mode);
+    Object.defineProperty(this.config.modes, name, { value: structuredClone(mode), writable: true, enumerable: true, configurable: true });
     this.#owners.set(name, owner);
   }
 
@@ -135,7 +135,7 @@ export class ModeRegistry {
 
   resolve(name?: string | null): AgentMode {
     const wanted = name ?? this.default();
-    const mode = this.config.modes?.[wanted];
+    const mode = own(this.config.modes, wanted);
 
     if (mode === undefined) {
       throw HarnessError.modeNotConfigured(wanted);
@@ -182,7 +182,7 @@ export class ModeRegistry {
 
       const subagent = subagentFromConfig(key, config as Record<string, unknown>);
 
-      if (this.config.modes?.[subagent.mode] === undefined) {
+      if (own(this.config.modes, subagent.mode) === undefined) {
         throw HarnessError.modeMalformed(
           name,
           `it declares subagent [${key}], whose mode [${subagent.mode}] is not configured`,
@@ -194,6 +194,11 @@ export class ModeRegistry {
 
     return subagents;
   }
+}
+
+/** The entry the application configured under `name`: `constructor` or `toString` is there on every object, and is none. */
+function own<T>(entries: Record<string, T> | undefined, name: string): T | undefined {
+  return Object.hasOwn(entries ?? {}, name) ? entries![name] : undefined;
 }
 
 function strings(value: readonly unknown[] | undefined): string[] {

@@ -54,8 +54,10 @@ export interface SessionOptions {
  *
  * State is split deliberately:
  *
- *  - mode, model, provider and run bookkeeping are EPHEMERAL. Lose them and the
+ *  - model, provider and run bookkeeping are EPHEMERAL. Lose them and the
  *    next turn falls back to a default, which is a shrug.
+ *  - the mode is DURABLE, with a copy in the ephemeral half: it decides which
+ *    tools a run has and which of them ask a person.
  *  - the thread and stored capabilities are DURABLE.
  */
 export class Session {
@@ -75,7 +77,6 @@ export class Session {
 
   readonly #ttlSeconds: number | null;
 
-  #cachedState: JsonObject | null = null;
   #resolutionOnly = false;
   #resolvedMode: string | null = null;
 
@@ -121,12 +122,48 @@ export class Session {
   // -- ephemeral half --------------------------------------------------------
 
   async mode(): Promise<string | null> {
-    if (this.#resolvedMode !== null) return this.#resolvedMode;
-    return this.#readString('mode');
+    // While tools are resolved, the mode they are resolved for; to a policy asked later, the mode of that moment.
+    if (this.#resolutionOnly && this.#resolvedMode !== null) return this.#resolvedMode;
+    return (await this.#readMode()).mode ?? this.#resolvedMode;
   }
 
   async usingMode(mode: string): Promise<this> {
-    return this.#write('mode', mode);
+    this.#assertWritable();
+    // The durable copy first, both under one lock: a turn that starts meanwhile cannot put the old mode back.
+    return this.#durable.withLock(this.#modeKey, async () => {
+      await this.#durable.put(this.#modeKey, { mode });
+      return this.#putState((state) => ({ ...state, mode, mode_kept: mode }));
+    });
+  }
+
+  /**
+   * The one place that says which copy of the mode counts. `mode` and `mode_kept` are written together, right after the
+   * durable copy, so a short-lived state in which they agree only repeats that copy, and the durable one counts: another
+   * process, with a short-lived store of its own, can have switched it since. `keep` is the short-lived mode where the
+   * durable copy has to be brought up to it. The mode is null when none was chosen, or after `forget()`. What is there and
+   * names no mode gives an empty name, which is no configured mode, so nothing runs in it.
+   */
+  async #readMode(): Promise<{ mode: string | null; keep: string | null }> {
+    const { mode, mode_kept } = await this.state();
+    // 0.11.3 or older switched it: that version writes `mode` alone.
+    if (typeof mode === 'string' && mode !== mode_kept) return { mode, keep: mode };
+    const kept = await this.#durable.get(this.#modeKey);
+    // Not kept although it was written: the entry was lost, or the store does not take its key. `forget()` leaves a mark.
+    if (kept === null && typeof mode === 'string') return { mode, keep: mode };
+    if (typeof kept?.mode === 'string') return { mode: kept.mode, keep: null };
+    const none = (mode === undefined || mode === null || typeof mode === 'string') && (kept === null || (kept.mode === null && kept.forgotten === true));
+    return { mode: none ? null : '', keep: null };
+  }
+
+  /** At the start of a turn, before the mode is read: brings the durable copy up to a short-lived one it does not have. @internal */
+  async keepMode(): Promise<void> {
+    if ((await this.#readMode()).keep === null) return;
+    await this.#durable.withLock(this.#modeKey, async () => {
+      const { keep } = await this.#readMode();
+      if (keep === null) return;
+      await this.#durable.put(this.#modeKey, { mode: keep });
+      await this.#putState((state) => ({ ...state, mode_kept: keep }));
+    });
   }
 
   async model(): Promise<string | null> {
@@ -134,7 +171,7 @@ export class Session {
   }
 
   async usingModel(model: string): Promise<this> {
-    return this.#write('model', model);
+    return this.#changeState((state) => ({ ...state, model }));
   }
 
   async provider(): Promise<string | null> {
@@ -142,20 +179,26 @@ export class Session {
   }
 
   async usingProvider(provider: string): Promise<this> {
-    return this.#write('provider', provider);
+    return this.#changeState((state) => ({ ...state, provider }));
   }
 
+  /** Read from the store every time: another worker, or another object of the same session, can have changed it since. */
   async state(): Promise<JsonObject> {
-    this.#cachedState ??= (await this.#ephemeral.get(this.#ephemeralKey())) ?? {};
+    const state = (await this.#ephemeral.get(this.#ephemeralKey())) ?? {};
 
-    return this.#resolutionOnly ? structuredClone(this.#cachedState) : this.#cachedState;
+    return this.#resolutionOnly ? structuredClone(state) : state;
   }
 
-  /** Drop the ephemeral half. THE CONVERSATION IS UNTOUCHED. */
+  /**
+   * Drop the ephemeral half and the mode. THE CONVERSATION IS UNTOUCHED. The entry of the mode stays, as a mark that it was
+   * forgotten: another process can still hold the mode, and without the mark it could not tell this from a lost entry.
+   */
   async forget(): Promise<this> {
     this.#assertWritable();
-    await this.#ephemeral.forget(this.#ephemeralKey());
-    this.#cachedState = null;
+    await this.#durable.withLock(this.#modeKey, async () => {
+      await this.#durable.put(this.#modeKey, { mode: null, forgotten: true });
+      await this.#ephemeral.forget(this.#ephemeralKey());
+    });
 
     return this;
   }
@@ -206,23 +249,46 @@ export class Session {
     return this.#writeCapabilities(({ [name]: _dropped, ...rest }) => rest);
   }
 
+  /**
+   * The places of those of the `calls` of `step` the application has not been
+   * told of yet, noted as told from now on. Only the newest step is kept: an
+   * earlier one is never told of again. After the thread was cleared another
+   * step can have its position, so when it was recorded and the id of each call
+   * count too; calls that share an id differ by their place. Call it inside
+   * `lock()`.
+   *
+   * @internal
+   */
+  async tellingOnce(step: { position: number; recordedAt: string }, calls: readonly { at: number; id: string }[]): Promise<number[]> {
+    this.#assertWritable();
+    return this.#durable.withLock(this.#durableKey(), async () => {
+      const stored = (await this.#durable.get(this.#durableKey())) ?? {};
+      const told = isJsonObject(stored.told_calls) && stored.told_calls.position === step.position && stored.told_calls.recorded_at === step.recordedAt
+        && Array.isArray(stored.told_calls.calls) ? stored.told_calls.calls : [];
+      const key = ({ at, id }: { at: number; id: string }): string => `${at}:${id}`;
+      const fresh = calls.filter((call) => !told.includes(key(call)));
+      if (fresh.length > 0) await this.#durable.put(this.#durableKey(), { ...stored, told_calls: { position: step.position, recorded_at: step.recordedAt, calls: [...told, ...fresh.map(key)] } });
+
+      return fresh.map(({ at }) => at);
+    });
+  }
+
   // -- runs ------------------------------------------------------------------
 
   async run(): Promise<RunState | null> {
-    const run = (await this.state()).run;
-
-    return isJsonObject(run) && typeof run.id === 'string' ? (run as RunState) : null;
+    return runIn(await this.state());
   }
 
   async beginRun(id: string, mode: string, provider: string, model: string): Promise<this> {
-    return this.#write('run', {
+    const run = {
       id,
       status: 'running',
       mode,
       provider,
       model,
       started_at: new Date().toISOString(),
-    });
+    };
+    return this.#changeState((state) => ({ ...state, run }));
   }
 
   /**
@@ -254,11 +320,10 @@ export class Session {
    */
   async rememberStepSeq(id: string, seq: number): Promise<this> {
     if (!Number.isSafeInteger(seq) || seq < 0) throw new TypeError('A step sequence must be a nonnegative integer.');
-    const current = await this.run();
-
-    if (current === null || current.id !== id) return this;
-
-    return this.#write('run', { ...current, last_seq: seq });
+    return this.#changeState((state) => {
+      const current = runIn(state);
+      return current === null || current.id !== id ? null : { ...state, run: { ...current, last_seq: seq } };
+    });
   }
 
   /**
@@ -272,14 +337,7 @@ export class Session {
     this.#assertWritable();
     return this.#lockStore.withLock(
       this.key(),
-      async () => {
-        // Re-read inside the lock. State written by whoever held it before us
-        // is otherwise invisible to this instance, and acting on a stale read
-        // is the thing the lock exists to prevent.
-        this.#cachedState = null;
-
-        return callback(this);
-      },
+      async () => callback(this),
       ttlSeconds,
       waitSeconds,
     );
@@ -291,6 +349,8 @@ export class Session {
     return `${this.key()}:ephemeral`;
   }
 
+  get #modeKey(): string { return `${this.key()}:mode`; }
+
   #durableKey(): string {
     return `${this.key()}:durable`;
   }
@@ -301,7 +361,7 @@ export class Session {
       ephemeral: this.#rawEphemeral, durable: this.#rawDurable, addressIndex: this.#addressIndex, ttlSeconds: this.#ttlSeconds });
     view.#resolutionOnly = true; view.#resolvedMode = mode;
     try { return await resolve(view); }
-    finally { view.#resolutionOnly = false; view.#cachedState = null; }
+    finally { view.#resolutionOnly = false; }
   }
 
   #assertWritable(): void {
@@ -314,41 +374,47 @@ export class Session {
     return typeof value === 'string' ? value : null;
   }
 
-  async #write(key: string, value: JsonValue): Promise<this> {
+  /** Every change of the short-lived state is one read and one write under one lock: what another worker chose meanwhile, its mode first of all, is never written over. */
+  async #changeState(change: (state: JsonObject) => JsonObject | null): Promise<this> {
     this.#assertWritable();
-    const state = { ...(await this.state()), [key]: value };
-    await this.#ephemeral.put(this.#ephemeralKey(), state, this.#ttlSeconds);
-    this.#cachedState = state;
+    return this.#durable.withLock(this.#modeKey, async () => this.#putState(change));
+  }
+
+  /** Only for a caller that holds that lock, which cannot be taken twice. Null: nothing is written. */
+  async #putState(change: (state: JsonObject) => JsonObject | null): Promise<this> {
+    const state = change(await this.state());
+    if (state !== null) await this.#ephemeral.put(this.#ephemeralKey(), state, this.#ttlSeconds);
 
     return this;
   }
 
+  /** One read and one write under one lock, as `tellingOnce()`, which writes the same entry: a capability taken away does not come back. */
   async #writeCapabilities(
     mutate: (capabilities: JsonObject) => JsonObject,
   ): Promise<this> {
     this.#assertWritable();
-    const stored = (await this.#durable.get(this.#durableKey())) ?? {};
-    const capabilities = isJsonObject(stored.capabilities) ? stored.capabilities : {};
-    await this.#durable.put(this.#durableKey(), { ...stored, capabilities: mutate(capabilities) });
+    return this.#durable.withLock(this.#durableKey(), async () => {
+      const stored = (await this.#durable.get(this.#durableKey())) ?? {};
+      const capabilities = isJsonObject(stored.capabilities) ? stored.capabilities : {};
+      await this.#durable.put(this.#durableKey(), { ...stored, capabilities: mutate(capabilities) });
 
-    return this;
+      return this;
+    });
   }
 
   async #finishRun(id: string, status: 'completed' | 'failed', extra: JsonObject): Promise<this> {
-    const current = await this.run();
+    return this.#changeState((state) => {
+      const current = runIn(state);
 
-    // A run that is not the one in flight does not overwrite it. A late worker
-    // reporting on a superseded run would otherwise mark the live one finished.
-    if (current !== null && current.id !== id) {
-      return this;
-    }
+      // A run that is not the one in flight does not overwrite it. A late worker
+      // reporting on a superseded run would otherwise mark the live one finished.
+      if (current !== null && current.id !== id) return null;
 
-    return this.#write('run', {
-      ...(current ?? { id }),
-      id,
-      status,
-      finished_at: new Date().toISOString(),
-      ...extra,
+      return { ...state, run: { ...(current ?? { id }), id, status, finished_at: new Date().toISOString(), ...extra } };
     });
   }
+}
+
+function runIn(state: JsonObject): RunState | null {
+  return isJsonObject(state.run) && typeof state.run.id === 'string' ? (state.run as RunState) : null;
 }

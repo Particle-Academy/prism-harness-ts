@@ -392,7 +392,7 @@ export class StoreTaskSource implements AgentTaskSource {
         if (changed) await this.#write(records, stored.nextId);
 
         throw HarnessError.runNotPermitted(
-          `The lease held by [${worker}] on the task [${raw.id}] cannot be extended: ${exhausted}. ` +
+          `The lease held by [${worker}] on the task [${raw.id}] cannot be extended: ${ledger.told(exhausted)}. ` +
             'The run is the bound on how long a worker may hold a task, and extending past it would ' +
             'be a second timeout wearing the first one\'s name.',
         );

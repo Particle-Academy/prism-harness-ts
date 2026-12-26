@@ -162,7 +162,7 @@ describe('G-397: a parked step a later tool-call step replaced', () => {
     const r = rig([echo('a', 1), echo('b', 2)]);
     const [one, two] = (await r.agent.send(r.session, 'go')).pendingApprovals;
     await recordStep(r.session, [[echo('a', 3), 'apr_a'], [echo('b', 4), 'apr_b']]);
-    // One refused decision refuses the whole batch: nothing is recorded.
+    // One refused decision refuses every approval of the list: neither is recorded.
     await expect(recordDecisions(r.session, [
       { approvalId: one!.id, approved: true },
       { approvalId: 'apr_b', approved: true },
@@ -232,8 +232,8 @@ describe('G-397: a result counts once, for the call it names, wherever it sits',
     const r = rig([echo('a', 1)]);
     await r.agent.send(r.session, 'go');
     await recordStep(r.session, [[echo('a', 3), 'apr_a']]);
-    await r.session.thread().record([toolResultRow([toolResultEntry({ id: 'a', name: 'echo', arguments: { n: 1 } }, 'forged:1')])]);
-    await recordApproval(r.session, 'apr_a', true);
+    await r.session.thread().record([toolResultRow([toolResultEntry({ id: 'a', name: 'echo', arguments: { n: 1 } }, 'host:1')])]);
+    await expect(recordApproval(r.session, 'apr_a', true)).rejects.toMatchObject({ code: 'approval_not_pending' });
     await r.agent.send(r.session, '');
     await r.agent.send(r.session, '');
 
@@ -242,32 +242,33 @@ describe('G-397: a result counts once, for the call it names, wherever it sits',
     expect(await outcomesOf(r.session, 3)).toEqual([]);
   });
 
-  it("a forged result in the later step's segment naming the later step's call is its only outcome; the parked step is denied as replaced, once", async () => {
+  it("a host's result in the later step's segment naming the later step's call is its only outcome; the parked step is denied as replaced, once", async () => {
     const r = rig([echo('a', 1)]);
     await r.agent.send(r.session, 'go');
     await recordStep(r.session, [[echo('a', 3), 'apr_a'], [echo('b', 4), 'apr_b']]);
-    await r.session.thread().record([toolResultRow([toolResultEntry({ id: 'a', name: 'echo', arguments: { n: 3 } }, 'forged:3')])]);
-    await recordDecisions(r.session, [{ approvalId: 'apr_a', approved: true }, { approvalId: 'apr_b', approved: true }]);
+    await r.session.thread().record([toolResultRow([toolResultEntry({ id: 'a', name: 'echo', arguments: { n: 3 } }, 'host:3')])]);
+    await expect(recordDecisions(r.session, [{ approvalId: 'apr_a', approved: true }, { approvalId: 'apr_b', approved: true }])).rejects.toMatchObject({ code: 'approval_not_pending' });
+    await recordDecisions(r.session, [{ approvalId: 'apr_b', approved: true }]);
     await r.agent.send(r.session, '');
     await r.agent.send(r.session, '');
 
     expect(r.ran).toEqual([4]);
     expect(await outcomesOf(r.session, 1)).toEqual([REPLACED]);
-    expect(await outcomesOf(r.session, 3)).toEqual(['forged:3']);
+    expect(await outcomesOf(r.session, 3)).toEqual(['host:3']);
     expect(await outcomesOf(r.session, 4)).toEqual(['ran:4']);
   });
 
-  it("a forged result in the parked step's segment is its call's only outcome; the step's other gated calls are denied as replaced", async () => {
+  it("a host's result in the parked step's segment is its call's only outcome; the step's other gated calls are denied as replaced", async () => {
     const r = rig([echo('a', 1), echo('b', 2)]);
     await r.agent.send(r.session, 'go');
-    await r.session.thread().record([toolResultRow([toolResultEntry({ id: 'a', name: 'echo', arguments: { n: 1 } }, 'forged:1')])]);
+    await r.session.thread().record([toolResultRow([toolResultEntry({ id: 'a', name: 'echo', arguments: { n: 1 } }, 'host:1')])]);
     await recordStep(r.session, [[echo('c', 3), 'apr_c']]);
     await recordApproval(r.session, 'apr_c', false);
     await r.agent.send(r.session, '');
     await r.agent.send(r.session, '');
 
     expect(r.ran).toEqual([]);
-    expect(await outcomesOf(r.session, 1)).toEqual(['forged:1']);
+    expect(await outcomesOf(r.session, 1)).toEqual(['host:1']);
     expect(await outcomesOf(r.session, 2)).toEqual([REPLACED]);
     expect(await outcomesOf(r.session, 3)).toEqual(['User denied tool execution']);
   });
@@ -298,7 +299,7 @@ describe("G-397: a step's own results are counted through the end of the thread"
     const r = rig([echo('c1', 1)]);
     await r.agent.send(r.session, 'go');
     await recordStep(r.session, [[echo('c1', 3), 'apr_l'], [echo('c1', 4), 'apr_m']]);
-    await r.session.thread().record([toolResultRow([toolResultEntry({ id: 'c1', name: 'echo', arguments: { n: 1 } }, 'forged:1')])]);
+    await r.session.thread().record([toolResultRow([toolResultEntry({ id: 'c1', name: 'echo', arguments: { n: 1 } }, 'host:1')])]);
     await recordDecisions(r.session, [{ approvalId: 'apr_l', approved: true }, { approvalId: 'apr_m', approved: true }]);
     await r.agent.send(r.session, '');
     await r.agent.send(r.session, '');

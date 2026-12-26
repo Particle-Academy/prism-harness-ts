@@ -103,8 +103,10 @@ export class MemorySessionStore implements SessionStore {
 
     if (!acquired) {
       // Release before throwing, or everyone queued behind this caller waits on
-      // a lock that was never actually taken.
-      this.#releaseSlot(key, chained, release);
+      // a lock that was never actually taken. The slot is cleared only once
+      // whoever is before this caller has ended: a later one still waits for it.
+      release();
+      void chained.then(() => this.#releaseSlot(key, chained, release));
 
       throw HarnessError.sessionLocked(key, waitSeconds);
     }

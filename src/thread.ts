@@ -3,6 +3,7 @@ import { isJsonObject } from './json.js';
 import { HarnessError } from './errors.js';
 import type { AppendLogStore, SessionStore } from './stores/session-store.js';
 import { supportsAppendLog } from './stores/session-store.js';
+import { UNREADABLE_ENTRY, withOwnIds } from './thread-rows.js';
 
 /**
  * The harness's own recording path. Rows recorded with it, and only those,
@@ -61,15 +62,25 @@ export class Thread {
     return (await this.#stored()).map((entry) => this.#toMessage(entry));
   }
 
+  /**
+   * The rows as the harness itself reads them: each result under the own ids of
+   * its call (`withOwnIds`). `messages()` gives them as they are stored.
+   *
+   * @internal
+   */
+  async read(): Promise<ThreadMessage[]> {
+    return withOwnIds(await this.messages());
+  }
+
   /** The whole-payload form: every store before the log, and any store without one. */
-  async #stored(): Promise<JsonObject[]> {
+  async #stored(): Promise<JsonValue[]> {
     const stored = await this.store.get(this.key);
 
     if (stored === null) return [];
 
     const messages = stored.messages;
 
-    return Array.isArray(messages) ? messages.filter(isJsonObject) : [];
+    return Array.isArray(messages) ? messages : [];
   }
 
   /** How many messages the thread holds. */
@@ -86,36 +97,57 @@ export class Thread {
    * Append messages, in order, and return them with their assigned positions.
    *
    * Read-and-write inside ONE lock. See the class docblock.
+   *
+   * Whoever can write an assistant message with tool calls and approval requests
+   * decides what a later approval runs. Never build such a message from client
+   * input or from an imported transcript.
    */
   async record(messages: readonly JsonObject[], runId: string | null = null, origin?: typeof HARNESS_RECORDING): Promise<ThreadMessage[]> {
     if (messages.length === 0) return [];
-    const harness = origin === HARNESS_RECORDING;
 
+    return this.store.withLock(this.key, async () => await this.#append(messages, runId, origin === HARNESS_RECORDING));
+  }
+
+  /**
+   * Append what `decide` returns for the thread as it stands, read and written
+   * inside ONE lock: no row can land between the reading and the writing.
+   * Returns the rows appended.
+   *
+   * @internal
+   */
+  async recordDecided(decide: (messages: readonly ThreadMessage[]) => readonly JsonObject[] | Promise<readonly JsonObject[]>, runId: string | null, origin: typeof HARNESS_RECORDING): Promise<ThreadMessage[]> {
+    return this.store.withLock(this.key, async () => {
+      const rows = await decide(await this.read());
+      return rows.length === 0 ? [] : await this.#append(rows, runId, origin === HARNESS_RECORDING);
+    });
+  }
+
+  /** Called with the thread's lock held. */
+  async #append(messages: readonly JsonObject[], runId: string | null, harness: boolean): Promise<ThreadMessage[]> {
     const store = this.store;
 
     if (supportsAppendLog(store)) {
-      return store.withLock(this.key, async () => {
-        const length = (await store.logLength(this.key)) ?? (await this.#migrate(store));
-        const appended = this.#entries(messages, length, runId, harness);
-        await store.appendLog(this.key, appended);
-
-        return appended.map((entry) => this.#toMessage(entry));
-      });
-    }
-
-    return store.withLock(this.key, async () => {
-      const stored = (await store.get(this.key)) ?? {};
-      const existing = Array.isArray(stored.messages) ? stored.messages.filter(isJsonObject) : [];
-
-      const appended = this.#entries(messages, existing.length, runId, harness);
-
-      await store.put(this.key, {
-        ...stored,
-        messages: [...existing, ...appended] as unknown as JsonValue[],
-      });
+      const length = (await store.logLength(this.key)) ?? (await this.#migrate(store));
+      const appended = this.#entries(messages, length, runId, harness);
+      await store.appendLog(this.key, appended);
 
       return appended.map((entry) => this.#toMessage(entry));
+    }
+
+    const stored = (await store.get(this.key)) ?? {};
+    // An entry that is no object is kept as it is. It has no position, and the next row never takes one that is in use.
+    const existing = Array.isArray(stored.messages) ? stored.messages : [];
+    const objects = existing.filter(isJsonObject);
+    const last = objects.reduce((most, { position }) => (Number.isSafeInteger(position) ? Math.max(most, position as number) : most), objects.length);
+
+    const appended = this.#entries(messages, last, runId, harness);
+
+    await store.put(this.key, {
+      ...stored,
+      messages: [...existing, ...appended] as unknown as JsonValue[],
     });
+
+    return appended.map((entry) => this.#toMessage(entry));
   }
 
   /**
@@ -144,7 +176,8 @@ export class Thread {
    */
   async #migrate(store: SessionStore & AppendLogStore): Promise<number> {
     const existing = await this.#stored();
-    await store.appendLog(this.key, existing);
+    // A log holds objects only: any other entry is kept inside one that is read the same.
+    await store.appendLog(this.key, existing.map((entry) => (isJsonObject(entry) ? entry : { message: { type: UNREADABLE_ENTRY, entry } })));
 
     if (existing.length > 0) {
       const stored = (await store.get(this.key)) ?? {};
@@ -166,7 +199,8 @@ export class Thread {
     }));
   }
 
-  #toMessage(entry: JsonObject): ThreadMessage {
+  #toMessage(entry: JsonValue): ThreadMessage {
+    if (!isJsonObject(entry)) return { position: 0, message: { type: UNREADABLE_ENTRY }, runId: null, recordedAt: '' };
     const message = entry.message;
 
     if (!isJsonObject(message)) {

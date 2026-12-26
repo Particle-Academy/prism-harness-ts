@@ -1,6 +1,6 @@
 name: Property tests (long set)
 
-# The long run of the approval pairing property tests (G-392 QC). The fast,
+# The long run of the approval pairing property tests. The fast,
 # fixed-seed set runs in Tests on every push and pull request; this runs only
 # the property files, with many more examples and a seed taken from the run,
 # so each run explores new cases and logs the seed to replay them.

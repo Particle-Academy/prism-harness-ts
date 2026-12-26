@@ -47,6 +47,7 @@ async function exercise(options: {
   let pendingId: string | undefined;
   let storedScope: JsonValue | undefined;
   let refusal: string | null = null;
+  let scheduled = false;
   try {
     if (options.seed) {
       const row: JsonObject = assistantRow('', [{id: 'safe-call', name: 'scope_safe', arguments: {}}], {}, [{approval_id: 'approval-1', tool_call_id: 'safe-call', arguments_format: 1}]);
@@ -69,7 +70,6 @@ async function exercise(options: {
       await recordApproval(fresh, pendingId!, options.decision);
       if (options.refreshBeforeLock) {
         const nativeLock: typeof fresh.lock = fresh.lock.bind(fresh);
-        let scheduled = false;
         vi.spyOn(fresh, 'lock').mockImplementation(async <T>(callback: (session: Session) => T | Promise<T>, ttl = 10, wait = 5): Promise<T> => {
           if (!scheduled) {
             scheduled = true;
@@ -93,6 +93,7 @@ async function exercise(options: {
     refusal = failure.code;
   }
   expect(offers.length).toBeGreaterThan(0);
+  expect(scheduled).toBe(options.refreshBeforeLock === true);
   return {counts, offers, storedScope, refusal};
 }
 

@@ -1,0 +1,989 @@
+{
+ "format": "local-file-lock-boot-history-v1",
+ "authority": "Decision 0022 amendment (G-836). Expected values are written by hand from the rule, never generated from an implementation. The TypeScript and Python copies are byte-identical.",
+ "windows": {
+  "note": "The last three boots are a real Windows 11 log. boot_id A and B were recorded by two processes of its last boot, 9.86 s apart. The first boot is constructed.",
+  "stdout_lines": [
+   "now 639328402952126680",
+   "step 1 2026-11-30T12:00:00Z 2026-11-30T12:00:09Z",
+   "boot 2026-12-01T00:00:00.5000000Z",
+   "type 0",
+   "step 1 2026-12-01T06:00:00Z 2026-12-01T06:00:03.2500000Z",
+   "step 2 2026-12-01T10:00:00Z 2026-12-01T18:00:00Z",
+   "step 1 2026-12-02T12:00:00Z 2026-12-02T11:00:00Z",
+   "boot 2026-12-14T02:40:31.5000000Z",
+   "type 0",
+   "boot 2026-12-14T10:16:33.5000000Z",
+   "type 0",
+   "boot 2026-12-14T10:17:55.5000000Z",
+   "type 0",
+   "step 1 2026-12-15T17:37:12.2935865Z 2026-12-15T17:37:12.2940594Z",
+   "step 1 2026-12-16T19:24:30.5230678Z 2026-12-16T19:24:33.6945645Z",
+   "step 1 2026-12-16T19:24:33.6955094Z 2026-12-16T19:24:33.6957080Z",
+   "step 1 2026-12-16T19:24:33.6981619Z 2026-12-16T19:24:33.6984197Z",
+   "step 1 2026-12-17T18:12:40.9820507Z 2026-12-17T18:12:43.2650147Z",
+   "step 1 2026-12-17T18:12:43.2659418Z 2026-12-17T18:12:43.2660767Z",
+   "step 1 2026-12-17T18:12:43.2664358Z 2026-12-17T18:12:43.2669345Z",
+   "step 1 2026-12-18T17:36:48.6164392Z 2026-12-18T17:36:50.9416444Z",
+   "step 1 2026-12-18T17:36:50.9430782Z 2026-12-18T17:36:50.9433886Z",
+   "step 1 2026-12-18T17:36:50.9435725Z 2026-12-18T17:36:50.9438824Z",
+   "step 1 2026-12-19T19:24:39.7838464Z 2026-12-19T19:24:42.3098014Z",
+   "step 1 2026-12-19T19:24:42.3124454Z 2026-12-19T19:24:42.3125866Z",
+   "step 1 2026-12-19T19:24:42.3129650Z 2026-12-19T19:24:42.3133828Z",
+   "step 1 2026-12-20T19:24:40.5262834Z 2026-12-20T19:24:42.8009298Z",
+   "step 1 2026-12-20T19:24:42.8010822Z 2026-12-20T19:24:42.8017160Z",
+   "step 1 2026-12-20T19:24:42.8025352Z 2026-12-20T19:24:42.8029062Z",
+   "step 1 2026-12-21T19:24:24.5651592Z 2026-12-21T19:24:26.8604447Z",
+   "step 1 2026-12-21T19:24:26.8614759Z 2026-12-21T19:24:26.8616145Z",
+   "step 1 2026-12-21T19:24:26.8619634Z 2026-12-21T19:24:26.8624526Z",
+   "step 1 2026-12-22T22:55:02.8818742Z 2026-12-22T22:55:05.6416060Z",
+   "step 1 2026-12-22T22:55:05.6449473Z 2026-12-22T22:55:05.6453922Z",
+   "step 1 2026-12-22T22:55:05.6457821Z 2026-12-22T22:55:05.6462114Z",
+   "step 1 2026-12-23T19:24:40.5247871Z 2026-12-23T19:24:42.5954997Z",
+   "step 1 2026-12-23T19:24:42.6013312Z 2026-12-23T19:24:42.6019539Z",
+   "step 1 2026-12-23T19:24:42.6033014Z 2026-12-23T19:24:42.6041005Z"
+  ],
+  "cases": [
+   {
+    "id": "reported-a",
+    "boot_id": "cim-utc-ticks:639328402832818490",
+    "expected": "current",
+    "why": "recorded by a real process of the running boot"
+   },
+   {
+    "id": "reported-b",
+    "boot_id": "cim-utc-ticks:639328402931405330",
+    "expected": "current",
+    "why": "another process of the same boot, after more corrections"
+   },
+   {
+    "id": "current-start",
+    "boot_id": "cim-utc-ticks:639328402755000000",
+    "expected": "current",
+    "why": "before any correction"
+   },
+   {
+    "id": "previous-boot",
+    "boot_id": "cim-utc-ticks:639328401935000000",
+    "expected": "earlier",
+    "why": "82 s before the running boot: a tolerance of 82 s would call it current"
+   },
+   {
+    "id": "boot-before",
+    "boot_id": "cim-utc-ticks:639328128315000000",
+    "expected": "earlier",
+    "why": "7.6 h earlier"
+   },
+   {
+    "id": "earlier-corrected",
+    "boot_id": "cim-utc-ticks:639316800037500000",
+    "expected": "earlier",
+    "why": "start plus 3.25 s"
+   },
+   {
+    "id": "earlier-after-sleep-moved",
+    "boot_id": "cim-utc-ticks:639317088037500000",
+    "expected": "earlier",
+    "why": "reading in which a sleep moves the value"
+   },
+   {
+    "id": "earlier-set-by-hand",
+    "boot_id": "cim-utc-ticks:639316764037500000",
+    "expected": "earlier",
+    "why": "clock set back one hour, sleep not counted"
+   },
+   {
+    "id": "earlier-set-by-hand-sleep-moved",
+    "boot_id": "cim-utc-ticks:639317052037500000",
+    "expected": "earlier",
+    "why": "clock set back one hour, sleep counted"
+   },
+   {
+    "id": "another-machine",
+    "boot_id": "cim-utc-ticks:639328402000000000",
+    "expected": "unknown",
+    "why": "6.5 s from a boot of this machine: close is not proof"
+   },
+   {
+    "id": "two-ms-off",
+    "boot_id": "cim-utc-ticks:639328401935020000",
+    "expected": "unknown",
+    "why": "beyond the 1 ms rounding"
+   },
+   {
+    "id": "older-than-log",
+    "boot_id": "cim-utc-ticks:639000000000000000",
+    "expected": "unknown",
+    "why": "the log does not reach it"
+   },
+   {
+    "id": "later-than-now",
+    "boot_id": "cim-utc-ticks:639400000000000000",
+    "expected": "unknown",
+    "why": "not a boot of this machine"
+   },
+   {
+    "id": "unknown-word",
+    "boot_id": "unknown",
+    "expected": "unknown",
+    "why": "an owner that could not read its identity"
+   },
+   {
+    "id": "leading-zero",
+    "boot_id": "cim-utc-ticks:0639328401935000000",
+    "expected": "unknown",
+    "why": "not canonical"
+   },
+   {
+    "id": "linux-uuid",
+    "boot_id": "cab3b08a-42c0-4a51-a321-22505df42487",
+    "expected": "unknown",
+    "why": "another platform's value"
+   }
+  ],
+  "other_logs": [
+   {
+    "id": "same-second",
+    "why": "two starts logged with one time: the value may be a live owner's",
+    "stdout_lines": [
+     "now 639328402952126680",
+     "boot 2026-12-14T10:17:55.5000000Z",
+     "type 0",
+     "boot 2026-12-14T10:17:55.5000000Z",
+     "type 0",
+     "step 1 2026-12-15T00:00:00Z 2026-12-15T00:00:19.7126680Z"
+    ],
+    "cases": [
+     {
+      "boot_id": "cim-utc-ticks:639328402755000000",
+      "expected": "current"
+     },
+     {
+      "boot_id": "cim-utc-ticks:639328402952126680",
+      "expected": "current"
+     }
+    ]
+   },
+   {
+    "id": "corrected-onto",
+    "why": "an earlier start's corrected value is also the running start's",
+    "stdout_lines": [
+     "now 639329266755000000",
+     "boot 2026-12-14T10:17:55.5000000Z",
+     "type 0",
+     "step 1 2026-12-14T12:00:00Z 2026-12-15T12:00:00Z",
+     "boot 2026-12-15T10:17:55.5000000Z",
+     "type 0"
+    ],
+    "cases": [
+     {
+      "boot_id": "cim-utc-ticks:639329266755000000",
+      "expected": "current"
+     },
+     {
+      "boot_id": "cim-utc-ticks:639328402755000000",
+      "expected": "earlier"
+     }
+    ]
+   },
+   {
+    "id": "resumed",
+    "why": "boot type 1: the same kernel may be going on, value of the later start",
+    "stdout_lines": [
+     "now 639328402952126680",
+     "boot 2026-12-13T10:17:55.5000000Z",
+     "type 0",
+     "boot 2026-12-14T10:17:55.5000000Z",
+     "type 1",
+     "step 1 2026-12-15T00:00:00Z 2026-12-15T00:00:19.7126680Z"
+    ],
+    "cases": [
+     {
+      "boot_id": "cim-utc-ticks:639327538755000000",
+      "expected": "current"
+     },
+     {
+      "boot_id": "cim-utc-ticks:639328402755000000",
+      "expected": "current"
+     },
+     {
+      "boot_id": "cim-utc-ticks:639327538952126680",
+      "expected": "current"
+     }
+    ]
+   },
+   {
+    "id": "resumed-value-kept",
+    "why": "boot type 2, and Windows goes on reporting the first start",
+    "stdout_lines": [
+     "now 639328402755000000",
+     "boot 2026-12-14T10:17:55.5000000Z",
+     "type 0",
+     "boot 2026-12-15T10:17:55.5000000Z",
+     "type 2"
+    ],
+    "cases": [
+     {
+      "boot_id": "cim-utc-ticks:639328402755000000",
+      "expected": "current"
+     },
+     {
+      "boot_id": "cim-utc-ticks:639329266755000000",
+      "expected": "current"
+     }
+    ]
+   },
+   {
+    "id": "no-boot-type",
+    "why": "no event 27 at all",
+    "stdout_lines": [
+     "now 639329266755000000",
+     "boot 2026-12-14T10:17:55.5000000Z",
+     "boot 2026-12-15T10:17:55.5000000Z"
+    ],
+    "cases": [
+     {
+      "boot_id": "cim-utc-ticks:639328402755000000",
+      "expected": "current"
+     },
+     {
+      "boot_id": "cim-utc-ticks:639329266755000000",
+      "expected": "current"
+     }
+    ]
+   },
+   {
+    "id": "empty-boot-type",
+    "why": "an event 27 without a value",
+    "stdout_lines": [
+     "now 639329266755000000",
+     "boot 2026-12-14T10:17:55.5000000Z",
+     "type 0",
+     "boot 2026-12-15T10:17:55.5000000Z",
+     "type "
+    ],
+    "cases": [
+     {
+      "boot_id": "cim-utc-ticks:639328402755000000",
+      "expected": "current"
+     }
+    ]
+   },
+   {
+    "id": "second-boot-type",
+    "why": "only the first event 27 after a start is its own",
+    "stdout_lines": [
+     "now 639329266755000000",
+     "boot 2026-12-14T10:17:55.5000000Z",
+     "type 0",
+     "boot 2026-12-15T10:17:55.5000000Z",
+     "type 1",
+     "type 0"
+    ],
+    "cases": [
+     {
+      "boot_id": "cim-utc-ticks:639328402755000000",
+      "expected": "current"
+     }
+    ]
+   },
+   {
+    "id": "resumed-then-cold",
+    "why": "a cold start ends every start joined before it",
+    "stdout_lines": [
+     "now 639330130755000000",
+     "boot 2026-12-14T10:17:55.5000000Z",
+     "type 0",
+     "boot 2026-12-15T10:17:55.5000000Z",
+     "type 1",
+     "boot 2026-12-16T10:17:55.5000000Z",
+     "type 0"
+    ],
+    "cases": [
+     {
+      "boot_id": "cim-utc-ticks:639328402755000000",
+      "expected": "earlier"
+     },
+     {
+      "boot_id": "cim-utc-ticks:639329266755000000",
+      "expected": "earlier"
+     },
+     {
+      "boot_id": "cim-utc-ticks:639330130755000000",
+      "expected": "current"
+     }
+    ]
+   },
+   {
+    "id": "first-without-type-then-cold",
+    "why": "the log begins inside a start",
+    "stdout_lines": [
+     "now 639329266755000000",
+     "boot 2026-12-14T10:17:55.5000000Z",
+     "boot 2026-12-15T10:17:55.5000000Z",
+     "type 0"
+    ],
+    "cases": [
+     {
+      "boot_id": "cim-utc-ticks:639328402755000000",
+      "expected": "earlier"
+     },
+     {
+      "boot_id": "cim-utc-ticks:639329266755000000",
+      "expected": "current"
+     }
+    ]
+   }
+  ],
+  "no_evidence": [
+   {
+    "id": "day-that-does-not-exist",
+    "stdout_lines": [
+     "now 639328402755000000",
+     "boot 2026-02-30T00:00:00Z",
+     "boot 2026-12-14T10:17:55.5000000Z"
+    ]
+   },
+   {
+    "id": "hour-24",
+    "stdout_lines": [
+     "now 639328402755000000",
+     "boot 2026-12-13T24:00:00Z",
+     "boot 2026-12-14T10:17:55.5000000Z"
+    ]
+   },
+   {
+    "id": "year-0",
+    "stdout_lines": [
+     "now 639328402755000000",
+     "boot 2026-12-14T10:17:55.5000000Z",
+     "step 1 0000-01-01T00:00:00Z 2027-01-01T00:00:00Z"
+    ]
+   },
+   {
+    "id": "second-60",
+    "stdout_lines": [
+     "now 639328402755000000",
+     "boot 2026-12-14T10:17:55.5000000Z",
+     "step 1 2026-12-31T23:59:60Z 2027-01-01T00:00:00Z"
+    ]
+   },
+   {
+    "id": "no-break-space",
+    "stdout_lines": [
+     "now 639328402755000000",
+     "boot 2026-12-14T10:17:55.5000000Z",
+     "boot \u00a0"
+    ]
+   },
+   {
+    "id": "running-boot-unexplained",
+    "stdout_lines": [
+     "now 639328402999999990",
+     "boot 2026-12-14T02:40:31.5000000Z",
+     "type 0",
+     "boot 2026-12-14T10:16:33.5000000Z",
+     "type 0",
+     "boot 2026-12-14T10:17:55.5000000Z",
+     "type 0",
+     "step 1 2026-12-15T17:37:12.2935865Z 2026-12-15T17:37:12.2940594Z",
+     "step 1 2026-12-16T19:24:30.5230678Z 2026-12-16T19:24:33.6945645Z",
+     "step 1 2026-12-16T19:24:33.6955094Z 2026-12-16T19:24:33.6957080Z",
+     "step 1 2026-12-16T19:24:33.6981619Z 2026-12-16T19:24:33.6984197Z",
+     "step 1 2026-12-17T18:12:40.9820507Z 2026-12-17T18:12:43.2650147Z",
+     "step 1 2026-12-17T18:12:43.2659418Z 2026-12-17T18:12:43.2660767Z",
+     "step 1 2026-12-17T18:12:43.2664358Z 2026-12-17T18:12:43.2669345Z",
+     "step 1 2026-12-18T17:36:48.6164392Z 2026-12-18T17:36:50.9416444Z",
+     "step 1 2026-12-18T17:36:50.9430782Z 2026-12-18T17:36:50.9433886Z",
+     "step 1 2026-12-18T17:36:50.9435725Z 2026-12-18T17:36:50.9438824Z",
+     "step 1 2026-12-19T19:24:39.7838464Z 2026-12-19T19:24:42.3098014Z",
+     "step 1 2026-12-19T19:24:42.3124454Z 2026-12-19T19:24:42.3125866Z",
+     "step 1 2026-12-19T19:24:42.3129650Z 2026-12-19T19:24:42.3133828Z",
+     "step 1 2026-12-20T19:24:40.5262834Z 2026-12-20T19:24:42.8009298Z",
+     "step 1 2026-12-20T19:24:42.8010822Z 2026-12-20T19:24:42.8017160Z",
+     "step 1 2026-12-20T19:24:42.8025352Z 2026-12-20T19:24:42.8029062Z",
+     "step 1 2026-12-21T19:24:24.5651592Z 2026-12-21T19:24:26.8604447Z",
+     "step 1 2026-12-21T19:24:26.8614759Z 2026-12-21T19:24:26.8616145Z",
+     "step 1 2026-12-21T19:24:26.8619634Z 2026-12-21T19:24:26.8624526Z",
+     "step 1 2026-12-22T22:55:02.8818742Z 2026-12-22T22:55:05.6416060Z",
+     "step 1 2026-12-22T22:55:05.6449473Z 2026-12-22T22:55:05.6453922Z",
+     "step 1 2026-12-22T22:55:05.6457821Z 2026-12-22T22:55:05.6462114Z",
+     "step 1 2026-12-23T19:24:40.5247871Z 2026-12-23T19:24:42.5954997Z",
+     "step 1 2026-12-23T19:24:42.6013312Z 2026-12-23T19:24:42.6019539Z",
+     "step 1 2026-12-23T19:24:42.6033014Z 2026-12-23T19:24:42.6041005Z"
+    ]
+   },
+   {
+    "id": "empty-log",
+    "stdout_lines": [
+     "now 639328402952126680"
+    ]
+   },
+   {
+    "id": "no-now",
+    "stdout_lines": [
+     "boot 2026-12-14T02:40:31.5000000Z",
+     "type 0",
+     "boot 2026-12-14T10:16:33.5000000Z",
+     "type 0",
+     "boot 2026-12-14T10:17:55.5000000Z",
+     "type 0",
+     "step 1 2026-12-15T17:37:12.2935865Z 2026-12-15T17:37:12.2940594Z",
+     "step 1 2026-12-16T19:24:30.5230678Z 2026-12-16T19:24:33.6945645Z",
+     "step 1 2026-12-16T19:24:33.6955094Z 2026-12-16T19:24:33.6957080Z",
+     "step 1 2026-12-16T19:24:33.6981619Z 2026-12-16T19:24:33.6984197Z",
+     "step 1 2026-12-17T18:12:40.9820507Z 2026-12-17T18:12:43.2650147Z",
+     "step 1 2026-12-17T18:12:43.2659418Z 2026-12-17T18:12:43.2660767Z",
+     "step 1 2026-12-17T18:12:43.2664358Z 2026-12-17T18:12:43.2669345Z",
+     "step 1 2026-12-18T17:36:48.6164392Z 2026-12-18T17:36:50.9416444Z",
+     "step 1 2026-12-18T17:36:50.9430782Z 2026-12-18T17:36:50.9433886Z",
+     "step 1 2026-12-18T17:36:50.9435725Z 2026-12-18T17:36:50.9438824Z",
+     "step 1 2026-12-19T19:24:39.7838464Z 2026-12-19T19:24:42.3098014Z",
+     "step 1 2026-12-19T19:24:42.3124454Z 2026-12-19T19:24:42.3125866Z",
+     "step 1 2026-12-19T19:24:42.3129650Z 2026-12-19T19:24:42.3133828Z",
+     "step 1 2026-12-20T19:24:40.5262834Z 2026-12-20T19:24:42.8009298Z",
+     "step 1 2026-12-20T19:24:42.8010822Z 2026-12-20T19:24:42.8017160Z",
+     "step 1 2026-12-20T19:24:42.8025352Z 2026-12-20T19:24:42.8029062Z",
+     "step 1 2026-12-21T19:24:24.5651592Z 2026-12-21T19:24:26.8604447Z",
+     "step 1 2026-12-21T19:24:26.8614759Z 2026-12-21T19:24:26.8616145Z",
+     "step 1 2026-12-21T19:24:26.8619634Z 2026-12-21T19:24:26.8624526Z",
+     "step 1 2026-12-22T22:55:02.8818742Z 2026-12-22T22:55:05.6416060Z",
+     "step 1 2026-12-22T22:55:05.6449473Z 2026-12-22T22:55:05.6453922Z",
+     "step 1 2026-12-22T22:55:05.6457821Z 2026-12-22T22:55:05.6462114Z",
+     "step 1 2026-12-23T19:24:40.5247871Z 2026-12-23T19:24:42.5954997Z",
+     "step 1 2026-12-23T19:24:42.6013312Z 2026-12-23T19:24:42.6019539Z",
+     "step 1 2026-12-23T19:24:42.6033014Z 2026-12-23T19:24:42.6041005Z"
+    ]
+   },
+   {
+    "id": "foreign-line",
+    "stdout_lines": [
+     "now 639328402755000000",
+     "boot 2026-12-14T02:40:31.5000000Z",
+     "type 0",
+     "boot 2026-12-14T10:16:33.5000000Z",
+     "warning"
+    ]
+   },
+   {
+    "id": "unreadable-time",
+    "stdout_lines": [
+     "now 639328402755000000",
+     "boot 2026-12-14T02:40:31.5000000Z",
+     "type 0",
+     "boot 2026-12-14T10:16:33.5000000Z",
+     "step 1 yesterday 2026-12-15T17:37:12Z"
+    ]
+   }
+  ]
+ },
+ "linux": {
+  "note": "journalctl --list-boots of systemd 249 (no header) and 255 (header), from two real distributions.",
+  "current_boot_id": "4b8a1de5-8f4a-4653-b0b7-4eddc56aa226",
+  "stdout_lines": [
+   "IDX BOOT ID                          FIRST ENTRY                 LAST ENTRY",
+   " -1 cab3b08a42c04a51a32122505df42487 Mon 2026-12-21 17:07:13 CST Mon 2026-12-21 17:07:28 CST",
+   "  0 4b8a1de58f4a4653b0b74eddc56aa226 Tue 2026-12-22 03:16:21 CST Wed 2026-12-23 14:22:52 CST"
+  ],
+  "cases": [
+   {
+    "id": "running",
+    "boot_id": "4b8a1de5-8f4a-4653-b0b7-4eddc56aa226",
+    "expected": "current",
+    "why": "the running boot"
+   },
+   {
+    "id": "previous",
+    "boot_id": "cab3b08a-42c0-4a51-a321-22505df42487",
+    "expected": "earlier",
+    "why": "listed and not running"
+   },
+   {
+    "id": "another-machine",
+    "boot_id": "5f256ed5-0014-474f-ada2-5052a9b7bf09",
+    "expected": "unknown",
+    "why": "not in this machine's journal"
+   }
+  ],
+  "no_evidence": [
+   {
+    "id": "running-boot-not-listed",
+    "stdout_lines": [
+     " -1 cab3b08a42c04a51a32122505df42487 Mon 2026-12-21 17:07:13 CST"
+    ]
+   },
+   {
+    "id": "empty",
+    "stdout_lines": []
+   },
+   {
+    "id": "nothing-after-the-id",
+    "stdout_lines": [
+     " -1 cab3b08a42c04a51a32122505df42487",
+     "  0 4b8a1de58f4a4653b0b74eddc56aa226 Tue"
+    ]
+   },
+   {
+    "id": "vertical-tab",
+    "stdout_lines": [
+     " -1\u000bcab3b08a42c04a51a32122505df42487 Mon",
+     "  0 4b8a1de58f4a4653b0b74eddc56aa226 Tue"
+    ]
+   },
+   {
+    "id": "no-break-space",
+    "stdout_lines": [
+     "\u00a0-1 cab3b08a42c04a51a32122505df42487 Mon",
+     "  0 4b8a1de58f4a4653b0b74eddc56aa226 Tue"
+    ]
+   },
+   {
+    "id": "carriage-return",
+    "stdout_lines": [
+     " -1 cab3b08a42c04a51a32122505df42487 Mon\r",
+     "  0 4b8a1de58f4a4653b0b74eddc56aa226 Tue\r"
+    ]
+   },
+   {
+    "id": "other-text",
+    "stdout_lines": [
+     "  0 4b8a1de58f4a4653b0b74eddc56aa226 Tue",
+     "warning"
+    ]
+   }
+  ],
+  "mounts_note": "Whether /proc/self/mountinfo shows the kernel's own boot_id. systemd-nspawn and LXC mount a random one over it.",
+  "mounts": [
+   {
+    "id": "plain-host",
+    "lines": [
+     "1 0 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw",
+     "26 1 0:22 / /proc rw,nosuid,nodev,noexec,relatime shared:12 - proc proc rw",
+     "35 26 0:31 / /proc/sys/fs/binfmt_misc rw,relatime shared:16 - autofs systemd-1 rw"
+    ],
+    "expected": true
+   },
+   {
+    "id": "systemd-nspawn",
+    "lines": [
+     "1 0 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw",
+     "26 1 0:22 / /proc rw,nosuid,nodev,noexec,relatime shared:12 - proc proc rw",
+     "1028 1129 0:138 /.#proc-sys-kernel-random-boot-id802f81462dd7fd9d//deleted /proc/sys/kernel/random/boot_id ro,nosuid,nodev,noexec shared:53 - tmpfs tmpfs rw,mode=755"
+    ],
+    "expected": false
+   },
+   {
+    "id": "lxc",
+    "lines": [
+     "1 0 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw",
+     "26 1 0:22 / /proc rw,nosuid,nodev,noexec,relatime shared:12 - proc proc rw",
+     "600 590 0:52 /.lxc-boot-id /proc/sys/kernel/random/boot_id ro,nosuid,nodev,noexec,relatime - tmpfs none rw,size=492k,mode=755"
+    ],
+    "expected": false
+   },
+   {
+    "id": "docker-read-only-proc-sys",
+    "lines": [
+     "1 0 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw",
+     "26 1 0:22 / /proc rw,nosuid,nodev,noexec,relatime shared:12 - proc proc rw",
+     "701 690 0:153 /sys /proc/sys ro,nosuid,nodev,noexec,relatime - proc proc rw"
+    ],
+    "expected": false
+   },
+   {
+    "id": "mount-on-random",
+    "lines": [
+     "1 0 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw",
+     "26 1 0:22 / /proc rw,nosuid,nodev,noexec,relatime shared:12 - proc proc rw",
+     "701 690 0:153 / /proc/sys/kernel/random rw - tmpfs tmpfs rw"
+    ],
+    "expected": false
+   },
+   {
+    "id": "mount-on-kernel",
+    "lines": [
+     "1 0 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw",
+     "26 1 0:22 / /proc rw,nosuid,nodev,noexec,relatime shared:12 - proc proc rw",
+     "701 690 0:153 / /proc/sys/kernel rw - tmpfs tmpfs rw"
+    ],
+    "expected": false
+   },
+   {
+    "id": "proc-is-not-proc",
+    "lines": [
+     "1 0 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw",
+     "26 1 0:22 / /proc rw - tmpfs tmpfs rw"
+    ],
+    "expected": false
+   },
+   {
+    "id": "proc-mounted-twice",
+    "lines": [
+     "1 0 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw",
+     "26 1 0:22 / /proc rw,nosuid,nodev,noexec,relatime shared:12 - proc proc rw",
+     "27 26 0:23 / /proc rw - fuse.lxcfs lxcfs rw"
+    ],
+    "expected": false
+   },
+   {
+    "id": "part-of-another-proc",
+    "lines": [
+     "1 0 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw",
+     "26 1 0:22 /sys /proc rw - proc proc rw"
+    ],
+    "expected": false
+   },
+   {
+    "id": "no-proc",
+    "lines": [
+     "1 0 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw"
+    ],
+    "expected": false
+   },
+   {
+    "id": "empty",
+    "lines": [],
+    "expected": false
+   },
+   {
+    "id": "malformed-line",
+    "lines": [
+     "1 0 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw",
+     "26 1 0:22 / /proc rw,nosuid,nodev,noexec,relatime shared:12 - proc proc rw",
+     "garbage"
+    ],
+    "expected": false
+   }
+  ]
+ },
+ "owners": {
+  "note": "One lock record left in a store, then one save. boot: running, corrected (same Windows boot, other recorded value), earlier (in the machine's records), foreign (not in them). pid live and dead are real processes. darwin keeps no record of earlier boots. log: the Windows log of that id instead of the main one, with boot_id as the owner's. asker (Linux): host (default, plain mounts and the initial PID namespace), fake-boot-id (a container's mount over boot_id), mounts-unreadable, other-namespace. In every asker row the records list the owner's boot.",
+  "rows": [
+   {
+    "id": "crash-then-restart",
+    "boot": "earlier",
+    "realm": "same",
+    "pid": "dead",
+    "released": false,
+    "record": "valid",
+    "expected": "reclaimed"
+   },
+   {
+    "id": "crash-then-restart-pid-reused",
+    "boot": "earlier",
+    "realm": "same",
+    "pid": "live",
+    "released": false,
+    "record": "valid",
+    "expected": "reclaimed",
+    "platforms": [
+     "win32"
+    ]
+   },
+   {
+    "id": "shared-namespace-container-live-or-pid-reused",
+    "boot": "earlier",
+    "realm": "same",
+    "pid": "live",
+    "released": false,
+    "record": "valid",
+    "expected": "running",
+    "platforms": [
+     "linux"
+    ]
+   },
+   {
+    "id": "earlier-released-pid-live",
+    "boot": "earlier",
+    "realm": "same",
+    "pid": "live",
+    "released": true,
+    "record": "valid",
+    "expected": "reclaimed"
+   },
+   {
+    "id": "container-of-an-earlier-start",
+    "boot": "earlier",
+    "realm": "other",
+    "pid": "dead",
+    "released": false,
+    "record": "valid",
+    "expected": "unproven"
+   },
+   {
+    "id": "earlier-released",
+    "boot": "earlier",
+    "realm": "same",
+    "pid": "dead",
+    "released": true,
+    "record": "valid",
+    "expected": "reclaimed"
+   },
+   {
+    "id": "earlier-without-realm",
+    "boot": "earlier",
+    "realm": "none",
+    "pid": "dead",
+    "released": false,
+    "record": "valid",
+    "expected": "unproven"
+   },
+   {
+    "id": "same-boot-dead",
+    "boot": "running",
+    "realm": "same",
+    "pid": "dead",
+    "released": false,
+    "record": "valid",
+    "expected": "reclaimed"
+   },
+   {
+    "id": "same-boot-live",
+    "boot": "running",
+    "realm": "same",
+    "pid": "live",
+    "released": false,
+    "record": "valid",
+    "expected": "running"
+   },
+   {
+    "id": "same-boot-released",
+    "boot": "running",
+    "realm": "same",
+    "pid": "live",
+    "released": true,
+    "record": "valid",
+    "expected": "reclaimed"
+   },
+   {
+    "id": "same-boot-other-container",
+    "boot": "running",
+    "realm": "other",
+    "pid": "dead",
+    "released": false,
+    "record": "valid",
+    "expected": "unproven"
+   },
+   {
+    "id": "corrected-clock-dead",
+    "boot": "corrected",
+    "realm": "same",
+    "pid": "dead",
+    "released": false,
+    "record": "valid",
+    "expected": "reclaimed",
+    "platforms": [
+     "win32"
+    ]
+   },
+   {
+    "id": "corrected-clock-live",
+    "boot": "corrected",
+    "realm": "same",
+    "pid": "live",
+    "released": false,
+    "record": "valid",
+    "expected": "running",
+    "platforms": [
+     "win32"
+    ]
+   },
+   {
+    "id": "another-machine",
+    "boot": "foreign",
+    "realm": "same",
+    "pid": "dead",
+    "released": false,
+    "record": "valid",
+    "expected": "unproven"
+   },
+   {
+    "id": "another-machine-released",
+    "boot": "foreign",
+    "realm": "same",
+    "pid": "dead",
+    "released": true,
+    "record": "valid",
+    "expected": "unproven"
+   },
+   {
+    "id": "unknown-identity",
+    "boot": "unknown",
+    "realm": "none",
+    "pid": "dead",
+    "released": false,
+    "record": "valid",
+    "expected": "unproven"
+   },
+   {
+    "id": "truncated-record",
+    "boot": "earlier",
+    "realm": "same",
+    "pid": "dead",
+    "released": false,
+    "record": "truncated",
+    "expected": "unproven"
+   },
+   {
+    "id": "two-owner-records",
+    "boot": "earlier",
+    "realm": "same",
+    "pid": "dead",
+    "released": false,
+    "record": "doubled",
+    "expected": "unproven"
+   },
+   {
+    "id": "forged-extra-field",
+    "boot": "earlier",
+    "realm": "same",
+    "pid": "dead",
+    "released": false,
+    "record": "extra-field",
+    "expected": "unproven"
+   },
+   {
+    "id": "same-second-live",
+    "boot": "log",
+    "log": "same-second",
+    "boot_id": "cim-utc-ticks:639328402755000000",
+    "realm": "same",
+    "pid": "live",
+    "released": false,
+    "record": "valid",
+    "expected": "running",
+    "platforms": [
+     "win32"
+    ]
+   },
+   {
+    "id": "same-second-dead",
+    "boot": "log",
+    "log": "same-second",
+    "boot_id": "cim-utc-ticks:639328402755000000",
+    "realm": "same",
+    "pid": "dead",
+    "released": false,
+    "record": "valid",
+    "expected": "reclaimed",
+    "platforms": [
+     "win32"
+    ]
+   },
+   {
+    "id": "resumed-live",
+    "boot": "log",
+    "log": "resumed",
+    "boot_id": "cim-utc-ticks:639327538755000000",
+    "realm": "same",
+    "pid": "live",
+    "released": false,
+    "record": "valid",
+    "expected": "running",
+    "platforms": [
+     "win32"
+    ]
+   },
+   {
+    "id": "resumed-dead",
+    "boot": "log",
+    "log": "resumed",
+    "boot_id": "cim-utc-ticks:639327538755000000",
+    "realm": "same",
+    "pid": "dead",
+    "released": false,
+    "record": "valid",
+    "expected": "reclaimed",
+    "platforms": [
+     "win32"
+    ]
+   },
+   {
+    "id": "copied-container-asks-original-live",
+    "boot": "earlier",
+    "realm": "other",
+    "asker": "fake-boot-id",
+    "pid": "live",
+    "released": false,
+    "record": "valid",
+    "expected": "unproven",
+    "platforms": [
+     "linux"
+    ]
+   },
+   {
+    "id": "fake-boot-id-in-the-initial-namespace-asks",
+    "boot": "earlier",
+    "realm": "same",
+    "asker": "fake-boot-id",
+    "pid": "live",
+    "released": false,
+    "record": "valid",
+    "expected": "unproven",
+    "platforms": [
+     "linux"
+    ]
+   },
+   {
+    "id": "mounts-unreadable",
+    "boot": "earlier",
+    "realm": "same",
+    "asker": "mounts-unreadable",
+    "pid": "live",
+    "released": false,
+    "record": "valid",
+    "expected": "unproven",
+    "platforms": [
+     "linux"
+    ]
+   },
+   {
+    "id": "host-asks-container-live",
+    "boot": "earlier",
+    "realm": "other",
+    "pid": "live",
+    "released": false,
+    "record": "valid",
+    "expected": "unproven",
+    "platforms": [
+     "linux"
+    ]
+   },
+   {
+    "id": "other-namespace-asks",
+    "boot": "earlier",
+    "realm": "initial",
+    "asker": "other-namespace",
+    "pid": "live",
+    "released": false,
+    "record": "valid",
+    "expected": "unproven",
+    "platforms": [
+     "linux"
+    ]
+   },
+   {
+    "id": "other-namespace-asks-its-own",
+    "boot": "earlier",
+    "realm": "same",
+    "asker": "other-namespace",
+    "pid": "live",
+    "released": false,
+    "record": "valid",
+    "expected": "unproven",
+    "platforms": [
+     "linux"
+    ]
+   },
+   {
+    "id": "forged-nonce",
+    "boot": "earlier",
+    "realm": "same",
+    "pid": "dead",
+    "released": false,
+    "record": "other-nonce",
+    "expected": "unproven"
+   }
+  ]
+ }
+}

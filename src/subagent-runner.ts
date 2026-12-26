@@ -56,9 +56,13 @@ export class SubagentRunner {
         if (parent.agent !== null && Object.keys(args).some(key => key !== 'task')) {
           throw HarnessError.runNotPermitted('Named subagent input may contain only task. Identity changes require an explicit host-owned delegation binding.');
         }
-        const task = typeof args.task === 'string' ? args.task : '';
+        const asked = args.task ?? '';
+        if (typeof asked !== 'string' || args.task === null) {
+          markRefused();
+          return `The [${subagent.name}] subagent did not start: its task has to be text.`;
+        }
 
-        const result = await this.run(subagent, parent, context, parentRunId, task);
+        const result = await this.run(subagent, parent, context, parentRunId, asked);
 
         // The tree refusing to let a child run is a gate, not the child's
         // failure: said here, so a run step reports it as one.
@@ -88,7 +92,7 @@ export class SubagentRunner {
         runId,
         parentRunId,
         context.ledger.cancelled ? 'cancelled' : 'exhausted',
-        stop,
+        context.ledger.told(stop),
       );
     }
 
@@ -113,13 +117,15 @@ export class SubagentRunner {
       .pending(parent.participant, parent.agent, parent.actor)
       .session(subagent.scopeUnder(parent.scope));
 
-    // The child's authority comes from ITS mode, not the parent's.
-    await child.usingMode(subagent.mode);
-    const provider = await parent.provider(), model = await parent.model();
-    if (parent.agent === null || provider !== null) await child.usingProvider(provider ?? 'unknown');
-    if (parent.agent === null || model !== null) await child.usingModel(model ?? 'unknown');
+    const calls = context.ledger.calls;
 
     try {
+      // The child's authority comes from ITS mode, not the parent's.
+      await child.usingMode(subagent.mode);
+      const provider = await parent.provider(), model = await parent.model();
+      if (parent.agent === null || provider !== null) await child.usingProvider(provider ?? 'unknown');
+      if (parent.agent === null || model !== null) await child.usingModel(model ?? 'unknown');
+
       const response = await this.runtime.send(child, task, undefined, childContext);
 
       return {
@@ -131,19 +137,23 @@ export class SubagentRunner {
         toToolResult(): string {
           return response.stoppedBecause === null
             ? response.text
-            : `The [${subagent.name}] subagent stopped early: ${response.stoppedBecause}. Partial answer: ${response.text}`;
+            : `The [${subagent.name}] subagent stopped early: ${context.ledger.told(response.stoppedBecause)}. Partial answer: ${response.text}`;
         },
       };
     } catch (error) {
       // Framed, not thrown. Tearing down the parent run would discard work it
       // has already done, and "that subagent failed" is something the parent
-      // can act on.
-      return refused(
+      // can act on. The error's own words are for the app, on a run.failed event.
+      this.runtime.reportFailure(childContext, child, runId, error);
+
+      return ended(
         subagent.name,
         runId,
         parentRunId,
         'failed',
-        error instanceof Error ? error.message : String(error),
+        context.ledger.calls > calls
+          ? `The [${subagent.name}] subagent failed. Calls it made may have run.`
+          : `The [${subagent.name}] subagent failed before it made a call.`,
       );
     }
   }
@@ -156,8 +166,10 @@ function refused(
   outcome: SubagentOutcome,
   reason: string,
 ): SubagentResult {
-  const text = `The [${subagent}] subagent did not run: ${reason}.`;
+  return ended(subagent, runId, parentRunId, outcome, `The [${subagent}] subagent did not run: ${reason}.`);
+}
 
+function ended(subagent: string, runId: string, parentRunId: string, outcome: SubagentOutcome, text: string): SubagentResult {
   return {
     subagent,
     runId,

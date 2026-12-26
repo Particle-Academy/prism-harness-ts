@@ -13,6 +13,7 @@ import {
   type Session,
 } from '../src/index.js';
 import { ARGUMENTS_AS_SENT } from '../src/thread-rows.js';
+import { storedStep } from './support/stored-step.js';
 
 // A call's result belongs to the step that asked for it, even when another
 // tool-call step was recorded while the call ran: the harness's result row
@@ -116,8 +117,8 @@ describe('a tool-call step recorded while an approved call runs', () => {
 
 describe('two identical gated calls in one step', () => {
   it('same id, tool and arguments: one outcome each, nothing runs, and a spent run writes nothing on later resumes', async () => {
-    const r = rig([{ id: 'c1', name: 'echo', arguments: { n: 1 } }, { id: 'c1', name: 'echo', arguments: { n: 1 } }], 1);
-    const parked = await r.agent.send(r.session, 'go');
+    const r = rig([], 1);
+    const parked = await storedStep(r.session, [{ id: 'c1', name: 'echo', arguments: { n: 1 } }, { id: 'c1', name: 'echo', arguments: { n: 1 } }], ['echo', 'free']);
     await recordDecisions(r.session, parked.pendingApprovals.map((p) => ({ approvalId: p.id, approved: true })));
     await r.agent.send(r.session, '');
     const rows = (await r.session.thread().messages()).length;

@@ -13,6 +13,7 @@ import {
   type Session,
 } from '../src/index.js';
 import { ARGUMENTS_AS_SENT, assistantRow } from '../src/thread-rows.js';
+import { storedStep } from './support/stored-step.js';
 
 class DurableMemory extends MemorySessionStore {
   override durability(): 'durable' {
@@ -27,6 +28,7 @@ class DurableMemory extends MemorySessionStore {
 // memory.
 
 const REPEATED = 'Tool call was not run because another call in this step has the same id';
+const MAY_HAVE_RUN = 'Tool call was interrupted, it may have run';
 
 const network = vi.fn(() => { throw new Error('A test tried to use the network.'); });
 beforeEach(() => { vi.stubGlobal('fetch', network); });
@@ -91,9 +93,8 @@ describe('G-392: a step with a repeated tool call id runs none of its gated call
 
   for (const [name, first, second] of orders) {
     it(`${name}: neither runs, and each gets its own denial`, async () => {
-      const r = rig([echo('weather', 1), echo('weather', 2)]);
-      const parked = await r.agent.send(r.session, 'go');
-      expect(parked.finishReason).toBe('awaiting_approval');
+      const r = rig([]);
+      const parked = await storedStep(r.session, [echo('weather', 1), echo('weather', 2)], ['echo', 'free']);
       expect(parked.pendingApprovals).toHaveLength(2);
       const [one, two] = parked.pendingApprovals;
       expect(one!.id).not.toBe(two!.id);
@@ -112,8 +113,8 @@ describe('G-392: a step with a repeated tool call id runs none of its gated call
   }
 
   it('no later decision or resume revives a call denied for a repeated id', async () => {
-    const r = rig([echo('weather', 1), echo('weather', 2)]);
-    const parked = await r.agent.send(r.session, 'go');
+    const r = rig([]);
+    const parked = await storedStep(r.session, [echo('weather', 1), echo('weather', 2)], ['echo', 'free']);
     const [one, two] = parked.pendingApprovals;
     await recordApproval(r.session, one!.id, false, 'no');
     await r.agent.send(r.session, '');
@@ -121,7 +122,7 @@ describe('G-392: a step with a repeated tool call id runs none of its gated call
 
     // The second approval was never answered; answering it now, and resuming
     // again, still runs nothing.
-    await recordApproval(r.session, two!.id, true).catch(() => undefined);
+    await expect(recordApproval(r.session, two!.id, true)).rejects.toMatchObject({ code: 'approval_not_pending' });
     await r.agent.send(r.session, '');
     await r.agent.send(r.session, '');
 
@@ -141,23 +142,22 @@ describe('G-392: a step with a repeated tool call id runs none of its gated call
     expect((await resolved(r.session)).map((entry) => entry.result)).toEqual([REPEATED, REPEATED]);
   });
 
-  it('an ungated call sharing the id still runs at once; the gated calls do not run', async () => {
-    const r = rig([{ id: 'dup', name: 'free', arguments: {} }, echo('dup', 1), echo('dup', 2)]);
-    const parked = await r.agent.send(r.session, 'go');
-    expect(r.free()).toBe(1);
+  it('an ungated call sharing the id ran when the step was taken and does not run again; the gated calls do not run', async () => {
+    const r = rig([]);
+    const parked = await storedStep(r.session, [{ id: 'dup', name: 'free', arguments: {} }, echo('dup', 1), echo('dup', 2)], ['echo', 'free'], { free: 'free ok' });
     expect(parked.pendingApprovals).toHaveLength(2);
     for (const approval of parked.pendingApprovals) await recordApproval(r.session, approval.id, true);
     await r.agent.send(r.session, '');
     await r.agent.send(r.session, '');
 
     expect(r.ran).toEqual([]);
-    expect(r.free()).toBe(1);
+    expect(r.free()).toBe(0);
     const denials = (await rows(r.session)).filter((row) => row.type === 'tool_result')
       .flatMap((row) => row.tool_results as JsonObject[]).filter((entry) => entry.result === REPEATED);
     expect(denials.map((entry) => (entry.args as JsonObject).n)).toEqual([1, 2]);
   });
 
-  it('approval requests that repeat a tool call id make the step ambiguous too (rows as stored)', async () => {
+  it('two approval requests for one call stop that call, and nothing is stored for it in a step an application recorded (rows as stored)', async () => {
     const r = rig([]);
     // A step whose two requests both name the first call, as a row written by
     // another writer could hold it.
@@ -177,7 +177,11 @@ describe('G-392: a step with a repeated tool call id runs none of its gated call
     await r.agent.send(r.session, '');
 
     expect(r.ran).toEqual([]);
-    expect((await resolved(r.session)).map((entry) => [entry.tool_call_id, entry.result])).toEqual([['c1', REPEATED], ['c2', REPEATED]]);
+    expect((await resolved(r.session)).map((entry) => [entry.tool_call_id, entry.result])).toEqual([['c2', 'No approval response provided']]);
+    const sent = r.requests.at(-1)!.messages as unknown as JsonObject[];
+    const answers = sent[sent.findIndex((row) => row.type === 'assistant') + 1]!.tool_results as JsonObject[];
+    expect(answers).toHaveLength(2);
+    expect(Object.fromEntries(answers.map((entry) => [entry.tool_call_id, entry.result]))).toEqual({ c1: MAY_HAVE_RUN, c2: 'No approval response provided' });
   });
 });
 

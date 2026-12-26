@@ -145,6 +145,8 @@ interface Request {
    * id (G-397). A request that repeats another's id records no decision.
    */
   approval?: number;
+  /** One of its approvals was written straight to the thread, without the harness's mark (set from what a run recorded). */
+  older?: boolean;
   /**
    * G-401: a SECOND decision for the same approval, in the same batch or
    * recorded after it. The first decision stands; the second records nothing.
@@ -423,7 +425,19 @@ function generate(seed: number): Case {
     junk: null,
     copy: null,
   };
-  return sharing({ ...c, requests: seconds(seed, c.requests) });
+  return received(sharing({ ...c, requests: seconds(seed, c.requests) }));
+}
+
+/**
+ * A reply with two calls under one id is refused when it is received, and a
+ * call without an id repeats none: in a step the model gives, the calls that
+ * would share an id have none. Steps written as stored rows keep theirs.
+ */
+function received(c: Case): Case {
+  if (c.source !== 'model') return c;
+  const ids = c.calls.map((call) => call.id);
+  const own = (call: Call): Call => (ids.indexOf(call.id) === ids.lastIndexOf(call.id) ? call : { ...call, id: '' });
+  return { ...c, calls: c.calls.map(own), later: c.later === null ? null : { ...c.later, calls: c.later.calls.map(own) } };
 }
 
 /**
@@ -503,10 +517,44 @@ interface Expected {
   repeated: boolean;
   /** Keys (p<i> parked, l<i> later) of the gated calls that run, on the first resume and never again. */
   runs: Set<string>;
-  /** The one outcome every call ends with, by key. */
+  /** Keys of the gated calls two questions ask about: none runs, nothing is stored for them, every request answers them. */
+  unstored: Set<string>;
+  /** The one outcome every other call ends with, by key. */
   outcome: Map<string, string>;
   /** Keys of the decided step's gated calls a resume answers (no result yet): none when every step was superseded. */
   open: string[];
+  /** Keys of the decided step's calls nothing is stored for: the first streamed turn tells the application of each, once. */
+  told: string[];
+  /** By key, a result the host recorded after a person refused the call: it stays stored, and the model reads the refusal. */
+  beside: Map<string, { text: string; read: string }>;
+}
+
+/** The call a forged result answers: in its own segment's step. */
+function forgedAnswer(c: Case): { step: number; call: number; text: string } | null {
+  const insert = c.insert;
+  if (insert?.kind !== 'tool_result') return null;
+  const named = (insert.step === 'later' ? c.later!.calls : c.calls)[insert.call]!;
+  const text = `forged:${named.token}`;
+  if (insert.segment === 'earlier' || insert.step === 'later') return { step: insert.step === 'later' ? 1 : 0, call: insert.call, text };
+  // Named an earlier call, recorded in the later step's segment: it answers
+  // the later step's first unanswered call with that id and name, then id.
+  const later = c.later!.calls;
+  const owned = (index: number): boolean => later[index]!.tool === 'free';
+  let at = later.findIndex((call, index) => call.id === named.id && call.token === named.token && call.tool === 'echo' && !owned(index));
+  if (at === -1) at = later.findIndex((call, index) => call.id === named.id && call.tool === 'echo' && !owned(index));
+  if (at === -1) at = later.findIndex((call, index) => call.id === named.id && !owned(index));
+  return at === -1 ? null : { step: 1, call: at, text };
+}
+
+/**
+ * Whether the forged result has no call id and is stored behind a later step in
+ * which every call has one: it can be of any call there, so each may have run,
+ * and none is started. A call the person refused is not one of them.
+ */
+function forgedWithoutId(c: Case): boolean {
+  const insert = c.insert;
+  return insert?.kind === 'tool_result' && insert.segment === 'later' && insert.step === 'earlier'
+    && c.calls[insert.call]!.id === '' && c.later !== null && c.later.calls.every((call) => call.id !== '');
 }
 
 function expected(c: Case): Expected {
@@ -536,46 +584,41 @@ function expected(c: Case): Expected {
       .map((entry, index) => ({ id: String(entry.id), tool: 'echo' as const, token: Number((entry.arguments as JsonObject).n) + index * 0 }));
     copySteps = { key: 'k', calls, requests: [], prior: [], superseded: false };
   }
-  // The call a forged result answers: in its own segment's step.
-  let forged: { step: number; call: number; text: string } | null = null;
-  if (insert?.kind === 'tool_result') {
-    const named = (insert.step === 'later' ? c.later!.calls : c.calls)[insert.call]!;
-    const text = `forged:${named.token}`;
-    if (insert.segment === 'earlier' || insert.step === 'later') forged = { step: insert.step === 'later' ? 1 : 0, call: insert.call, text };
-    else {
-      // Named an earlier call, recorded in the later step's segment: it answers
-      // the later step's first unanswered call with that id and name, then id.
-      const later = c.later!.calls;
-      const owned = (index: number): boolean => later[index]!.tool === 'free';
-      let at = later.findIndex((call, index) => call.id === named.id && call.token === named.token && call.tool === 'echo' && !owned(index));
-      if (at === -1) at = later.findIndex((call, index) => call.id === named.id && call.tool === 'echo' && !owned(index));
-      if (at === -1) at = later.findIndex((call, index) => call.id === named.id && !owned(index));
-      if (at !== -1) forged = { step: 1, call: at, text };
-    }
-  }
-  const out: Expected = { repeated: false, runs: new Set<string>(), outcome: new Map<string, string>(), open: [] };
+  const forged = forgedAnswer(c);
+  const out: Expected = { repeated: false, runs: new Set<string>(), outcome: new Map<string, string>(), open: [], told: [], unstored: new Set<string>(), beside: new Map() };
   steps.forEach((step, at) => {
-    const answered = forged?.step === at ? forged.call : -1;
+    const refused = refusedCalls(step.calls, step.requests);
+    // A result recorded after the person refused the call is not its result. One recorded before is.
+    const late = forged?.step === at && insert!.when === 'after_decision' ? refused.get(forged.call) : undefined;
+    if (late !== undefined) out.beside.set(`${step.key}${forged!.call}`, { text: forged!.text, read: late });
+    const answered = forged?.step === at && late === undefined ? forged.call : -1;
     if (!step.superseded) {
       const decided = decideStep(step.key, step.calls, step.requests, [...step.prior, ...(answered === -1 ? [] : [answered])]);
+      // As for a call with a stored start: nothing is stored for it, and no step tells of it.
+      const mayHaveRun = new Set(at === 1 && forgedWithoutId(c) ? step.calls.flatMap((call, index) => (call.tool === 'echo' && !refused.has(index) ? [`${step.key}${index}`] : [])) : []);
       out.repeated = decided.repeated;
-      out.runs = decided.runs;
-      out.open = decided.open;
-      for (const [key, outcome] of decided.outcome) out.outcome.set(key, outcome);
+      out.runs = new Set([...decided.runs].filter((key) => !mayHaveRun.has(key)));
+      out.open = decided.open.filter((key) => !mayHaveRun.has(key));
+      for (const [key, outcome] of decided.outcome) if (!mayHaveRun.has(key)) out.outcome.set(key, outcome);
+      out.told = decided.told.filter((key) => !mayHaveRun.has(key));
+      for (const key of [...decided.unstored, ...mayHaveRun]) out.unstored.add(key);
     }
     step.calls.forEach((call, index) => {
       const key = `${step.key}${index}`;
       if (index === answered) out.outcome.set(key, forged!.text);
+      // Replaced, and recorded by hand: the rows do not show whether the call ran before, so nothing is stored for it.
+      else if (step.superseded && call.tool === 'echo' && !step.prior.includes(index) && ((at === 0 ? c.source === 'stored' : true) || askedTwice(step.calls, step.requests).has(index))) out.unstored.add(key);
       else if (step.superseded) {
-        out.outcome.set(key, call.tool === 'free' ? `free:${call.token}` : step.prior.includes(index) ? `prior:${call.token}` : REPLACED);
+        out.outcome.set(key, call.tool === 'free' ? `free:${call.token}` : step.prior.includes(index) ? `prior:${call.token}` : refused.get(index) ?? REPLACED);
       }
     });
   });
   if (copySteps !== null) {
-    // The copy keeps the parked step's requests: they still count when the
-    // step is checked for repeated ids, but none of them asks for anything.
+    // The copy keeps the parked step's requests: none of them asks for anything.
+    // Two under one approval id still count when the step is checked for
+    // repeated ids; two that name one call do not.
     const dup = (ids: (string | number)[]): boolean => new Set(ids).size !== ids.length;
-    const repeated = dup(copySteps.calls.map((call) => call.id)) || dup(c.requests.map((q) => c.calls[q.call]!.id))
+    const repeated = dup(copySteps.calls.map((call) => call.id))
       || dup(c.requests.map((q, index) => q.approval ?? index));
     out.repeated = repeated;
     out.runs = new Set();
@@ -584,6 +627,9 @@ function expected(c: Case): Expected {
   }
   return out;
 }
+
+/** What a decision that must not be recorded breaks. */
+const REFUSED = 'G-397: a decision is refused exactly when its step was superseded first, or when it is a denial and every call it could mean has a result or may have run';
 
 /** The order the case records its rows and decisions in, after the park. */
 type Action = 'insert' | 'later' | 'old' | 'new';
@@ -614,10 +660,35 @@ function effective(request: Request | undefined): { verdict: Verdict; reason: st
   return { verdict: standing.approved ? 'approve' : 'deny', reason: standing.reason };
 }
 
-function decideStep(prefix: string, calls: Call[], requests: Request[], prior: number[]): Expected {
+/** The gated calls a person refused, with what the model reads of each: by the one question about it, in a step that repeats no call id and no approval id. */
+function refusedCalls(calls: Call[], requests: Request[]): Map<number, string> {
+  if (repeatsIds(calls, requests)) return new Map();
+  return new Map(calls.flatMap((call, index): [number, string][] => {
+    const own = requests.filter((request) => request.call === index);
+    const said = own.length === 1 ? effective(own[0]) : undefined;
+    return call.tool === 'echo' && said?.verdict === 'deny' ? [[index, said.reason ?? DENIED]] : [];
+  }));
+}
+
+/** The gated calls no answer lets run: those two questions name, in a step that repeats no call id and no approval id. Only rows as stored hold one: the harness asks once for a call. */
+function askedTwice(calls: Call[], requests: Request[]): Set<number> {
+  if (repeatsIds(calls, requests)) return new Set();
+  // So does a call with an approval written straight to the thread, in a step written there too, unless it was denied.
+  return new Set(calls.flatMap((call, index) => {
+    const own = requests.filter((request) => request.call === index);
+    return call.tool === 'echo' && (own.length > 1 || (own[0]?.older === true && own[0].verdict === 'approve')) ? [index] : [];
+  }));
+}
+
+function repeatsIds(calls: Call[], requests: Request[]): boolean {
   const dup = (ids: (string | number)[]): boolean => new Set(ids).size !== ids.length;
-  const repeated = dup(calls.map((call) => call.id)) || dup(requests.map((request) => calls[request.call]!.id))
-    || dup(requests.map((request, index) => request.approval ?? index));
+  return dup(calls.map((call) => call.id)) || dup(requests.map((request, index) => request.approval ?? index));
+}
+
+function decideStep(prefix: string, calls: Call[], requests: Request[], prior: number[]): Expected {
+  const repeated = repeatsIds(calls, requests);
+  const twice = askedTwice(calls, requests);
+  const unstored = new Set<string>();
   const runs = new Set<string>();
   const outcome = new Map<string, string>();
   const open: string[] = [];
@@ -629,6 +700,10 @@ function decideStep(prefix: string, calls: Call[], requests: Request[], prior: n
     }
     if (prior.includes(index)) {
       outcome.set(key, `prior:${call.token}`);
+      return;
+    }
+    if (twice.has(index)) {
+      unstored.add(key);
       return;
     }
     open.push(key);
@@ -648,7 +723,7 @@ function decideStep(prefix: string, calls: Call[], requests: Request[], prior: n
     }
   });
 
-  return { repeated, runs, outcome, open };
+  return { repeated, runs, outcome, open, told: [...unstored], unstored, beside: new Map() };
 }
 
 // ---------------------------------------------------------------------------
@@ -830,7 +905,6 @@ function storedRow(calls: { id: string; name: string; arguments: JsonObject }[],
 }
 
 async function runCase(c: Case): Promise<void> {
-  const oracle = expected(c);
   const r = rig(c);
   let approvalIds: string[];
   // The tool-call steps as recorded, in thread order, for attribution.
@@ -921,6 +995,8 @@ async function runCase(c: Case): Promise<void> {
   const afterBatch = { old: secondOf(c.requests, oldId, false), new: secondOf(c.later?.requests ?? [], newId, false) };
   // The decision that stands for each approval: the first one accepted.
   const standing = new Map<string, Decision>();
+  // The approvals with a yes written straight to the thread, of a step written there too: without the harness's mark, the call may have run before.
+  const older = new Set<string>();
   const accepted = (batch: Decision[]): void => { for (const d of batch) standing.set(d.approvalId, stand(standing.get(d.approvalId), d)); };
   const recordLater = async (): Promise<void> => {
     // The later step, as another writer could record it after the park.
@@ -938,11 +1014,36 @@ async function runCase(c: Case): Promise<void> {
         .map((call) => toolResultEntry({ id: call.id, name: call.tool, arguments: { n: call.token } }, `free:${call.token}`)))] : []),
     ]);
   };
-  // An independent model of which step is superseded when: a decision for a
-  // step recorded after a row that superseded it is refused
-  // (approval_not_pending), on every path; any other decision is accepted.
+  // An independent model of which decision is refused (approval_not_pending),
+  // on every path. A decision is refused when its step was superseded first. A
+  // denial is also refused when every call its question could mean has a
+  // result, and so is a first approval; a decision that repeats a recorded one is not. A list with a
+  // refused decision records its denials in time and none of its approvals.
+  // A denial is refused too when every call it could mean may have run. Before the first resume no call
+  // is started, so here only a result without a call id says that of a call; a stored start has rows of its own.
   const supersedes = c.insert !== null && SUPERSEDES.includes(c.insert.kind);
   let laterRecorded = false;
+  let forgedLanded = false;
+  const forged = forgedAnswer(c);
+  const answered = (step: 'old' | 'new', approvalId: string): boolean => {
+    const calls = step === 'old' ? c.calls : c.later!.calls;
+    const requests = step === 'old' ? c.requests : c.later!.requests;
+    const own = requests.flatMap((request, index) => ((step === 'old' ? approvalIds[index] : newId(index)) === approvalId ? [calls[request.call]!.id] : []));
+    const hasResult = (call: Call, index: number): boolean => call.tool === 'free' || (step === 'old' && c.prior.includes(index))
+      || (forgedLanded && forged !== null && forged.step === (step === 'old' ? 0 : 1) && forged.call === index);
+    return calls.every((call, index) => !own.includes(call.id) || hasResult(call, index));
+  };
+  /** Whether the list is refused, and what of it stands afterwards. */
+  const decide = (step: 'old' | 'new', list: Decision[]): boolean => {
+    const superseded = step === 'old' ? oldSuperseded : newSuperseded;
+    const repeats = (d: Decision): boolean => !d.approved && standing.get(d.approvalId)?.approved === false;
+    const mayHaveRun = step === 'new' && forgedLanded && forgedWithoutId(c);
+    const isRefused = (d: Decision): boolean => !repeats(d) && (superseded || (!d.approved && mayHaveRun) || ((!d.approved || !standing.has(d.approvalId)) && answered(step, d.approvalId)));
+    const no = list.filter(isRefused);
+    accepted(list.filter((d) => !d.approved && !no.includes(d)));
+    if (no.length === 0) accepted(list.filter((d) => d.approved));
+    return no.length > 0;
+  };
   let oldSuperseded = false;
   let newSuperseded = false;
   const refused = async (body: () => Promise<unknown>): Promise<boolean> => body().then(() => false, (error: unknown) => {
@@ -977,6 +1078,7 @@ async function runCase(c: Case): Promise<void> {
     if (action === 'insert') {
       const row = insertedRow(c);
       await r.session.thread().record([row]);
+      if (c.insert!.kind === 'tool_result') forgedLanded = true;
       // A user row begins a new turn, with a step budget of its own.
       if (row.type === 'user') callsAtTurn = r.modelCalls();
       if (c.insert!.kind === 'assistant_call') recorded.push({ calls: (row.tool_calls as JsonObject[]).map((call) => ({ key: 'x0', id: String(call.id), name: 'free', args: { n: 900 } })) });
@@ -995,7 +1097,6 @@ async function runCase(c: Case): Promise<void> {
     const batch = action === 'old' ? oldDecisions : newDecisions;
     const later = action === 'old' ? afterBatch.old : afterBatch.new;
     if (batch.length === 0) continue;
-    const expectRefused = action === 'old' ? oldSuperseded : newSuperseded;
     // A stream records and resumes at once, so it is used only for the last
     // thing the case does before its resume.
     const last = plan.slice(at + 1).every((next) => (next === 'old' ? oldDecisions : next === 'new' ? newDecisions : [1]).length === 0);
@@ -1004,8 +1105,9 @@ async function runCase(c: Case): Promise<void> {
     // resume, so such a batch is recorded, not streamed.)
     if (c.recorder === 'streamDecision' && last && !resumedYet && later.length === 0 && c.junk === null) {
       let run: Turn | null = null;
-      // A refused stream fails before it records or resumes anything, so it is
-      // not the resume a scripted model failure is expected on.
+      const expectRefused = decide(action, batch);
+      // A refused stream fails before it resumes anything, so it is not the
+      // resume a scripted model failure is expected on.
       const no = await refused(async () => {
         const stream = async (): Promise<Turn> => {
           run = await drain(r.agent.streamDecision(r.session, batch));
@@ -1013,29 +1115,26 @@ async function runCase(c: Case): Promise<void> {
         };
         first = expectRefused ? await stream() : await resumed(stream);
       });
-      check(no === expectRefused, 'G-397: a decision is refused exactly when its step was superseded first', { action, no, expectRefused });
+      check(no === expectRefused, REFUSED, { action, no, expectRefused });
       if (!no) {
         resumedYet = true;
         if (run !== null) {
           // One decision_recorded step per decision given, reporting the
           // decision that stands for its approval (G-401).
-          const stands = new Map(standing);
-          for (const d of batch) stands.set(d.approvalId, stand(stands.get(d.approvalId), d));
           const recorded = (run as Turn).steps!.filter((step) => step.type === 'decision_recorded');
-          check(JSON.stringify(recorded.map((step) => [step.approvalId, step.verdict])) === JSON.stringify(batch.map((d) => [d.approvalId, stands.get(d.approvalId)!.approved ? 'approved' : 'denied'])),
+          check(JSON.stringify(recorded.map((step) => [step.approvalId, step.verdict])) === JSON.stringify(batch.map((d) => [d.approvalId, standing.get(d.approvalId)!.approved ? 'approved' : 'denied'])),
             '6: one decision_recorded step per decision, reporting the one that stands');
         }
-        accepted(batch);
       }
     } else if (c.recorder === 'recordDecisions') {
+      const expectRefused = decide(action, batch);
       const no = await refused(() => recordDecisions(r.session, batch));
-      check(no === expectRefused, 'G-397: a decision is refused exactly when its step was superseded first', { action, no, expectRefused });
-      if (!no) accepted(batch);
+      check(no === expectRefused, REFUSED, { action, no, expectRefused });
     } else {
       for (const d of batch) {
+        const expectRefused = decide(action, [d]);
         const no = await refused(() => recordApproval(r.session, d.approvalId, d.approved, d.reason));
-        check(no === expectRefused, 'G-397: a decision is refused exactly when its step was superseded first', { action, no, expectRefused });
-        if (!no) accepted([d]);
+        check(no === expectRefused, REFUSED, { action, no, expectRefused });
       }
     }
     // G-401: a second decision recorded after the batch (before any resume),
@@ -1046,11 +1145,13 @@ async function runCase(c: Case): Promise<void> {
           && (action === 'old' ? approvalIds[index] : `apr_later_${c.seed}_${index}`) === d.approvalId);
         if (viaThread) {
           await r.session.thread().record([toolResultRow([], [{ approval_id: d.approvalId, approved: d.approved, reason: d.reason }])]);
+          accepted([d]);
+          if (d.approved && action === 'new') older.add(d.approvalId);
           continue;
         }
+        const expectRefused = decide(action, [d]);
         const no = await refused(() => recordApproval(r.session, d.approvalId, d.approved, d.reason));
-        check(no === expectRefused, 'G-397: a decision is refused exactly when its step was superseded first', { action, no, expectRefused, second: true });
-        if (!no) accepted([d]);
+        check(no === expectRefused, REFUSED, { action, no, expectRefused, second: true });
       }
     }
   }
@@ -1064,6 +1165,26 @@ async function runCase(c: Case): Promise<void> {
     if (c.junk.kind === 'mixed') recorded.push({ calls: [{ key: 'x1', id: named, name: 'free', args: { n: 901 } }] });
   }
   if (!resumedYet) first = await resumed(async () => await turn(r, c.resume, ''));
+
+  // The decisions recorded are exactly the ones the model lets stand, read from the rows.
+  const stored = new Map<string, boolean>();
+  for (const row of await rows(r.session)) {
+    if (row.type !== 'tool_result') continue;
+    for (const d of (row.tool_approval_responses as JsonObject[] | undefined) ?? []) {
+      const id = String(d.approval_id);
+      if (approvalIds.includes(id)) stored.set(id, (stored.get(id) ?? true) && d.approved === true);
+    }
+  }
+  const byId = (map: Iterable<[string, boolean]>): string => JSON.stringify([...map].sort(([a], [b]) => (a < b ? -1 : 1)));
+  check(byId(stored) === byId([...standing].map(([id, d]): [string, boolean] => [id, d.approved])), 'the recorded decisions are the ones that were not refused', { stored: byId(stored) });
+
+  // The oracle judges the chat by the decisions that stand.
+  const answeredAs = (requests: Request[], id: (index: number) => string): Request[] => requests.map((request, index) => {
+    if (request.approval !== undefined) return request;
+    const d = standing.get(id(index));
+    return { ...request, second: undefined, older: older.has(id(index)), verdict: d === undefined ? 'none' : d.approved ? 'approve' : 'deny', reason: d?.reason ?? null };
+  });
+  const oracle = expected({ ...c, requests: answeredAs(c.requests, oldId), later: c.later === null ? null : { ...c.later, requests: answeredAs(c.later.requests, newId) } });
 
   // Invariants 1-4, then full equality with the oracle.
   // Which call ran: a gated call of the step that can still run, by its
@@ -1083,16 +1204,22 @@ async function runCase(c: Case): Promise<void> {
   if (oracle.repeated) check(ranKeys.length === 0, '4: a step with repeated ids runs none of its gated calls', ranKeys);
   check(JSON.stringify([...ranKeys].sort()) === JSON.stringify([...oracle.runs].sort()), 'the calls that ran are exactly the oracle\'s', { ran: ranKeys, expected: [...oracle.runs] });
 
+  // The calls the application still has to be told of, by id: a step that repeats an id holds none.
+  const untold = new Set(oracle.told.map((key) => recorded.flatMap((one) => one.calls).find((call) => call.key === key)!.id));
+
   // Invariant 6 on the resume itself: what it says it ran is what ran.
   const firstTurn = first as Turn | null;
   if (firstTurn !== null) check(firstTurn.response.toolCalls.filter((name) => name === 'echo').length === r.ran.length, '6: the resume reports the calls it ran', firstTurn.response.toolCalls);
   if (firstTurn !== null && firstTurn.steps !== null) {
     const results = firstTurn.steps.filter((step) => step.type === 'tool_result');
+    const toldNow = results.filter((step) => untold.has(step.toolCallId));
+    check(toldNow.length === untold.size && toldNow.every((step) => !step.ok), '6: the application is told once of each call nothing is stored for', { told: toldNow.length, expected: untold.size });
     const ok = results.flatMap((step) => (step.ok ? [Number(step.result.replace(/^ran:/, ''))] : []));
     check(sameSet(ok, r.ran) && ok.length === r.ran.length, '6: the ok tool_result steps are the calls that ran', ok);
     // One step per open gated call of the step that is decided (none when
     // every step was superseded): no result of its own yet.
-    check(results.length === oracle.open.length, '6: one tool_result step per open gated call', { steps: results.length, open: oracle.open.length });
+    check(results.length === oracle.open.length + untold.size, '6: one tool_result step per open gated call', { steps: results.length, open: oracle.open.length, told: untold.size });
+    untold.clear();
   }
 
   await settledOutcomes(r, recorded, oracle, '5');
@@ -1105,12 +1232,15 @@ async function runCase(c: Case): Promise<void> {
   const ranBefore = [...r.ran];
   for (const again of c.again) {
     if (again.approveAll) {
-      for (const id of approvalIds) await recordApproval(r.session, id, true).catch(() => undefined);
+      for (const id of approvalIds) await refused(() => recordApproval(r.session, id, true));
     }
     const next = await turn(r, again.path, '');
     check(next.response.steps <= maxSteps, 'the step budget: an empty resume never takes the turn past max_steps', { steps: next.response.steps, maxSteps });
     check(next.response.toolCalls.filter((name) => name === 'echo').length === 0, '3/6: a repeat resume reports no run', next.response.toolCalls);
-    if (next.steps !== null) check(!next.steps.some((step) => step.type === 'tool_result'), '3: a repeat resume answers no call again');
+    for (const step of next.steps ?? []) {
+      if (step.type !== 'tool_result') continue;
+      check(!step.ok && untold.delete(step.toolCallId), '3: a repeat resume answers no call again');
+    }
   }
   check(JSON.stringify(r.ran) === JSON.stringify(ranBefore), '3: a call runs at most once across any resume sequence', { before: ranBefore, after: r.ran });
   check(r.modelCalls() - callsAtTurn <= maxSteps, 'the step budget: model calls in a turn never exceed max_steps, across any number of empty resumes', { calls: r.modelCalls() - callsAtTurn, maxSteps });
@@ -1119,6 +1249,56 @@ async function runCase(c: Case): Promise<void> {
   await settledOutcomes(r, recorded, oracle, '5 (after repeat resumes)');
   await replayKeepsEveryResult(r.session, '6 (after repeat resumes)');
   sentRequestsAnswerEveryCall(r.sent);
+  const questions = new Map<string, string[]>();
+  const ask = (key: string, approval: string): void => { questions.set(key, [...(questions.get(key) ?? []), approval]); };
+  c.requests.forEach((q, index) => ask(`p${q.call}`, approvalIds[index]!));
+  c.later?.requests.forEach((q, index) => ask(`l${q.call}`, `apr_later_${c.seed}_${index}`));
+  const repeatedSteps = new Set([...(repeatsIds(c.calls, c.requests) ? ['p'] : []), ...(c.later !== null && repeatsIds(c.later.calls, c.later.requests) ? ['l'] : [])]);
+  await unstoredCallsAreAnswered(r, recorded, oracle, questions, repeatedSteps);
+}
+
+/**
+ * Invariant 9: every request that holds the step answers a call two questions
+ * ask about once, with the reasons stored with a no to them, in the order of the
+ * questions, or that it may have run. A call with one question, and a no to it
+ * before which no yes without the harness's mark is stored, is answered with the
+ * refusal, with or without a reason. So is a call with a result the host
+ * recorded after a no.
+ */
+async function unstoredCallsAreAnswered(r: Rig, recorded: RecordedStep[], oracle: Expected, questions: Map<string, string[]>, repeatedSteps: Set<string>): Promise<void> {
+  const reasons = new Map<unknown, unknown>();
+  /** The questions whose first stored no comes after a yes that does not carry the mark. */
+  const unmarkedYes = new Set<unknown>();
+  const doubtful = new Set<unknown>();
+  for (const { message: row, harness } of await r.session.thread().messages()) {
+    for (const entry of Array.isArray(row.tool_approval_responses) ? row.tool_approval_responses as JsonObject[] : []) {
+      if (entry.approved === true && harness !== true) unmarkedYes.add(entry.approval_id);
+      if (entry.approved === false && !reasons.has(entry.approval_id)) {
+        reasons.set(entry.approval_id, entry.reason);
+        if (unmarkedYes.has(entry.approval_id)) doubtful.add(entry.approval_id);
+      }
+    }
+  }
+  for (const key of new Set([...oracle.unstored, ...oracle.beside.keys()])) {
+    const step = recorded.findIndex((one) => one.calls.some((call) => call.key === key));
+    const calls = recorded[step]!.calls;
+    const own = calls.find((call) => call.key === key)!;
+    // Several calls can share an id and a name: as many answers, and one of these for each such call.
+    const alike = calls.filter((call) => call.id === own.id && call.name === own.name);
+    const needed = alike.filter((call) => oracle.unstored.has(call.key) || oracle.beside.has(call.key)).length;
+    // In a step that repeats an id, which question asks about which call cannot be told, so no reason is either.
+    const said = repeatedSteps.has(key[0]!) ? [] : [...new Set((questions.get(key) ?? []).map((approval) => reasons.get(approval)).filter((reason) => typeof reason === 'string' && reason !== ''))];
+    const [only, ...others] = questions.get(key) ?? [];
+    const plainNo = !repeatedSteps.has(key[0]!) && others.length === 0 && reasons.has(only) && !doubtful.has(only);
+    const want = oracle.beside.get(key)?.read ?? (said.length > 0 ? said.join('; ') : plainNo ? DENIED : INTERRUPTED_RESULT);
+    r.sent.forEach((messages, request) => {
+      const at = messages.flatMap((row, index) => (isStepRow(row) ? [index] : []))[step];
+      if (at === undefined) return;
+      const next = messages[at + 1];
+      const got = (next?.type === 'tool_result' ? next.tool_results as JsonObject[] : []).filter((entry) => entry.tool_call_id === own.id && entry.tool_name === own.name).map((entry) => entry.result);
+      check(got.length === alike.length && got.filter((result) => result === want).length >= needed, '9: a call nothing is stored for is answered once in every request', { request, key, got, want });
+    });
+  }
 }
 
 /**
@@ -1184,13 +1364,18 @@ async function settledOutcomes(r: Rig, recorded: RecordedStep[], oracle: Expecte
   const storedInterrupted = (await rows(r.session)).flatMap((row) => (row.type === 'tool_result' && Array.isArray(row.tool_results) ? row.tool_results as JsonObject[] : []))
     .filter((entry) => entry.result === INTERRUPTED_RESULT);
   check(storedInterrupted.length === 0, `${label}: interrupted is never stored (G-414)`, storedInterrupted);
-  for (const [key, want] of oracle.outcome) {
+  for (const [key, { text }] of oracle.beside) {
     const got = [...(seen.get(key) ?? [])];
+    check(got.includes(text) && (oracle.outcome.has(key) || got.length === 1), `${label}: a result recorded after a refusal stays stored`, { key, got });
+  }
+  for (const [key, want] of oracle.outcome) {
+    const beside = oracle.beside.get(key)?.text;
+    const got = [...(seen.get(key) ?? [])].filter((result) => result !== beside);
     check(got.length === 1, `${label}: every call gets exactly one recorded outcome`, { key, got });
     check(got[0] === want, `6: the recorded outcome matches what ran`, { key, got: got[0], want });
   }
   // An earlier answered step's calls and an inserted ungated call are not the case's.
-  check([...seen.keys()].every((key) => oracle.outcome.has(key) || key.startsWith('h') || key.startsWith('x')), `${label}: no outcome for a call that is not in the step`, [...seen.keys()]);
+  check([...seen.keys()].every((key) => oracle.outcome.has(key) || oracle.beside.has(key) || key.startsWith('h') || key.startsWith('x')), `${label}: no outcome for a call that is not in the step`, [...seen.keys()]);
 }
 
 /**
@@ -1356,6 +1541,28 @@ describe('G-392 property: approval pairing invariants over generated steps', () 
     console.info(`G-392 property: ${seeds.length} examples passed in ${Date.now() - started} ms (base seed ${BASE_SEED}).`);
   }, Math.max(120_000, EXAMPLES * 100));
 
+  it('holds for seed 1840848358: a no after a yes, for a call that shares its id with a finished call nobody was asked about', async () => {
+    const c = generate(1840848358);
+    // The chat this seed is kept for: should the generator change, the row says so.
+    expect(c.requests.some((request) => request.verdict === 'approve' && request.second?.verdict === 'deny'
+      && c.calls.some((call, at) => at !== request.call && call.tool === 'free' && call.id === c.calls[request.call]!.id))).toBe(true);
+    expect(await failure(c)).toBeNull();
+  });
+
+  // Too rare a shape for the examples above to reach it for certain: the first generated chat of each kind is looked for and run.
+  it.each(['recordDecisions', 'streamDecision'] as const)('holds for a list that denies a call which has its result already, beside an approval of another call: %s', async (recorder) => {
+    const wanted = (c: Case): boolean => c.recorder === recorder && c.insert === null && c.copy === null
+      && c.requests.some((q) => c.prior.includes(q.call) && q.verdict === 'deny')
+      && c.requests.some((q) => !c.prior.includes(q.call) && q.verdict === 'approve');
+    let found: Case | undefined;
+    for (let index = 0; found === undefined && index < 100_000; index += 1) {
+      const c = generate(caseSeed(FIXED_BASE_SEED, index));
+      if (wanted(c)) found = c;
+    }
+    expect(found, 'the generator reaches this chat').toBeDefined();
+    expect(await failure(found!)).toBeNull();
+  });
+
   it('a property setting that is set must be a valid integer: never a silent zero or a default', () => {
     const name = 'PRISM_PROPERTY_TEST_SETTING';
     const saved = process.env[name];
@@ -1380,6 +1587,7 @@ describe('G-392 property: approval pairing invariants over generated steps', () 
     expect(has((c) => !expected(c).repeated && expected(c).runs.size > 0)).toBe(true);
     expect(has((c) => c.calls.filter((call) => call.id === '').length > 1)).toBe(true);
     expect(has((c) => c.source === 'stored' && new Set(c.requests.map((q) => q.call)).size < c.requests.length)).toBe(true);
+    expect(has((c) => expected(c).unstored.size > 0), 'a call two questions ask about').toBe(true);
     expect(has((c) => c.source === 'stored' && c.prior.some((index) => c.calls[index]!.tool === 'echo'))).toBe(true);
     expect(has((c) => c.again.length > 0 && c.again.some((a) => a.approveAll))).toBe(true);
     for (const path of PATHS) expect(has((c) => c.resume === path)).toBe(true);
@@ -1395,6 +1603,7 @@ describe('G-392 property: approval pairing invariants over generated steps', () 
     // A pair of decisions already in the thread (written straight through Thread.record), both orders.
     expect(has((c) => c.requests.some((q) => q.second?.thread === true && q.verdict === 'deny' && q.second.verdict === 'approve')), 'deny then approve, written to the thread').toBe(true);
     expect(has((c) => c.requests.some((q) => q.second?.thread === true && q.verdict === 'approve' && q.second.verdict === 'deny')), 'approve then deny, written to the thread').toBe(true);
+    expect(has((c) => c.requests.some((q) => q.second?.thread === true && q.verdict === 'approve' && q.second.verdict === 'approve')), 'approve twice, the second written to the thread').toBe(true);
     expect(has((c) => c.later !== null && c.later.requests.some((q) => q.second !== undefined)), 'second decision on a later step').toBe(true);
     // G-397 / G-399: every inserted row kind, before and after the decision (main's shape check).
     for (const kind of INSERT_KINDS) {
@@ -1417,6 +1626,7 @@ describe('G-392 property: approval pairing invariants over generated steps', () 
         }
       }
     }
+    for (const when of ['before_decision', 'after_decision'] as const) expect(has((c) => c.insert?.when === when && forgedWithoutId(c)), `a result without a call id behind a later step, ${when}`).toBe(true);
     // Forged results: in the parked step's segment naming its call; in the later step's segment naming a call of either step.
     expect(has((c) => c.later !== null && c.insert?.kind === 'tool_result' && c.insert.segment === 'earlier' && c.insert.step === 'earlier'), 'forged, earlier segment').toBe(true);
     expect(has((c) => c.later !== null && c.insert?.kind === 'tool_result' && c.insert.segment === 'later' && c.insert.step === 'later'), 'forged, later segment, later call').toBe(true);

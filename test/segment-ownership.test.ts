@@ -11,7 +11,7 @@ import {
   type LlmResponse,
   type Session,
 } from '../src/index.js';
-import { ARGUMENTS_AS_SENT, toolResultEntry, toolResultRow } from '../src/thread-rows.js';
+import { ARGUMENTS_AS_SENT, requestView, toolResultEntry, toolResultRow } from '../src/thread-rows.js';
 
 // G-397, absolute segment ownership: a result counts only for calls of the
 // step whose segment holds it (after that step, before the next tool-call
@@ -21,6 +21,7 @@ import { ARGUMENTS_AS_SENT, toolResultEntry, toolResultRow } from '../src/thread
 // twice. Offline; every store is in memory.
 
 const REPLACED = 'Tool call was not run because a later step replaced it';
+const MAY_HAVE_RUN = 'Tool call was interrupted, it may have run';
 
 const network = vi.fn(() => { throw new Error('A test tried to use the network.'); });
 beforeEach(() => { vi.stubGlobal('fetch', network); });
@@ -77,8 +78,15 @@ async function entries(session: Session): Promise<[number | null, string][]> {
     .map((entry) => [typeof (entry.args as JsonObject).n === 'number' ? (entry.args as JsonObject).n as number : null, String(entry.result)]);
 }
 
+/** What a request made now tells the model of the calls of step `at`, in their order. */
+async function read(session: Session, at: number): Promise<string[]> {
+  const view = requestView(await session.thread().messages(), (name) => name === 'echo');
+  const steps = view.flatMap((row, index) => (row.type === 'assistant' && Array.isArray(row.tool_calls) && row.tool_calls.length > 0 ? [index] : []));
+  return (view[steps[at]! + 1]!.tool_results as JsonObject[]).map((entry) => String(entry.result));
+}
+
 describe('G-397: a result counts only for the step whose segment holds it', () => {
-  it('the newest call has a recorded result whose arguments differ from its own (lossy) but name an earlier same-id call: the newest call is done and never runs; the earlier call is denied as replaced', async () => {
+  it('the newest call has a recorded result whose arguments differ from its own (lossy) but name an earlier same-id call: the newest call is done and never runs; the earlier call, of a step the application recorded, reads that it may have run', async () => {
     const r = rig(6);
     await r.session.thread().record([
       { type: 'user', content: 'go' },
@@ -87,12 +95,13 @@ describe('G-397: a result counts only for the step whose segment holds it', () =
       // The newest call's own result, recorded with arguments that do not match it.
       toolResultRow([toolResultEntry({ id: 'c1', name: 'echo', arguments: { n: 2 } }, 'ran:redacted')]),
     ]);
-    await recordApproval(r.session, 'apr_new', true);
+    await expect(recordApproval(r.session, 'apr_new', true)).rejects.toMatchObject({ code: 'approval_not_pending' });
     for (let i = 0; i < 3; i += 1) await r.agent.send(r.session, '');
 
     expect(r.ran).toEqual([]);
     const all = await entries(r.session);
-    expect(all.filter(([, result]) => result === REPLACED)).toEqual([[2, REPLACED]]);
+    expect(all.filter(([, result]) => result === REPLACED)).toEqual([]);
+    expect(await read(r.session, 0)).toEqual([MAY_HAVE_RUN]);
     expect(all.filter(([n]) => n === 1)).toEqual([]);
   });
 
@@ -104,7 +113,7 @@ describe('G-397: a result counts only for the step whose segment holds it', () =
     await r.agent.send(r.session, '');
     await r.session.thread().record([step([['c1', { n: 5 }, 'apr_l2']])]);
     await r.session.thread().record([toolResultRow([toolResultEntry({ id: 'c1', name: 'echo', arguments: { n: 1 } }, 'forged:1')])]);
-    await recordApproval(r.session, 'apr_l2', true);
+    await expect(recordApproval(r.session, 'apr_l2', true)).rejects.toMatchObject({ code: 'approval_not_pending' });
     for (let i = 0; i < 3; i += 1) await r.agent.send(r.session, '');
 
     expect(r.ran).toEqual([]);
@@ -124,25 +133,27 @@ describe('G-397: a result counts only for the step whose segment holds it', () =
       rows.push(step([['c1', { n: 1 }, 'apr_l']]));
       await r.session.thread().record(rows, 'run_x');
       await r.session.thread().record([{ type: 'tool_result', tool_call_id: 'c1', name: 'echo', result: 'legacy' }]);
-      await recordApproval(r.session, 'apr_l', true);
+      await expect(recordApproval(r.session, 'apr_l', true)).rejects.toMatchObject({ code: 'approval_not_pending' });
       for (let i = 0; i < 3; i += 1) await r.agent.send(r.session, '');
 
       expect(r.ran).toEqual([]);
       const replaced = (await entries(r.session)).filter(([, result]) => result === REPLACED);
-      expect(replaced).toHaveLength(earlier ? 1 : 0);
+      expect(replaced).toHaveLength(0);
+      if (earlier) expect(await read(r.session, 0)).toEqual([MAY_HAVE_RUN]);
     });
   }
 
-  it('a result naming a parked call, recorded after a later step reusing its id (arguments stored as a JSON string), answers the later call; the run is spent and resumed three times: nothing runs, the parked call is replaced once', async () => {
+  it('a result naming a parked call, recorded after a later step reusing its id (arguments stored as a JSON string), answers the later call; the run is spent and resumed three times: nothing runs, and the parked call, of a step the application recorded, reads that it may have run', async () => {
     const r = rig(1);
     await r.session.thread().record([{ type: 'user', content: 'go' }, step([['c1', { n: 1 }, 'apr_s']])], 'run_x');
     await r.session.thread().record([step([['c1', '{"n":3}', 'apr_later']])]);
     await r.session.thread().record([toolResultRow([toolResultEntry({ id: 'c1', name: 'echo', arguments: { n: 1 } }, 'forged:1')])]);
-    await recordApproval(r.session, 'apr_later', true);
+    await expect(recordApproval(r.session, 'apr_later', true)).rejects.toMatchObject({ code: 'approval_not_pending' });
     for (let i = 0; i < 3; i += 1) await r.agent.send(r.session, '');
 
     expect(r.ran).toEqual([]);
-    expect((await entries(r.session)).filter(([, result]) => result === REPLACED)).toEqual([[1, REPLACED]]);
+    expect((await entries(r.session)).filter(([, result]) => result === REPLACED)).toEqual([]);
+    expect(await read(r.session, 0)).toEqual([MAY_HAVE_RUN]);
   });
 
   it('arguments whose keys are in another order are the same arguments: the approved call runs once', async () => {

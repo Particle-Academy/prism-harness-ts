@@ -110,7 +110,7 @@ describe('failed model steps are terminal', () => {
       const assistant = rows.find(row => row.type === 'assistant');
       expect(assistant?.tool_approval_requests).toEqual([]);
       expect(rows.some(row => row.type === 'tool_result' && JSON.stringify(row).includes('Not run'))).toBe(withTools);
-      await recordApproval(session, 'failed-call', true);
+      await expect(recordApproval(session, 'failed-call', true)).rejects.toMatchObject({ code: 'approval_not_pending' });
       await rt.send(session, '');
       expect(modelCalls).toBe(2);
       expect(toolCalls).toBe(0);
@@ -508,9 +508,10 @@ describe('approvals', () => {
     expect(JSON.stringify(results)).toContain('Not run: echo is not available to this run.');
   });
 
-  it('resumes an approval recorded by 0.3.0, in the rows it wrote', async () => {
+  it('does not carry out an approval recorded by 0.3.0, in the rows it wrote, and tells the model that the call may have run', async () => {
     // 0.3.0 kept the request in its own row, keyed by the CALL id, and answered
-    // it in a tool_approval_response row.
+    // it in a tool_approval_response row. It wrote nothing when a call started,
+    // so such a call may have run already.
     const session = await aSession('guarded');
     const counts: Record<string, number> = {};
 
@@ -521,9 +522,11 @@ describe('approvals', () => {
       { type: 'tool_approval_response', approval_id: 'c1', approved: true, reason: null },
     ]);
 
-    const resumed = await guardedRuntime(async () => ({ text: 'Finished.', finishReason: 'stop' }), counts).send(session, '');
+    const requests: LlmRequest[] = [];
+    const resumed = await guardedRuntime(async (request) => { requests.push(request); return { text: 'Finished.', finishReason: 'stop' }; }, counts).send(session, '');
 
-    expect(counts).toEqual({ echo: 1 });
+    expect(counts).toEqual({});
+    expect(JSON.stringify(requests[0]!.messages)).toContain('"result":"Tool call was interrupted, it may have run"');
     expect(resumed.text).toBe('Finished.');
   });
 });

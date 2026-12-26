@@ -167,11 +167,12 @@ describe('G-401: a denial for an approval is final', () => {
     expect(steps.filter((step) => step.type === 'decision_recorded').map((step) => [step.verdict, step.reason])).toEqual([['denied', 'no']]);
   });
 
-  it('a denial after the call ran records it, and the call does not run again', async () => {
+  it('a denial after the call ran is refused and not recorded, and the call does not run again', async () => {
     const r = await parked();
     await recordApproval(r.session, r.approvalId, true);
     await r.agent.send(r.session, '');
-    await recordApproval(r.session, r.approvalId, false, 'too late');
+    await expect(recordApproval(r.session, r.approvalId, false, 'too late')).rejects.toMatchObject({ code: 'approval_not_pending' });
+    expect(await decisionsFor(r.session, r.approvalId)).not.toContain(false);
     await r.agent.send(r.session, '');
 
     expect(r.ran).toEqual([1]);

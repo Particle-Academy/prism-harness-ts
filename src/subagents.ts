@@ -29,6 +29,10 @@ export class RunBudget {
     readonly maxSeconds: number | null = null,
     readonly maxOutputTokensPerCall: number | null = null,
   ) {
+    // Zero is a limit: such a run ends before the model is asked.
+    if (!Number.isSafeInteger(maxSteps) || maxSteps < 0) throw new TypeError('A step budget must be a whole, non-negative number of steps.');
+    if (!isLimit(maxCostUsd)) throw new TypeError('A cost budget must be a finite, non-negative number of USD or null.');
+    if (!isLimit(maxSeconds)) throw new TypeError('A time budget must be a finite, non-negative number of seconds or null.');
     if (maxOutputTokensPerCall !== null && (!Number.isSafeInteger(maxOutputTokensPerCall) || maxOutputTokensPerCall < 1)) throw new TypeError('Output ceilings must be positive integers or null.');
   }
 
@@ -36,9 +40,10 @@ export class RunBudget {
     const output = config.max_output_tokens_per_call;
     if (output !== undefined && output !== null && (typeof output !== 'number' || !Number.isSafeInteger(output) || output < 1)) throw new TypeError('Output ceilings must be positive integers or null.');
     return new RunBudget(
-      numberOr(config.max_steps, defaultSteps),
-      numberOrNull(config.max_cost_usd),
-      numberOrNull(config.max_seconds),
+      // Absent or null is the default, or no limit. Anything else has to be a limit: the constructor refuses it otherwise.
+      (config.max_steps ?? defaultSteps) as number,
+      (config.max_cost_usd ?? null) as number | null,
+      (config.max_seconds ?? null) as number | null,
       output ?? null,
     );
   }
@@ -107,6 +112,10 @@ export class RunLedger {
 
   #cancelReason: string | null = null;
 
+  readonly #cancelReasons = new Set<string>();
+
+  #calls = 0;
+
   constructor(
     readonly rootRunId: string,
     private readonly startedAt: number = Date.now(),
@@ -133,7 +142,12 @@ export class RunLedger {
   }
 
   recordSteps(steps: number): void {
-    this.#steps += Math.max(0, steps);
+    if (!Number.isSafeInteger(steps) || steps < 0) {
+      // Used up first: an error inside a tool does not end the run. The largest count a limit can have, so that it can be stored.
+      this.#steps = Number.MAX_SAFE_INTEGER;
+      throw new TypeError('A step count must be a whole, non-negative number of steps.');
+    }
+    this.#steps += steps;
   }
 
   /**
@@ -144,16 +158,17 @@ export class RunLedger {
    * budget that can never trip — enforced in the documentation, absent at
    * runtime, and indistinguishable from a tree that genuinely spent nothing.
    * Counted separately so `exhaustion()` can say the cap is UNENFORCEABLE
-   * instead of quietly failing open.
+   * instead of quietly failing open. A cost that is not a finite number from
+   * zero up says as little as none.
    */
   recordCost(usd: number | null): void {
-    if (usd === null) {
+    if (typeof usd !== 'number' || !Number.isFinite(this.#costUsd + usd) || usd < 0) {
       this.#unmeteredRuns += 1;
 
       return;
     }
 
-    this.#costUsd += Math.max(0, usd);
+    this.#costUsd += usd;
   }
 
   /**
@@ -167,6 +182,7 @@ export class RunLedger {
   cancel(reason = 'cancelled'): void {
     this.#cancelled = true;
     this.#cancelReason = reason;
+    this.#cancelReasons.add(reason);
   }
 
   get cancelled(): boolean {
@@ -177,6 +193,21 @@ export class RunLedger {
     return this.#cancelReason;
   }
 
+  /** A stop as a model reads it: the app's own reason for a cancel is for the app. @internal */
+  told(stop: string): string {
+    return this.#cancelReasons.has(stop) ? 'its run was cancelled' : stop;
+  }
+
+  /** How many tool calls were started in this tree, approved ones too. @internal */
+  get calls(): number {
+    return this.#calls;
+  }
+
+  /** Recorded before the tool runs. @internal */
+  recordCall(): void {
+    this.#calls += 1;
+  }
+
   remainingCost(budget: RunBudget): number | null {
     return budget.maxCostUsd === null ? null : Math.max(0, budget.maxCostUsd - this.#costUsd);
   }
@@ -185,6 +216,11 @@ export class RunLedger {
     return budget.maxSeconds === null
       ? null
       : Math.max(0, Math.trunc(budget.maxSeconds - this.elapsedSeconds()));
+  }
+
+  /** Whether the tree was cancelled or its time is over: no approved call starts from then on. @internal */
+  stopped(budget: RunBudget): boolean {
+    return this.#cancelled || (budget.maxSeconds !== null && this.elapsedSeconds() >= budget.maxSeconds);
   }
 
   /**
@@ -400,10 +436,7 @@ function lesser(a: number | null, b: number | null): number | null {
   return Math.min(a, b);
 }
 
-function numberOr(value: unknown, fallback: number): number {
-  return typeof value === 'number' && Number.isFinite(value) ? Math.trunc(value) : fallback;
-}
-
-function numberOrNull(value: unknown): number | null {
-  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+/** A cost or time limit: none (null), or a finite number from zero up. */
+function isLimit(value: unknown): boolean {
+  return value === null || (typeof value === 'number' && Number.isFinite(value) && value >= 0);
 }

@@ -13,8 +13,9 @@ export type Durability =
   /**
    * Contents may vanish at any time — a flush, an eviction, a deploy.
    *
-   * Only safe for state whose loss degrades to a default: the active mode, the
-   * selected model, run bookkeeping. Ask again and you get a sensible answer.
+   * Only safe for state whose loss degrades to a default: the selected model,
+   * run bookkeeping. Ask again and you get a sensible answer. The active mode is
+   * no such state: what lies here is a copy, the lasting one is in the durable store.
    */
   | 'volatile'
   /**

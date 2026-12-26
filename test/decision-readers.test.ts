@@ -24,6 +24,8 @@ const INTERRUPTED = 'Tool call was interrupted, it may have run';
 
 /** A durable store that refuses ONE write, when armed: the first whose newest row is a result row holding `marker`. */
 class FailingOnce extends MemorySessionStore {
+  refused = 0;
+
   constructor(private armed: boolean, private readonly marker: string) {
     super();
   }
@@ -37,6 +39,7 @@ class FailingOnce extends MemorySessionStore {
     const newest = (messages.at(-1) as JsonObject | undefined)?.message as JsonObject | undefined;
     if (this.armed && newest?.type === 'tool_result' && JSON.stringify(newest.tool_results ?? []).includes(this.marker)) {
       this.armed = false;
+      this.refused += 1;
       throw new Error('The store refused the write (scripted).');
     }
     await super.put(key, payload, ttlSeconds);
@@ -44,8 +47,9 @@ class FailingOnce extends MemorySessionStore {
 }
 
 function rig(options: { failResult?: boolean; maxSteps?: number } = {}) {
+  const store = new FailingOnce(options.failResult === true, 'ran:1');
   const harness = new PrismHarness({
-    drivers: { memory: () => new MemorySessionStore(), durable: () => new FailingOnce(options.failResult === true, 'ran:1') },
+    drivers: { memory: () => new MemorySessionStore(), durable: () => store },
     stores: { ephemeral: 'memory', durable: 'durable' },
   });
   const session = harness.for({ type: 'User', id: 1 }).session('decision-readers');
@@ -62,7 +66,7 @@ function rig(options: { failResult?: boolean; maxSteps?: number } = {}) {
         : { text: 'done', finishReason: 'stop' };
     },
   });
-  return { session, agent, ran, requests };
+  return { session, agent, store, ran, requests };
 }
 
 async function rows(session: Session): Promise<JsonObject[]> {
@@ -81,6 +85,7 @@ describe('G-411 F1: a denial written straight into the thread after the call sta
     const approvalId = parked.pendingApprovals[0]!.id;
     await recordApproval(r.session, approvalId, true);
     await r.agent.send(r.session, '').catch(() => undefined);
+    expect(r.store.refused).toBe(1);
     expect(r.ran).toEqual([1]);
     await hostDenial(r.session, approvalId);
     await r.agent.send(r.session, '');

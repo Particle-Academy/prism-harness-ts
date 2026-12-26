@@ -1,5 +1,7 @@
 import type { JsonObject, JsonValue } from './json.js';
+import { notShownByContent } from './older-step-calls.js';
 import { usableArguments } from './tool-arguments.js';
+import { callsMeant, losesDigits, questionsApart, secondQuestions, showsNothing, text, unclearQuestions } from './unclear-questions.js';
 
 /**
  * The rows a run writes to a thread, in the shape the PHP reference stores.
@@ -220,18 +222,19 @@ export function approvalToolScope(rows: readonly JsonObject[]): { names: string[
     const requests = list(row.tool_approval_requests);
     if (requests.length === 0) return null;
     const ids = new Set(requests.map(request => request.approval_id));
-    const stored = [...rows].reverse().find(candidate => candidate.type === 'assistant'
-      && list(candidate.tool_approval_requests).length === requests.length
-      && list(candidate.tool_approval_requests).every(request => ids.has(request.approval_id)));
-    const scope = stored?.harness_tool_names;
+    // The stored row of this very step: the newest assistant row, as in the view.
+    const stored = [...rows].reverse().find(candidate => candidate.type === 'assistant');
+    const own = list(stored?.tool_approval_requests);
+    const scope = own.length === requests.length && own.every(request => ids.has(request.approval_id)) ? stored?.harness_tool_names : undefined;
     if (Array.isArray(scope) && scope.every((name): name is string => typeof name === 'string' && name !== '' && name !== '*')) {
       return {names: [...new Set(scope)], legacy: false};
     }
     // A step that repeats a call id approves nothing (G-392).
-    if (repeatsCallIds(list(row.tool_calls), requests)) return {names: [], legacy: true};
+    if (repeatsCallIds(list(row.tool_calls), questionsApart(requests))) return {names: [], legacy: true};
     const approvedCalls = new Set(requests.filter(request => typeof request.approval_id === 'string' && decisions.get(request.approval_id) === true)
       .map(request => request.tool_call_id));
-    const names = list(row.tool_calls).filter(call => approvedCalls.has(call.id) && typeof call.name === 'string' && call.name !== '' && call.name !== '*')
+    const unclear = unclearQuestions(list(row.tool_calls), requests);
+    const names = list(row.tool_calls).filter((call, place) => !unclear.has(place) && approvedCalls.has(call.id) && typeof call.name === 'string' && call.name !== '' && call.name !== '*')
       .map(call => call.name as string);
     return {names: [...new Set(names)], legacy: true};
   }
@@ -338,7 +341,7 @@ function normalise(row: JsonObject, view: JsonObject[]): JsonObject | null {
         })),
       );
 
-    case 'tool_result':
+    case 'tool_result': {
       // The answer to a replaced step is stored after the step that replaced
       // it: never shown as that step's results (G-397).
       if (isReplacedStepRow(row) || isStartedRow(row)) return null;
@@ -352,7 +355,7 @@ function normalise(row: JsonObject, view: JsonObject[]): JsonObject | null {
             tool_call_result_id: nullableText(entry.tool_call_result_id),
             artifacts: Array.isArray(entry.artifacts) ? entry.artifacts : [],
           })),
-          list(row.tool_approval_responses).map(decision),
+          answersRead(row),
         );
       }
 
@@ -367,6 +370,7 @@ function normalise(row: JsonObject, view: JsonObject[]): JsonObject | null {
           artifacts: [],
         },
       ]);
+    }
 
     case 'tool_approval_request': {
       // 0.3.0 and earlier kept the request in its own row, keyed by the CALL id.
@@ -381,7 +385,11 @@ function normalise(row: JsonObject, view: JsonObject[]): JsonObject | null {
     }
 
     case 'tool_approval_response':
-      return toolResultRow([], [decision(row)]);
+      return toolResultRow([], answersRead(row));
+
+    // No client can send an entry that is no object.
+    case UNREADABLE_ENTRY:
+      return null;
 
     default:
       return row;
@@ -500,8 +508,8 @@ function answeredStep(row: JsonObject): number | undefined {
 }
 
 /**
- * G-410: the result a started call with no result reads: it may have run, and
- * it is never run again.
+ * G-410: what the model reads of a call that may have run and has no result. A
+ * call whose start is stored is not started again.
  *
  * @internal
  */
@@ -536,28 +544,240 @@ export function isStartedRow(row: JsonObject): boolean {
   return row.type === 'tool_result' && isObject(row[STARTED_KEY]);
 }
 
+/** The rows after the step at `index` and before the next tool-call step. */
+function ownRows(messages: readonly StoredRow[], index: number): readonly StoredRow[] {
+  let next = index + 1;
+  while (next < messages.length && !isToolCallStep(messages[next]!.message)) next += 1;
+  return messages.slice(index + 1, next);
+}
+
+/** What was read from a list of rows, by that list. Never used behind an `await`: a row can have changed by then. */
+const readings = new WeakMap<readonly StoredRow[], Map<unknown, unknown>>();
+
+/** What `read` makes of `messages`, read once for all its steps. */
+function once<T>(messages: readonly StoredRow[], read: (messages: readonly StoredRow[]) => T): T {
+  const kept = readings.get(messages) ?? new Map<unknown, unknown>();
+  if (kept.size === 0) queueMicrotask(() => readings.delete(messages));
+  if (!kept.has(read)) readings.set(messages, kept.set(read, read(messages)));
+  return kept.get(read) as T;
+}
+
+/** A call of a stored step, by the index of the step and its place in it. */
+type NamedCall = { step: number; place: number; call: JsonObject };
+
+/** The calls a stored row may hold a result of, without saying which of them it is for. Set by `withOwnIds()`. */
+const heldBy = new WeakMap<JsonObject, readonly NamedCall[]>();
+
+/** The results `withOwnIds()` reads for a call that their call id does not name: only its second id fits. */
+const bySecondId = new WeakSet<JsonObject>();
+
+/** The results a stored row holds. In the form of 0.3.0 the row itself is one. */
+const resultsIn = (message: JsonObject): JsonObject[] => (Array.isArray(message.tool_results) ? list(message.tool_results) : [message]);
+
 /**
- * The positions, in the step at `index`, of the calls a started row names:
- * only a row the harness recorded, naming this step by position, and a call
- * of it with the started row's id and tool name (the first such call not
- * already named, occurrence by occurrence). Any other started mark is read as
- * absent.
+ * The stored rows, with each result the application recorded under a call's
+ * second id (`result_id`) read as that call's result: the entry names the call
+ * by its own ids. THE rule for which call a result names, for the run, for the
+ * request and for what is recorded: every reader of results reads these rows.
+ *
+ * - A call's own id goes first. A second id beside it that is not the call's
+ *   is read as the call's own.
+ * - The two ids of a result name two different calls, or its id could mean two
+ *   calls of one step: it is no result of either, and none of them starts.
+ * - Only the second id of a result fits, and it is the own id of an earlier call
+ *   and the second id of one of the step: the same.
+ * - Any other call of the step that one of the two ids could mean does not
+ *   start either.
+ * - Several steps have a call with that id: the call of the step the result
+ *   stands behind, unless its arguments fit one earlier call alone. Then it is
+ *   that call's, and the later call does not start.
+ * - An id that is no call's changes nothing.
+ *
+ * A result in a form nobody can read, in a row of a type the harness does not
+ * know, or in a row with a copied `harness_started`, stops the calls it names.
+ * Nothing stored is changed, and no row the harness recorded is read anew.
+ *
+ * @internal
+ */
+export function withOwnIds<T extends StoredRow>(messages: readonly T[]): T[] {
+  const own = new Map<string, NamedCall[]>();
+  const second = new Map<string, NamedCall[]>();
+  const add = (to: Map<string, NamedCall[]>, id: string, one: NamedCall): void => { to.set(id, [...(to.get(id) ?? []), one]); };
+  let segment = -1;
+  return messages.map((entry, index) => {
+    const { message, harness } = entry;
+    if (isToolCallStep(message)) {
+      segment = index;
+      list(message.tool_calls).forEach((call, place) => {
+        const one = { step: index, place, call };
+        add(own, text(call.id), one);
+        if (typeof call.result_id === 'string' && call.result_id !== '') add(second, call.result_id, one);
+      });
+      return entry;
+    }
+    if (segment === -1 || harness === true || OTHER_ROWS.has(text(message.type))) return entry;
+
+    const held: NamedCall[] = [];
+    const here = ({ step }: NamedCall): boolean => step === segment;
+    const named = (one: JsonObject): { id: string; other: string; byOwn: NamedCall[]; byId: NamedCall[]; byOther: NamedCall[]; inThisStep: NamedCall[] } => {
+      const id = text(one.tool_call_id);
+      const other = nullableText(one.tool_call_result_id) ?? '';
+      // No id is the id of a call only behind a step that has a call without one.
+      const byOwn = (own.get(id) ?? []).filter((call) => id !== '' || here(call));
+      const bySecond = second.get(id) ?? [];
+      const byOther = other === '' ? [] : [...new Set([...(own.get(other) ?? []), ...(second.get(other) ?? [])])];
+      return { id, other, byOwn, byId: byOwn.length > 0 ? byOwn : bySecond, byOther, inThisStep: [...byOwn, ...bySecond, ...byOther].filter(here) };
+    };
+    /** The result under its call's own ids, or nothing where it is not clear which call it is for. */
+    const read = (one: JsonObject): JsonObject[] => {
+      const { id, other, byOwn, byId, byOther, inThisStep } = named(one);
+      const both = byId.filter((call) => byOther.includes(call));
+      if (byId.length > 0 && byOther.length > 0 && both.length === 0) { held.push(...byId, ...byOther, ...inThisStep); return []; }
+      // Only its second id fits, and that is the own id of an earlier call and the second id of one of this step.
+      if (byId.length === 0 && own.has(other) && !own.get(other)!.some(here) && byOther.some(here)) {
+        held.push(...byOther, ...(id === '' ? [...own.values()].flat().filter(here) : []));
+        return [];
+      }
+      if (byOwn.length > 0) {
+        held.push(...inThisStep.filter((call) => !byOwn.includes(call)));
+        if (other === '' || byOwn.some(({ call }) => (nullableText(call.result_id) ?? text(call.id)) === other)) return [one];
+        return [{ ...one, tool_call_result_id: byOwn.length === 1 ? nullableText(byOwn[0]!.call.result_id) : null }];
+      }
+      const found = both.length > 0 ? both : byId.length > 0 ? byId : byOther;
+      if (found.length === 0) return [one];
+      const inStep = found.filter(here);
+      const args = canonicalJson(usableArguments(one.args) ?? {});
+      const fitting = args === '{}' ? [] : found.filter(({ call }) => canonicalJson(usableArguments(call.arguments) ?? {}) === args);
+      const target = fitting.length === 1 && !here(fitting[0]!) ? fitting[0] : inStep.length === 1 ? inStep[0] : found.length === 1 ? found[0] : undefined;
+      // Two calls of the step under one own id: the result cannot name one of them.
+      if (target === undefined || own.get(text(target.call.id))!.some((call) => call !== target && call.step === target.step)) { held.push(...found, ...inThisStep); return []; }
+      held.push(...inThisStep.filter((call) => call !== target));
+      // A result without a call id stops the other calls of its step, as before.
+      if (id === '') held.push(...[...own.values()].flat().filter((call) => here(call) && call !== target));
+      const read = { ...one, tool_call_id: text(target.call.id), tool_call_result_id: nullableText(target.call.result_id) };
+      bySecondId.add(read);
+      return [read];
+    };
+
+    const known = message.type === 'tool_result';
+    const { tool_results: results, result } = message;
+    const unread: JsonObject[] = Array.isArray(results) ? (known ? [] : results.filter(isObject)) : isObject(results) ? [results] : [];
+    let row = message;
+    if (known && Array.isArray(results)) {
+      const entries = results.flatMap((one): JsonValue[] => (isObject(one) ? read(one) : [one]));
+      if (entries.length !== results.length || entries.some((one, at) => one !== results[at])) row = { ...message, tool_results: entries };
+    }
+    // The form of 0.3.0: the row itself is the result.
+    if (known && !Array.isArray(results) && !Array.isArray(message.tool_approval_responses)) row = read(message)[0] ?? { ...message, tool_results: results ?? [] };
+    else if (result !== undefined && !(result === null && Array.isArray(results))) unread.push(message);
+    for (const one of unread) {
+      const { byOwn, inThisStep } = named(one);
+      held.push(...inThisStep.filter((call) => !byOwn.includes(call)));
+    }
+    // The harness's own mark, copied into a row of the application: no view shows a result in it.
+    if (isStartedRow(message)) for (const one of [...list(results), ...(result === undefined ? [] : [message])]) held.push(...named(one).inThisStep);
+    if (held.length > 0) heldBy.set(row = row === message ? { ...row } : row, held);
+    return row === message ? entry : { ...entry, message: row };
+  });
+}
+
+/** The calls `withOwnIds()` found a result for that may be of another call too, by the index of their step. */
+function heldCalls(messages: readonly StoredRow[]): Map<number, number[]> {
+  const held = new Map<number, number[]>();
+  for (const { message } of messages) for (const { step, place } of heldBy.get(message) ?? []) held.set(step, [...(held.get(step) ?? []), place]);
+  return held;
+}
+
+/**
+ * The positions, in the step at `index`, of the calls that may have run and
+ * are never started: those with a stored start (`startsOf`), and those with a
+ * stored result nobody can read (`unreadableResults`), unless a person refused
+ * the call and it has no start.
  *
  * @internal
  */
 export function startedCalls(messages: readonly StoredRow[], index: number): Set<number> {
-  const position = messages[index]?.position;
+  const started = startsOf(messages, index);
+  const unreadable = unreadableResults(messages, index);
+  if (unreadable.size === 0) return started;
+  const refused = refusedCalls(messages, index);
+  return new Set([...started, ...[...unreadable].filter((place) => !refused.has(place))]);
+}
+
+/**
+ * The calls of the step at `index` for which a row before the next step may
+ * hold a result nobody can read: a list of results that is no list, an entry
+ * that is no object, or one without a call id where every call has one. Only
+ * the call it names; where it names none, it can be the result of any. In a row
+ * of a type the harness does not know, any result that names a call. A `result`
+ * on the row itself counts in the same way where the view does not read it. So
+ * does a result of which it is not clear which call it is for (`withOwnIds`).
+ */
+function unreadableResults(messages: readonly StoredRow[], index: number): Set<number> {
+  const ids = list(messages[index]?.message.tool_calls).map((call) => text(call.id));
+  return new Set(ownRows(messages, index).flatMap(({ message }) => {
+    const known = message.type === 'tool_result';
+    if (!known && OTHER_ROWS.has(text(message.type))) return [];
+    const placesOf = (id: string): number[] => ids.flatMap((one, place) => (id === '' || one === id ? [place] : []));
+    const { tool_results: results, tool_approval_responses: answers } = message;
+    // The row's own result counts as an entry of a list does, unless the view reads it: it does where the row has neither list. `null` beside a list is no result.
+    const viewed = known && !Array.isArray(results) && !Array.isArray(answers);
+    const lone = text(message.tool_call_id);
+    const none = message.result === undefined || (message.result === null && Array.isArray(results));
+    const itself = none || (lone === '' ? !known || ids.includes('') : viewed) ? [] : placesOf(lone);
+    if (results === undefined || results === null || results === '' || (typeof results === 'object' && Object.keys(results).length === 0)) return itself;
+    return [...itself, ...(Array.isArray(results) ? results : [results]).flatMap((entry) => {
+      const id = isObject(entry) ? text(entry.tool_call_id) : '';
+      return (known ? Array.isArray(results) && isObject(entry) && (id !== '' || ids.includes('')) : id === '') ? [] : placesOf(id);
+    })];
+  }).concat(once(messages, heldCalls).get(index) ?? []));
+}
+
+/**
+ * The positions, in the step at `index`, of the calls a started row names:
+ * only a row the harness recorded, naming this step by position, and a call
+ * of it with the started row's id and tool name (the first such call not
+ * already named, occurrence by occurrence). A start that fits no step, or
+ * stands in a row of another type, counts for the calls it stands behind:
+ * those with its call id or its approval, or every one of them where it names
+ * neither.
+ */
+function startsOf(messages: readonly StoredRow[], index: number): Set<number> {
   const calls = list(messages[index]?.message.tool_calls);
   const started = new Set<number>();
-  for (const { message, harness } of messages.slice(index + 1)) {
-    if (harness !== true || !isStartedRow(message)) continue;
-    const answers = message[ANSWERS_STEP_KEY];
-    if (!isObject(answers) || answers.position !== position) continue;
-    const mark = message[STARTED_KEY] as JsonObject;
+  for (const { at: row, mark } of once(messages, startMarks).get(messages[index]?.position) ?? []) {
+    if (row <= index) continue;
     const at = calls.findIndex((call, place) => !started.has(place) && text(call.id) === text(mark.tool_call_id) && text(call.name) === text(mark.tool_name));
     if (at !== -1) started.add(at);
   }
+  for (const { message, harness } of ownRows(messages, index)) {
+    if (harness !== true || message[STARTED_KEY] === undefined || (isStartedRow(message) && fitsAStep(messages, message))) continue;
+    const mark = message[STARTED_KEY];
+    const [id, approval] = isObject(mark) ? [text(mark.tool_call_id), text(mark.approval_id)] : ['', ''];
+    const asked = list(messages[index]!.message.tool_approval_requests).filter((request) => approval !== '' && text(request.approval_id) === approval).map((request) => text(request.tool_call_id));
+    calls.forEach((call, place) => { if ((id === '' && approval === '') || (id !== '' && text(call.id) === id) || asked.includes(text(call.id))) started.add(place); });
+  }
   return started;
+}
+
+/** The stored starts, by the position of the step each names. */
+function startMarks(messages: readonly StoredRow[]): Map<JsonValue | undefined, { at: number; mark: JsonObject }[]> {
+  const found = new Map<JsonValue | undefined, { at: number; mark: JsonObject }[]>();
+  for (const [at, { message, harness }] of messages.entries()) {
+    const answers = message[ANSWERS_STEP_KEY];
+    if (harness === true && isStartedRow(message) && isObject(answers)) found.set(answers.position, [...(found.get(answers.position) ?? []), { at, mark: message[STARTED_KEY] as JsonObject }]);
+  }
+  return found;
+}
+
+/** Whether a stored start names a step by its position, a call of it by id and tool, and a question of it about that call. */
+function fitsAStep(messages: readonly StoredRow[], row: JsonObject): boolean {
+  const { [STARTED_KEY]: mark, [ANSWERS_STEP_KEY]: answers } = row;
+  if (!isObject(mark) || !isObject(answers)) return false;
+  const step = messages.findIndex(({ position, message }) => position === answers.position && isToolCallStep(message));
+  const calls = list(messages[step]?.message.tool_calls);
+  return once(messages, questionsAsked).some((question) => question.step === step && question.approvalId === text(mark.approval_id)
+    && callsMeant(calls, question.callId).some((place) => text(calls[place]!.id) === text(mark.tool_call_id) && text(calls[place]!.name) === text(mark.tool_name)));
 }
 
 /**
@@ -594,34 +814,171 @@ export function startedDecisions(messages: readonly StoredRow[], index: number):
   return standing;
 }
 
+/** A tool-call step of the replay view: its row, the rows shown with it, and every result placed there, as stored. */
+interface ReplayStep {
+  /** Its place among the stored rows. */
+  index: number;
+  row: JsonObject;
+  calls: JsonObject[];
+  /** The ids of its calls, and their ids with their tool names. */
+  ids: Set<string>;
+  keys: Set<string>;
+  /** Answers to a replaced step, the rows of the step's own segment, and results stored after a later step. */
+  rows: [ToolResultRow[], JsonObject[], ToolResultRow[]];
+  results: { row: ToolResultRow; at: number; zone: number; app: boolean; from: number; second: boolean }[];
+}
+
 /**
  * The stored rows in the order the model is shown them (G-412), each host
  * assistant row without provider content that is not its own (G-415,
- * `withoutHostToolItems`): the answer the
- * harness recorded for a replaced step (G-397) is moved to directly after the
- * step it names, without its mark, so that step's calls are answered where
- * they were made. Only a mark the harness recorded, naming an EARLIER
- * tool-call step by position, is moved; any other stays where it is stored
- * and is not shown. `threadView()` then puts every result directly after its
- * own step.
+ * `withoutHostToolItems`), and each result with the call it is for:
+ *
+ * - One the harness recorded goes with the step its mark names, where that step
+ *   has a call with its id and tool name (the rule of `resultOwners()`).
+ * - Any other goes with the newest step before it that has a call with its id
+ *   and tool name. Where several steps have one and a further step stands
+ *   between, it goes with the only call that has its arguments, when that call
+ *   may have run, nobody refused it and it has no result yet, else with none.
+ *   Where no step has one, it goes with the step whose segment holds it, if a
+ *   call there has its id.
+ * - One that fits no call is left out: a provider refuses a result without its
+ *   call, on every later request.
+ *
+ * In a step that does not repeat an id, a call is shown ONE result. That is the
+ * newest the application recorded with the call's arguments. One it recorded
+ * with other arguments counts where the call has no result of the harness, or
+ * where no earlier step has a call with that id and tool name: a server can
+ * number the calls of every turn from the same id, and a late result for an
+ * earlier turn is not the later call's. Otherwise it is the newest result of
+ * the harness. A result the application recorded after a person refused the call,
+ * which never started, is not shown (`refusedCalls`). Nor is one it recorded after
+ * a later step for a call whose own outcome the harness has stored, nor one that only
+ * the call's second id names where the harness has stored what its tool gave. `late` gets
+ * the results that landed with a later call under the same id, which keeps its
+ * own, and whose arguments are those of one earlier call alone: by the index
+ * of that step and the call's id. One without arguments fits none of them.
+ *
+ * Nothing stored is changed. `threadView()` then puts every result directly
+ * after its own step.
  *
  * @internal
  */
-export function replayRows(messages: readonly StoredRow[]): JsonObject[] {
-  const steps = new Map<number, number>();
-  const after = new Map<number, JsonObject[]>();
-  const moved = new Set<number>();
-  messages.forEach(({ position, message, harness }, index) => {
-    if (isToolCallStep(message)) { steps.set(position, index); return; }
-    if (harness !== true || !isReplacedStepRow(message)) return;
-    const step = steps.get((message[REPLACED_STEP_KEY] as JsonObject).position as number);
-    if (step === undefined) return;
+export function replayRows(messages: readonly StoredRow[], late = new Map<number, Map<string, string>>()): JsonObject[] {
+  const before: JsonObject[] = [];
+  const steps: ReplayStep[] = [];
+  const byPosition = new Map<number, ReplayStep>();
+  /** The steps that have a call with an id and tool name, in order. */
+  const holding = new Map<string, ReplayStep[]>();
+  const keyOf = (call: JsonObject): string => ownerKey(text(call.id), text(call.name));
+  const add = <K, V>(map: Map<K, V[]>, key: K, value: V): void => { const held = map.get(key); if (held === undefined) map.set(key, [value]); else held.push(value); };
+  const print = (value: JsonValue | undefined): string => canonicalJson(usableArguments(value) ?? {});
+  /** Those of `among` whose call with this id and tool has these arguments. None without arguments: they fit no call more than another. */
+  const fitting = (among: ReplayStep[], key: string, args: JsonObject): ReplayStep[] => (print(args) === '{}' ? [] : among.filter(({ calls }) => calls.some((call) => keyOf(call) === key && print(call.arguments) === print(args))));
+
+  for (const [index, { position, message, harness }] of messages.entries()) {
+    if (isToolCallStep(message)) {
+      const calls = list(message.tool_calls);
+      const step: ReplayStep = { index, row: withoutHostToolItems(message, harness), calls, ids: new Set(calls.map((call) => text(call.id))), keys: new Set(calls.map(keyOf)), rows: [[], [], []], results: [] };
+      steps.push(step);
+      byPosition.set(position, step);
+      for (const key of step.keys) add(holding, key, step);
+      continue;
+    }
+    const segment = steps.at(-1);
+    if (message.type !== 'tool_result' || isStartedRow(message)) { (segment?.rows[1] ?? before).push(withoutHostToolItems(message, harness)); continue; }
+
+    const replaced = isReplacedStepRow(message);
+    const mark = harness === true ? answeredStep(message) : undefined;
+    const named = mark === undefined ? undefined : byPosition.get(mark);
+    // The answer to a replaced step is shown with that step only, and only where the harness recorded it.
+    if (replaced && named === undefined) continue;
     const plain: JsonObject = { ...message };
     delete plain[REPLACED_STEP_KEY];
-    after.set(step, [...(after.get(step) ?? []), plain]);
-    moved.add(index);
-  });
-  return messages.flatMap(({ message, harness }, index) => (moved.has(index) ? [] : [withoutHostToolItems(message, harness), ...(after.get(index) ?? [])]));
+    const { tool_results: results, tool_approval_responses: decisions } = threadView([plain])[0] as ToolResultRow;
+    const second = new Set(results.filter((_entry, at) => bySecondId.has(resultsIn(message)[at]!)));
+
+    const placed = new Map<ReplayStep, ToolResultEntry[]>();
+    for (const entry of results) {
+      const key = ownerKey(entry.tool_call_id, entry.tool_name);
+      const holders = holding.get(key) ?? [];
+      // Behind a further step, a result of the application can be of any call with its id and tool: it is shown where it fits one of them alone.
+      const unsure = harness !== true && holders.length > 1 && holders.at(-1) !== segment && fitting(holders, key, entry.args).length !== 1;
+      const target = named?.keys.has(key) === true ? named
+        : replaced || unsure ? undefined
+          : holders.at(-1) ?? (segment?.ids.has(entry.tool_call_id) === true ? segment : undefined);
+      if (target !== undefined) add(placed, target, entry);
+    }
+    // The decisions stay with the step the row names, or where they are stored.
+    const home = named ?? segment;
+    if (home === undefined) { if (decisions.length > 0) before.push(toolResultRow([], decisions)); }
+    else if (!placed.has(home) && (decisions.length > 0 || results.length === 0)) placed.set(home, []);
+    for (const [step, entries] of placed) {
+      const row = toolResultRow(entries, step === home ? decisions : []);
+      const zone = replaced ? 0 : step === segment ? 1 : 2;
+      step.rows[zone]!.push(row);
+      entries.forEach((entry, at) => { step.results.push({ row, at, zone, app: harness !== true, from: index, second: second.has(entry) }); });
+    }
+  }
+
+  const dropped = new Set<ToolResultEntry>();
+  const entryOf = ({ row, at }: ReplayStep['results'][number]): ToolResultEntry => row.tool_results[at]!;
+  /** What a tool gave stays: the results that only the second id of the call names, where the harness has stored an outcome. */
+  const passedOver = (found: ReplayStep['results']): ReplayStep['results'] => (found.some((one) => !one.app && isOutcome(entryOf(one).result)) ? found.filter((one) => one.second) : []);
+  for (const step of steps) {
+    const given = new Map<string, ReplayStep['results']>();
+    for (const one of step.results) add(given, entryOf(one).tool_call_id, one);
+    if (repeatsCallIds(step.calls, [])) {
+      for (const found of given.values()) for (const one of passedOver(found)) dropped.add(entryOf(one));
+      continue;
+    }
+    let refused: Map<number, Refusal> | undefined;
+    for (const [place, call] of step.calls.entries()) {
+      const found = given.get(text(call.id));
+      if (found === undefined) continue;
+      const no = found.some((one) => one.app || NOT_RUN.test(entryOf(one).result)) ? (refused ??= refusedCalls(messages, step.index)).get(place) : undefined;
+      const refusedBefore = no === undefined ? [] : found.filter((one) => one.app && one.from > no.at);
+      // An earlier version could repeat such a result in a row of its own.
+      const over = new Set(refusedBefore.length === 0 ? [] : found.filter((one) => refusedBefore.includes(one) || (!one.app && entryOf(one).result !== no!.read
+        && refusedBefore.some((other) => entryOf(other).result === entryOf(one).result && print(entryOf(other).args) === print(entryOf(one).args)))));
+      const behind = found.filter((one) => one.app && one.zone === 2);
+      if (behind.length > 0 && found.some((one) => !one.app && !NO_OUTCOME.test(entryOf(one).result) && !found.some((other) => other.app && other.from < one.from && entryOf(other).result === entryOf(one).result))
+        && (startsOf(messages, step.index).has(place) || neededNobody(messages, step.index, step.row, place))) for (const one of behind) over.add(one);
+      // It fits an earlier call with this id and tool, not this one.
+      for (const one of behind) if (holding.get(keyOf(call))![0] !== step && print(entryOf(one).args) !== print(call.arguments)) over.add(one);
+      for (const one of passedOver(found)) over.add(one);
+      for (const one of over) dropped.add(entryOf(one));
+      const all = found.filter((one) => !over.has(one));
+      if (all.length === 0) continue;
+      const app = all.filter((one) => one.app);
+      const own = all.filter((one) => !one.app);
+      const exact = all.length === 1 ? [] : app.filter((one) => print(entryOf(one).args) === print(call.arguments));
+      const ofHarness = own.filter(({ zone }) => zone !== 0).at(-1) ?? own.at(-1);
+      const other = ofHarness === undefined || holding.get(keyOf(call))![0] === step ? app.at(-1) : undefined;
+      const pick = (exact.at(-1) ?? other ?? ofHarness)!;
+      const shown = { ...entryOf(pick), tool_name: text(call.name) };
+      // The refusal is read instead of any text that says the call did not run. A tool nobody is asked about can have given such a text itself.
+      if (!pick.app && NOT_RUN.test(shown.result) && no !== undefined && !neededNobody(messages, step.index, step.row, place)) shown.result = no.read;
+      // 0.11.3 stored this text also where nothing shows whether the call had started.
+      else if (!pick.app && shown.result === REPLACED_STEP_RESULT && messages[step.index]!.harness !== true && !neverApproved(messages, step.index, place)) shown.result = unstoredTexts(messages, step.index, stepAt(messages, step.index)).get(place) ?? shown.result;
+      const same = holding.get(keyOf(call))!;
+      for (const one of pick.app ? [] : found.filter((each) => each.app && print(entryOf(each).args) !== print(call.arguments))) {
+        const [meant, ...others] = fitting(same.slice(0, same.indexOf(step)), keyOf(call), entryOf(one).args);
+        if (meant !== undefined && others.length === 0 && !repeatsCallIds(meant.calls, [])) late.set(meant.index, (late.get(meant.index) ?? new Map<string, string>()).set(text(call.id), entryOf(one).result));
+      }
+      // In the place of the first of them, as `fold()` keeps it.
+      const [first] = [...all].sort((a, b) => a.zone - b.zone);
+      for (const one of all) if (one !== first) dropped.add(entryOf(one));
+      first!.row.tool_results[first!.at] = shown;
+    }
+  }
+
+  const kept = (row: JsonObject): JsonObject[] => {
+    const results = row.type === 'tool_result' && !isStartedRow(row) ? (row as ToolResultRow).tool_results : [];
+    const left = results.filter((entry) => !dropped.has(entry));
+    if (left.length === results.length) return [row];
+    return left.length === 0 && (row as ToolResultRow).tool_approval_responses.length === 0 ? [] : [toolResultRow(left, (row as ToolResultRow).tool_approval_responses)];
+  };
+  return [...before, ...steps.flatMap(({ row, rows }) => [row, ...rows.flat().flatMap(kept)])];
 }
 
 /**
@@ -647,6 +1004,13 @@ export function replayRows(messages: readonly StoredRow[]): JsonObject[] {
  * unchanged.
  */
 function withoutHostToolItems(row: JsonObject, harness: true | undefined): JsonObject {
+  // A step with a call its content does not place after the last fallback block
+  // can only be sent without that content (`notShownByContent`).
+  if (harness === true && row.type === 'assistant' && isObject(row.additional_content) && list(row.tool_calls).some((call) => notShownByContent(row.additional_content, { id: text(call.id), name: text(call.name) }))) {
+    const kept: JsonObject = { ...row.additional_content };
+    for (const key of PROVIDER_CONTENT_KEYS) delete kept[key];
+    return { ...row, additional_content: kept };
+  }
   if (harness === true || row.type !== 'assistant') return row;
   return withoutCallReasoning(withoutForeignContent(row));
 }
@@ -723,8 +1087,11 @@ function openaiText(items: readonly JsonValue[]): string {
  * the call's one outcome.
  *
  * - A call that may have run, because a started row names it or because it
- *   needs nobody (`gated` false), reads `INTERRUPTED_RESULT`, and its
+ *   needs nobody (`gated` false) or did not when its step was recorded
+ *   (`neededNobody`), reads `INTERRUPTED_RESULT`, and its
  *   approval reads as the decision it started under (G-411).
+ * - So does a call nothing is stored for because it may have run
+ *   (`unstoredTexts`), unless the person gave a reason: then it reads that.
  * - Any other call, a gated call that never started, reads
  *   `REPLACED_STEP_RESULT`.
  *
@@ -733,10 +1100,12 @@ function openaiText(items: readonly JsonValue[]): string {
  * @internal
  */
 export function requestView(messages: readonly StoredRow[], gated: (name: string) => boolean): JsonObject[] {
-  const view = threadView(replayRows(messages));
+  const late = new Map<number, Map<string, string>>();
+  const view = threadView(replayRows(messages, late));
   // The stored index of each tool-call step, in order: the view keeps every
   // tool-call step, in the same order (G-408).
   const storedSteps = messages.flatMap(({ message }, index) => (isToolCallStep(message) ? [index] : []));
+  let passed: Map<number, Map<number, string>> | undefined;
   let ordinal = -1;
   const out: JsonObject[] = [];
   view.forEach((row, at) => {
@@ -747,6 +1116,9 @@ export function requestView(messages: readonly StoredRow[], gated: (name: string
     ordinal += 1;
     const storedStep = storedSteps[ordinal];
     const started = storedStep === undefined ? new Set<number>() : startedCalls(messages, storedStep);
+    // Read only where a call has no result: it looks at every later row.
+    let texts: Map<number, string> | undefined;
+    const unstored = (place: number): string | undefined => (storedStep === undefined ? undefined : (texts ??= unstoredTexts(messages, storedStep, row)).get(place));
     const next = view[at + 1]?.type === 'tool_result' ? view[at + 1] as ToolResultRow : undefined;
     const held = new Map<string, number>();
     for (const entry of next?.tool_results ?? []) held.set(ownerKey(entry.tool_call_id, entry.tool_name), (held.get(ownerKey(entry.tool_call_id, entry.tool_name)) ?? 0) + 1);
@@ -756,9 +1128,13 @@ export function requestView(messages: readonly StoredRow[], gated: (name: string
       const key = ownerKey(call.id, call.name);
       const count = held.get(key) ?? 0;
       if (count > 0) { held.set(key, count - 1); return; }
-      const mayHaveRun = started.has(place) || !gated(call.name);
+      const mayHaveRun = started.has(place) || !gated(call.name) || (storedStep !== undefined && neededNobody(messages, storedStep, row, place));
       interrupted ||= started.has(place);
-      missing.push(toolResultEntry({ id: call.id, name: call.name, arguments: call.arguments, resultId: call.result_id }, mayHaveRun ? INTERRUPTED_RESULT : REPLACED_STEP_RESULT));
+      const refusal = started.has(place) || storedStep === undefined ? undefined : (passed ??= ownersOf(messages).passed).get(storedStep)?.get(place);
+      // A result that landed with a later call: only for a call that may have run, and that nobody refused.
+      const given = storedStep === undefined ? undefined : late.get(storedStep)?.get(call.id);
+      const own = given === undefined || refusal !== undefined || !(mayHaveRun || unstored(place) !== undefined) || refusedCalls(messages, storedStep!).has(place) ? undefined : given;
+      missing.push(toolResultEntry({ id: call.id, name: call.name, arguments: call.arguments, resultId: call.result_id }, refusal ?? own ?? (started.has(place) ? undefined : unstored(place)) ?? (mayHaveRun ? INTERRUPTED_RESULT : REPLACED_STEP_RESULT)));
     });
     // A started call's approval reads as the decision it started under, not
     // one written after it started (G-411).
@@ -768,6 +1144,25 @@ export function requestView(messages: readonly StoredRow[], gated: (name: string
     else if (missing.length > 0) out.push(toolResultRow(missing, [...standing.values()]));
   });
   return out;
+}
+
+/**
+ * Whether the harness recorded the step at `index` and asked nobody about its
+ * call at `place`: the call needed nobody then, so it may have run, whatever the
+ * mode the session has now says about its tool.
+ *
+ * The harness writes `harness_tool_names` only when it asks. So the only call of
+ * a step with that field was asked about, also when its question cannot be read;
+ * without a yes after it, it never ran.
+ *
+ * @internal
+ */
+export function neededNobody(messages: readonly StoredRow[], index: number, step: JsonObject, place: number): boolean {
+  const { message, harness } = messages[index]!;
+  const calls = list(step.tool_calls);
+  if (harness !== true || list(step.tool_approval_requests).some((request) => callsMeant(calls, text(request.tool_call_id)).includes(place))) return false;
+  return calls.length > 1 || !Array.isArray(message.harness_tool_names) || ownRows(messages, index).some(({ message: row }) => threadView([row])
+    .some((one) => one.type === 'tool_result' && (one as ToolResultRow).tool_approval_responses.some(({ approved }) => approved)));
 }
 
 function ownerKey(id: string, name: string): string {
@@ -792,6 +1187,414 @@ export function isToolCallStep(row: JsonObject | undefined): boolean {
   return row !== undefined && row.type === 'assistant' && list(row.tool_calls).length > 0;
 }
 
+/** What the model reads of a call that several questions of its step ask about, or could, where no reason was given. @internal */
+export const ASKED_MORE_THAN_ONCE = 'Not run: this call has more than one question, so it is not clear which answer belongs to it.';
+
+/** What the model reads of a call whose step has an answer stored after it that nobody can read. @internal */
+export const UNREADABLE_ANSWER = 'Not run: a question or an answer stored for this step cannot be read, so it is not clear whether this call may run.';
+
+/** The type a stored entry that is no object is shown with. It may have been an answer. @internal */
+export const UNREADABLE_ENTRY = 'harness_unreadable';
+
+/** The row types that hold no result. */
+const OTHER_ROWS = new Set(['user', 'assistant', 'system', 'tool_approval_request', 'tool_approval_response', UNREADABLE_ENTRY]);
+
+/**
+ * Whether each question or answer in a stored list says in `key` which one it
+ * is, as text or a number. Nothing at all is a list without any. In the rows
+ * of 0.3.0 and earlier the id may be missing.
+ */
+function allReadable(value: JsonValue | undefined, key: string, mayLackIt = false): boolean {
+  if (value === undefined || value === null || value === '' || (typeof value === 'object' && Object.keys(value).length === 0)) return true;
+  return Array.isArray(value) && value.every((item) => isObject(item)
+    && (typeof item[key] === 'string' || typeof item[key] === 'number' || (mayLackIt && (item[key] ?? null) === null)));
+}
+
+/** An answer in a stored row. `read`: the harness acts on it as a yes or a no to its question. `unclear`: nobody can tell which question it is about, and it may be a no. */
+type StoredAnswer = { answer: ApprovalDecisionEntry; read: boolean; unclear: boolean };
+
+/**
+ * Every answer in a stored row, for every reader: the entries of its list of
+ * answers, and the row itself where it is one. Only `true` is a yes, and only an
+ * answer that is `read` counts as one; anything else is a no wherever it stands.
+ *
+ * A row itself is an answer in the form of 0.3.0, and where it has both an
+ * approval id and `approved`; one of them alone is the application's own field.
+ * In a row of a type the harness does not know, `approved` is enough, and every
+ * answer but a `true` on the row itself is unclear.
+ */
+function answersIn(row: JsonObject): readonly StoredAnswer[] {
+  const { type, approval_id: ownId, approved: own, tool_approval_responses: given } = row;
+  if (given === undefined && own === undefined && type !== 'tool_approval_response' && type !== UNREADABLE_ENTRY) return [];
+  const known = type === 'tool_result' || OTHER_ROWS.has(text(type));
+  const answerRow = type === 'tool_approval_response';
+  const read = (entry: JsonObject, inList: boolean): StoredAnswer => {
+    const answer = decision(entry);
+    const { approval_id: id } = entry;
+    const named = typeof id === 'string' || typeof id === 'number' || (!inList && (id ?? null) === null);
+    return {
+      answer,
+      read: inList ? type === 'tool_result' && !isReplacedStepRow(row) && !isStartedRow(row) : answerRow,
+      unclear: known ? (!named && (inList || answerRow)) || (!answer.approved && showsNothing(answer.approval_id)) : inList || !answer.approved,
+    };
+  };
+  const lost: StoredAnswer = { answer: decision({}), read: false, unclear: true };
+  const listed = Array.isArray(given) ? given.map((entry) => (isObject(entry) ? read(entry, true) : lost)) : allReadable(given, '') ? [] : [lost];
+  return [...(type === UNREADABLE_ENTRY ? [lost] : answerRow || (own !== undefined && (!known || ownId !== undefined)) ? [read(row, false)] : []), ...listed];
+}
+
+/** The answers of a row the harness acts on. */
+function answersRead(row: JsonObject): ApprovalDecisionEntry[] {
+  return answersIn(row).flatMap(({ answer, read }) => (read ? [answer] : []));
+}
+
+/** The answers of each stored row, by its index. */
+function answersByRow(messages: readonly StoredRow[]): (readonly StoredAnswer[])[] {
+  return messages.map(({ message }) => answersIn(message));
+}
+
+/** Whether a stored row holds a question that does not say which one it is, or which call it is about. */
+function holdsUnreadableQuestion({ type, tool_approval_requests: questions, approvals }: JsonObject): boolean {
+  if (type === 'tool_approval_request') return !allReadable(approvals, 'id', true);
+  return type === 'assistant' && (!allReadable(questions, 'approval_id') || !list(questions).every((one) => (one.tool_call_id ?? null) === null || allReadable([one], 'tool_call_id')));
+}
+
+/**
+ * Every question the stored rows ask, its approval id as text and whether it is
+ * stored as a number (`numbered`), with the index
+ * of the assistant row it belongs to, that of the row it stands in and the call
+ * it names: that row's own, and those of a 0.3.0 row, which belong to the
+ * assistant row before it.
+ */
+function questionsAsked(messages: readonly StoredRow[]): { step: number; row: number; approvalId: string; numbered: boolean; callId: string }[] {
+  let step = -1;
+  return messages.flatMap(({ message }, index) => {
+    if (message.type === 'assistant') {
+      step = index;
+      return list(message.tool_approval_requests).map((request) => ({ step, row: index, approvalId: text(request.approval_id), numbered: typeof request.approval_id === 'number', callId: text(request.tool_call_id) }));
+    }
+    return message.type === 'tool_approval_request' && step !== -1 ? list(message.approvals).map((approval) => ({ step, row: index, approvalId: text(approval.id), numbered: typeof approval.id === 'number', callId: text(approval.id) })) : [];
+  });
+}
+
+/** The approval ids the steps before the row at `index` asked for. @internal */
+export function askedEarlier(messages: readonly StoredRow[], index: number): { has(approvalId: string): boolean } {
+  const first = once(messages, firstAsked);
+  return { has: (approvalId) => (first.get(approvalId) ?? Infinity) < index };
+}
+
+/** The first step that asked under each approval id. */
+function firstAsked(messages: readonly StoredRow[]): Map<string, number> {
+  return new Map([...once(messages, questionsAsked)].reverse().map(({ step, approvalId }) => [approvalId, step]));
+}
+
+/** The tool-call step at `index` as its calls are run from it: the view keeps every such step, in order (G-408). @internal */
+export function stepAt(messages: readonly StoredRow[], index: number): JsonObject {
+  return once(messages, viewedSteps).get(index)!;
+}
+
+/** Every tool-call step of the replay view, by the index of its stored row. */
+function viewedSteps(messages: readonly StoredRow[]): Map<number, JsonObject> {
+  const view = threadView(messages.map(({ message }) => message)).filter((row) => isToolCallStep(row));
+  return new Map(messages.flatMap(({ message }, at) => (isToolCallStep(message) ? [at] : [])).map((at, nth) => [at, view[nth]!]));
+}
+
+/**
+ * What the model reads of each call of the step at `index` of which it is not
+ * clear which question asks about it, by its place: the reasons the person gave,
+ * in the order of the questions, or why it has no answer. None in a step that
+ * repeats ids, for questions an earlier step asked first, or for one question
+ * without a no.
+ *
+ * `step` is that step as `threadView()` gives it, the one its calls are run
+ * from: its ids are text, and the questions of 0.3.0 rows are among its own.
+ *
+ * @internal
+ */
+export function unclearTexts(messages: readonly StoredRow[], index: number, step: JsonObject): Map<number, string> {
+  return new Map([...withheldCalls(messages, index, step)].map(([place, { read }]) => [place, read]));
+}
+
+/**
+ * The calls of the step at `index` that no answer lets run, by their place:
+ * those `unclearTexts` describes, those with an approval where neither its row
+ * nor the step has the harness's mark or that may be for another question
+ * (`approvedForAnother`), those a question names in a step with an
+ * answer that cannot be read, and every call of a replaced step without that mark. Version
+ * 0.11.2 and older, and applications, write such rows and no started row, so
+ * the call may have run already. `stored` is false where it may: nothing is
+ * recorded for it.
+ */
+function withheldCalls(messages: readonly StoredRow[], index: number, step: JsonObject): Map<number, { read: string; stored: boolean }> {
+  const { harness } = messages[index]!;
+  const calls = list(step.tool_calls);
+  const requests = list(step.tool_approval_requests);
+  // The step alone first: the rest of the chat is read only where a question of it is unclear.
+  const unclear = unclearQuestions(calls, requests);
+  const older = requests.length === 0 ? new Set<string>() : new Set([...approvedWithoutMark(messages, index), ...approvedForAnother(messages, index)]);
+  const replaced = harness !== true && supersededAt(messages, index) !== -1;
+  const { stray, bySecondId, forAny } = strayNoes(messages, index, step);
+  const unreadable = forAny || asksAboutNoCall(messages, index, step) || [messages[index]!, ...ownRows(messages, index)].some(({ message }) => holdsUnreadableQuestion(message));
+  if (unclear.size === 0 && older.size === 0 && !replaced && !unreadable && stray.size === 0 && bySecondId.size === 0) return new Map();
+  if (repeatsCallIds(calls, questionsApart(requests))) return new Map(replaced ? calls.map((_call, place) => [place, { read: INTERRUPTED_RESULT, stored: false }]) : []);
+  const askedBefore = askedEarlier(messages, index);
+  const noes = new Map<string, { at: number; reason: string | null }>();
+  // The first no stands (G-401).
+  for (const { at, answer } of answersAfter(messages, index)) if (!answer.approved && !noes.has(answer.approval_id)) noes.set(answer.approval_id, { at, reason: answer.reason });
+  const doubtful = startUnknown(messages, index, step);
+  const refused = replaced ? refusedCalls(messages, index) : new Map<number, Refusal>();
+  // An entry that is no object, after a yes, can have been the start or the result of the call.
+  const lost = index + 1 + ownRows(messages, index).map(({ message }) => message.type).lastIndexOf(UNREADABLE_ENTRY);
+  const beforeLost = new Set(answersAfter(messages, index).flatMap(({ at, answer }) => (answer.approved && at < lost ? [answer.approval_id] : [])));
+  const withheld = new Map([...unclear].flatMap(([place, questions]): [number, { read: string; stored: boolean }][] => {
+    const asked = questions.map((question) => text(requests[question]!.approval_id));
+    if (asked.every((id) => askedBefore.has(id))) return [];
+    const said = asked.filter((id) => noes.has(id));
+    const reasons = [...new Set(said.flatMap((id) => noes.get(id)!.reason || []))];
+    const read = questions.length > 1 ? ASKED_MORE_THAN_ONCE : said.length > 0 ? DENIED_RESULT : null;
+    const stored = harness === true;
+    return read === null ? [] : [[place, { read: reasons.length > 0 ? reasons.join('; ') : stored ? read : INTERRUPTED_RESULT, stored }]];
+  }));
+  for (const [place, found] of stray) {
+    if (withheld.has(place)) continue;
+    // The first no stands, wherever each of them is stored.
+    const { at, reason } = requests.filter((request) => !askedBefore.has(text(request.approval_id)) && callsMeant(calls, text(request.tool_call_id)).includes(place))
+      .flatMap((request) => noes.get(text(request.approval_id)) ?? []).reduce((first, no) => (no.at <= first.at ? no : first), found);
+    withheld.set(place, doubtful(place, at) ? { read: withReason(reason), stored: false } : { read: reason || (replaced && !refused.has(place) ? INTERRUPTED_RESULT : DENIED_RESULT), stored: !replaced });
+  }
+  for (const request of requests) {
+    const approvalId = text(request.approval_id);
+    const no = noes.get(approvalId);
+    // A no under a call's second id is about that call alone.
+    const anyCall = unreadable || older.has(approvalId);
+    if (askedBefore.has(approvalId) || (no === undefined && !anyCall && bySecondId.size === 0)) continue;
+    // A denial recorded since is the call's answer, as for any other call, unless nothing shows whether the call had started.
+    if (no !== undefined) {
+      for (const place of callsMeant(calls, text(request.tool_call_id))) if (!withheld.has(place) && doubtful(place, no.at)) withheld.set(place, { read: withReason(no.reason), stored: false });
+      continue;
+    }
+    const stored = harness === true && !beforeLost.has(approvalId);
+    for (const place of callsMeant(calls, text(request.tool_call_id))) if ((anyCall || bySecondId.has(place)) && !withheld.has(place)) withheld.set(place, { read: stored ? UNREADABLE_ANSWER : INTERRUPTED_RESULT, stored });
+  }
+  if (replaced) {
+    for (const place of calls.keys()) {
+      if (withheld.has(place)) continue;
+      // What the person said, where a no without a yes before it shows that the call did not start; else the reason, where there is one.
+      const reasons = requests.filter((request) => !askedBefore.has(text(request.approval_id)) && callsMeant(calls, text(request.tool_call_id)).includes(place))
+        .flatMap((request) => noes.get(text(request.approval_id))?.reason || []);
+      withheld.set(place, { read: reasons.length > 0 ? [...new Set(reasons)].join('; ') : refused.get(place)?.read ?? INTERRUPTED_RESULT, stored: false });
+    }
+  }
+  return withheld;
+}
+
+/**
+ * Whether a question stored in the newest step or after it names no call of
+ * that step, so that it may be about any call that waits, whatever is answered
+ * to it. Not one that names a call by its second id, not one whose approval id
+ * an earlier step asked first, and not one about a call of an earlier step that
+ * was answered: that one is clear. An answer stored after the chat has gone on
+ * behind the step comes too late for that: the model has read by then that the
+ * call may have run. A question before the newest step holds nothing.
+ */
+function asksAboutNoCall(messages: readonly StoredRow[], index: number, step: JsonObject): boolean {
+  if (index + ownRows(messages, index).length !== messages.length - 1) return false;
+  const calls = list(step.tool_calls);
+  const names = (call: JsonObject, id: string): boolean => text(call.id) === id || call.result_id === id;
+  const asked = once(messages, questionsAsked).filter(({ step: at, callId }) => at >= index && callsMeant(calls, callId).length === 0 && !calls.some((call) => names(call, callId)));
+  if (asked.length === 0) return false;
+  const askedBefore = askedEarlier(messages, index);
+  const answers = answersAfter(messages, index);
+  const inTime = (at: number): boolean => !messages.slice(index + 1, at).some(({ message }) => message.type === 'user' || message.type === 'assistant');
+  const earlier = messages.slice(0, index).flatMap(({ message }) => (isToolCallStep(message) ? list(message.tool_calls) : []));
+  return asked.some(({ row, approvalId, callId }) => !askedBefore.has(approvalId)
+    && !(earlier.some((call) => names(call, callId)) && answers.some(({ at, answer }) => at > row && answer.approval_id === approvalId && inTime(at))));
+}
+
+/** What the model reads of a call a person refused without a reason. @internal */
+export const DENIED_RESULT = 'User denied tool execution';
+
+/** The texts the harness stores for a call that did not run, other than a refusal. */
+const NOT_RUN = /^(Not run: |Tool call was not run |No approval response provided$)/;
+
+/** The texts the harness stores for a call that did not run, or may have: no outcome of the call. */
+const NO_OUTCOME = new RegExp(`^(Not run: |Tool call was |${DENIED_RESULT}$|No approval response provided$)`);
+
+/** Whether a stored result is an outcome of its call: not one of those texts. @internal */
+export const isOutcome = (result: string): boolean => !NO_OUTCOME.test(result);
+
+/**
+ * The noes in the row of the step at `index` and in those before the next step
+ * that the harness does not act on as the answer to their question. `stray` has
+ * the first of each call, by its place: one under its question's id that is not
+ * read where it stands, or one under the id of the call. An id an earlier step
+ * asked under names no call here. `bySecondId`: the calls one names by their
+ * second id, also where another call has it as its own. `forAny`: one may be
+ * about any call of the step. It is unclear, or its id names no question that
+ * stood there when it was stored, no call of the step and no answer from before
+ * the step. A question stored later changes none of it: the model may have read
+ * by then that the call may have run. A no to a question about no call of the
+ * step is not looked at here (`asksAboutNoCall`).
+ */
+function strayNoes(messages: readonly StoredRow[], index: number, step: JsonObject): { stray: Map<number, { at: number; reason: string | null }>; bySecondId: Set<number>; forAny: boolean } {
+  const stray = new Map<number, { at: number; reason: string | null }>();
+  const bySecondId = new Set<number>();
+  const calls = list(step.tool_calls);
+  const requests = list(step.tool_approval_requests);
+  let forAny = false;
+  once(messages, answersByRow).slice(index, index + 1 + ownRows(messages, index).length).forEach((answers, offset) => {
+    for (const { answer: { approval_id: id, approved, reason }, read, unclear } of answers) {
+      forAny ||= unclear;
+      if (unclear || approved) continue;
+      const known = once(messages, questionsAsked).some((question) => question.approvalId === id && question.step <= index && question.row <= index + offset);
+      const asked = known ? requests.filter((request) => text(request.approval_id) === id) : [];
+      const first = once(messages, firstAsked).get(id);
+      if (asked.length === 0 && first !== undefined && first < index) continue;
+      const places = asked.length > 0 ? asked.flatMap((request) => callsMeant(calls, text(request.tool_call_id))) : calls.flatMap((call, place) => (text(call.id) === id ? [place] : []));
+      const second = asked.length > 0 ? [] : calls.flatMap((call, place) => (call.result_id === id && text(call.id) !== id ? [place] : []));
+      for (const place of second) bySecondId.add(place);
+      if (places.length === 0 && second.length === 0) forAny ||= !known && !once(messages, everyAnswer).some((one) => one.at < index && one.answer.approval_id === id);
+      if (asked.length === 0 || !read) for (const place of places) if (!stray.has(place)) stray.set(place, { at: index + offset, reason });
+    }
+  });
+  return { stray, bySecondId, forAny };
+}
+
+/** Every answer after the step at `index`, with the place of its row. */
+function answersAfter(messages: readonly StoredRow[], index: number): { at: number; answer: ApprovalDecisionEntry }[] {
+  const all = once(messages, everyAnswer);
+  let from = 0;
+  while (from < all.length && all[from]!.at <= index) from += 1;
+  return all.slice(from);
+}
+
+/** Every answer in the chat, each row read on its own, with the place of its row. */
+function everyAnswer(messages: readonly StoredRow[]): { at: number; answer: ApprovalDecisionEntry }[] {
+  return once(messages, answersByRow).flatMap((answers, at) => answers.flatMap(({ answer, read }) => (read ? [{ at, answer }] : [])));
+}
+
+/** What the model reads of a call that may have run before a person refused it. */
+function withReason(reason: string | null): string {
+  return reason === null || showsNothing(reason) ? INTERRUPTED_RESULT : `${INTERRUPTED_RESULT}. ${reason}`;
+}
+
+/**
+ * Whether nothing shows if the call at `place` of the step at `index` had
+ * started when the no at `at` came: a yes stood before that no, and neither the
+ * step nor the row of that yes carries the harness's mark, so no start was
+ * recorded; or the harness itself had stored that the call may have run.
+ */
+function startUnknown(messages: readonly StoredRow[], index: number, step: JsonObject): (place: number, at: number) => boolean {
+  const calls = list(step.tool_calls);
+  const yeses = messages[index]!.harness === true ? [] : answersAfter(messages, index).filter(({ at, answer }) => answer.approved && messages[at]!.harness !== true);
+  return (place, at) => list(step.tool_approval_requests).some((request) => callsMeant(calls, text(request.tool_call_id)).includes(place) && yeses.some((yes) => yes.at < at && yes.answer.approval_id === text(request.approval_id)))
+    || ownRows(messages, index).slice(0, Math.max(0, at - index - 1)).some(({ message, harness }) => harness === true && message.type === 'tool_result'
+      && list(message.tool_results).some((entry) => entry.result === INTERRUPTED_RESULT && text(entry.tool_call_id) === text(calls[place]?.id)));
+}
+
+/** A person's no to one call: the place of its row, and what the model reads of the call. @internal */
+export type Refusal = { at: number; read: string };
+
+/**
+ * The calls of the step at `index` that a person refused and that have no
+ * start, by their place. A result the application records after that no is not
+ * the call's: the model reads the refusal, and the row stays as it is. Not a
+ * call of which it is not clear which question asks about it, or whether it had
+ * started (`startUnknown`), and none in a step that repeats ids.
+ *
+ * @internal
+ */
+export function refusedCalls(messages: readonly StoredRow[], index: number): Map<number, Refusal> {
+  const refused = new Map<number, Refusal>();
+  // Looked at first: most chats hold no answer but a yes.
+  if (!once(messages, answersByRow).slice(index).some((answers) => answers.some(({ answer }) => !answer.approved))) return refused;
+  const noes = answersAfter(messages, index).filter(({ answer }) => !answer.approved);
+  const step = stepAt(messages, index);
+  const { stray } = strayNoes(messages, index, step);
+  if (noes.length === 0 && stray.size === 0) return refused;
+  const calls = list(step.tool_calls);
+  const requests = list(step.tool_approval_requests);
+  if (repeatsCallIds(calls, questionsApart(requests))) return refused;
+  const unclear = unclearQuestions(calls, requests);
+  const started = startsOf(messages, index);
+  const askedBefore = askedEarlier(messages, index);
+  const doubtful = startUnknown(messages, index, step);
+  const add = (place: number, at: number, reason: string | null): void => {
+    if (!unclear.has(place) && !started.has(place) && !doubtful(place, at) && (refused.get(place)?.at ?? Infinity) > at) refused.set(place, { at, read: reason || DENIED_RESULT });
+  };
+  for (const { at, answer } of noes) {
+    if (askedBefore.has(answer.approval_id)) continue;
+    for (const request of requests) if (text(request.approval_id) === answer.approval_id) for (const place of callsMeant(calls, text(request.tool_call_id))) add(place, at, answer.reason);
+  }
+  for (const [place, { at, reason }] of stray) add(place, at, reason);
+  return refused;
+}
+
+/** Whether a question asks about the call at `place` of the step at `index`, and no row of the step holds a yes to it, or a question or an answer nobody can read. */
+function neverApproved(messages: readonly StoredRow[], index: number, place: number): boolean {
+  const { tool_calls: calls, tool_approval_requests: questions } = stepAt(messages, index);
+  const asked = list(questions).filter((question) => callsMeant(list(calls), text(question.tool_call_id)).includes(place)).map((question) => text(question.approval_id));
+  return asked.length > 0 && ![messages[index]!, ...ownRows(messages, index)].some(({ message }) => holdsUnreadableQuestion(message)
+    || answersIn(message).some(({ answer, unclear }) => unclear || (answer.approved && asked.includes(answer.approval_id))));
+}
+
+/**
+ * The approvals after the step at `index` with a yes in a row that does not
+ * carry the harness's mark: none where the step carries it. The version that
+ * brought the mark also stores a started row before each approved call, so
+ * there a call without one has not started, whoever stored the yes. That holds
+ * only where no version older than the mark worked on the step: such a version
+ * starts an approved call without a started row.
+ */
+function approvedWithoutMark(messages: readonly StoredRow[], index: number): Set<string> {
+  if (messages[index]!.harness === true) return new Set();
+  return new Set(answersAfter(messages, index).flatMap(({ at, answer }) => (answer.approved && messages[at]!.harness !== true ? [answer.approval_id] : [])));
+}
+
+/**
+ * The approvals after the step at `index` with a yes that may have been meant for
+ * another question, of the same step or an earlier one: one of the two ids was
+ * stored as a number, which can have lost its last digits (`losesDigits`). Two
+ * ids stored as text are two, however close they are.
+ */
+function approvedForAnother(messages: readonly StoredRow[], index: number): string[] {
+  const asked = once(messages, questionsAsked).filter(({ step }) => step <= index);
+  if (!asked.some(({ numbered }) => numbered)) return [];
+  const same = asked.filter(({ step }) => step === index).filter((one) => asked.some((other) => (one.numbered || other.numbered) && losesDigits(one.approvalId, other.approvalId)));
+  return answersAfter(messages, index).flatMap(({ answer }) => (answer.approved && same.some(({ approvalId }) => approvalId === answer.approval_id) ? [answer.approval_id] : []));
+}
+
+/**
+ * What the model reads of each call of the step at `index` that does not run
+ * and may have run already: one of a step the application or an earlier version
+ * recorded, or one behind whose yes a row was lost. Nothing is stored for it: every
+ * request is made with its text, until a result is recorded.
+ *
+ * @internal
+ */
+export function unstoredTexts(messages: readonly StoredRow[], index: number, step: JsonObject): Map<number, string> {
+  return new Map([...withheldCalls(messages, index, step)].flatMap(([place, { read, stored }]) => (stored ? [] : [[place, read]])));
+}
+
+/**
+ * The calls of the newest step for which nothing is stored (`unstoredTexts`),
+ * with what the model reads of each, for the application to be told of.
+ *
+ * @internal
+ */
+export function unstoredCalls(messages: readonly StoredRow[]): { position: number; calls: { at: number; id: string; result: string }[] } {
+  const none = { position: 0, calls: [] };
+  let index = messages.length - 1;
+  while (index >= 0 && !isToolCallStep(messages[index]!.message)) index -= 1;
+  if (index === -1 || supersededAt(messages, index) !== -1) return none;
+  const step = stepAt(messages, index);
+  const texts = unstoredTexts(messages, index, step);
+  if (texts.size === 0) return none;
+  const done = resultOwners(messages).get(index);
+  const started = startedCalls(messages, index);
+  return { position: messages[index]!.position, calls: list(step.tool_calls).flatMap((call, at) => (texts.has(at) && done?.has(at) !== true && !started.has(at) ? [{ at, id: text(call.id), result: texts.get(at)! }] : [])) };
+}
+
 /** A stored thread row and the run that recorded it. @internal */
 export type StoredRow = { position: number; message: JsonObject; runId: string | null; harness?: true };
 
@@ -808,8 +1611,8 @@ export type StoredRow = { position: number; message: JsonObject; runId: string |
  *   Thread.record does, whatever run id it was given.
  *
  * Rows of any other kind (a system row, a tool result row) never supersede.
- * This only decides how a step's open calls are labelled and whether a late
- * decision is accepted: what can run is decided by the one step selector.
+ * No call of a superseded step starts, also when the step is superseded while
+ * an earlier call of it runs. A call that has started is not stopped.
  *
  * @internal
  */
@@ -842,12 +1645,21 @@ export function supersededAt(rows: readonly StoredRow[], index: number): number 
  * id, each the first call still without a result. A result an earlier row of
  * that segment already holds (a copy) answers nothing new, and neither does a
  * further result for a call that has one. A result never answers a call of
- * another step.
+ * another step. One the application recorded after a person refused the call,
+ * which never started, answers nothing (`refusedCalls`).
  *
  * @internal
  */
 export function resultOwners(messages: readonly StoredRow[]): Map<number, Set<number>> {
+  return ownersOf(messages).owned;
+}
+
+/** `passed`: the refused calls such a result was recorded for and that have no other, with what the model reads of each. */
+function ownersOf(messages: readonly StoredRow[]): { owned: Map<number, Set<number>>; passed: Map<number, Map<number, string>> } {
   const owned = new Map<number, Set<number>>();
+  const passed = new Map<number, Map<number, string>>();
+  const refusals = new Map<number, Map<number, Refusal>>();
+  const over = new Map<string, string>();
   const seen = new Map<number, Set<string>>();
   const byPosition = new Map<number, number>();
   let segment = -1;
@@ -882,17 +1694,124 @@ export function resultOwners(messages: readonly StoredRow[]): Map<number, Set<nu
       const prints = seen.get(target)!;
       const print = canonicalJson([id, name, recorded, text(entry.result)]);
       if (prints.has(print)) continue;
-      added.set(target, [...(added.get(target) ?? []), print]);
+      // An earlier version could repeat such a result in a row of its own.
+      const said = harness === true ? over.get(`${target} ${print}`) : undefined;
+      if (said !== undefined && said !== text(entry.result)) continue;
       const exact = (call: JsonObject): boolean => text(call.id) === id && text(call.name) === name && args(call.arguments) === recorded;
-      if (calls.some((call, at) => exact(call) && mine.has(at)) && !calls.some((call, at) => exact(call) && !mine.has(at))) continue;
+      const count = (): void => { added.set(target, [...(added.get(target) ?? []), print]); };
+      if (calls.some((call, at) => exact(call) && mine.has(at)) && !calls.some((call, at) => exact(call) && !mine.has(at))) { count(); continue; }
       let at = calls.findIndex((call, position) => exact(call) && !mine.has(position));
       if (at === -1) at = calls.findIndex((call, position) => text(call.id) === id && text(call.name) === name && !mine.has(position));
       if (at === -1) at = calls.findIndex((call, position) => text(call.id) === id && !mine.has(position));
+      if (at !== -1 && harness !== true) {
+        if (!refusals.has(target)) refusals.set(target, refusedCalls(messages, target));
+        const no = refusals.get(target)!.get(at);
+        if (no !== undefined && no.at < index) {
+          over.set(`${target} ${print}`, no.read);
+          passed.set(target, (passed.get(target) ?? new Map<number, string>()).set(at, no.read));
+          continue;
+        }
+      }
+      count();
       if (at !== -1) mine.add(at);
     }
     for (const [target, prints] of added) for (const print of prints) seen.get(target)!.add(print);
   }
-  return owned;
+  return { owned, passed };
+}
+
+/**
+ * The rows from the step at `index` on, for what the run that answers the step
+ * repeats in a row of its own. Only what is certainly of a call of this step is
+ * among them, because a copy carries the mark of this step:
+ *
+ * - a row the harness recorded gives its results only where it names this step
+ *   or none: the outcome of an earlier call can land behind a later step;
+ * - a result of the application is given only where its call id and tool name a
+ *   call of the step and the harness has stored no outcome for that call: a copy
+ *   does not show any more which call the result named.
+ *
+ * Every row stays stored and is read itself.
+ *
+ * @internal
+ */
+export function repeatableRows(messages: readonly StoredRow[], index: number): JsonObject[] {
+  const { position, message: step } = messages[index]!;
+  const later = messages.slice(index + 1);
+  /** Whether a row the harness recorded behind the step is about this step. */
+  const ofThisStep = (row: JsonObject): boolean => (answeredStep(row) ?? position) === position;
+  const open = new Set(list(step.tool_calls).map((call) => ownerKey(text(call.id), text(call.name))));
+  for (const { message, harness } of later) {
+    if (harness !== true || message.type !== 'tool_result' || isReplacedStepRow(message) || isStartedRow(message) || !ofThisStep(message)) continue;
+    for (const one of list(message.tool_results)) if (isOutcome(text(one.result))) open.delete(ownerKey(text(one.tool_call_id), text(one.tool_name)));
+  }
+  return [step, ...later.map(({ message, harness }) => {
+    if (message.type !== 'tool_result') return message;
+    if (harness === true) return ofThisStep(message) ? message : { ...message, tool_results: [] };
+    const left = resultsIn(message).filter((one) => !bySecondId.has(one) && open.has(ownerKey(text(one.tool_call_id), text(one === message ? one.name : one.tool_name))));
+    return left.length === resultsIn(message).length ? message : { ...message, tool_results: left };
+  })];
+}
+
+/**
+ * The calls of the step at `index` that have a result the application stored,
+ * by their place. A row the harness recorded is not one: another worker can
+ * have recorded that a call did not run while the call was running here. With
+ * `ran`, for a call whose tool gave an outcome, a result that only the second
+ * id of the call names is not one either.
+ *
+ * @internal
+ */
+export function applicationResults(messages: readonly StoredRow[], index: number, ran = false): Set<number> {
+  return resultOwners(messages.map((entry) => {
+    const { harness, message } = entry;
+    if (harness === true) return Array.isArray(message.tool_results) ? { ...entry, message: { ...message, tool_results: [] } } : entry;
+    const left = ran ? resultsIn(message).filter((one) => !bySecondId.has(one)) : [];
+    return ran && left.length < resultsIn(message).length ? { ...entry, message: { ...message, tool_results: left } } : entry;
+  })).get(index) ?? new Set();
+}
+
+/**
+ * The calls of the step at `index` whose own outcome is left out, because the
+ * application stored a result for them. A call that has its id, tool and
+ * arguments in common with another one keeps its own: nothing tells which of
+ * them a result is for, and such results in two rows are read as one.
+ *
+ * @internal
+ */
+export function standingResults(messages: readonly StoredRow[], index: number, ran: boolean): Set<number> {
+  const given = applicationResults(messages, index, ran);
+  const prints = given.size === 0 ? [] : list(messages[index]!.message.tool_calls).map((call) => canonicalJson([text(call.id), text(call.name), canonicalJson(usableArguments(call.arguments) ?? {})]));
+  return new Set([...given].filter((at) => prints.indexOf(prints[at]!) === prints.lastIndexOf(prints[at]!)));
+}
+
+/**
+ * The result the application stored for the call at `at` of the step at
+ * `index`, or undefined when it stored none. Only for a step that does not
+ * repeat a call id.
+ *
+ * @internal
+ */
+export function applicationResult(messages: readonly StoredRow[], index: number, at: number): string | undefined {
+  return applicationResults(messages, index).has(at) ? newestResult(messages.map((entry) => (entry.harness === true ? null : entry)), messages[index]!, index, at) : undefined;
+}
+
+/**
+ * The same for a result anyone stored, the harness included.
+ *
+ * @internal
+ */
+export function storedResult(messages: readonly StoredRow[], index: number, at: number): string | undefined {
+  if (resultOwners(messages).get(index)?.has(at) !== true) return undefined;
+  const no = refusedCalls(messages, index).get(at);
+  return newestResult(messages.map((entry, place) => (no !== undefined && entry.harness !== true && place > no.at ? null : entry)), messages[index]!, index, at);
+}
+
+function newestResult(rows: readonly (StoredRow | null)[], step: StoredRow, index: number, at: number): string | undefined {
+  const id = text(list(step.message.tool_calls)[at]?.id);
+  return rows.slice(index + 1).filter((entry) => entry !== null).flatMap(({ message }) => threadView([message]))
+    .flatMap((row) => (row.type === 'tool_result' ? (row as ToolResultRow).tool_results : []))
+    .filter((entry) => entry.tool_call_id === id).at(-1)?.result;
 }
 
 /**
@@ -900,36 +1819,55 @@ export function resultOwners(messages: readonly StoredRow[]): Map<number, Set<nu
  * with no outcome anywhere (resultOwners), by the step's thread position,
  * with those calls. A step is superseded as supersededAt() says. A replaced
  * denial is never given to a call that already has an outcome, so it is
- * given once.
+ * given once. `texts` is what is stored for each: the refusal, where a person
+ * refused the call.
  *
- * `gated` says which calls needed approval; an ungated call counts only when
- * a request names its id and no gated call shares that id.
+ * `gated` says which calls need approval now, and `neededNobody` which of them
+ * did not when their step was recorded; an ungated call counts only when a
+ * request names its id and no gated call shares that id.
  *
  * @internal
  */
 export function replacedStepCalls(
   messages: readonly StoredRow[],
   gated: (name: string) => boolean,
-): { position: number; calls: JsonObject[] }[] {
+): { position: number; calls: JsonObject[]; texts: string[] }[] {
   const rows = messages.map(({ message }) => message);
   const owners = resultOwners(messages);
-  const replaced: { position: number; calls: JsonObject[] }[] = [];
-  for (const [index, step] of rows.entries()) {
-    if (!isToolCallStep(step)) continue;
+  const replaced: { position: number; calls: JsonObject[]; texts: string[] }[] = [];
+  // Each step as its calls are run from it: the view keeps every tool-call step, in order (G-408).
+  const steps = threadView(rows).filter((row) => isToolCallStep(row));
+  let ordinal = -1;
+  for (const [index, row] of rows.entries()) {
+    if (!isToolCallStep(row)) continue;
+    ordinal += 1;
+    const step = steps[ordinal]!;
     if (supersededAt(messages, index) === -1) continue;
     const done = owners.get(index)!;
     const calls = list(step.tool_calls);
+    if (calls.every((_call, at) => done.has(at))) continue;
     const requested = new Set(list(step.tool_approval_requests).map((request) => text(request.tool_call_id)));
-    // A started call with no result may have run: it is never denied as
-    // replaced, and nothing is stored for it (G-414). The request the model
-    // is sent answers it as interrupted until a result lands.
+    // A started call with no result may have run, and so may any call of a
+    // step the application recorded: it is never denied as replaced, and
+    // nothing is stored for it (G-414). The request the model is sent answers
+    // it as interrupted until a result lands.
     const started = startedCalls(messages, index);
-    const open = calls.map((call, at) => ({ call, at })).filter(({ call, at }) => !done.has(at) && !started.has(at) && (gated(text(call.name))
+    const unstored = unstoredTexts(messages, index, step);
+    const open = calls.map((call, at) => ({ call, at })).filter(({ call, at }) => !done.has(at) && !started.has(at) && !unstored.has(at) && ((gated(text(call.name)) && !neededNobody(messages, index, step, at))
       || (requested.has(text(call.id)) && !calls.some((other) => other.id === call.id && gated(text(other.name))))));
-    if (open.length > 0) replaced.push({ position: messages[index]!.position, calls: open.map(({ call }) => call) });
+    if (open.length === 0) continue;
+    const refused = refusedCalls(messages, index);
+    replaced.push({ position: messages[index]!.position, calls: open.map(({ call }) => call), texts: open.map(({ at }) => refused.get(at)?.read ?? REPLACED_STEP_RESULT) });
   }
 
   return replaced;
+}
+
+/** Every approval id a stored row asks under, with the index of the first such row, in whatever step and whether or not the model is still sent that step. @internal */
+export function askedUnder(messages: readonly StoredRow[]): Map<string, number> {
+  const questions = messages.flatMap(({ message }, index) => (message.type === 'assistant' ? list(message.tool_approval_requests).map((request): [string, number] => [text(request.approval_id), index])
+    : message.type === 'tool_approval_request' ? list(message.approvals).map((approval): [string, number] => [text(approval.id), index]) : []));
+  return new Map(questions.reverse());
 }
 
 /**
@@ -940,9 +1878,66 @@ export function replacedStepCalls(
  * @internal
  */
 export function approvalSuperseded(messages: readonly StoredRow[], approvalId: string): boolean {
-  return messages.some(({ message }, index) => message.type === 'assistant'
-    && list(message.tool_approval_requests).some((request) => request.approval_id === approvalId)
-    && supersededAt(messages, index) !== -1);
+  return questionsAsked(messages).some((question) => question.approvalId === approvalId && supersededAt(messages, question.step) !== -1);
+}
+
+/** Each step that asks under `approvalId`, with the places of all the calls its questions under that id could mean. */
+function meantBy(messages: readonly StoredRow[], approvalId: string): { step: number; view: JsonObject; places: number[] }[] {
+  const steps = [...new Set(questionsAsked(messages).flatMap((question) => (question.approvalId === approvalId && isToolCallStep(messages[question.step]!.message) ? [question.step] : [])))];
+  return steps.map((step) => {
+    const view = stepAt(messages, step);
+    const calls = list(view.tool_calls);
+    const requests = list(view.tool_approval_requests);
+    const bySecondId = secondQuestions(calls, requests);
+    const places = requests.flatMap((request, at) => (text(request.approval_id) === approvalId ? bySecondId.get(at) ?? callsMeant(calls, text(request.tool_call_id)) : []));
+    return { step, view, places: [...new Set(places)] };
+  });
+}
+
+/** The approval ids the started rows of the step at `index` name. */
+function startedUnder(messages: readonly StoredRow[], index: number): Set<string> {
+  const position = messages[index]!.position;
+  return new Set(messages.slice(index + 1).flatMap(({ message, harness }) => {
+    const answers = message[ANSWERS_STEP_KEY];
+    return harness === true && isStartedRow(message) && isObject(answers) && answers.position === position ? [text((message[STARTED_KEY] as JsonObject).approval_id)] : [];
+  }));
+}
+
+/**
+ * Whether a no to `approvalId` comes too late to stop anything: a started row
+ * names the question, or another question about the same calls; or every call
+ * the question could mean has started or has a result.
+ *
+ * @internal
+ */
+export function noComesTooLate(messages: readonly StoredRow[], approvalId: string): boolean {
+  return meantBy(messages, approvalId).some(({ step, view, places }) => {
+    const under = startedUnder(messages, step);
+    if (under.has(approvalId)) return true;
+    if (places.length === 0) return false;
+    const calls = list(view.tool_calls);
+    const sameCalls = list(view.tool_approval_requests).some((request) => {
+      if (!under.has(text(request.approval_id))) return false;
+      const others = callsMeant(calls, text(request.tool_call_id));
+      return places.every((place) => others.includes(place));
+    });
+    const started = startedCalls(messages, step);
+    const done = resultOwners(messages).get(step);
+    return sameCalls || places.every((place) => started.has(place) || done?.has(place) === true);
+  });
+}
+
+/**
+ * Whether in one of the steps `approvalId` was asked in, every call it could mean
+ * already has a result, one the harness stored or one the application recorded
+ * for its step, or it names no call of that step, so that a first yes to it runs
+ * nothing.
+ *
+ * @internal
+ */
+export function answeredWithout(messages: readonly StoredRow[], approvalId: string): boolean {
+  const done = resultOwners(messages);
+  return meantBy(messages, approvalId).some(({ step, places }) => places.every((place) => done.get(step)?.has(place) === true));
 }
 
 /** JSON with object keys sorted, so equal values compare equal. */
@@ -958,10 +1953,6 @@ function list(value: JsonValue | undefined): JsonObject[] {
 
 function isObject(value: unknown): value is JsonObject {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function text(value: JsonValue | undefined): string {
-  return typeof value === 'string' ? value : value === undefined || value === null ? '' : JSON.stringify(value);
 }
 
 function nullableText(value: JsonValue | undefined): string | null {

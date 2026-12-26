@@ -40,7 +40,7 @@ node <parity>/tools/sync-corpus.mjs    # the loaders ship their own copies
 Off unless that variable is set. All 20 rows the reference can express agree,
 and atc-0017 — which PHP cannot express — is answered rather than skipped. Two
 of them did NOT agree when the runner landed; they were recorded as divergences
-first and closing G-39 is what made them green.
+first, and the runtime check on the outcome is what made them green.
 
 Do not make a row agree by validating in the runner: the runner passes the
 outcome through unvalidated on purpose, and that is what keeps atc-0011 and
@@ -79,7 +79,7 @@ register in the envelope for what the PHP reference has that this does not.
    RUNTIME one.** `assertLease` takes `unknown` on purpose; `release()`'s
    outcome did not, and a string that is not `done` or `failed` was written into
    the durable list as a fifth state — refused by nothing until another language
-   tried to read the row. `assertOutcome` closed it (G-39). The rule generalises:
+   tried to read the row. `assertOutcome` closed it. The rule generalises:
    an annotation stops a TypeScript caller and stops nothing arriving from a
    queue, an HTTP body or a JSON config.
 

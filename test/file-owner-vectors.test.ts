@@ -95,8 +95,10 @@ it('holds a live owner after its old TTL and reclaims an explicitly released own
 it('unknown liveness holds a matching owner and keeps bytes intact', async () => {
   const {store,lock}=await fixture(), value=owner(); await plant(lock,value);
   const probe=vi.spyOn(process,'kill').mockImplementation(()=>{throw Object.assign(Error('denied'),{code:'EPERM'});});
-  try {await expect(store.withLock('k',()=>1,10,0)).rejects.toMatchObject({code:'session_locked'});}
-  finally {probe.mockRestore();}
+  try {
+    await expect(store.withLock('k',()=>1,10,0)).rejects.toMatchObject({code:'session_locked'});
+    expect(probe).toHaveBeenCalledWith(value.pid,0);
+  } finally {probe.mockRestore();}
   expect(await readFile(join(lock,name(value)),'utf8')).toBe(JSON.stringify(value)+'\n');
 });
 

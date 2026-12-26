@@ -9,7 +9,9 @@ import {
   type JsonObject,
   type LlmRequest,
   type LlmResponse,
+  type LlmToolCall,
 } from '../src/index.js';
+import { storedStep } from './support/stored-step.js';
 
 // G-402: the replay a provider is sent keeps every result of a step. Results
 // are folded by call id, tool name and arguments, occurrence by occurrence,
@@ -30,7 +32,7 @@ describe('G-402: the replay keeps a result for each call that shares an id', () 
   for (const [label, calls] of [
     ['two gated calls with the same id and different arguments', [{ id: 'c', name: 'echo', arguments: { n: 1 } }, { id: 'c', name: 'echo', arguments: { n: 2 } }]],
     ['an ungated and a gated call with the same id and different arguments', [{ id: 'c', name: 'free', arguments: { n: 1 } }, { id: 'c', name: 'echo', arguments: { n: 2 } }]],
-  ] as [string, JsonObject[]][]) {
+  ] as [string, LlmToolCall[]][]) {
     it(`${label}: the next request sends one result per call`, async () => {
       const harness = new PrismHarness({
         drivers: { memory: () => new MemorySessionStore(), durable: () => new DurableMemory() },
@@ -43,10 +45,10 @@ describe('G-402: the replay keeps a result for each call that shares an id', () 
         tools: new ToolRegistry().register({ name: 'echo', handle: () => 'ok' }).register({ name: 'free', handle: (args: JsonObject) => `free:${String(args.n)}` }),
         client: async (request: LlmRequest): Promise<LlmResponse> => {
           requests.push(request);
-          return requests.length === 1 ? { text: '', finishReason: 'tool_calls', toolCalls: calls as never } : { text: 'done', finishReason: 'stop' };
+          return { text: 'done', finishReason: 'stop' };
         },
       });
-      const parked = await agent.send(session, 'go');
+      const parked = await storedStep(session, calls, ['echo', 'free'], { free: 'free:1' });
       await recordDecisions(session, parked.pendingApprovals.map((p) => ({ approvalId: p.id, approved: true })));
       await agent.send(session, '');
 

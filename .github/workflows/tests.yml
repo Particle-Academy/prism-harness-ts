@@ -16,7 +16,7 @@ jobs:
     name: node ${{ matrix.node }} on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     needs: third-party
-    timeout-minutes: 10
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -34,11 +34,20 @@ jobs:
         os: [ubuntu-latest, windows-latest]
 
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: ${{ matrix.node }}
           cache: npm
+      # publish.yml runs on release day only, so what its scripts refuse is
+      # tested here, without the network, and so is the form of the workflows.
+      # They are started by name, and not named *.test.mjs: vitest would take
+      # such a file for one of its own.
+      - name: Test the scripts and the form of the workflows
+        if: runner.os == 'Linux'
+        run: node --test .github/scripts/release-guard-controls.mjs .github/scripts/package-files-controls.mjs .github/scripts/workflows-controls.mjs
       - run: npm ci
       - run: npm run typecheck
       - run: npm run build
@@ -49,16 +58,16 @@ jobs:
     name: Production owner locks / ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     needs: third-party
-    timeout-minutes: 10
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
           cache: npm
@@ -72,6 +81,11 @@ jobs:
         run: npm pack --dry-run --json --ignore-scripts > .file-owner-package.json
       - name: Refuse native test tooling and runtime compilation in the package
         run: node tools/file-owner-native/package.mjs .file-owner-package.json
+      # The list is written from the sources: a file that is on it and not packed
+      # fails, and so does any file that is packed and not on it. publish.yml asks
+      # the same again about what it is going to upload.
+      - name: The package holds the listed files and nothing else
+        run: node .github/scripts/package-files.mjs .file-owner-package.json
       - name: Package guard rejects embedded compilation and artifact substitution
         run: node --test tools/file-owner-native/package-controls.mjs
 
@@ -84,7 +98,7 @@ jobs:
     steps:
       # This job only reads files, so it keeps no token in .git/config for
       # the fetched checker to find.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
@@ -93,10 +107,10 @@ jobs:
       # to drift. The release guard requires this workflow to have succeeded for
       # the tagged commit, so a failure here also stops a publish.
       - name: Fetch the third-party allowlist
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: Particle-Academy/.github
-          ref: d368b8173bc81562e0af4035b1cf6fcb207817f9
+          ref: 3ea248be6bbb57b4ccf258fb17d1a64608fce732
           path: .third-party-allowlist
           persist-credentials: false
 
@@ -123,11 +137,11 @@ jobs:
           DYLD_LIBRARY_PATH: ''
           PIN_ROOT: .third-party-allowlist
           PIN_DIR: .third-party-allowlist/third-party
-          PIN_SHA: d368b8173bc81562e0af4035b1cf6fcb207817f9
+          PIN_SHA: 3ea248be6bbb57b4ccf258fb17d1a64608fce732
           PIN_SHA256: |
             1b97061617b07bffbccbe6aa76ecc7f8b16e74458a113c5032380aa966798498  check.mjs
             1547306d567749d7410040cae2bfb9a648902de95c3378f6c5af54245c896e11  gate-graph.mjs
-            b89b1ac2b19857cac2319a83410958067dfda7621bf5821af440732b87982e8a  allowlist.json
+            6206b5544078d380e6cd15b66fb83757b250680d242712dac3eabb1f632d5c0e  allowlist.json
         run: |
           node -e '
           const fs = require("node:fs");
@@ -169,7 +183,7 @@ jobs:
     timeout-minutes: 5
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
@@ -180,10 +194,10 @@ jobs:
       # that has already drifted without telling anyone -- prism-parity found 38
       # of 111 hand-maintained copies stale. So it is diffed, not trusted.
       - name: Fetch the canonical checker
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: Particle-Academy/.github
-          ref: d368b8173bc81562e0af4035b1cf6fcb207817f9
+          ref: 3ea248be6bbb57b4ccf258fb17d1a64608fce732
           path: .canonical
           persist-credentials: false
 
@@ -210,11 +224,11 @@ jobs:
           DYLD_LIBRARY_PATH: ''
           PIN_ROOT: .canonical
           PIN_DIR: .canonical/third-party
-          PIN_SHA: d368b8173bc81562e0af4035b1cf6fcb207817f9
+          PIN_SHA: 3ea248be6bbb57b4ccf258fb17d1a64608fce732
           PIN_SHA256: |
             1b97061617b07bffbccbe6aa76ecc7f8b16e74458a113c5032380aa966798498  check.mjs
             1547306d567749d7410040cae2bfb9a648902de95c3378f6c5af54245c896e11  gate-graph.mjs
-            b89b1ac2b19857cac2319a83410958067dfda7621bf5821af440732b87982e8a  allowlist.json
+            6206b5544078d380e6cd15b66fb83757b250680d242712dac3eabb1f632d5c0e  allowlist.json
         run: |
           node -e '
           const fs = require("node:fs");

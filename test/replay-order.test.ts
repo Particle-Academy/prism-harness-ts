@@ -96,6 +96,8 @@ describe('G-412 replay order: a tool result goes directly after its own step', (
 
 /** A durable store that refuses ONE write: the first whose newest row is a result row holding `marker`. */
 class RefusesOnce extends Durable {
+  refused = 0;
+
   constructor(private armed: boolean, private readonly marker: string) {
     super();
   }
@@ -105,6 +107,7 @@ class RefusesOnce extends Durable {
     const newest = messages.at(-1)?.message as JsonObject | undefined;
     if (this.armed && newest?.type === 'tool_result' && JSON.stringify(newest.tool_results ?? []).includes(this.marker)) {
       this.armed = false;
+      this.refused += 1;
       throw new Error('The store refused the write (scripted).');
     }
     await super.put(key, payload, ttlSeconds);
@@ -112,8 +115,9 @@ class RefusesOnce extends Durable {
 }
 
 function plainRig(options: { refuse?: string; gated?: boolean }) {
+  const store = new RefusesOnce(options.refuse !== undefined, options.refuse ?? '');
   const harness = new PrismHarness({
-    drivers: { memory: () => new MemorySessionStore(), durable: () => new RefusesOnce(options.refuse !== undefined, options.refuse ?? '') },
+    drivers: { memory: () => new MemorySessionStore(), durable: () => store },
     stores: { ephemeral: 'memory', durable: 'durable' },
   });
   const session = harness.for({ type: 'User', id: 1 }).session('replay-order-plain');
@@ -130,7 +134,7 @@ function plainRig(options: { refuse?: string; gated?: boolean }) {
         : { text: 'done', finishReason: 'stop' };
     },
   });
-  return { session, agent, requests, ran };
+  return { session, agent, store, requests, ran };
 }
 
 /** What a request answers `id` with, in the result row directly after its step. */
@@ -150,6 +154,7 @@ describe('G-412: a call no resolution answers is still answered in every request
   it('an ungated call whose result write was refused: every later request answers it as interrupted, nothing is stored for it (G-414), and it never runs again', async () => {
     const r = plainRig({ refuse: 'worked:1' });
     await r.agent.send(r.session, 'go').catch(() => undefined);
+    expect(r.store.refused).toBe(1);
     expect(r.ran).toEqual([1]);
     await r.agent.send(r.session, 'next message');
     await r.agent.send(r.session, '');

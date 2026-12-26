@@ -23,14 +23,12 @@ import type { RunStep } from './steps.js';
 export type HarnessEvent = RunStarted | RunResumed | RunFinished | RunFailed | RunStepped | ToolApprovalExpired;
 
 /**
- * A person approved the call, but the approval was stored by 0.11.1 or earlier
- * without a marker, on a call stored as no arguments, which cannot be told
- * apart from a garbled call. The call does not run and the model is told to
- * call again.
+ * A person approved the call, but the approval has expired. The approval no
+ * longer runs the call.
  *
  * Carries the arguments' DIGEST, never the arguments: `argsDigest` is the
- * sha256 of the RFC 8785 canonical JSON of no arguments (`{}`), the same value
- * later versions emit for this event.
+ * sha256 of the RFC 8785 canonical JSON of the call's arguments as they are
+ * read.
  */
 export interface ToolApprovalExpired {
   type: 'tool_approval_expired';
@@ -102,6 +100,8 @@ export interface RunFailed {
   sessionKey: string;
   /** Why it stopped: a budget reason, a cancellation, or a provider failure. */
   failure: string;
+  /** Which tool calls of the turn were started before the error, as one sentence. Left out when none was. */
+  startedToolCalls?: string;
   steps: number;
   at: string;
 }

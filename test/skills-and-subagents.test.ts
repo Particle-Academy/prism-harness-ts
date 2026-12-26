@@ -217,7 +217,7 @@ describe('SubagentRunner', () => {
     );
 
     expect(result.outcome).toBe('failed');
-    expect(result.toToolResult()).toContain('provider is down');
+    expect(result.toToolResult()).toBe('The [researcher] subagent failed before it made a call.');
   });
 
   it('draws the child budget from what the TREE has left', async () => {

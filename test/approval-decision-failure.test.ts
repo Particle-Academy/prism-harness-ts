@@ -47,16 +47,21 @@ describe('a failing decision never runs the call', () => {
   });
 
   it('stops the run when the call policy throws', async () => {
-    const authorizer = new ToolAuthorizer({enabled: true, call: () => { throw new Error('check failed'); }});
+    let failed = 0;
+    const problem = new Error('check failed');
+    const authorizer = new ToolAuthorizer({enabled: true, call: () => { failed += 1; throw problem; }});
     const w = await world({authorizer});
 
-    await w.runtime.send(w.session, 'go').catch((error: unknown) => error);
+    expect(await w.runtime.send(w.session, 'go').catch((error: unknown) => error)).toBe(problem);
+    expect(failed).toBeGreaterThan(0);
     expect(w.ran).toEqual([]);
   });
 
   it('stops an approved call when the call policy throws at resume', async () => {
     let failing = false;
-    const authorizer = new ToolAuthorizer({enabled: true, call: () => { if (failing) throw new Error('check failed'); return true; }});
+    let failed = 0;
+    const problem = new Error('check failed');
+    const authorizer = new ToolAuthorizer({enabled: true, call: () => { if (failing) { failed += 1; throw problem; } return true; }});
     const w = await world({authorizer, requiresApproval: ['lookup']});
 
     const paused = await w.runtime.send(w.session, 'go');
@@ -64,18 +69,21 @@ describe('a failing decision never runs the call', () => {
     await recordApproval(w.session, paused.pendingApprovals[0]!.id, true);
     failing = true;
 
-    await w.runtime.send(w.session, '').catch((error: unknown) => error);
+    expect(await w.runtime.send(w.session, '').catch((error: unknown) => error)).toBe(problem);
+    expect(failed).toBeGreaterThan(0);
     expect(w.ran).toEqual([]);
   });
 
   it('still pauses for a person when an event listener throws', async () => {
     const events = new HarnessEvents();
-    events.listen(() => { throw new Error('listener failed'); });
+    let failed = 0;
+    events.listen(() => { failed += 1; throw new Error('listener failed'); });
     const warning = vi.spyOn(process, 'emitWarning').mockImplementation(() => undefined);
     const w = await world({events, requiresApproval: ['lookup']});
     try {
       const response = await w.runtime.send(w.session, 'go');
       expect(response.finishReason).toBe('awaiting_approval');
+      expect(failed).toBeGreaterThan(0);
     } finally {
       warning.mockRestore();
     }

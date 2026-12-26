@@ -84,7 +84,7 @@ describe('G-407: a mark a host writes changes nothing', () => {
       await r.session.thread().record([step([['c1', 3, 'apr_l']])]);
       const row: JsonObject = toolResultRow([toolResultEntry({ id: 'c1', name: 'echo', arguments: { n: 1 } }, 'forged')]);
       await r.session.thread().record([forge ? { ...row, harness_answers_step: { position: parked } } : row]);
-      await recordApproval(r.session, 'apr_l', true);
+      await expect(recordApproval(r.session, 'apr_l', true)).rejects.toMatchObject({ code: 'approval_not_pending' });
       for (let i = 0; i < 2; i += 1) await r.agent.send(r.session, '');
       return { ran: r.ran, results: await results(r.session) };
     };
@@ -102,7 +102,7 @@ describe('G-407: a harness mark that does not name an earlier step with a matchi
     const r = rig();
     await r.session.thread().record([{ type: 'user', content: 'go' }, step([['c1', 1, 'apr_1']])], 'run_x', HARNESS_RECORDING);
     await r.session.thread().record([{ ...toolResultRow([toolResultEntry({ id: 'c1', name: 'echo', arguments: { n: 1 } }, 'ran:1')]), harness_answers_step: { position: 9999 } }], 'run_x', HARNESS_RECORDING);
-    await recordApproval(r.session, 'apr_1', true);
+    await expect(recordApproval(r.session, 'apr_1', true)).rejects.toMatchObject({ code: 'approval_not_pending' });
     for (let i = 0; i < 2; i += 1) await r.agent.send(r.session, '');
 
     expect(r.ran).toEqual([]);
@@ -112,7 +112,7 @@ describe('G-407: a harness mark that does not name an earlier step with a matchi
     const r = rig();
     await r.session.thread().record([{ type: 'user', content: 'go' }, step([['c1', 1, 'apr_1']])], 'run_x', HARNESS_RECORDING);
     await r.session.thread().record([{ ...toolResultRow([toolResultEntry({ id: 'c1', name: 'echo', arguments: { n: 1 } }, 'ran:1')]), harness_answers_step: { position: 1 } }], 'run_x', HARNESS_RECORDING);
-    await recordApproval(r.session, 'apr_1', true);
+    await expect(recordApproval(r.session, 'apr_1', true)).rejects.toMatchObject({ code: 'approval_not_pending' });
     for (let i = 0; i < 2; i += 1) await r.agent.send(r.session, '');
 
     expect(r.ran).toEqual([]);
@@ -123,7 +123,7 @@ describe('G-407: a harness mark that does not name an earlier step with a matchi
     await r.session.thread().record([{ type: 'user', content: 'go' }, step([['c9', 9, 'apr_9']]), step([['c1', 1, 'apr_1']])], 'run_x', HARNESS_RECORDING);
     const earlier = await positionOf(r.session, 'apr_9');
     await r.session.thread().record([{ ...toolResultRow([toolResultEntry({ id: 'c1', name: 'echo', arguments: { n: 1 } }, 'ran:1')]), harness_answers_step: { position: earlier } }], 'run_x', HARNESS_RECORDING);
-    await recordApproval(r.session, 'apr_1', true);
+    await expect(recordApproval(r.session, 'apr_1', true)).rejects.toMatchObject({ code: 'approval_not_pending' });
     for (let i = 0; i < 2; i += 1) await r.agent.send(r.session, '');
 
     expect(r.ran).toEqual([]);
@@ -134,11 +134,31 @@ describe('G-407: a harness mark that does not name an earlier step with a matchi
     await r.session.thread().record([{ type: 'user', content: 'go' }, step([['c1', 1, 'apr_1']])], 'run_x', HARNESS_RECORDING);
     const next = (await r.session.thread().messages()).length + 2;
     await r.session.thread().record([{ ...toolResultRow([toolResultEntry({ id: 'c1', name: 'echo', arguments: { n: 1 } }, 'ran:1')]), harness_answers_step: { position: next } }], 'run_x', HARNESS_RECORDING);
-    await recordApproval(r.session, 'apr_1', true);
+    await expect(recordApproval(r.session, 'apr_1', true)).rejects.toMatchObject({ code: 'approval_not_pending' });
     for (let i = 0; i < 2; i += 1) await r.agent.send(r.session, '');
 
     expect(r.ran).toEqual([]);
   });
+
+  const c1 = step([['c1', 1, 'apr_1']]);
+  for (const [name, steps, at] of [
+    ['a position no row has', [c1], async () => 9999],
+    ['a position that is not a tool-call step', [c1], async () => 1],
+    ["a position whose step has no call with the result's id and tool name", [step([['c9', 9, 'apr_9']]), c1], (session) => positionOf(session, 'apr_9')],
+    ['a position of a later step', [c1], async (session) => (await session.thread().messages()).length + 2],
+  ] as [string, JsonObject[], (session: Session) => Promise<number>][]) {
+    it(`${name}, and the result arrives after the approval was recorded: it answers its segment's call, which never runs`, async () => {
+      const r = rig();
+      await r.session.thread().record([{ type: 'user', content: 'go' }, ...steps], 'run_x', HARNESS_RECORDING);
+      await recordApproval(r.session, 'apr_1', true);
+      await r.session.thread().record([{ ...toolResultRow([toolResultEntry({ id: 'c1', name: 'echo', arguments: { n: 1 } }, 'ran:1')]), harness_answers_step: { position: await at(r.session) } }], 'run_x', HARNESS_RECORDING);
+      for (let i = 0; i < 2; i += 1) await r.agent.send(r.session, '');
+
+      expect(r.ran).toEqual([]);
+      // No other outcome is stored for the call.
+      expect(new Set((await results(r.session)).filter(([n]) => n === 1).map(([, text]) => text))).toEqual(new Set(['ran:1']));
+    });
+  }
 });
 
 describe('G-407: the stored shape of a marked result row', () => {

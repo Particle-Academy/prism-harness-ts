@@ -43,7 +43,7 @@ describe('a long argument list', () => {
       {cwd: fileURLToPath(new URL('..', import.meta.url)), encoding: 'utf8', timeout: 60_000},
     );
 
-    expect(run.status).toBe(0);
+    expect(run.status, String(run.stderr).slice(-3000)).toBe(0);
     expect(JSON.parse(run.stdout.trim())).toEqual({finish: 'stop', modelCalls: 2, toolRuns: 1});
   }, 70_000);
 });

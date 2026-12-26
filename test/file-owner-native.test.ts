@@ -61,7 +61,7 @@ it.each([false,true])('executes native independent live/dead and three foreign/u
    await mkdir(canonical);const bytes=Buffer.from(JSON.stringify({version:2,pid:process.pid,identity:ownerIdentity,nonce:fixtureNonce,released:id!=='foreign-realm',expires_at:0})+'\n');
    await writeFile(join(canonical,name),bytes);probes=0;
    const identityFixture=id==='both-unknown'?vi.spyOn(identities,'nativeLockIdentity').mockResolvedValue({...local!,pid_namespace:null}):undefined;
-   try{await expect(store.withLock('native-key',()=>{throw Error('foreign callback');},10,0)).rejects.toMatchObject({code:'session_locked'});}
+   try{await expect(store.withLock('native-key',()=>{throw Error('foreign callback');},10,0)).rejects.toMatchObject({code:'session_locked'});if(identityFixture)expect(identityFixture).toHaveBeenCalled();}
    finally{identityFixture?.mockRestore();}
    expect(probes).toBe(0);expect(await readFile(join(canonical,name))).toEqual(bytes);
    held.push({id,result:'held-unknown',probes:0,directory_unchanged:true});

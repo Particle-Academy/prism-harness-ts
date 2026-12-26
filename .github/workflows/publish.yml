@@ -24,19 +24,21 @@ jobs:
     permissions:
       contents: read
       actions: read
+    # The notes are read once, here. The release job gets this text and this tag
+    # object and reads neither again.
+    outputs:
+      tag_object: ${{ steps.tag.outputs.object }}
+      notes: ${{ steps.tag.outputs.notes }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
-      # Run again at publish time, not only when the commit landed: a dependency
-      # that has since gone unmaintained, or an approval since withdrawn from the
-      # allowlist, should stop the release.
       - name: Fetch the third-party allowlist
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: Particle-Academy/.github
-          ref: d368b8173bc81562e0af4035b1cf6fcb207817f9
+          ref: 3ea248be6bbb57b4ccf258fb17d1a64608fce732
           path: .third-party-allowlist
           persist-credentials: false
 
@@ -63,11 +65,11 @@ jobs:
           DYLD_LIBRARY_PATH: ''
           PIN_ROOT: .third-party-allowlist
           PIN_DIR: .third-party-allowlist/third-party
-          PIN_SHA: d368b8173bc81562e0af4035b1cf6fcb207817f9
+          PIN_SHA: 3ea248be6bbb57b4ccf258fb17d1a64608fce732
           PIN_SHA256: |
             1b97061617b07bffbccbe6aa76ecc7f8b16e74458a113c5032380aa966798498  check.mjs
             1547306d567749d7410040cae2bfb9a648902de95c3378f6c5af54245c896e11  gate-graph.mjs
-            b89b1ac2b19857cac2319a83410958067dfda7621bf5821af440732b87982e8a  allowlist.json
+            6206b5544078d380e6cd15b66fb83757b250680d242712dac3eabb1f632d5c0e  allowlist.json
         run: |
           node -e '
           const fs = require("node:fs");
@@ -98,6 +100,9 @@ jobs:
           console.log("Pinned checkout verified: " + head + ", " + want.length + " files match.");
           '
 
+      # Run again at publish time, not only when the commit landed: a dependency
+      # that has since gone unmaintained, or an approval since withdrawn from the
+      # allowlist, should stop the release.
       - name: Third-party dependency allowlist
         run: |
           node .third-party-allowlist/third-party/check.mjs --repo .
@@ -129,27 +134,35 @@ jobs:
             exit 1
           fi
 
-      # The tests ran when this commit landed on main. Establishing THAT before
+      # A tag can name any commit. Only one on main, or on the release branch made
+      # from the tag's own version (v0.11.4: release/0.11.x), went through a review here.
+      - name: Tagged commit must be on main or on its release branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NODE_OPTIONS: ''
+          NODE_PATH: ''
+        run: node .github/scripts/release-guard.mjs commit
+
+      # The workflows ran when this commit landed. Establishing THAT before
       # publishing is the point: a release that assumes green is the failure this
       # ecosystem keeps finding in its own work.
       #
-      # Asked of the tests.yml workflow by FILENAME rather than by display name,
-      # because a workflow can be renamed and a filename is the identity.
-      - name: Tests must have SUCCEEDED for this exact commit
+      # Which workflows, and why the others are not asked, stands in the script. A
+      # missing run, one that has not finished, one that is not green, and no
+      # answer from GitHub all refuse. They are asked for by FILENAME rather than
+      # by display name, because a workflow can be renamed and a filename is the
+      # identity. The code scan does not run for a release branch, so it is not
+      # among them; its result is read by hand before the tag.
+      - name: Every required workflow must be green for this exact commit
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          count="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/tests.yml/runs?head_sha=${GITHUB_SHA}&status=success" --jq '.total_count')"
-          echo "Successful Tests runs for ${GITHUB_SHA}: ${count}"
+          NODE_OPTIONS: ''
+          NODE_PATH: ''
+        run: node .github/scripts/release-guard.mjs runs
 
-          if [ "${count}" -lt 1 ]; then
-            echo "::error::No successful Tests run for ${GITHUB_SHA}. Refusing to publish."
-            exit 1
-          fi
-
-      # The annotation IS the changelog. These packages ship no CHANGELOG file,
-      # and the release job reads the tag's message and publishes it verbatim, so
-      # the one question a consumer most needs answered has to be in it. It
+      # The annotation IS the release text. CHANGELOG.md is in the repository and
+      # not in the npm package, and the release job publishes the tag's message
+      # verbatim, so it has to answer the one question a consumer most needs. It
       # usually was not: of the twenty most recent annotations across ten of these
       # repositories, EIGHTEEN never used the word "breaking" at all. One shipped
       # a mandatory migration, a changed matching rule and a raised framework
@@ -168,45 +181,39 @@ jobs:
       # publication -- unlike the Composer packages in this ecosystem, where
       # Packagist has the version the moment the tag is pushed and their guard
       # can only withhold the GitHub release.
+      #
+      # The script refuses a lightweight tag and a tag of another commit.
       - name: Release notes must declare their breaking status
+        id: tag
         env:
           GH_TOKEN: ${{ github.token }}
+          NODE_OPTIONS: ''
+          NODE_PATH: ''
         run: |
-          TAG_TYPE="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${GITHUB_REF_NAME}" --jq '.object.type')"
-
-          if [ "${TAG_TYPE}" != "tag" ]; then
-            echo "::error::${GITHUB_REF_NAME} is a lightweight tag, so it carries no notes. Tag with 'git tag -a' -- the message IS the release notes."
-            exit 1
-          fi
-
-          TAG_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${GITHUB_REF_NAME}" --jq '.object.sha')"
-          gh api "repos/${GITHUB_REPOSITORY}/git/tags/${TAG_SHA}" --jq '.message' > "${RUNNER_TEMP}/release-notes.md"
-
+          node .github/scripts/release-guard.mjs tag "${RUNNER_TEMP}/release-notes.md"
           sh tools/check-release-notes.sh "${RUNNER_TEMP}/release-notes.md"
 
-  publish:
-    name: Build and publish to npm
+  # An install and a build run code of other people's packages. They run here,
+  # where there is nothing to take: this job cannot ask for an identity token.
+  # What leaves it is one file, and its sha512.
+  build:
+    name: Build and pack
     needs: guard
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
-      # `read`, not write: this job only builds and publishes. Creating the
-      # GitHub release is a separate job with its own write grant, so nothing
-      # here needs to modify the repository.
       contents: read
-      # OIDC. This is what replaces a stored npm token: there is no long-lived
-      # credential in this repository's secrets to leak, rotate or exfiltrate,
-      # and it is what lets npm attach a provenance attestation.
-      id-token: write
+    outputs:
+      sha512: ${{ steps.pack.outputs.sha512 }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
+          persist-credentials: false
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
-          registry-url: https://registry.npmjs.org
 
       - run: npm ci
 
@@ -221,6 +228,53 @@ jobs:
             echo "::error::dist/ is missing or empty after the build, so this would publish an empty package."
             exit 1
           fi
+
+      # The same npm as in the next job, so the file is packed by the npm that
+      # packed the earlier releases.
+      - name: Fetch the npm that packs
+        env:
+          NPM_VERSION: 11.18.0
+          NPM_SHA512: 4faecce0be70366d1c67b1012c4adc1246354a6cc45bf589f92003073b05518d547403df1475c542d67a4845e22b4fafcd7cac0af02c7a96cc6814f09eb003fb
+        run: |
+          curl --fail --silent --show-error --location --proto '=https' --retry 3 --output "${RUNNER_TEMP}/npm.tgz" "https://registry.npmjs.org/npm/-/npm-${NPM_VERSION}.tgz"
+          echo "${NPM_SHA512}  ${RUNNER_TEMP}/npm.tgz" | sha512sum --check --strict
+          mkdir "${RUNNER_TEMP}/npm"
+          tar -xzf "${RUNNER_TEMP}/npm.tgz" -C "${RUNNER_TEMP}/npm"
+
+      # The list is asked of the very file that is uploaded, not of another build.
+      - name: Pack one file that holds the listed files and nothing else
+        id: pack
+        run: |
+          mkdir "${RUNNER_TEMP}/packed"
+          node "${RUNNER_TEMP}/npm/package/bin/npm-cli.js" pack --ignore-scripts --json --pack-destination "${RUNNER_TEMP}/packed" > "${RUNNER_TEMP}/pack.json"
+          node .github/scripts/package-files.mjs "${RUNNER_TEMP}/pack.json"
+          mv "${RUNNER_TEMP}/packed/"*.tgz "${RUNNER_TEMP}/packed/package.tgz"
+          sha512="$(sha512sum "${RUNNER_TEMP}/packed/package.tgz" | cut -d ' ' -f 1)"
+          echo "sha512=${sha512}" >> "${GITHUB_OUTPUT}"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: package
+          path: ${{ runner.temp }}/packed/package.tgz
+          if-no-files-found: error
+
+  # This job can ask for an identity token, so it runs no install, no build and no
+  # file of the repository: only the npm it has checked, on the file it has checked.
+  publish:
+    name: Publish to npm
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      # OIDC. This is what replaces a stored npm token: there is no long-lived
+      # credential in this repository's secrets to leak, rotate or exfiltrate,
+      # and it is what lets npm attach a provenance attestation.
+      id-token: write
+    steps:
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
 
       # `--provenance` records WHICH workflow, at which commit, built this
       # tarball, and npm shows it on the package page. It is the npm half of the
@@ -240,16 +294,21 @@ jobs:
       # defines. An undefined secret expands to an EMPTY STRING rather than
       # failing, so the step would have run with blank auth and produced npm's
       # error rather than a statement of what was actually wrong.
-      # Published by a PINNED npm, run through npx rather than installed.
+      # Published by a PINNED npm, fetched as one file and run from it. It is
+      # neither installed nor run through npx: npx would check the file only
+      # against what the registry itself says at that moment, while the sha512
+      # below is written here. npm carries its own dependencies in that file, so
+      # nothing else is fetched to run it.
       #
       # Three separate traps, all of which cost the Fancy estate time first:
       #   - setup-node with Node 22 bundles npm 10, and OIDC needs 11.5+
       #   - `npm install -g npm@latest` FAILS with MODULE_NOT_FOUND:
       #     promise-retry -- npm cannot reliably replace itself in place
-      #   - `npm@latest` via npx is not safe either: 12.0.0 broke provenance
+      #   - `npm@latest` is not safe either: 12.0.0 broke provenance
       #
       # So the version is pinned, not floated. Match this pin to the rest of the
-      # estate rather than bumping it here alone.
+      # estate rather than bumping it here alone. The sha512 is the registry's
+      # `dist.integrity` of that version, in hex; change both together.
       #
       # No NODE_AUTH_TOKEN, deliberately: authorisation is the OIDC token minted
       # by `id-token: write` above, against a Trusted Publisher configured for
@@ -257,32 +316,84 @@ jobs:
       # which no repository here defines -- and an undefined secret expands to an
       # EMPTY STRING rather than failing, so it would have produced npm's own
       # auth error at the end of a release instead of naming the real problem.
+      - name: Fetch the npm that publishes
+        env:
+          NPM_VERSION: 11.18.0
+          NPM_SHA512: 4faecce0be70366d1c67b1012c4adc1246354a6cc45bf589f92003073b05518d547403df1475c542d67a4845e22b4fafcd7cac0af02c7a96cc6814f09eb003fb
+        run: |
+          curl --fail --silent --show-error --location --proto '=https' --retry 3 --output "${RUNNER_TEMP}/npm.tgz" "https://registry.npmjs.org/npm/-/npm-${NPM_VERSION}.tgz"
+          echo "${NPM_SHA512}  ${RUNNER_TEMP}/npm.tgz" | sha512sum --check --strict
+          mkdir "${RUNNER_TEMP}/npm"
+          tar -xzf "${RUNNER_TEMP}/npm.tgz" -C "${RUNNER_TEMP}/npm"
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: package
+          path: ${{ runner.temp }}/packed
+
+      # Asked here and not in a script of the repository, because this job has none.
+      # npm takes name and version from the package.json inside the file, so that
+      # is where they are compared with the tag.
+      - name: It is the one file that was built, of this package and this version
+        env:
+          PACKAGE: '@particle-academy/prism-harness'
+          SHA512: ${{ needs.build.outputs.sha512 }}
+        run: |
+          cd "${RUNNER_TEMP}/packed"
+          stop() { echo "::error::$1 Refusing to publish."; exit 1; }
+          [ "$(ls -A)" = package.tgz ] || stop "The build did not hand over exactly one file."
+          echo "${SHA512}  package.tgz" | sha512sum --check --strict || stop "The file is not the one that was built."
+
+          names="$(tar -tzf package.tgz)"
+          listed="$(echo "${names}" | grep -cxE 'package/(LICENSE|README[.]md|package[.]json|dist/[A-Za-z0-9_/-]+[.](js|d[.]ts))')"
+          [ "${listed}" = "$(echo "${names}" | wc -l)" ] || stop "The file holds something that does not belong in the package."
+          [ -z "$(echo "${names}" | sort | uniq -d)" ] || stop "The file holds a name twice."
+          # The names do not show a link or a folder; the long list does, by its first letter.
+          [ "$(tar -tvzf package.tgz | grep -c '^-')" = "${listed}" ] || stop "The file holds something that is no plain file."
+
+          found="$(tar -xzOf package.tgz package/package.json | node -p 'const { name, version } = JSON.parse(require("node:fs").readFileSync(0, "utf8")); name + "@v" + version')"
+          [ "${found}" = "${PACKAGE}@${GITHUB_REF_NAME}" ] || stop "The file holds ${found}, not ${PACKAGE}@${GITHUB_REF_NAME}."
+
+      # For a file npm runs no scripts of the package, only for a folder;
+      # `--ignore-scripts` says so once more. What the provenance names comes from
+      # the variables of the runner, so no checkout is needed for it.
       #
       # `--access public` on EVERY publish, not just the first: scoped packages
       # default to restricted.
-      - name: Publish
-        run: npx -y npm@11.18.0 publish --provenance --access public
+      - name: Publish that file
+        run: node "${RUNNER_TEMP}/npm/package/bin/npm-cli.js" publish "${RUNNER_TEMP}/packed/package.tgz" --ignore-scripts --provenance --access public
 
   release:
     name: Create the GitHub release
-    needs: publish
+    needs: [guard, publish]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
+          persist-credentials: false
 
-      # The annotation is read from the GitHub API. Three other mechanisms were
-      # tried in the PHP packages and all three silently published the wrong
-      # text: --generate-notes substituted commit subjects, --notes-from-tag and
-      # `git tag -l %(contents)` both substituted the last commit message,
-      # because actions/checkout creates a LIGHTWEIGHT local tag.
+      # The text is the one the guard read and checked, handed on. Three other
+      # mechanisms were tried in the PHP packages and all three silently published
+      # the wrong text: --generate-notes substituted commit subjects,
+      # --notes-from-tag and `git tag -l %(contents)` both substituted the last
+      # commit message, because actions/checkout creates a LIGHTWEIGHT local tag.
       #
-      # Asking the API also lets the lightweight case be DETECTED rather than
-      # degraded: .object.type is "tag" for an annotated tag, "commit" otherwise.
+      # A tag can be moved while the publish runs. So it is asked for once more,
+      # and unless it is still the tag object the guard read, of the commit this
+      # workflow runs for, no release is created.
+      - name: The tag is still the one that was read
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NODE_OPTIONS: ''
+          NODE_PATH: ''
+          TAG_OBJECT: ${{ needs.guard.outputs.tag_object }}
+          NOTES: ${{ needs.guard.outputs.notes }}
+        run: node .github/scripts/release-guard.mjs confirm "${RUNNER_TEMP}/release-notes.md"
+
       - name: Create release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -292,22 +403,7 @@ jobs:
             exit 0
           fi
 
-          TAG_TYPE="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${GITHUB_REF_NAME}" --jq '.object.type')"
-
-          if [ "${TAG_TYPE}" != "tag" ]; then
-            echo "::error::${GITHUB_REF_NAME} is a lightweight tag, so it carries no notes. Tag with 'git tag -a' -- the message IS the release notes."
-            exit 1
-          fi
-
-          TAG_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${GITHUB_REF_NAME}" --jq '.object.sha')"
-          gh api "repos/${GITHUB_REPOSITORY}/git/tags/${TAG_SHA}" --jq '.message' > /tmp/release-notes.md
-
-          if [ ! -s /tmp/release-notes.md ]; then
-            echo "::error::${GITHUB_REF_NAME} has an empty annotation."
-            exit 1
-          fi
-
-          gh release create "${GITHUB_REF_NAME}" --title "${GITHUB_REF_NAME}" --notes-file /tmp/release-notes.md --verify-tag
+          gh release create "${GITHUB_REF_NAME}" --title "${GITHUB_REF_NAME}" --notes-file "${RUNNER_TEMP}/release-notes.md" --verify-tag
 
   distribution:
     name: Verify it is installable
@@ -315,7 +411,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       # The step this ecosystem was missing. A tag is not a release and a release
       # is not a distribution: particle-academy/prism-human-plus was tagged and

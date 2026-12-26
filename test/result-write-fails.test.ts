@@ -237,7 +237,25 @@ describe('G-410: the started row', () => {
     for (let i = 0; i < 2; i += 1) await r.agent.send(r.session, '');
 
     expect(r.ran).toEqual(['Paris']);
-    expect(await outcomes2(r.session, 'Rome')).toEqual(['Not run: this call is not the one that was approved, or it is no longer open.']);
+    expect(await outcomes2(r.session, 'Rome')).toEqual(['changed my mind']);
+  });
+
+  it('an approval written with Thread.record while an earlier call of the same step runs: the later call is not started and does not run', async () => {
+    let written = false;
+    const r = weatherRig(async (session) => {
+      if (written) return;
+      written = true;
+      await session.thread().record([{ type: 'tool_result', tool_results: [], tool_approval_responses: [{ approval_id: 'apr_2', approved: true, reason: null }] }]);
+    });
+    await r.session.thread().record(parked([['call_paris', 'Paris', 'apr_1'], ['call_rome', 'Rome', 'apr_2']]));
+    await recordApproval(r.session, 'apr_1', true);
+    await recordApproval(r.session, 'apr_2', true);
+    for (let i = 0; i < 2; i += 1) await r.agent.send(r.session, '');
+
+    expect({ ran: r.ran, rome: await outcomes2(r.session, 'Rome') }).toEqual({
+      ran: ['Paris'],
+      rome: ['Not run: this call is not the one that was approved, or it is no longer open.'],
+    });
   });
 });
 

@@ -608,7 +608,7 @@ describe('streamDecision', () => {
 
     expect(() => rt.streamDecision(session, [])).toThrow(TypeError);
     expect(() => rt.streamDecision(session, [{ approvalId: '', approved: true }])).toThrow(TypeError);
-    expect(() => rt.streamDecision(session, [{ approvalId: 'a', approved: 'yes' as unknown as boolean }])).toThrow(TypeError);
+    expect(() => rt.streamDecision(session, [{ approvalId: 7 as unknown as string, approved: true }])).toThrow(TypeError);
     expect(await session.thread().count()).toBe(before);
   });
 
