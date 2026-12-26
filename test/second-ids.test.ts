@@ -404,15 +404,17 @@ describe('a step the application recorded', () => {
     expect({ late, ran, read: read('c1', 'c2') }).toEqual({ late: 'approval_not_pending', ran: [], read: texts });
   });
 
-  it.each([['', 'an answer of the model'], ['and then tell me', 'a message']])('while an approved call runs, then approved after %j, %s: each call runs once', async (prompt) => {
-    const { session, agent, on, ran } = app();
+  it.each([['', 'an answer of the model'], ['and then tell me', 'a message']])('while an approved call runs, then approved after %j, %s: the approval is accepted, and the later call does not run', async (prompt) => {
+    const { session, agent, on, ran, read } = app();
     await session.thread().record([{ type: 'user', content: 'go' }, step([call('c1', 'ALICE')], [['q1', 'c1']])], 'run_1', HARNESS_RECORDING);
     await recordApproval(session, 'q1', true);
     on.running = async () => await session.thread().record([step([call('c2', 'BOB')], [['q2', 'c2']])]);
     await agent.send(session, prompt);
-    await recordApproval(session, 'q2', true);
-    for (let request = 0; request < 2; request += 1) await agent.send(session, '');
-    expect(ran).toEqual(['ALICE', 'BOB']);
+    const late = await told(recordApproval(session, 'q2', true));
+    for (let request = 0; request < 2; request += 1) {
+      await agent.send(session, '');
+      expect({ late, ran, read: read('c2') }).toEqual({ late: 'accepted', ran: ['ALICE'], read: ['Not run: pay is not available to this run.'] });
+    }
   });
 
   it('the same approval given again after its call ran is accepted and starts nothing', async () => {

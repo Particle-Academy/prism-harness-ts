@@ -361,6 +361,10 @@
 
 ### Known limits
 
+- A denial of an earlier question may not stop a later call that was approved on its own, even
+  one with the same id, tool and arguments. `recordApproval()`, `recordDecisions()` and
+  `streamDecision()` refuse such a denial with `approval_not_pending`; `thread().record()` stores it
+  without an error. Deny the later call under its own approval id.
 - When the stored questions of a step with two or more calls are damaged, the model reads
   "Tool call was interrupted, it may have run" also of a call that only waited for an answer.
 - Store approval ids as text. When one is stored as a number of 2^53 or more, an approved call may
@@ -375,6 +379,10 @@
   question and stops its call.
 - A denial your application stores under the second id of a call stops that call, but the model
   does not read its reason.
+- When your application records a further step while a call runs, and that run then goes on with
+  your new message or an answer of the model, an approval given for the further step after that is
+  accepted, but its call does not start. The model reads that the tool is not available. Ask for
+  the call again in the next turn; the person is then asked again.
 - The limits you declare for a subagent hold for the run its parent starts.
 - A subagent called without a task still starts, with an empty prompt.
 - When a subagent stops to wait for a person's yes, its outcome is `completed` and the
