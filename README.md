@@ -111,7 +111,8 @@ continue to work.
 A server handles a request and moves on, so a session cannot be an object kept
 in memory the way a single-process agent's is. Every call rebuilds one from a
 store. A fresh worker sees the conversation and the mode as the last request left
-them, and the model and provider for as long as the `ephemeral` slot keeps them. All
+them, and the model and provider for as long as the `ephemeral` slot keeps them. A looser
+mode lasts too: switch back with `usingMode()` when you meant it for one turn. All
 workers of a session must use the same durable store: without it, a worker can miss a mode
 that another worker switched.
 
@@ -132,7 +133,8 @@ answered yet. Accepting it and finding out later is exactly the failure this
 package was written to avoid.
 
 `session.forget()` drops the short-lived state and the chosen mode, so the next run uses
-the default mode. The conversation, the capabilities and the task lists stay. In the
+the default mode. It also drops the model, the provider and the run record. The conversation,
+the capabilities and the task lists stay. In the
 durable store it leaves one entry that says the mode was forgotten. The entry holds the
 session's key as the store writes it, and nothing of the conversation. Without a named
 agent, that key contains the participant's id and the scope in readable form.
@@ -455,8 +457,10 @@ A paused step is replaced when a later step with tool calls is recorded after
 it, or when your application records a user or assistant message on the thread
 with `thread().record()`, whatever run id it passes. None of its calls
 runs. A message recorded after a call has started does not stop that call. To
-stop a call for certain, record a denial for it: either the call does not run,
-or the denial is refused with `approval_not_pending`. A call that has no result is answered with "Tool call was not run because
+stop a call for certain, record a denial under its own approval id: either the call does not start
+after that, or it throws an error: `approval_not_pending` when it comes too late. After any other
+error, record the denial again. A call that has no result is answered with "Tool call was not
+run because
 a later step replaced it" when the harness's own records show that it never
 started, and with the denial when a person had denied it. Otherwise, for example in a step your application recorded, the model
 reads "Tool call was interrupted, it may have run", and no result is stored. A
@@ -512,7 +516,10 @@ the call did not run. For steps your application recorded, and for approvals sto
 
 A mode that is switched during a run counts for the calls that have not started: a
 tool the new mode does not have does not run, and a call that now needs a person's
-approval does not run without it. The harness looks right before each call, so a
+approval does not run without it. This holds in both directions. If the new mode asks nobody
+about a tool, the next call of it in the running run starts without asking a person, also when
+a person refused an earlier call like it. A call that was already asked about still needs its
+answer. The harness looks right before each call, so a
 switch in the moment between that look and the start of the tool does not stop the
 call.
 
@@ -700,8 +707,8 @@ badly.
   host's PID namespace but has a `boot_id` of its own, as LXC can set up.
 
   Not supported, because a live owner can then be taken for one from an earlier
-  start: sharing the folder between a machine and a copy of it made while it ran
-  (a clone, a snapshot or a restored backup).
+  start: sharing the folder between a machine and a copy of it made while it ran or
+  was hibernated (a clone, a snapshot or a restored backup).
 
   Recovery after a real restart was tested on one Linux system, a Debian 12
   virtual machine. Not tested: a real Windows restart, hibernation, Fast Startup,
@@ -770,6 +777,10 @@ badly.
   time it grows. A line cut off by a crash is dropped, and the next append
   starts after the last complete line. A damaged line anywhere else is refused
   with `unmappable_content` rather than silently skipped.
+
+  If you wrap `FileSessionStore`, pass on its log methods too. Without them the record
+  that a call has started can be lost in a power cut, and the call can run again after the
+  restart.
 
   Reading decodes one completed line at a time, avoiding the whole-file
   JavaScript string limit. `readLog()` still returns the complete array, so

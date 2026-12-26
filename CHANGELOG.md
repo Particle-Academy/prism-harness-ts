@@ -7,7 +7,8 @@
 - The mode you choose with `usingMode()` now lasts until you switch it or call
   `forget()`. It is also kept in the durable store, under a key of its own. Before, it
   was lost with the session's short-lived state, and the next run used the default mode
-  with that mode's tools and approvals. A mode chosen with 0.11.3 or earlier is kept from
+  with that mode's tools and approvals. A looser mode lasts too: switch back with `usingMode()`
+  when you meant it for one turn. A mode chosen with 0.11.3 or earlier is kept from
   the first turn on. When a kept mode is no longer configured, the turn is refused with
   `mode_not_configured`. `forget()` leaves one entry in the durable store, which says that
   the mode was forgotten. The entry holds the session's key as the store writes it, and
@@ -225,20 +226,21 @@
   `harness_unreadable` at position 0, and it is never sent to the model. When it stands
   after the approval of a call that has no result, the call does not run and the model reads
   "Tool call was interrupted, it may have run".
-- An approved call whose stored start is damaged, or names another call, tool or step under
-  the same approval, no longer runs again. The model reads "Tool call was interrupted, it may
-  have run". 0.11.3 ran it a second time. Where the start names another call of the step, that
-  call does not run either, as in 0.11.3.
+- An approved call whose stored start is damaged does not run again as long as the harness can
+  still tell that the start is its own and which call it is about. The model reads "Tool call was
+  interrupted, it may have run". Where the start names another call of the step, that call does
+  not run. When the thread entry has lost its `harness` field or the start itself, or the ids of
+  the start no longer fit the call, the harness may not recognise the start, and the call can run
+  again.
 - An approved call no longer runs when a result is stored for it that cannot be read: a list of
   results that is not a list, or an entry that is not an object, or has no call id or an empty
   one, in a step whose calls all have an id. The model reads "Tool call was interrupted, it may
   have run". 0.11.3 ran the call. The same holds for a `result` on a `tool_result` row itself
   without a call id, also beside a list with other results, and for one that names the call
   beside a list.
-- The same holds for a start in a row of a type the harness does not know, and for a result in
-  such a row that names the call. A result there without a call id stops nothing, and neither
-  does a result in a `system`, `tool_approval_request` or `tool_approval_response` row: store
-  results in a `tool_result` row.
+- The same holds for a result that names the call in a row of a type the harness does not know. A
+  result there without a call id stops nothing, and neither does a result in a `system`,
+  `tool_approval_request` or `tool_approval_response` row: store results in a `tool_result` row.
 - A result your application records under the second id of a call (`result_id`, the `resultId`
   your client gave) now counts as the result of that call: an approved call then does not start,
   and the model reads your result. Such a result never takes the place of what the tool of a call
@@ -274,7 +276,10 @@
   free lock instead of failing with `session_locked`.
 - A mode switched while a run is going now counts for the calls of that run that have not
   started. A tool the new mode does not have does not run, and a call that now needs a
-  person's approval does not run without it. With `send()` and `streamSteps()` the run also
+  person's approval does not run without it. This holds in both directions. If the new mode asks
+  nobody about a tool, the next call of it in the running run starts without asking a person, also
+  when a person refused an earlier call like it. A call that was already asked about still needs
+  its answer. With `send()` and `streamSteps()` the run also
   no longer writes its old mode over the new one when it ends.
 - A `Session` object used for several turns now reads the session's mode, model and provider
   from the store at the start of each turn. In 0.11.3 `send()` and `sendStructured()` on
@@ -435,8 +440,11 @@
   the owner's old PID, most likely for services started at boot. These locks
   stayed held before this release too.
   There is one exception, and it is not supported: when a machine and a copy of it
-  made while it ran (a clone, a snapshot or a restored backup) share the folder, a
-  live owner can be taken for one from an earlier start.
+  made while it ran or was hibernated (a clone, a snapshot or a restored backup) share the
+  folder, a live owner can be taken for one from an earlier start.
+- With `FileSessionStore`, a mode set with `usingMode()` in the last seconds before a power cut or
+  a crash of the whole machine can be lost. The mode from before, or the default mode, is then
+  back, and it may ask for fewer approvals.
 
 ### Not tested
 
