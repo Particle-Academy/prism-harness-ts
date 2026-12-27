@@ -430,6 +430,49 @@ function fold(earlier: ToolResultRow, later: ToolResultRow): ToolResultRow {
   return toolResultRow(results, [...decisions.values()]);
 }
 
+/**
+ * The results of one step as the model is sent them: in the order of its
+ * `calls` where two of them share an id. A provider can be sent a result with
+ * its call id alone, and then only the order shows which call it is of. The
+ * stored rows keep their order. `made`: the place of each result that was made
+ * for a call here. Any other is of the first call left with its id, tool and
+ * arguments. When one result fits no call left by its arguments, no result
+ * with that id and tool is placed by its arguments: they take the calls left
+ * with that id and tool in the order they were stored, never one of another
+ * tool; where none is left, they go behind all the calls. No entry is added,
+ * left out or changed.
+ *
+ * Accepted: where the changed arguments an older version stored are the
+ * arguments of the calls in another order, each result fits a call, and the
+ * results are read in that order.
+ */
+function inCallOrder(
+  calls: readonly ToolCallRow[],
+  results: readonly ToolResultEntry[],
+  made: ReadonlyMap<ToolResultEntry, number>,
+): readonly ToolResultEntry[] {
+  if (new Set(calls.map(({ id }) => id)).size === calls.length) return results;
+  const keys = calls.map((call) => resultKey(toolResultEntry(call, '')));
+  const taken = new Set(made.values());
+  const placed = results.map((entry) => {
+    const own = resultKey(entry);
+    const at = made.get(entry) ?? keys.findIndex((key, place) => !taken.has(place) && key === own);
+    taken.add(at);
+    return { entry, at };
+  });
+  // An application may have stored other arguments than its call has, and so did 0.11.3 and older where a tool changed its own: even to those of another call.
+  const keyOf = (entry: ToolResultEntry): string => ownerKey(entry.tool_call_id, entry.tool_name);
+  const unsure = new Set(placed.filter(({ at }) => at === -1).map(({ entry }) => keyOf(entry)));
+  const loose = placed.filter(({ entry }) => !made.has(entry) && unsure.has(keyOf(entry)));
+  for (const { at } of loose) taken.delete(at);
+  for (const one of loose) {
+    const at = calls.findIndex((call, place) => !taken.has(place) && ownerKey(call.id, call.name) === keyOf(one.entry));
+    taken.add(at);
+    one.at = at === -1 ? calls.length : at;
+  }
+  return placed.sort((a, b) => a.at - b.at).map(({ entry }) => entry);
+}
+
 function decision(value: JsonObject): ApprovalDecisionEntry {
   return { approval_id: text(value.approval_id), approved: value.approved === true, reason: nullableText(value.reason) };
 }
@@ -1122,7 +1165,7 @@ export function requestView(messages: readonly StoredRow[], gated: (name: string
     const next = view[at + 1]?.type === 'tool_result' ? view[at + 1] as ToolResultRow : undefined;
     const held = new Map<string, number>();
     for (const entry of next?.tool_results ?? []) held.set(ownerKey(entry.tool_call_id, entry.tool_name), (held.get(ownerKey(entry.tool_call_id, entry.tool_name)) ?? 0) + 1);
-    const missing: ToolResultEntry[] = [];
+    const missing = new Map<ToolResultEntry, number>();
     let interrupted = false;
     (row as AssistantRow).tool_calls.forEach((call, place) => {
       const key = ownerKey(call.id, call.name);
@@ -1134,14 +1177,14 @@ export function requestView(messages: readonly StoredRow[], gated: (name: string
       // A result that landed with a later call: only for a call that may have run, and that nobody refused.
       const given = storedStep === undefined ? undefined : late.get(storedStep)?.get(call.id);
       const own = given === undefined || refusal !== undefined || !(mayHaveRun || unstored(place) !== undefined) || refusedCalls(messages, storedStep!).has(place) ? undefined : given;
-      missing.push(toolResultEntry({ id: call.id, name: call.name, arguments: call.arguments, resultId: call.result_id }, refusal ?? own ?? (started.has(place) ? undefined : unstored(place)) ?? (mayHaveRun ? INTERRUPTED_RESULT : REPLACED_STEP_RESULT)));
+      missing.set(toolResultEntry({ id: call.id, name: call.name, arguments: call.arguments, resultId: call.result_id }, refusal ?? own ?? (started.has(place) ? undefined : unstored(place)) ?? (mayHaveRun ? INTERRUPTED_RESULT : REPLACED_STEP_RESULT)), place);
     });
     // A started call's approval reads as the decision it started under, not
     // one written after it started (G-411).
     const standing = interrupted && storedStep !== undefined ? startedDecisions(messages, storedStep) : new Map<string, ApprovalDecisionEntry>();
     const decisions = (next?.tool_approval_responses ?? []).map((entry) => standing.get(entry.approval_id) ?? entry);
-    if (next !== undefined) out.push(missing.length === 0 ? next : toolResultRow([...next.tool_results, ...missing], decisions));
-    else if (missing.length > 0) out.push(toolResultRow(missing, [...standing.values()]));
+    if (next !== undefined) out.push(toolResultRow(inCallOrder((row as AssistantRow).tool_calls, [...next.tool_results, ...missing.keys()], missing), decisions));
+    else if (missing.size > 0) out.push(toolResultRow([...missing.keys()], [...standing.values()]));
   });
   return out;
 }

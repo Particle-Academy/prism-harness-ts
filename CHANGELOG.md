@@ -288,6 +288,8 @@
 - A tool result that cannot be written as JSON no longer ends the run. The model reads that
   the tool ran and that its result is not shown.
 - A tool that changes the arguments it is given no longer changes the stored call.
+- The results of a step whose calls share an id, or where more than one has none, are now sent to
+  the model in the order of its calls. Stored rows do not change.
 - When a tool that has started raises `call_not_authorized`, the model now reads that the
   tool failed. Before, it read that an approved call did not run, and any other call ended
   the run.
@@ -431,6 +433,16 @@
   call that ran can be reported as one that may have run. The same can happen when the arguments
   of a result fit none of the calls; the result then stands in place of the first call's own.
   Give every call its own id. With prism 0.13.2 or later every call has one.
+- When a stored step holds two calls under one id, or without an id, and your application later
+  stores a result under that id, the model can read that result at the wrong one of the two calls,
+  also at one a person refused. Give every call its own id.
+- A result your application stores for a call that needs no approval does not stop that call when
+  the harness is about to start it, also while a policy is asked: the tool then runs as well, and
+  the work can be done twice. Let only one of the two do the work, or have the tool check first
+  whether it is already done.
+- In a step whose calls share an id, or where more than one has none, store a result with the id and
+  the tool name of its call. Otherwise the model does not read it at that call, and can read that
+  the call did not run.
 - When an approved call does not run, no event names the approval. Usually the reason is
   stored as the call's result in the thread, and `streamSteps()` and `streamDecision()`
   show the call as refused in that turn; with `send()`, build the runtime with

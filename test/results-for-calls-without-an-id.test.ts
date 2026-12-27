@@ -68,7 +68,7 @@ describe('two calls without an id, and results the application records while the
   });
 
   it('other arguments, a result for the second only: it does not run', async () => {
-    expect(await step([['', 'weather', 'Paris'], ['', 'weather', 'Rome']], [['', 'Rome']])).toEqual({ ran: ['Paris'], asked: 0, stored: ['app 1', 'run 1'], read: ['app 1', 'run 1'] });
+    expect(await step([['', 'weather', 'Paris'], ['', 'weather', 'Rome']], [['', 'Rome']])).toEqual({ ran: ['Paris'], asked: 0, stored: ['app 1', 'run 1'], read: ['run 1', 'app 1'] });
   });
 
   it('beside a call that waits for a person: that one does not run on a yes, and the model reads the result of each', async () => {
