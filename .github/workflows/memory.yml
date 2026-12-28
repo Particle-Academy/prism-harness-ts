@@ -1,8 +1,9 @@
 name: Memory of a long argument list
 
-# How much heap one turn with a list of a million numbers needs, for two
-# versions of this package on several versions of Node. It measures and decides
-# nothing: a limit that is too small is a line in the log, not a red run.
+# How much heap one turn with a list of a million numbers needs. Besides the two
+# versions it measures 0.11.4 without one of its copies, and both versions with
+# the fault the test is there for, so that a limit can be chosen that still
+# finds it. It measures and decides nothing: a line in the log, not a red run.
 
 on:
   push:
@@ -13,9 +14,22 @@ permissions:
 
 jobs:
   memory:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
+    name: node ${{ matrix.node }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, node: 22 }
+          - { os: ubuntu-latest, node: 24 }
+          - { os: ubuntu-latest, node: 26 }
+          - { os: windows-latest, node: 26 }
+    defaults:
+      run:
+        shell: bash
     steps:
+      - run: git config --global core.autocrlf false
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: 911574658baa75e9f76c42564fea8ebd19cff5f9
@@ -26,38 +40,56 @@ jobs:
           ref: 83808b992ab0b4d6a400a16bdfe5fa6169978172
           path: v0.11.4
           persist-credentials: false
-
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: 24
-      - name: Build both versions
+          node-version: ${{ matrix.node }}
+
+      - name: Measure
         run: |
-          for v in v0.11.3 v0.11.4; do
-            git -C "$v" rev-parse HEAD
-            (cd "$v" && npm ci && npm run build)
-          done
-          cat > measure.sh <<'EOF'
-          for v in v0.11.3 v0.11.4; do
-            f="$v/test/tool-arguments-memory.test.ts"
-            for mb in 56 60 64 68 72 76 80 88 96 112 128; do
+          (cd v0.11.3 && npm ci)
+          (cd v0.11.4 && npm ci)
+
+          # change <folder> <file> <the whole line> <the new line>: exactly one line, or it stops
+          change() {
+            test "$(grep -c -x -F -- "$3" "$1/$2")" = 1
+            FROM="$3" TO="$4" node -e '
+              const fs = require("node:fs");
+              const file = process.argv[1];
+              const lines = fs.readFileSync(file, "utf8").split("\n");
+              lines[lines.indexOf(process.env.FROM)] = process.env.TO;
+              fs.writeFileSync(file, lines.join("\n"));
+            ' "$1/$2"
+          }
+          own_copy() { change v0.11.4 src/runtime.ts \
+            '    const copy: unknown = clone(value as JsonObject);' \
+            '    const copy: unknown = value;'; }
+          second_read() { change v0.11.4 src/runtime.ts \
+            '    if (outcomes.length === 0) return;' \
+            '    if (outcomes.length >= 0) { if (outcomes.length > 0) await session.thread().record([answeringStep(toolResultRow(outcomes.map(({ entry }) => entry)), position)], runId, HARNESS_RECORDING); return; }'; }
+          fault() { change "$1" src/tool-arguments.ts \
+            "  if (typeof item === 'number') return Number.isFinite(item);" \
+            "  if (typeof item === 'number') { next.push(item as unknown as object); return Number.isFinite(item); }"; }
+
+          measure() { # <folder> <what it is>
+            local f="$1/test/tool-arguments-memory.test.ts" mb good again line=""
+            (cd "$1" && npm run build > "$RUNNER_TEMP/build.txt" 2>&1) || { tail -40 "$RUNNER_TEMP/build.txt"; echo "$2: did not build"; git -C "$1" checkout -q -- src; return 0; }
+            for mb in 24 28 32 36 40 44 48 52 56 60 64 68 72 76 80 84 88 92 96 100 104 112 120; do
               sed -E -i "s/^const HEAP_LIMIT_MB = [0-9]+;/const HEAP_LIMIT_MB = $mb;/" "$f"
               grep -q "^const HEAP_LIMIT_MB = $mb;" "$f"
               good=0
               for again in 1 2; do
-                if (cd "$v" && npx vitest run test/tool-arguments-memory.test.ts > "$RUNNER_TEMP/one.txt" 2>&1); then good=$((good + 1)); fi
+                if (cd "$1" && npx vitest run test/tool-arguments-memory.test.ts > "$RUNNER_TEMP/one.txt" 2>&1); then good=$((good + 1)); fi
               done
-              echo "node $(node --version) $v heap $mb MB: $good of 2 passed"
+              line="$line $mb:$good"
             done
-          done
-          EOF
-      - run: bash -e measure.sh
+            echo "RESULT node $(node --version) ${RUNNER_OS} | $2 | MB:passed of 2 |$line"
+            git -C "$1" checkout -q -- src
+          }
 
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version: 26.13.1
-      - run: bash -e measure.sh
-
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version: 26.15.0
-      - run: bash -e measure.sh
+          measure v0.11.3 "0.11.3"
+          measure v0.11.4 "0.11.4"
+          own_copy; measure v0.11.4 "0.11.4 without the tool's own copy"
+          second_read; measure v0.11.4 "0.11.4 without the reading before a result is stored"
+          own_copy; second_read; measure v0.11.4 "0.11.4 without both"
+          fault v0.11.3; measure v0.11.3 "0.11.3 with the fault"
+          fault v0.11.4; measure v0.11.4 "0.11.4 with the fault"
