@@ -1146,7 +1146,7 @@ async function runCase(c: Case): Promise<void> {
         if (viaThread) {
           await r.session.thread().record([toolResultRow([], [{ approval_id: d.approvalId, approved: d.approved, reason: d.reason }])]);
           accepted([d]);
-          if (d.approved && action === 'new') older.add(d.approvalId);
+          if (d.approved && (action === 'new' || c.source === 'stored')) older.add(d.approvalId);
           continue;
         }
         const expectRefused = decide(action, [d]);
@@ -1546,6 +1546,14 @@ describe('G-392 property: approval pairing invariants over generated steps', () 
     // The chat this seed is kept for: should the generator change, the row says so.
     expect(c.requests.some((request) => request.verdict === 'approve' && request.second?.verdict === 'deny'
       && c.calls.some((call, at) => at !== request.call && call.tool === 'free' && call.id === c.calls[request.call]!.id))).toBe(true);
+    expect(await failure(c)).toBeNull();
+  });
+
+  it('holds for seed 4223444585: a yes written straight to the thread after a recorded yes, in a step written there too', async () => {
+    const c = generate(4223444585);
+    // The chat this seed is kept for: should the generator change, the row says so.
+    expect(c.source === 'stored' && c.requests.some((request) => request.verdict === 'approve' && request.second?.verdict === 'approve'
+      && !request.second.same && request.second.thread === true && !c.prior.includes(request.call))).toBe(true);
     expect(await failure(c)).toBeNull();
   });
 
