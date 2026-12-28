@@ -1,0 +1,36 @@
+name: Owner locks on macOS
+
+on:
+  push:
+    branches: [checks/macos-0.11.4]
+
+permissions:
+  contents: read
+
+jobs:
+  file-owner-native:
+    name: Production owner locks / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-14, macos-15, macos-15-intel, macos-26]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: 847c265f6ba1892fa206d8045d6479ad879199dd
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run build
+      - run: npx vitest run
+      - run: node tools/file-owner-native/gate.mjs ts
+      - run: npm pack --dry-run --json --ignore-scripts > .file-owner-package.json
+      - run: node tools/file-owner-native/package.mjs .file-owner-package.json
+      - run: node .github/scripts/package-files.mjs .file-owner-package.json
+      - run: node --test tools/file-owner-native/package-controls.mjs
