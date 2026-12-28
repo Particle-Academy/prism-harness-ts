@@ -400,6 +400,9 @@
 - When your application stores a step itself and runs one of its calls, the harness does not know that
   the call ran, and an approval given after that can run it again. Store the result of each call your
   application runs before you ask for an approval.
+- An approval given through the Python harness does not run the call of a step that your application
+  or harness 0.11.2 or older stored: the model reads that the call may have run, and a further
+  approval changes nothing. Give the approval through the harness that runs the chat.
 - When a denial counts for two questions and the call of one of them has already run,
   `recordApproval()` throws `approval_not_pending`. The denial is still stored for the other
   question and stops its call.
