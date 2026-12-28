@@ -12,7 +12,6 @@ import {
   type Session,
 } from '../src/index.js';
 import { ARGUMENTS_AS_SENT, toolResultEntry, toolResultRow } from '../src/thread-rows.js';
-import { recordingInRunLeased } from './support/run-own-rows.js';
 
 // G-397: a result is matched to its call by id and by the call's arguments in
 // the form the harness uses them (parsed), whatever form they are stored in:
@@ -39,11 +38,10 @@ function mode(maxSteps: number): ModeRegistry {
   return new ModeRegistry({ default: 'guarded', modes: { guarded: { system_prompt: 'Careful.', tools: ['echo', 'free'], max_steps: maxSteps, requires_approval: ['echo'] } } });
 }
 
-function session(runtime: AgentRuntime): Session {
+function session(): Session {
   const harness = new PrismHarness({
     drivers: { memory: () => new MemorySessionStore(), durable: () => new DurableMemory() },
     stores: { ephemeral: 'memory', durable: 'durable' },
-    runtime,
   });
   return harness.for({ type: 'User', id: 1 }).session('stored-arguments');
 }
@@ -57,13 +55,8 @@ const step = (id: string, args: JsonValue, approval: string): JsonObject => ({
   harness_tool_names: ['echo', 'free'],
 });
 
-/**
- * An earlier answered step with `earlier` arguments (or none), then a parked
- * step whose one call has `parked` arguments. Written as the RUNTIME's own
- * rows (a provider reusing an id across turns): a runtime row is never a copy.
- * The same rows written by a HOST are a copy under G-472 F2 (below).
- */
-async function thread(s: Session, earlier: JsonValue | null, parked: JsonValue, host = false): Promise<void> {
+/** An earlier answered step with `earlier` arguments (or none), then a parked step whose one call has `parked` arguments. */
+async function thread(s: Session, earlier: JsonValue | null, parked: JsonValue): Promise<void> {
   const rows: JsonObject[] = [];
   if (earlier !== null) {
     rows.push(
@@ -74,11 +67,7 @@ async function thread(s: Session, earlier: JsonValue | null, parked: JsonValue, 
     );
   }
   rows.push({ type: 'user', content: 'two' }, step('c1', parked, 'apr_s'));
-  // The run that parked is the session's run, as for any parked runtime step
-  // (a run that is not, and that no run record holds, cannot be accounted for).
-  await s.beginRun('run_x', 'chat', 'synthetic', 'offline', 'none', 0);
-  if (host) await s.thread().record(rows, 'run_x');
-  else await recordingInRunLeased(s, 'run_x', () => s.thread().record(rows, 'run_x'));
+  await s.thread().record(rows, 'run_x');
 }
 
 async function outcomesAfterPark(s: Session): Promise<string[]> {
@@ -99,10 +88,10 @@ const SHAPES: [string, JsonValue | null, JsonValue][] = [
 describe('G-397: an approved call runs once, whatever form its arguments are stored in', () => {
   for (const [label, earlier, parked] of SHAPES) {
     it(`${label}; the run's steps are spent, so no resume calls the model`, async () => {
+      const s = session();
       const ran: number[] = [];
       let model = 0;
       const agent = new AgentRuntime({ modes: mode(1), tools: tools(ran), client: async (): Promise<LlmResponse> => { model += 1; return { text: 'done', finishReason: 'stop' }; } });
-      const s = session(agent);
       await thread(s, earlier, parked);
       await recordApproval(s, 'apr_s', true);
       for (let i = 0; i < 3; i += 1) await agent.send(s, '');
@@ -113,9 +102,9 @@ describe('G-397: an approved call runs once, whatever form its arguments are sto
     });
 
     it(`${label}; the provider fails after each resolution`, async () => {
+      const s = session();
       const ran: number[] = [];
       const agent = new AgentRuntime({ modes: mode(6), tools: tools(ran), client: async (): Promise<LlmResponse> => { throw new Error('The provider is down (scripted).'); } });
-      const s = session(agent);
       await thread(s, earlier, parked);
       await recordApproval(s, 'apr_s', true);
       for (let i = 0; i < 3; i += 1) await expect(agent.send(s, '')).rejects.toThrow('scripted');
@@ -125,9 +114,9 @@ describe('G-397: an approved call runs once, whatever form its arguments are sto
     });
 
     it(`${label}; the model answers after the resolution: one run, one outcome`, async () => {
+      const s = session();
       const ran: number[] = [];
       const agent = new AgentRuntime({ modes: mode(6), tools: tools(ran), client: async (): Promise<LlmResponse> => ({ text: 'done', finishReason: 'stop' }) });
-      const s = session(agent);
       await thread(s, earlier, parked);
       await recordApproval(s, 'apr_s', true);
       for (let i = 0; i < 3; i += 1) await agent.send(s, '');
@@ -135,17 +124,5 @@ describe('G-397: an approved call runs once, whatever form its arguments are sto
       expect(ran).toEqual([1]);
       expect(await outcomesAfterPark(s)).toEqual(['ran:1']);
     });
-
-    if (earlier !== null) {
-      it(`${label}, written by a HOST: the re-asked step is a copy (G-472 F2), its approval is refused, and nothing runs`, async () => {
-        const ran: number[] = [];
-        const agent = new AgentRuntime({ modes: mode(6), tools: tools(ran), client: async (): Promise<LlmResponse> => ({ text: 'done', finishReason: 'stop' }) });
-        const s = session(agent);
-        await thread(s, earlier, parked, true);
-        await expect(recordApproval(s, 'apr_s', true)).rejects.toMatchObject({ code: 'approval_not_pending' });
-        for (let i = 0; i < 3; i += 1) await agent.send(s, '');
-        expect(ran).toEqual([]);
-      });
-    }
   }
 });

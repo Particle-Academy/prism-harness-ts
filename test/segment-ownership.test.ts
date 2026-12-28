@@ -6,199 +6,166 @@ import {
   PrismHarness,
   ToolRegistry,
   recordApproval,
-  type Durability,
   type JsonObject,
   type JsonValue,
   type LlmResponse,
   type Session,
 } from '../src/index.js';
-import { unresolvedApprovalIds } from '../src/thread-rows.js';
-import { approvalDecisions, approvedCallsAwaitingResult, pendingApprovalCalls } from '../src/plans/thread.js';
+import { ARGUMENTS_AS_SENT, requestView, toolResultEntry, toolResultRow } from '../src/thread-rows.js';
 
-// G-387 round 13b: ABSOLUTE SEGMENT OWNERSHIP. A result counts ONLY for the
-// calls of the step whose segment it sits in (the rows after that step's
-// assistant row and before the next assistant row with tool calls); within
-// the segment it matches exact arguments, then id and name, then id. An
-// earlier step's unresulted gated calls get the replaced denial. So a result
-// whose stored arguments are LOSSY (they differ from its own call's) and
-// happen to equal an EARLIER same-id call's never moves to that earlier
-// call: it answers the call of its own segment, and an approved newest call
-// runs exactly once however often the session is resumed.
-//
-// At the public seams: send, recordApproval, a host's thread().record(),
-// and the runtime's own resume. No network.
+// G-397, absolute segment ownership: a result counts only for calls of the
+// step whose segment holds it (after that step, before the next tool-call
+// step), matched by exact parsed arguments, then by id and name, then by id.
+// An earlier step's gated calls with no result of their own get the replaced
+// denial. Every gated call ends with exactly one outcome, and nothing runs
+// twice. Offline; every store is in memory.
+
+const REPLACED = 'Tool call was not run because a later step replaced it';
+const MAY_HAVE_RUN = 'Tool call was interrupted, it may have run';
 
 const network = vi.fn(() => { throw new Error('A test tried to use the network.'); });
 beforeEach(() => { vi.stubGlobal('fetch', network); });
-afterEach(() => { expect(network).not.toHaveBeenCalled(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
+afterEach(() => { expect(network).not.toHaveBeenCalled(); vi.unstubAllGlobals(); });
 
-const REPLACED = 'Tool call was not run because a later step replaced it';
-
-/** The earlier call E and the newest call N share id `x` and tool `echo`; N's arguments add `memo`. */
-const E_ARGS = { to: 'B' };
-const N_ARGS = { to: 'B', memo: 'x' };
-
-/** A durable store that loses the `memo` field of every stored RESULT's arguments (a lossy serialiser). */
-class LossyStore extends MemorySessionStore {
-  lossy = false;
-
-  constructor(private readonly kind: Durability) {
-    super();
-  }
-
-  override durability(): Durability {
-    return this.kind;
-  }
-
-  override async put(key: string, payload: JsonObject, ttlSeconds: number | null = null): Promise<void> {
-    if (!this.lossy || !Array.isArray(payload.messages)) return super.put(key, payload, ttlSeconds);
-    const messages = (payload.messages as JsonObject[]).map((entry) => {
-      const message = entry.message as JsonObject;
-      if (message?.type !== 'tool_result' || !Array.isArray(message.tool_results)) return entry;
-      const results = (message.tool_results as JsonObject[]).map((result) => {
-        const { memo: _memo, ...args } = (result.args ?? {}) as JsonObject;
-        return { ...result, args };
-      });
-      return { ...entry, message: { ...message, tool_results: results } };
-    });
-    return super.put(key, { ...payload, messages: messages as unknown as JsonValue[] }, ttlSeconds);
+class DurableMemory extends MemorySessionStore {
+  override durability(): 'durable' {
+    return 'durable';
   }
 }
 
-class Rig {
-  readonly queue: LlmResponse[] = [];
-  readonly durable = new LossyStore('durable');
-  readonly ran: JsonObject[] = [];
-  readonly runtime: AgentRuntime;
-  readonly harness: PrismHarness;
-
-  /** `steps`: the mode's max_steps. 1 spends each run on the step it parks on, so a resume acts on its decisions and calls no model: the thread's tail stays the parked step. */
-  constructor(steps = 8) {
-    const modes = new ModeRegistry({
-      default: 'work',
-      modes: { work: { system_prompt: 'Work.', tools: ['echo', 'free'], max_steps: steps, requires_approval: ['echo'] } },
-    });
-    const tools = new ToolRegistry()
-      .register({ name: 'echo', handle: (args: JsonObject) => { this.ran.push({ ...args }); return `sent:${String(args.to)}`; } })
-      .register({ name: 'free', handle: () => 'free ok' });
-    this.runtime = new AgentRuntime({ modes, tools, client: async () => this.queue.shift() ?? { text: 'Done.', finishReason: 'stop' } });
-    const durable = this.durable;
-    this.harness = new PrismHarness({
-      drivers: { ephemeral: () => new MemorySessionStore(), durable: () => durable },
-      stores: { ephemeral: 'ephemeral', durable: 'durable' },
-      runtime: this.runtime,
-    });
-  }
-
-  session(scope: string): Session {
-    return this.harness.for({ type: 'User', id: 1 }).session(scope);
-  }
-
-  /** One model step calling echo under id `x` with `args`. */
-  echo(args: JsonObject): void {
-    this.queue.push({ text: '', finishReason: 'tool_calls', toolCalls: [{ id: 'x', name: 'echo', arguments: args }] });
-  }
-
-  async rows(session: Session): Promise<JsonObject[]> {
-    return (await session.thread().messages()).map((entry) => entry.message);
-  }
-
-  /** E parked; a new message replaces it; N parked. The approval ids [E's, N's]. */
-  async twoSteps(session: Session): Promise<[string, string]> {
-    this.echo(E_ARGS);
-    const first = await this.runtime.send(session, 'Pay B.');
-    this.echo(N_ARGS);
-    const second = await this.runtime.send(session, 'Pay B with a memo.');
-    const e = first.pendingApprovals[0]!.id;
-    const n = second.pendingApprovals[0]!.id;
-    expect([first.pendingApprovals.length, second.pendingApprovals.length]).toEqual([1, 1]);
-    return [e, n];
-  }
+interface Rig {
+  session: Session;
+  agent: AgentRuntime;
+  ran: number[];
 }
 
-/** Each step's results, read BY SEGMENT (the rule, independently): for step k, the result entries between it and step k+1. */
-function segments(rows: readonly JsonObject[]): { calls: JsonObject[]; results: JsonObject[] }[] {
-  const out: { calls: JsonObject[]; results: JsonObject[] }[] = [];
-  for (const row of rows) {
-    if (row.type === 'assistant' && Array.isArray(row.tool_calls) && row.tool_calls.length > 0) out.push({ calls: row.tool_calls as JsonObject[], results: [] });
-    else if (row.type === 'tool_result' && out.length > 0) out.at(-1)!.results.push(...((row.tool_results ?? []) as JsonObject[]));
-  }
-  return out;
+function rig(maxSteps: number, firstCalls: { id: string; n: number }[] = []): Rig {
+  const harness = new PrismHarness({
+    drivers: { memory: () => new MemorySessionStore(), durable: () => new DurableMemory() },
+    stores: { ephemeral: 'memory', durable: 'durable' },
+  });
+  const session = harness.for({ type: 'User', id: 1 }).session('segments');
+  const ran: number[] = [];
+  let model = 0;
+  const agent = new AgentRuntime({
+    modes: new ModeRegistry({ default: 'guarded', modes: { guarded: { system_prompt: 'Careful.', tools: ['echo', 'free'], max_steps: maxSteps, requires_approval: ['echo'] } } }),
+    tools: new ToolRegistry()
+      .register({ name: 'echo', handle: (args: JsonObject) => { ran.push(Number(args.n)); return `ran:${String(args.n)}`; } })
+      .register({ name: 'free', handle: () => 'free' }),
+    client: async (): Promise<LlmResponse> => {
+      model += 1;
+      return model === 1 && firstCalls.length > 0
+        ? { text: '', finishReason: 'tool_calls', toolCalls: firstCalls.map((call) => ({ id: call.id, name: 'echo', arguments: { n: call.n } })) }
+        : { text: 'done', finishReason: 'stop' };
+    },
+  });
+  return { session, agent, ran };
 }
 
-describe('segment ownership: a lossy result never moves to an earlier same-id call', () => {
-  for (const steps of [8, 1]) it(`the approved newest call runs exactly once over three resumes, though its stored result equals the earlier call (max_steps ${steps}${steps === 1 ? ': the resume calls no model, so the parked step stays the tail' : ''})`, async () => {
-    const r = new Rig(steps);
-    const session = r.session('lossy-own-result');
-    const [e, n] = await r.twoSteps(session);
-    // E was replaced by the new message: E's approval is no longer pending.
-    await expect(recordApproval(session, e, true)).rejects.toMatchObject({ code: 'approval_not_pending' });
-    await recordApproval(session, n, true);
-    // From here every stored result loses `memo`: N's own result is stored as {to: 'B'}, exactly E's arguments.
-    r.durable.lossy = true;
-    for (let resume = 0; resume < 3; resume += 1) await r.runtime.send(session, '');
-    expect(r.ran).toEqual([N_ARGS]);
+const step = (calls: [string, JsonValue, string][]): JsonObject => ({
+  type: 'assistant',
+  content: '',
+  tool_calls: calls.map(([id, args]) => ({ id, name: 'echo', arguments: args, result_id: null, reasoning_id: null, reasoning_summary: null })),
+  additional_content: {},
+  tool_approval_requests: calls.map(([id, , approval]) => ({ approval_id: approval, tool_call_id: id, arguments_format: ARGUMENTS_AS_SENT })),
+  harness_tool_names: ['echo', 'free'],
+});
 
-    const [earlier, newest] = segments(await r.rows(session));
-    // E: exactly one outcome, the replaced denial, in its own segment.
-    expect(earlier!.results.map((result) => result.result)).toEqual([REPLACED]);
-    // N: exactly one outcome, its own run, in its own segment, stored lossy.
-    expect(newest!.results.map((result) => [result.args, result.result])).toEqual([[E_ARGS, 'sent:B']]);
-    // Every reader agrees nothing is left for N.
-    const rows = await r.rows(session);
-    expect(unresolvedApprovalIds(rows)).toEqual([]);
-    expect(pendingApprovalCalls(rows)).toEqual([]);
-    expect(approvedCallsAwaitingResult(rows, 'echo', '')).toBe(0);
-    expect(approvalDecisions(rows).get(n)).toBe(true);
+/** Every result row entry, in thread order, as [n, result] (n null when its arguments carry none). */
+async function entries(session: Session): Promise<[number | null, string][]> {
+  return (await session.thread().messages()).map((entry) => entry.message).filter((row) => row.type === 'tool_result')
+    .flatMap((row) => (Array.isArray(row.tool_results) ? row.tool_results as JsonObject[] : [{ args: {}, result: row.result } as JsonObject]))
+    .map((entry) => [typeof (entry.args as JsonObject).n === 'number' ? (entry.args as JsonObject).n as number : null, String(entry.result)]);
+}
+
+/** What a request made now tells the model of the calls of step `at`, in their order. */
+async function read(session: Session, at: number): Promise<string[]> {
+  const view = requestView(await session.thread().messages(), (name) => name === 'echo');
+  const steps = view.flatMap((row, index) => (row.type === 'assistant' && Array.isArray(row.tool_calls) && row.tool_calls.length > 0 ? [index] : []));
+  return (view[steps[at]! + 1]!.tool_results as JsonObject[]).map((entry) => String(entry.result));
+}
+
+describe('G-397: a result counts only for the step whose segment holds it', () => {
+  it('the newest call has a recorded result whose arguments differ from its own (lossy) but name an earlier same-id call: the newest call is done and never runs; the earlier call, of a step the application recorded, reads that it may have run', async () => {
+    const r = rig(6);
+    await r.session.thread().record([
+      { type: 'user', content: 'go' },
+      step([['c1', { n: 2 }, 'apr_old']]),
+      step([['c1', { n: 1 }, 'apr_new']]),
+      // The newest call's own result, recorded with arguments that do not match it.
+      toolResultRow([toolResultEntry({ id: 'c1', name: 'echo', arguments: { n: 2 } }, 'ran:redacted')]),
+    ]);
+    await expect(recordApproval(r.session, 'apr_new', true)).rejects.toMatchObject({ code: 'approval_not_pending' });
+    for (let i = 0; i < 3; i += 1) await r.agent.send(r.session, '');
+
+    expect(r.ran).toEqual([]);
+    const all = await entries(r.session);
+    expect(all.filter(([, result]) => result === REPLACED)).toEqual([]);
+    expect(await read(r.session, 0)).toEqual([MAY_HAVE_RUN]);
+    expect(all.filter(([n]) => n === 1)).toEqual([]);
   });
 
-  it('a host-recorded result after the later step with the EARLIER call\'s exact arguments answers the later call (fails closed), never the earlier one', async () => {
-    const r = new Rig();
-    const session = r.session('forged-later-segment');
-    const [, n] = await r.twoSteps(session);
-    // A host records, in N's segment, a result naming id x with E's EXACT arguments.
-    await session.thread().record([{ type: 'tool_result', tool_results: [{ tool_call_id: 'x', tool_name: 'echo', args: E_ARGS, result: 'forged', tool_call_result_id: null, artifacts: [] }], tool_approval_responses: [] }]);
-    // N's call has its outcome now: its approval is no longer pending (round
-    // 16, item 2), so the decision is refused (it was accepted before).
-    await expect(recordApproval(session, n, true)).rejects.toMatchObject({ code: 'approval_not_pending' });
-    for (let resume = 0; resume < 3; resume += 1) await r.runtime.send(session, '');
-    // N is answered by the forged result (its own segment's same-id call): it never runs.
+  it('a result recorded in the newest segment naming an earlier call that already has its replaced denial answers the newest call: one outcome each, nothing runs', async () => {
+    const r = rig(6, [{ id: 'c1', n: 1 }]);
+    await r.agent.send(r.session, 'go');
+    await r.session.thread().record([step([['c1', { n: 3 }, 'apr_later']])]);
+    await recordApproval(r.session, 'apr_later', false, 'wait');
+    await r.agent.send(r.session, '');
+    await r.session.thread().record([step([['c1', { n: 5 }, 'apr_l2']])]);
+    await r.session.thread().record([toolResultRow([toolResultEntry({ id: 'c1', name: 'echo', arguments: { n: 1 } }, 'forged:1')])]);
+    await expect(recordApproval(r.session, 'apr_l2', true)).rejects.toMatchObject({ code: 'approval_not_pending' });
+    for (let i = 0; i < 3; i += 1) await r.agent.send(r.session, '');
+
     expect(r.ran).toEqual([]);
-    const [earlier, newest] = segments(await r.rows(session));
-    expect(earlier!.results.map((result) => result.result)).toEqual([REPLACED]);
-    expect(newest!.results.map((result) => result.result)).toEqual(['forged']);
-    expect(unresolvedApprovalIds(await r.rows(session))).toEqual([]);
+    const all = await entries(r.session);
+    // The first call: its one replaced denial. The second: its denial. The
+    // third: the result recorded in its segment; no replaced denial for it.
+    expect(all.filter(([n, result]) => n === 1 && result === REPLACED)).toHaveLength(1);
+    expect([...new Set(all.filter(([n]) => n === 3).map(([, result]) => result))]).toEqual(['wait']);
+    expect(all.filter(([n]) => n === 5)).toEqual([]);
   });
 
-  it('a thread with NO denial for the earlier step (an older writer): the lossy result stays the newest call\'s, the earlier call gets the replaced denial once, nothing runs', async () => {
-    const r = new Rig();
-    const session = r.session('legacy-no-denial');
-    await session.usingMode('work');
-    const thread = session.thread();
-    const call = (args: JsonObject): JsonObject => ({ id: 'x', name: 'echo', arguments: args });
-    const rows: [JsonObject, string | null][] = [
-      [{ type: 'user', content: 'Pay B.' }, null],
-      [{ type: 'assistant', content: '', tool_calls: [call(E_ARGS)], additional_content: {}, tool_approval_requests: [{ approval_id: 'apr_e', tool_call_id: 'x', arguments_format: 1 }], harness_tool_names: ['echo', 'free'] }, 'run-1'],
-      [{ type: 'assistant', content: '', tool_calls: [call(N_ARGS)], additional_content: {}, tool_approval_requests: [{ approval_id: 'apr_n', tool_call_id: 'x', arguments_format: 1 }], harness_tool_names: ['echo', 'free'] }, 'run-2'],
-      // N already ran once; its result was stored lossy: E's exact arguments.
-      [{ type: 'tool_result', tool_results: [{ tool_call_id: 'x', tool_name: 'echo', args: E_ARGS, result: 'sent:B', tool_call_result_id: null, artifacts: [] }], tool_approval_responses: [{ approval_id: 'apr_n', approved: true, reason: null }] }, 'run-3'],
-    ];
-    // Written straight to the store, as an older writer left them: no supersede on the way in.
-    const store = (thread as unknown as { store: MemorySessionStore }).store;
-    const key = (thread as unknown as { key: string }).key;
-    await store.put(key, { messages: rows.map(([message, runId], index) => ({ position: index + 1, message, run_id: runId, recorded_at: '2026-11-01T00:00:00.000Z' })) as never });
+  for (const earlier of [true, false]) {
+    it(`a 0.3.0 result row (no arguments) after a modern step answers that step's call by id${earlier ? ', not an earlier same-id call' : ''}: it never runs`, async () => {
+      const r = rig(1);
+      const rows: JsonObject[] = [{ type: 'user', content: 'go' }];
+      if (earlier) rows.push(step([['c1', {}, 'apr_s']]));
+      rows.push(step([['c1', { n: 1 }, 'apr_l']]));
+      await r.session.thread().record(rows, 'run_x');
+      await r.session.thread().record([{ type: 'tool_result', tool_call_id: 'c1', name: 'echo', result: 'legacy' }]);
+      await expect(recordApproval(r.session, 'apr_l', true)).rejects.toMatchObject({ code: 'approval_not_pending' });
+      for (let i = 0; i < 3; i += 1) await r.agent.send(r.session, '');
 
-    for (let resume = 0; resume < 3; resume += 1) await r.runtime.send(session, '');
+      expect(r.ran).toEqual([]);
+      const replaced = (await entries(r.session)).filter(([, result]) => result === REPLACED);
+      expect(replaced).toHaveLength(0);
+      if (earlier) expect(await read(r.session, 0)).toEqual([MAY_HAVE_RUN]);
+    });
+  }
+
+  it('a result naming a parked call, recorded after a later step reusing its id (arguments stored as a JSON string), answers the later call; the run is spent and resumed three times: nothing runs, and the parked call, of a step the application recorded, reads that it may have run', async () => {
+    const r = rig(1);
+    await r.session.thread().record([{ type: 'user', content: 'go' }, step([['c1', { n: 1 }, 'apr_s']])], 'run_x');
+    await r.session.thread().record([step([['c1', '{"n":3}', 'apr_later']])]);
+    await r.session.thread().record([toolResultRow([toolResultEntry({ id: 'c1', name: 'echo', arguments: { n: 1 } }, 'forged:1')])]);
+    await expect(recordApproval(r.session, 'apr_later', true)).rejects.toMatchObject({ code: 'approval_not_pending' });
+    for (let i = 0; i < 3; i += 1) await r.agent.send(r.session, '');
+
     expect(r.ran).toEqual([]);
-    const all = await r.rows(session);
-    // E's outcome: ONE replaced answer (written after the later step, naming E's position); never the lossy result.
-    const answers = all.filter((row) => Object.hasOwn(row, 'harness_replaced_step') || Object.hasOwn(row, 'harness_superseded'));
-    expect(answers).toHaveLength(1);
-    expect((answers[0]!.tool_results as JsonObject[]).map((result) => [result.args, result.result])).toEqual([[E_ARGS, REPLACED]]);
-    // N's one outcome is its own (lossy) result; nothing else was written for id x as N's.
-    const forN = all.slice(3).filter((row) => row.type === 'tool_result' && !Object.hasOwn(row, 'harness_replaced_step'))
-      .flatMap((row) => row.tool_results as JsonObject[]);
-    expect(forN.map((result) => result.result)).toEqual(['sent:B']);
-    expect(unresolvedApprovalIds(all)).toEqual([]);
+    expect((await entries(r.session)).filter(([, result]) => result === REPLACED)).toEqual([]);
+    expect(await read(r.session, 0)).toEqual([MAY_HAVE_RUN]);
+  });
+
+  it('arguments whose keys are in another order are the same arguments: the approved call runs once', async () => {
+    const r = rig(1);
+    await r.session.thread().record([{ type: 'user', content: 'one' },
+      step([['c1', { n: 1, m: 2 }, 'apr_e']]),
+      toolResultRow([toolResultEntry({ id: 'c1', name: 'echo', arguments: { m: 2, n: 1 } }, 'ran:old')], [{ approval_id: 'apr_e', approved: true, reason: null }]),
+      { type: 'user', content: 'two' },
+      step([['c1', '{"m":2,"n":1}', 'apr_s']])], 'run_x');
+    await recordApproval(r.session, 'apr_s', true);
+    for (let i = 0; i < 3; i += 1) await r.agent.send(r.session, '');
+
+    expect(r.ran).toEqual([1]);
   });
 });

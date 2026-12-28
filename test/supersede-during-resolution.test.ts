@@ -136,14 +136,11 @@ describe('G-404: a new message writes the answers before its own row', () => {
     await r.agent.send(r.session, '');
     await r.agent.send(r.session, '');
 
-    // main (0.12, DECISION B / G-404): a new message's replaced denial and
-    // its user row are ONE write, decided inside the thread lock; the
-    // decision recorded just before that write is accepted, and the write
-    // still denies the step as replaced (a new message supersedes whatever
-    // was decided on it). Nothing runs, one outcome.
-    expect(between).toBe('accepted');
+    // The step was answered first (no decision: refused), so the late
+    // decision is for an answered call: it is refused and not recorded.
+    expect(between).toBe('approval_not_pending');
     expect(r.ran).toEqual([]);
-    expect(await outcomes(r.session)).toEqual({ results: [REPLACED], replaced: 1 });
+    expect(await outcomes(r.session)).toEqual({ results: ['No approval response provided'], replaced: 0 });
   });
 
   it('the new message\'s user row write fails after its answer row: the call keeps its one outcome and never runs', async () => {
@@ -156,14 +153,10 @@ describe('G-404: a new message writes the answers before its own row', () => {
     });
     await expect(r.agent.send(r.session, 'A new message.')).rejects.toThrow('scripted');
     vi.restoreAllMocks();
-    // main (0.12, G-404): the replaced denial rides in the user row's own
-    // write, so a refused write stored NOTHING: the new message never
-    // happened, the step is still pending, and its approval runs the call
-    // exactly once, with one outcome.
-    await recordApproval(r.session, pending!.id, true);
+    await expect(recordApproval(r.session, pending!.id, true)).rejects.toMatchObject({ code: 'approval_not_pending' });
     await r.agent.send(r.session, '');
 
-    expect(r.ran).toEqual([1]);
-    expect(await outcomes(r.session)).toEqual({ results: ['ran:1'], replaced: 0 });
+    expect(r.ran).toEqual([]);
+    expect(await outcomes(r.session)).toEqual({ results: ['No approval response provided'], replaced: 0 });
   });
 });

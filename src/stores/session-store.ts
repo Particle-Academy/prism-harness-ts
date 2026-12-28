@@ -13,8 +13,9 @@ export type Durability =
   /**
    * Contents may vanish at any time — a flush, an eviction, a deploy.
    *
-   * Only safe for state whose loss degrades to a default: the active mode, the
-   * selected model, run bookkeeping. Ask again and you get a sensible answer.
+   * Only safe for state whose loss degrades to a default: the selected model,
+   * run bookkeeping. Ask again and you get a sensible answer. The active mode is
+   * no such state: what lies here is a copy, the lasting one is in the durable store.
    */
   | 'volatile'
   /**
@@ -75,23 +76,6 @@ export interface SessionStore {
   ): Promise<T>;
 
   /**
-   * OPTIONAL (G-472 W2b): put() ONLY while the run still holds its lease, as
-   * one atomic step. Read `leaseKey` IN THIS STORE; when it holds an object
-   * whose `token` equals `token`, put `payload` at `key` and return true;
-   * otherwise write NOTHING and return false (never throw for a lost lease).
-   * The check and the write must not be separable: no other writer of
-   * `leaseKey` may change it between them (a store with transactions uses
-   * one; the built-in stores hold `<leaseKey>-lock`, the lock the harness
-   * takes to change that record).
-   *
-   * The harness calls it for every row a run writes as its own, with the
-   * thread key's `withLock` held. A store without it is still supported: the
-   * harness then checks the lease just before an ordinary put, which leaves a
-   * window inside that one store call (the README's "The run lease").
-   */
-  putIfLease?(key: string, payload: JsonObject, leaseKey: string, token: string, ttlSeconds?: number | null): Promise<boolean>;
-
-  /**
    * Whether this store's contents survive a deploy.
    *
    * Read by the manager when a slot is resolved: a store that reports itself
@@ -115,14 +99,6 @@ export interface SessionStore {
 export interface AppendLogStore {
   /** Durably append entries in order. One line each; nothing earlier is rewritten. */
   appendLog(key: string, entries: readonly JsonObject[]): Promise<void>;
-
-  /**
-   * OPTIONAL (G-472 W2b): appendLog() ONLY while the run still holds its
-   * lease, as one atomic step; true when appended, false (nothing appended)
-   * when `leaseKey` in this store no longer holds `token`. The same contract
-   * as SessionStore.putIfLease.
-   */
-  appendLogIfLease?(key: string, entries: readonly JsonObject[], leaseKey: string, token: string): Promise<boolean>;
 
   /**
    * Every complete entry, or null when no log exists for the key.

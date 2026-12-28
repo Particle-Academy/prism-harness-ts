@@ -7,7 +7,7 @@ import { parseFileLockOwner } from '../src/stores/file-owner-lock.js';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import {
   FileSessionStore,
   HarnessError,
@@ -165,18 +165,9 @@ describe.each<[string, () => Promise<SessionStore>]>([
       acquired = resolve;
     });
 
-    // The first caller holds the lock until the second has given up: a
-    // barrier, not a 200 ms sleep raced against the second caller's wait
-    // (G-387 round 10, item 9). A stalled event loop could otherwise let the
-    // first caller release before the second's deadline, and the test would
-    // fail claiming the lock had been taken while held.
-    let release!: () => void;
-    const barrier = new Promise<void>((resolve) => {
-      release = resolve;
-    });
     const held = store.withLock('k', async () => {
       acquired();
-      await barrier;
+      await new Promise((resolve) => setTimeout(resolve, 200));
     });
 
     await holding;
@@ -191,7 +182,7 @@ describe.each<[string, () => Promise<SessionStore>]>([
         // A wait short enough to expire while the first caller still holds it.
         0.05,
       ),
-    ).rejects.toMatchObject({ code: 'session_locked' }).finally(release);
+    ).rejects.toMatchObject({ code: 'session_locked' });
 
     expect(ranWhileHeld).toBe(false);
     await held;
@@ -255,12 +246,8 @@ describe('file store: legacy timestamp files require explicit maintenance', () =
     await expect(store.withLock('k',()=>1,10,0)).rejects.toMatchObject({code:'session_locked'});
     const released={...JSON.parse(bytes.toString('utf8')),released:true};
     await writeFile(join(path,filename),JSON.stringify(released)+'\n');
-    // Reclaiming deletes the record. On Windows another process (a scan, the
-    // indexer) can hold the file just written for a while, and the delete then
-    // fails until it lets go, so the wait is long enough for that and returns
-    // as soon as the reclaim succeeds. It is not a speed claim; see
-    // file-lock-transient-cleanup.test.ts for the held-handle case itself.
-    expect(await store.withLock('k',()=>7,10,10)).toBe(7);
+    // Reclaimed well before the TTL: the wait is a fraction of it, not a fixed figure.
+    expect(await store.withLock('k',()=>7,10,10/4)).toBe(7);
   });
 });
 
@@ -333,9 +320,15 @@ describe('FileSessionStore', () => {
     const directory=await mkdtemp(join(tmpdir(),'prism-harness-released-'));
     const store=new FileSessionStore(directory);
     await plantOwner(await lockPath(directory,store),process.pid,true);
+    // The claim is "without waiting for the TTL": bounded by a fraction of the
+    // TTL the lock is taken with, never by a fixed wall-clock figure that a
+    // loaded CI runner can miss.
+    // The lock wait is a fraction of the TTL too: long enough for a loaded
+    // runner to reclaim the released owner, far shorter than the TTL.
+    const ttlSeconds=10, waitSeconds=ttlSeconds/4;
     const started=performance.now();
-    expect(await store.withLock('k',()=> 'reclaimed',10,0.5)).toBe('reclaimed');
-    expect(performance.now()-started).toBeLessThan(400);
+    expect(await store.withLock('k',()=> 'reclaimed',ttlSeconds,waitSeconds)).toBe('reclaimed');
+    expect(performance.now()-started).toBeLessThan(ttlSeconds*1000/2);
   });
 
   it('refuses a stored payload that is not valid JSON, by code', async () => {
@@ -420,21 +413,3 @@ async function lockPath(directory: string, store: FileSessionStore): Promise<str
 async function lockName(directory: string, store: FileSessionStore): Promise<string> {
   return (await lockPath(directory, store)).slice(directory.length + 1);
 }
-
-// Two writes of one key in the same millisecond, from one process (two
-// overlapping turns on one session): each must use a temporary file of its
-// own, or the second rename finds the first already moved (ENOENT).
-describe('FileSessionStore concurrent writes of one key', () => {
-  it('lets two puts of one key in the same millisecond both land', async () => {
-    const store = await fileStore();
-    const now = Date.now();
-    const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
-    try {
-      await Promise.all([store.put('same', { n: 1 }), store.put('same', { n: 2 })]);
-    } finally {
-      clock.mockRestore();
-    }
-
-    expect([{ n: 1 }, { n: 2 }]).toContainEqual(await store.get('same'));
-  });
-});

@@ -9,18 +9,18 @@ import { describe, expect, it } from 'vitest';
 
 describe('the suite runs offline', () => {
   it('fetch to a real host fails', async () => {
-    await expect(fetch('https://example.invalid/')).rejects.toThrow('A test tried to use the network (fetch)');
+    await expect(fetch('https://example.com/')).rejects.toThrow('A test tried to use the network (fetch)');
   });
 
   it('http(s).request and https.get to a real host fail', () => {
-    expect(() => httpsRequest('https://example.invalid/')).toThrow('A test tried to use the network (https.request)');
-    expect(() => httpsGet('https://example.invalid/')).toThrow('A test tried to use the network (https.get)');
-    expect(() => httpRequest('http://example.invalid/')).toThrow('A test tried to use the network (http.request)');
+    expect(() => httpsRequest('https://example.com/')).toThrow('A test tried to use the network (https.request)');
+    expect(() => httpsGet('https://example.com/')).toThrow('A test tried to use the network (https.get)');
+    expect(() => httpRequest('http://example.com/')).toThrow('A test tried to use the network (http.request)');
   });
 
   it('net.connect, net.createConnection and tls.connect to a host and port fail', () => {
-    expect(() => connect({ host: 'example.invalid', port: 443 })).toThrow('A test tried to use the network (net.connect)');
-    expect(() => createConnection(443, 'example.invalid')).toThrow('A test tried to use the network (net.createConnection)');
-    expect(() => tlsConnect({ host: 'example.invalid', port: 443 })).toThrow('A test tried to use the network (tls.connect)');
+    expect(() => connect({ host: 'example.com', port: 443 })).toThrow('A test tried to use the network (net.connect)');
+    expect(() => createConnection(443, 'example.com')).toThrow('A test tried to use the network (net.createConnection)');
+    expect(() => tlsConnect({ host: 'example.com', port: 443 })).toThrow('A test tried to use the network (tls.connect)');
   });
 });

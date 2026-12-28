@@ -61,21 +61,6 @@ export class MemorySessionStore implements SessionStore {
     this.#entries.delete(key);
   }
 
-  /**
-   * G-472 W2b: the lease check and the put under `<leaseKey>-lock`, the lock
-   * the harness holds whenever it changes that lease record, so the token
-   * cannot change between them. The write goes through put(), so a subclass
-   * that overrides put still sees it.
-   */
-  async putIfLease(key: string, payload: JsonObject, leaseKey: string, token: string, ttlSeconds: number | null = null): Promise<boolean> {
-    return this.withLock(`${leaseKey}-lock`, async () => {
-      const stored = await this.get(leaseKey);
-      if (stored === null || stored.token !== token) return false;
-      await this.put(key, payload, ttlSeconds);
-      return true;
-    }, 10, 5);
-  }
-
   async withLock<T>(
     key: string,
     callback: () => T | Promise<T>,
@@ -108,29 +93,20 @@ export class MemorySessionStore implements SessionStore {
     // The wait is bounded. A callback that never returns would otherwise hold
     // every later caller forever, and "the lock timed out" is a far better
     // failure than a request that hangs until something upstream gives up.
-    //
-    // The wait's timer keeps the process alive while it is awaited: a script
-    // whose only pending work is this wait must get `session_locked` back,
-    // not exit mid-await. It is cleared as soon as the lock is acquired, so an
-    // acquired lock does not hold the process open for the rest of the wait.
-    const wait = sleep(waitSeconds * 1000);
-    let acquired: boolean;
-    try {
-      acquired = await Promise.race([
-        previous.then(
-          () => true,
-          () => true,
-        ),
-        wait.done.then(() => false),
-      ]);
-    } finally {
-      wait.cancel();
-    }
+    const acquired = await Promise.race([
+      previous.then(
+        () => true,
+        () => true,
+      ),
+      sleep(waitSeconds * 1000).then(() => false),
+    ]);
 
     if (!acquired) {
       // Release before throwing, or everyone queued behind this caller waits on
-      // a lock that was never actually taken.
-      this.#releaseSlot(key, chained, release);
+      // a lock that was never actually taken. The slot is cleared only once
+      // whoever is before this caller has ended: a later one still waits for it.
+      release();
+      void chained.then(() => this.#releaseSlot(key, chained, release));
 
       throw HarnessError.sessionLocked(key, waitSeconds);
     }
@@ -154,11 +130,10 @@ export class MemorySessionStore implements SessionStore {
   }
 }
 
-function sleep(ms: number): { done: Promise<void>; cancel: () => void } {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const done = new Promise<void>((resolve) => {
-    timer = setTimeout(resolve, ms);
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    // Do not hold the event loop open just to fail a lock later.
+    timer.unref?.();
   });
-
-  return { done, cancel: () => clearTimeout(timer) };
 }

@@ -1,5 +1,3 @@
-import { HarnessError } from './errors.js';
-
 /**
  * How deep a run tree may nest.
  *
@@ -24,20 +22,6 @@ export const MAX_DEPTH = 4;
  * respect its declared limit and still cost more than anyone intended. Cost and
  * wall-clock are the two a person actually cares about when they say "bounded".
  */
-/** Why a run tree may not spend again, as a fixed code (RunLedger.stopCode). */
-export type RunStop = 'cancelled' | 'steps' | 'cost_unenforceable' | 'cost' | 'time';
-
-/** What a model is told of a stop: harness-written, never a host's words. */
-export function runStopText(stop: RunStop): string {
-  switch (stop) {
-    case 'cancelled': return 'its run was cancelled';
-    case 'steps': return 'its run has no steps left';
-    case 'cost_unenforceable': return "its run's cost budget cannot be enforced (a cost was not reported)";
-    case 'cost': return "its run's cost budget is spent";
-    case 'time': return 'its run has no time left';
-  }
-}
-
 export class RunBudget {
   constructor(
     readonly maxSteps: number,
@@ -45,28 +29,21 @@ export class RunBudget {
     readonly maxSeconds: number | null = null,
     readonly maxOutputTokensPerCall: number | null = null,
   ) {
-    // A step cap that is not a whole, non-negative number of steps is no cap
-    // at all: NaN compares false against every count, so a run under it would
-    // never be stopped. Refused here rather than read as unlimited (G-387),
-    // and a fraction is refused as the PHP and Python ports refuse it.
-    if (typeof maxSteps !== 'number' || !Number.isSafeInteger(maxSteps) || maxSteps < 0) throw new TypeError('A step budget must be a whole, non-negative number of steps.');
+    // Zero is a limit: such a run ends before the model is asked.
+    if (!Number.isSafeInteger(maxSteps) || maxSteps < 0) throw new TypeError('A step budget must be a whole, non-negative number of steps.');
+    if (!isLimit(maxCostUsd)) throw new TypeError('A cost budget must be a finite, non-negative number of USD or null.');
+    if (!isLimit(maxSeconds)) throw new TypeError('A time budget must be a finite, non-negative number of seconds or null.');
     if (maxOutputTokensPerCall !== null && (!Number.isSafeInteger(maxOutputTokensPerCall) || maxOutputTokensPerCall < 1)) throw new TypeError('Output ceilings must be positive integers or null.');
-    // The same for cost and time (G-387 round 8): NaN compares false against
-    // every spend, and Infinity is no limit at all, so either one would read
-    // as a cap while stopping nothing.
-    if (!limit(maxCostUsd)) throw new TypeError('A cost budget must be a finite, non-negative number of USD or null.');
-    if (!limit(maxSeconds)) throw new TypeError('A time budget must be a finite, non-negative number of seconds or null.');
   }
 
   static fromConfig(config: Record<string, unknown>, defaultSteps = 8): RunBudget {
     const output = config.max_output_tokens_per_call;
     if (output !== undefined && output !== null && (typeof output !== 'number' || !Number.isSafeInteger(output) || output < 1)) throw new TypeError('Output ceilings must be positive integers or null.');
-    const steps = config.max_steps;
-    if (steps !== undefined && steps !== null && (typeof steps !== 'number' || !Number.isSafeInteger(steps) || steps < 0)) throw new TypeError('A step budget must be a whole, non-negative number of steps.');
     return new RunBudget(
-      (steps as number | null | undefined) ?? defaultSteps,
-      limitOrNull(config.max_cost_usd, 'A cost budget must be a finite, non-negative number of USD or null.'),
-      limitOrNull(config.max_seconds, 'A time budget must be a finite, non-negative number of seconds or null.'),
+      // Absent or null is the default, or no limit. Anything else has to be a limit: the constructor refuses it otherwise.
+      (config.max_steps ?? defaultSteps) as number,
+      (config.max_cost_usd ?? null) as number | null,
+      (config.max_seconds ?? null) as number | null,
       output ?? null,
     );
   }
@@ -131,28 +108,13 @@ export class RunLedger {
 
   #unmeteredRuns = 0;
 
-  /** Spend attributed to each named agent, in the SAME account as the tree total. */
-  readonly #agentCost = new Map<string, number>();
-
-  readonly #agentUnmetered = new Map<string, number>();
-
   #cancelled = false;
 
   #cancelReason: string | null = null;
 
-  /**
-   * The reason a ledger stopped by a person's cancel carries (G-285), so a
-   * cancel is never confused with a spent budget or a host's own cancel().
-   */
-  static readonly CANCELLED = 'run cancelled';
+  readonly #cancelReasons = new Set<string>();
 
-  /**
-   * Durable cancel flags this tree watches, one per run executing on it in
-   * this process (G-285). Not part of any state: each probe reads the store.
-   */
-  readonly #cancelProbes = new Map<number, () => Promise<boolean>>();
-
-  #probeSequence = 0;
+  #calls = 0;
 
   constructor(
     readonly rootRunId: string,
@@ -180,7 +142,12 @@ export class RunLedger {
   }
 
   recordSteps(steps: number): void {
-    this.#steps += Math.max(0, steps);
+    if (!Number.isSafeInteger(steps) || steps < 0) {
+      // Used up first: an error inside a tool does not end the run. The largest count a limit can have, so that it can be stored.
+      this.#steps = Number.MAX_SAFE_INTEGER;
+      throw new TypeError('A step count must be a whole, non-negative number of steps.');
+    }
+    this.#steps += steps;
   }
 
   /**
@@ -191,72 +158,17 @@ export class RunLedger {
    * budget that can never trip — enforced in the documentation, absent at
    * runtime, and indistinguishable from a tree that genuinely spent nothing.
    * Counted separately so `exhaustion()` can say the cap is UNENFORCEABLE
-   * instead of quietly failing open.
+   * instead of quietly failing open. A cost that is not a finite number from
+   * zero up says as little as none.
    */
-  recordCost(usd: number | null, agent: string | null = null): void {
-    if (usd === null) {
+  recordCost(usd: number | null): void {
+    if (typeof usd !== 'number' || !Number.isFinite(this.#costUsd + usd) || usd < 0) {
       this.#unmeteredRuns += 1;
-      if (agent !== null) this.#agentUnmetered.set(agent, (this.#agentUnmetered.get(agent) ?? 0) + 1);
 
       return;
     }
 
-    this.#costUsd += Math.max(0, usd);
-    if (agent !== null) this.#agentCost.set(agent, (this.#agentCost.get(agent) ?? 0) + Math.max(0, usd));
-  }
-
-  /**
-   * Charge what a named agent spent BEFORE an approval pause back to it, when
-   * the paused run resumes as a new tree (G-321 E). A run that pauses for a
-   * person and resumes is the same run, so its spend ceiling continues rather
-   * than starting again at nothing.
-   *
-   * The agent's account only: that spend was already reported by the run that
-   * paused, and counting it into this tree's total would report it twice.
-   */
-  carryAgentSpend(agent: string, usd: number, unmeteredRuns: number): void {
-    this.#agentCost.set(agent, (this.#agentCost.get(agent) ?? 0) + Math.max(0, usd));
-    if (unmeteredRuns > 0) this.#agentUnmetered.set(agent, (this.#agentUnmetered.get(agent) ?? 0) + unmeteredRuns);
-  }
-
-  /**
-   * What one named agent has spent in this tree.
-   *
-   * A LABEL on the tree's own account, not a second account: the same charge
-   * already counts toward `costUsd`, so an agent ceiling can only narrow what
-   * the tree may spend, never add to it.
-   */
-  agentCostUsd(agent: string): number {
-    return this.#agentCost.get(agent) ?? 0;
-  }
-
-  /** Calls by one named agent that reported no cost. */
-  agentUnmeteredRuns(agent: string): number {
-    return this.#agentUnmetered.get(agent) ?? 0;
-  }
-
-  /**
-   * Refuse the next call by `agent` when it has reached its ceiling (G-321 E).
-   *
-   * Checked BEFORE the call, like every budget here. An agent whose provider
-   * has reported no cost cannot be held to a ceiling at all, so that fails
-   * CLOSED as `budget_unpriced` rather than spending against a cap nobody can
-   * measure.
-   */
-  assertAgentCeiling(agent: string, ceilingUsd: number): void {
-    if (this.agentUnmeteredRuns(agent) > 0) {
-      throw new HarnessError(
-        'budget_unpriced',
-        `Agent [${agent}] has a spend ceiling, but its provider reported no cost, so spend against the ceiling is unknown.`,
-      );
-    }
-    const spent = this.agentCostUsd(agent);
-    if (spent >= ceilingUsd) {
-      throw new HarnessError(
-        'agent_spend_ceiling_exceeded',
-        `Agent [${agent}] reached its spend ceiling (${spent.toFixed(4)} of ${ceilingUsd.toFixed(4)} USD used in this run tree).`,
-      );
-    }
+    this.#costUsd += usd;
   }
 
   /**
@@ -270,6 +182,7 @@ export class RunLedger {
   cancel(reason = 'cancelled'): void {
     this.#cancelled = true;
     this.#cancelReason = reason;
+    this.#cancelReasons.add(reason);
   }
 
   get cancelled(): boolean {
@@ -280,43 +193,19 @@ export class RunLedger {
     return this.#cancelReason;
   }
 
-  /**
-   * Watch a run's durable cancel flag (G-285). Every check this tree makes
-   * before a step, a tool or a child reads it; once one reads true the tree
-   * is cancelled, for every run on it, and stays cancelled. Returns the
-   * unwatch, called when that run ends.
-   *
-   * @internal Registered by the runtime for each run it executes.
-   */
-  watchCancel(probe: () => Promise<boolean>): () => void {
-    const id = ++this.#probeSequence;
-    this.#cancelProbes.set(id, probe);
-
-    return () => { this.#cancelProbes.delete(id); };
+  /** A stop as a model reads it: the app's own reason for a cancel is for the app. @internal */
+  told(stop: string): string {
+    return this.#cancelReasons.has(stop) ? 'its run was cancelled' : stop;
   }
 
-  /**
-   * Whether a person cancelled this tree (G-285), reading every watched flag
-   * NOW (no cache). A budget stop, or a host's own `cancel()`, is not a
-   * person's cancel and never reads as one. Once true it latches: the ledger
-   * is cancelled with `RunLedger.CANCELLED`, so `exhaustion()` and the
-   * existing per-step gate stop the run too.
-   *
-   * Asynchronous, unlike `exhaustion()`, because the flag lives in a store:
-   * every boundary that reads `exhaustion()` or `cancelled` polls this first.
-   */
-  async cancelRequested(): Promise<boolean> {
-    if (this.#cancelled) return this.#cancelReason === RunLedger.CANCELLED;
-    for (const probe of [...this.#cancelProbes.values()]) {
-      if (await probe()) {
-        // Sticky: set by whichever check saw it first, for the whole tree.
-        if (!this.#cancelled) this.cancel(RunLedger.CANCELLED);
+  /** How many tool calls were started in this tree, approved ones too. @internal */
+  get calls(): number {
+    return this.#calls;
+  }
 
-        return this.#cancelReason === RunLedger.CANCELLED;
-      }
-    }
-
-    return false;
+  /** Recorded before the tool runs. @internal */
+  recordCall(): void {
+    this.#calls += 1;
   }
 
   remainingCost(budget: RunBudget): number | null {
@@ -327,6 +216,11 @@ export class RunLedger {
     return budget.maxSeconds === null
       ? null
       : Math.max(0, Math.trunc(budget.maxSeconds - this.elapsedSeconds()));
+  }
+
+  /** Whether the tree was cancelled or its time is over: no approved call starts from then on. @internal */
+  stopped(budget: RunBudget): boolean {
+    return this.#cancelled || (budget.maxSeconds !== null && this.elapsedSeconds() >= budget.maxSeconds);
   }
 
   /**
@@ -366,22 +260,6 @@ export class RunLedger {
 
     return null;
   }
-
-  /**
-   * The stop `exhaustion()` reports, as a fixed code chosen by the harness
-   * (G-387 round 8). `exhaustion()` returns a host's own cancel words, for
-   * the host's own API and log; anything a MODEL reads is built from this,
-   * so a cancel reason never reaches a model or a provider.
-   */
-  stopCode(budget: RunBudget): RunStop | null {
-    if (this.#cancelled) return 'cancelled';
-    if (this.#steps >= budget.maxSteps) return 'steps';
-    if (budget.maxCostUsd !== null && this.#unmeteredRuns > 0) return 'cost_unenforceable';
-    if (budget.maxCostUsd !== null && this.#costUsd >= budget.maxCostUsd) return 'cost';
-    if (budget.maxSeconds !== null && this.elapsedSeconds() >= budget.maxSeconds) return 'time';
-
-    return null;
-  }
 }
 
 /**
@@ -405,20 +283,6 @@ export class Subagent {
      * conversation instead of starting a fresh one. Defaults to the name.
      */
     readonly scopeSuffix: string | null = null,
-    /** The provider this subagent runs on, above any mode's (G-321 E). */
-    readonly provider: string | null = null,
-    /** The model this subagent runs on, above any mode's. */
-    readonly model: string | null = null,
-    /**
-     * The named agent the child runs as. Only an agent the PARENT MODE lists
-     * in its `agents`; the mode registry refuses any other.
-     */
-    readonly agent: string | null = null,
-    /**
-     * Opt in to the parent SESSION's provider/model override. Off by default:
-     * an override belongs to the session that set it.
-     */
-    readonly inheritSessionModel: boolean = false,
   ) {}
 
   /**
@@ -436,28 +300,10 @@ export class Subagent {
   }
 }
 
-/** `modeName` names the declaring mode in a refusal; it defaults to the subagent's own name. */
-export function subagentFromConfig(name: string, config: Record<string, unknown>, modeName: string = name): Subagent {
+export function subagentFromConfig(name: string, config: Record<string, unknown>): Subagent {
   const description = config.description;
   const mode = config.mode;
   const scope = config.scope;
-  const malformed = (detail: string) => new HarnessError('mode_malformed', `Harness mode [${modeName}] declares subagent [${name}] with ${detail}.`);
-  for (const key of ['provider', 'model'] as const) {
-    const value = config[key];
-    if (value !== undefined && value !== null && (typeof value !== 'string' || value === '')) {
-      throw malformed('a malformed provider/model: expected a nonempty string or null');
-    }
-  }
-  const inherit = config.inherit_session_model;
-  if (inherit !== undefined && typeof inherit !== 'boolean') {
-    throw malformed('a malformed inherit_session_model: expected a boolean');
-  }
-  // Held to the agent-id rule EXACTLY: never trimmed and never case-folded, so
-  // a near-miss is a configuration error rather than another agent's authority.
-  const agent = config.agent;
-  if (agent !== undefined && agent !== null && !isAgentId(agent)) {
-    throw malformed('a malformed agent id: agent ids are lowercase identifiers of 1-64 ASCII bytes');
-  }
 
   return new Subagent(
     name,
@@ -467,73 +313,7 @@ export function subagentFromConfig(name: string, config: Record<string, unknown>
     typeof mode === 'string' && mode !== '' ? mode : name,
     RunBudget.fromConfig(config),
     typeof scope === 'string' ? scope : null,
-    (config.provider as string | null | undefined) ?? null,
-    (config.model as string | null | undefined) ?? null,
-    (agent as string | null | undefined) ?? null,
-    inherit === true,
   );
-}
-
-/** The agent-id rule `validateAgent()` enforces, as a predicate. */
-export function isAgentId(value: unknown): value is string {
-  return typeof value === 'string' && /^[a-z][a-z0-9_-]{0,63}$/.exec(value)?.[0] === value;
-}
-
-/** A provider and a model, either of which may be unset. */
-export interface ModelChoice {
-  provider: string | null;
-  model: string | null;
-}
-
-/**
- * What a SUBAGENT's child run resolves its provider and model from, besides its
- * own mode and agent (G-321 E). Built by `SubagentRunner`; per field:
- *
- *   session (only when the subagent asked to inherit it)
- *   > declared (the subagent declaration)
- *   > the child's own mode
- *   > parentMode (only when the child runs in the parent's agent)
- *   > the child agent's default > global.
- *
- * The child session's own override slot is not consulted: the runner owns that
- * address, and copying the parent's override into it is exactly the drift this
- * replaced.
- */
-export interface ModelBinding {
-  session: ModelChoice;
-  declared: ModelChoice;
-  parentMode: ModelChoice;
-}
-
-/** Which binding a turn runs on, and whether it is saved; see {@link bindingRoute}. */
-export interface BindingRoute {
-  binding: 'runner' | 'saved' | 'refused' | 'host' | 'root';
-  save: boolean;
-}
-
-/**
- * Which binding a turn runs on, and whether it is saved with the session. The
- * one rule every language's runtime asks (the reference's
- * ChildBinding::route), pinned by the harness-plans corpus.
- *
- * - `runner`: the subagent runner's own context starts the child; its binding
- *   is used and saved with the child's session.
- * - `saved`: any other turn on a session with a saved binding uses it. A
- *   binding on a context the host supplied never replaces it.
- * - `refused`: a session the runner started as a child (`linked`) with no
- *   saved binding is refused (`child_binding_missing`) before any request.
- * - `host`: a host context's binding on a session that was never a child is
- *   used for that turn only; it is never saved.
- * - `root`: otherwise the root rules.
- *
- * @param context none, metadata, runner or host, as RunTrees.contextKind()
- * @throws RangeError for an unknown context kind
- */
-export function bindingRoute(context: string, suppliedBinding: boolean, savedBinding: boolean, linked: boolean): BindingRoute {
-  if (!['none', 'metadata', 'runner', 'host'].includes(context)) throw new RangeError('Unknown run context kind.');
-  if (context === 'runner' && suppliedBinding) return { binding: 'runner', save: true };
-
-  return { binding: savedBinding ? 'saved' : (linked ? 'refused' : (suppliedBinding ? 'host' : 'root')), save: false };
 }
 
 /**
@@ -574,8 +354,6 @@ export class RunContext {
     readonly parentRunId: string | null = null,
     readonly depth: number = 0,
     metadata: RunMetadata = {},
-    /** Set for a subagent's child run; see `ModelBinding`. Null resolves like a root run. */
-    readonly binding: ModelBinding | null = null,
   ) {
     // Runtime guards: these arrive from an app's request handling, and an
     // annotation stops nothing that came out of a JSON body.
@@ -608,27 +386,17 @@ export class RunContext {
 
   /** The same run, serving an ACP turn. */
   withTurn(turnId: string | null): RunContext {
-    return new RunContext(this.ledger, this.budget, this.parentRunId, this.depth, { turnId, actor: this.actor, metadataOnly: this.metadataOnly }, this.binding);
+    return new RunContext(this.ledger, this.budget, this.parentRunId, this.depth, { turnId, actor: this.actor, metadataOnly: this.metadataOnly });
   }
 
   /** The same run, acting for an actor the application has authorized. */
   withActor(actor: string | null): RunContext {
-    return new RunContext(this.ledger, this.budget, this.parentRunId, this.depth, { turnId: this.turnId, actor, metadataOnly: this.metadataOnly }, this.binding);
+    return new RunContext(this.ledger, this.budget, this.parentRunId, this.depth, { turnId: this.turnId, actor, metadataOnly: this.metadataOnly });
   }
 
   /** The same run tree under a different budget, keeping its metadata. */
   withBudget(budget: RunBudget): RunContext {
-    return new RunContext(this.ledger, budget, this.parentRunId, this.depth, { turnId: this.turnId, actor: this.actor, metadataOnly: this.metadataOnly }, this.binding);
-  }
-
-  /** The same run under another model binding, keeping its tree, budget and metadata. */
-  withBinding(binding: ModelBinding | null): RunContext {
-    return new RunContext(this.ledger, this.budget, this.parentRunId, this.depth, { turnId: this.turnId, actor: this.actor, metadataOnly: this.metadataOnly }, binding);
-  }
-
-  /** The same run at another nesting depth, keeping its tree, budget, metadata and binding. */
-  atDepth(depth: number): RunContext {
-    return new RunContext(this.ledger, this.budget, this.parentRunId, depth, { turnId: this.turnId, actor: this.actor, metadataOnly: this.metadataOnly }, this.binding);
+    return new RunContext(this.ledger, budget, this.parentRunId, this.depth, { turnId: this.turnId, actor: this.actor, metadataOnly: this.metadataOnly });
   }
 
   get rootRunId(): string {
@@ -646,14 +414,13 @@ export class RunContext {
    * ledger would let every node report itself inside budget while the tree
    * spent without limit.
    */
-  forChild(subagent: Subagent, parentRunId: string, binding: ModelBinding | null = null): RunContext {
+  forChild(subagent: Subagent, parentRunId: string): RunContext {
     return new RunContext(
       this.ledger,
       subagent.budget.nestedWithin(this.budget, this.ledger),
       parentRunId,
       this.depth + 1,
       { turnId: this.turnId, actor: this.actor },
-      binding,
     );
   }
 
@@ -669,15 +436,7 @@ function lesser(a: number | null, b: number | null): number | null {
   return Math.min(a, b);
 }
 
-/** A cost or time limit: null (none), or a finite, non-negative number. */
-function limit(value: unknown): boolean {
+/** A cost or time limit: none (null), or a finite number from zero up. */
+function isLimit(value: unknown): boolean {
   return value === null || (typeof value === 'number' && Number.isFinite(value) && value >= 0);
-}
-
-/** A configured cost or time limit: absent or null is none; anything else must be a limit. */
-function limitOrNull(value: unknown, refusal: string): number | null {
-  if (value === undefined || value === null) return null;
-  if (!limit(value)) throw new TypeError(refusal);
-
-  return value as number;
 }

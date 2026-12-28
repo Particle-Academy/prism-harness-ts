@@ -11,7 +11,7 @@ import {
   type LlmResponse,
   type Session,
 } from '../src/index.js';
-import { ARGUMENTS_AS_SENT, toolResultRow } from '../src/thread-rows.js';
+import { ARGUMENTS_AS_SENT, toolResultRow, requestView } from '../src/thread-rows.js';
 
 // G-408: one rule decides which rows are tool-call steps, for every reader:
 // an assistant row with at least one tool call that is an object. A row whose
@@ -22,6 +22,7 @@ import { ARGUMENTS_AS_SENT, toolResultRow } from '../src/thread-rows.js';
 // outcome. Offline; every store is in memory.
 
 const REPLACED = 'Tool call was not run because a later step replaced it';
+const MAY_HAVE_RUN = 'Tool call was interrupted, it may have run';
 
 const network = vi.fn(() => { throw new Error('A test tried to use the network.'); });
 beforeEach(() => { vi.stubGlobal('fetch', network); });
@@ -41,16 +42,15 @@ interface Rig {
 
 /** A run whose one step is spent when it parks: a resume makes no model call. */
 function spent(): Rig {
+  const harness = new PrismHarness({
+    drivers: { memory: () => new MemorySessionStore(), durable: () => new DurableMemory() },
+    stores: { ephemeral: 'memory', durable: 'durable' },
+  });
   const ran: number[] = [];
   const agent = new AgentRuntime({
     modes: new ModeRegistry({ default: 'guarded', modes: { guarded: { system_prompt: 'Careful.', tools: ['echo', 'free'], max_steps: 1, requires_approval: ['echo'] } } }),
     tools: new ToolRegistry().register({ name: 'echo', handle: (args: JsonObject) => { ran.push(Number(args.n)); return `ran:${String(args.n)}`; } }).register({ name: 'free', handle: (args: JsonObject) => { ran.push(Number(args.n)); return 'free'; } }),
     client: async (): Promise<LlmResponse> => ({ text: 'done', finishReason: 'stop' }),
-  });
-  const harness = new PrismHarness({
-    drivers: { memory: () => new MemorySessionStore(), durable: () => new DurableMemory() },
-    stores: { ephemeral: 'memory', durable: 'durable' },
-    runtime: agent,
   });
   return { session: harness.for({ type: 'User', id: 1 }).session('non-object'), agent, ran };
 }
@@ -78,10 +78,17 @@ async function outcomes(session: Session): Promise<string[]> {
     .flatMap((row) => row.tool_results as JsonObject[]).filter((entry) => (entry.args as JsonObject).n === 1).map((entry) => String(entry.result));
 }
 
+/** What a request made now tells the model of the calls of the first step. */
+async function read(session: Session): Promise<string[]> {
+  const view = requestView(await session.thread().messages(), (name) => name === 'echo');
+  const at = view.findIndex((row) => row.type === 'assistant' && Array.isArray(row.tool_calls) && row.tool_calls.some((call) => typeof call === 'object' && call !== null && !Array.isArray(call)));
+  return (view[at + 1]!.tool_results as JsonObject[]).map((entry) => String(entry.result));
+}
+
 describe('G-408: an assistant row whose tool_calls hold no objects is not a tool-call step', () => {
   for (const [label, junk] of JUNK) {
     for (const requests of [true, false]) {
-      it(`after the approval, the host records a copy of the parked step whose tool_calls are ${label}${requests ? ', keeping its approval requests' : ', with no requests'}: the approved call runs at most once, has exactly one outcome, and later resumes answer nothing again`, async () => {
+      it(`after the approval, the host records a copy of the parked step whose tool_calls are ${label}${requests ? ', keeping its approval requests' : ', with no requests'}: the approved call does not run, the model reads that it may have run, and later resumes answer nothing`, async () => {
         const r = spent();
         await r.session.thread().record([{ type: 'user', content: 'go' }, parkedStep], 'run_x');
         await recordApproval(r.session, 'apr_s', true);
@@ -98,10 +105,9 @@ describe('G-408: an assistant row whose tool_calls hold no objects is not a tool
         for (let i = 0; i < 2; i += 1) await r.agent.send(r.session, '').catch(() => undefined);
 
         expect(r.ran.length).toBeLessThanOrEqual(1);
-        const got = await outcomes(r.session);
-        expect(got).toHaveLength(1);
-        // The host's assistant row replaced the parked step before it ran.
-        expect(got).toEqual([REPLACED]);
+        // The host's assistant row replaced the parked step, which the host recorded too: nothing is stored for its call.
+        expect(await outcomes(r.session)).toEqual([]);
+        expect(await read(r.session)).toEqual([MAY_HAVE_RUN]);
         expect(r.ran).toEqual([]);
         expect(await resultRows()).toBe(rows);
       });
@@ -122,7 +128,9 @@ describe('G-408: an assistant row whose tool_calls hold no objects is not a tool
     for (let i = 0; i < 3; i += 1) await r.agent.send(r.session, '').catch(() => undefined);
 
     expect(r.ran).toEqual([]);
-    expect(await outcomes(r.session)).toEqual([REPLACED]);
+    // Neither the step nor the approval written to the thread shows whether the call ran before: nothing is stored for it.
+    expect(await outcomes(r.session)).toEqual([]);
+    expect(await read(r.session)).toEqual([MAY_HAVE_RUN]);
   });
 
   it('a parked step whose tool_calls mix an object call with non-objects is a step: its object call is decided, once', async () => {

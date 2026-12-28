@@ -3,9 +3,7 @@ import { isJsonObject } from './json.js';
 import { HarnessError } from './errors.js';
 import type { Durability, SessionStore } from './stores/session-store.js';
 import { isDurable } from './stores/session-store.js';
-import { writeAsRun, type RunWriteFence } from './lease-write.js';
 import type { RunBudget, RunLedger } from './subagents.js';
-import { runStopText } from './subagents.js';
 import {
   DEFAULT_LEASE_SECONDS,
   isTerminalState,
@@ -258,22 +256,6 @@ export class StoreTaskSource implements AgentTaskSource {
    * see `assertOutcome`, and the ordering note there.
    */
   async release(task: AgentTask, worker: string, outcome: TaskOutcome): Promise<void> {
-    await this.#release(task, worker, outcome, null);
-  }
-
-  /**
-   * release(), made by a run as its own write (the model's task tool): it
-   * lands only while that run still holds its session lease (`fence`); a run
-   * that lost it writes nothing and is refused session_lock_lost. A host's
-   * release() is never fenced.
-   *
-   * @internal Called by agentCompletionTool.
-   */
-  async releaseAsRun(task: AgentTask, worker: string, outcome: TaskOutcome, fence: RunWriteFence | null): Promise<void> {
-    await this.#release(task, worker, outcome, fence);
-  }
-
-  async #release(task: AgentTask, worker: string, outcome: TaskOutcome, fence: RunWriteFence | null): Promise<void> {
     const recorded = assertOutcome(outcome);
 
     assertIdentifier(worker, 'worker id');
@@ -292,7 +274,7 @@ export class StoreTaskSource implements AgentTaskSource {
       const refusal = refuseUnheld(raw, worker, now);
 
       if (refusal !== null) {
-        if (changed) await this.#write(records, stored.nextId, fence);
+        if (changed) await this.#write(records, stored.nextId);
 
         throw refusal;
       }
@@ -302,7 +284,7 @@ export class StoreTaskSource implements AgentTaskSource {
       // different things depending on the state it sits beside.
       records[index] = makeRecord(raw.id, raw.instruction, recorded, null, null);
 
-      await this.#write(records, stored.nextId, fence);
+      await this.#write(records, stored.nextId);
     });
   }
 
@@ -404,15 +386,13 @@ export class StoreTaskSource implements AgentTaskSource {
       // no longer do anything with. `exhaustion()` is the existing stop
       // condition and returns the REASON, so nothing new is invented and the
       // four causes stay distinguishable.
-      // The CODE, never exhaustion()'s text: that carries a host's own cancel
-      // words, and this refusal reaches the model as a tool's failure.
-      const exhausted = ledger.stopCode(budget);
+      const exhausted = ledger.exhaustion(budget);
 
       if (exhausted !== null) {
         if (changed) await this.#write(records, stored.nextId);
 
         throw HarnessError.runNotPermitted(
-          `The lease held by [${worker}] on the task [${raw.id}] cannot be extended: ${runStopText(exhausted)}. ` +
+          `The lease held by [${worker}] on the task [${raw.id}] cannot be extended: ${ledger.told(exhausted)}. ` +
             'The run is the bound on how long a worker may hold a task, and extending past it would ' +
             'be a second timeout wearing the first one\'s name.',
         );
@@ -457,13 +437,13 @@ export class StoreTaskSource implements AgentTaskSource {
     return { records, nextId };
   }
 
-  async #write(records: readonly AgentTaskRecord[], nextId: number, fence: RunWriteFence | null = null): Promise<void> {
+  async #write(records: readonly AgentTaskRecord[], nextId: number): Promise<void> {
     const payload: JsonObject = {
       tasks: records.map((record) => ({ ...record })) as unknown as JsonValue[],
       next_id: nextId,
     };
 
-    await writeAsRun(this.#store, this.#key, payload, fence);
+    await this.#store.put(this.#key, payload);
   }
 }
 

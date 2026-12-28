@@ -217,10 +217,7 @@ describe('SubagentRunner', () => {
     );
 
     expect(result.outcome).toBe('failed');
-    // Framed with the failure's class only (G-387): the provider's own words
-    // never reach the parent's model.
-    expect(result.toToolResult()).toContain('it failed (Error)');
-    expect(result.toToolResult()).not.toContain('provider is down');
+    expect(result.toToolResult()).toBe('The [researcher] subagent failed before it made a call.');
   });
 
   it('draws the child budget from what the TREE has left', async () => {

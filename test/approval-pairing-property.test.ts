@@ -15,8 +15,10 @@ import {
   type RunStep,
   type Session,
 } from '../src/index.js';
-import { ARGUMENTS_AS_SENT, assistantRow, pendingApprovalIds, replayView, threadView, toolResultEntry, toolResultRow } from '../src/thread-rows.js';
-import { argsDigest, canonicalJson } from '../src/tool-policy.js';
+import { ARGUMENTS_AS_SENT, threadView, toolResultEntry, toolResultRow } from '../src/thread-rows.js';
+
+/** The outcome a call gets when it may have run and is never run again (G-410, G-412): the oracle's own copy. */
+const INTERRUPTED_RESULT = 'Tool call was interrupted, it may have run';
 
 // G-392 QC: property tests for the approval pairing invariants.
 //
@@ -42,13 +44,11 @@ import { argsDigest, canonicalJson } from '../src/tool-policy.js';
 
 const REPEATED = 'Tool call was not run because another call in this step has the same id';
 const NO_RESPONSE = 'No approval response provided';
-// The replaced-step denial: the PHP reference's text, as every main writes it
-// (harness-approval-pairing apr-0016..0019).
 const REPLACED = 'Tool call was not run because a later step replaced it';
 const DENIED = 'User denied tool execution';
 
 /** The fixed-seed set normal CI runs; the coverage check below is asserted on exactly these seeds. */
-const DEFAULT_EXAMPLES = 500;
+const DEFAULT_EXAMPLES = 1000;
 const FIXED_BASE_SEED = 0x6392;
 const EXAMPLES = envInteger('PRISM_PROPERTY_EXAMPLES', 1, Number.MAX_SAFE_INTEGER, DEFAULT_EXAMPLES)!;
 const BASE_SEED = envInteger('PRISM_PROPERTY_BASE_SEED', 0, Number.MAX_SAFE_INTEGER, FIXED_BASE_SEED)!;
@@ -145,6 +145,13 @@ interface Request {
    * id (G-397). A request that repeats another's id records no decision.
    */
   approval?: number;
+  /** One of its approvals was written straight to the thread, without the harness's mark (set from what a run recorded). */
+  older?: boolean;
+  /**
+   * G-401: a SECOND decision for the same approval, in the same batch or
+   * recorded after it. The first decision stands; the second records nothing.
+   */
+  second?: { verdict: 'approve' | 'deny'; reason: string | null; same: boolean; thread: boolean };
 }
 
 /** A later tool-call step another writer recorded after the park (G-397). */
@@ -189,93 +196,77 @@ interface Case {
   /** A later tool-call step after the park: it is the step decided, and the parked one is replaced. */
   later: LaterStep | null;
   /**
-   * Round 15 (TS run18 F3): the index of a call appended as an IDENTICAL
-   * duplicate of an earlier one (same id, tool and arguments: the same
-   * token), or null. From a generator of its own (seed ^ 0x15150).
+   * G-397: stored arguments in the form another writer may keep them: true
+   * for a call whose arguments are stored as a JSON string (as the PHP
+   * reference stores them), by call position. Stored rows only: the parked
+   * step of a stored case, and a later step.
    */
-  dup: number | null;
+  stringArgs: { parked: boolean[]; later: boolean[] };
   /**
-   * G-408 and its 0.11.x #92 follow-up: right before the first resume the
-   * host records an assistant row whose tool_calls are NOT a list of objects
-   * (a string, a number, null, a list of strings, a JSON string), or a step
-   * holding a NEW call (a list MIXING non-objects with it, token 901, or a
-   * valid COPY, token 902) that keeps the parked step's OLD approval
-   * requests. None of their requests is theirs (an approval belongs to the
-   * step that first asked for it): the new call is never run on them. From
-   * a generator of its own (seed ^ 0x408408).
+   * G-397: an earlier answered step before the parked one, reusing its call
+   * ids: each call names a parked call whose id it reuses, with that call's
+   * own arguments (`same`) or other ones. Its calls ran; its results are not
+   * outcomes of the parked step.
    */
-  junk: { kind: JunkKind; requests: boolean; raw?: boolean } | null;
+  history: { call: number; same: boolean; string: boolean }[] | null;
   /**
-   * Round 16 (BRIEF-R16 item 8): the inserted host row carries the parked
-   * step's OWN run id (a caller-passed run id is always outside), from a
-   * generator of its own (seed ^ 0x16016). The junk row's `raw` writes it
-   * straight into storage, as an import or a sync would (no binding, no
-   * reader), from the same generator.
+   * G-397: indices of prior results (stored cases) recorded with arguments
+   * that differ from their call's own (lossy: none), as a store that redacts
+   * arguments would keep them. They still answer their own call.
    */
-  forgedRunId?: boolean;
+  lossy: number[];
   /**
-   * Round 17 (BRIEF-R17 item 1): while the FIRST approved call runs, the host
-   * records a user row or an assistant text row on the session (a person's
-   * message, a progress note), from a generator of its own (seed ^ 0x17017).
-   * It supersedes the step: the running call keeps its real result, and
-   * every other gated call with no outcome gets the replaced denial.
+   * G-408: after every decision, the host records an assistant row whose
+   * tool_calls hold no objects (a string, a number, null, strings, or a
+   * string that is not an array), keeping or dropping the requests; or a
+   * MIXED array, whose one object (an ungated call) makes it a tool-call step.
    */
-  during?: 'user' | 'text';
+  junk: { kind: 'string' | 'number' | 'null' | 'strings' | 'scalar' | 'mixed'; requests: boolean } | null;
+  /**
+   * G-408, order B: right after the park, BEFORE the person decides, the host
+   * records a copy of the parked step that keeps its approval requests but
+   * holds a NEW call with the same id and other arguments, alone or with
+   * non-objects, or beside a copy of the old call. Then the person decides
+   * the request they were shown. Not combined with a later step, an
+   * inserted row or a junk row: each is its own shape.
+   */
+  copy: { kind: CopyKind } | null;
 }
 
-type JunkKind = 'string' | 'number' | 'null' | 'strings' | 'scalar' | 'mixed' | 'copy' | 'both';
-const JUNK_KINDS: readonly JunkKind[] = ['string', 'number', 'null', 'strings', 'scalar', 'mixed', 'copy', 'both'];
+type CopyKind = 'newOnly' | 'stringThenNew' | 'nullThenNew' | 'newThenJunk' | 'oldAndNewSameId';
+const COPY_KINDS: readonly CopyKind[] = ['newOnly', 'stringThenNew', 'nullThenNew', 'newThenJunk', 'oldAndNewSameId'];
 
-/** The parked step's first gated call: the one a `both` copy holds again beside its altered twin. */
-function firstGated(c: Case): Call {
-  return c.calls.find((call) => call.tool === 'echo')!;
+/** The copy's tool_calls: the new call (same id as `target`, arguments n 950), shaped by `kind`. */
+function copyCalls(kind: CopyKind, target: Call): JsonValue[] {
+  const call = (n: number): JsonObject => ({ id: target.id, name: 'echo', arguments: { n }, result_id: null, reasoning_id: null, reasoning_summary: null });
+  switch (kind) {
+    case 'newOnly': return [call(950)];
+    case 'stringThenNew': return ['x', call(950)];
+    case 'nullThenNew': return [null, call(950)];
+    case 'newThenJunk': return [call(950), 'x', null];
+    case 'oldAndNewSameId': return [call(target.token), call(950)];
+  }
 }
 
-/**
- * Whether the junk `both` row's first call is a COPY (G-418, r18-READY 1(a),
- * fourth edition): the parked step's first gated call under a non-empty id,
- * AND the row shows it is a copy: it re-carries an approval id the parked
- * step asked (the junk keeps the old requests), or that call is still OPEN
- * (no result before the junk row: only a forged result naming one of the
- * calls with its key can answer it; a replaced denial answers nothing).
- */
-function junkBothIsCopy(c: Case): boolean {
-  // G-472 F2 (sixth edition): the junk row's first call has the parked step's
-  // call id, tool and arguments, so it is a copy whether that call is open or
-  // answered; only an EMPTY id is never a copy.
-  return firstGated(c).id !== '';
-}
-
-/** The junk row's tool_calls (see Case.junk); `both`: the parked step's first gated call AND an altered twin (token 903). */
-function junkCalls(kind: JunkKind, id: string, gated?: Call): JsonValue {
-  const call = (n: number): JsonObject => ({ id, name: 'echo', arguments: { n }, result_id: null, reasoning_id: null, reasoning_summary: null });
+/** An assistant row's tool_calls in the junk shape: never an object, except one ungated call in a mixed array. */
+function junkCalls(kind: NonNullable<Case['junk']>['kind'], id: string): JsonValue {
   switch (kind) {
     case 'string': return ['x'];
     case 'number': return [7];
     case 'null': return [null];
-    case 'strings': return [[id, 'echo'], JSON.stringify({ id, name: 'echo', arguments: { n: 901 } })];
-    case 'scalar': return JSON.stringify([{ id, name: 'echo', arguments: { n: 901 } }]);
-    case 'mixed': return ['x', call(901), null, 3];
-    case 'copy': return [call(902)];
-    case 'both': return [{ ...call(gated!.token), id: gated!.id }, { ...call(903), id: gated!.id }];
+    case 'strings': return [[id, 'echo'], JSON.stringify({ id, name: 'echo', arguments: {} })];
+    case 'scalar': return JSON.stringify({ id });
+    case 'mixed': return ['x', { id, name: 'free', arguments: { n: 901 }, result_id: null, reasoning_id: null, reasoning_summary: null }, null, 3];
   }
 }
 
-/** A tool-call step by the one rule (G-408, #92): an assistant row whose tool_calls are an array holding at least one object. */
+/** Whether a stored row is a tool-call step: an assistant row with at least one tool call that is an object. */
 function isStepRow(row: JsonObject): boolean {
-  return row.type === 'assistant' && Array.isArray(row.tool_calls) && row.tool_calls.some(isCall);
+  return row.type === 'assistant' && Array.isArray(row.tool_calls) && row.tool_calls.some((call) => typeof call === 'object' && call !== null && !Array.isArray(call));
 }
 
-/** One call of a step: an object entry of its tool_calls (the others are no call). */
-function isCall(call: unknown): call is JsonObject {
-  return typeof call === 'object' && call !== null && !Array.isArray(call);
-}
-
-/** The fixed regression seeds keep the exact case they were found with: no duplicate, no junk row. */
-const REGRESSION_SEEDS = new Set([2034523272, 232174035, 2060958372, 2483776628]);
-
-type InsertKind = 'assistant_text' | 'assistant_call' | 'user' | 'new_message' | 'system' | 'tool_empty' | 'tool_result';
-const INSERT_KINDS: readonly InsertKind[] = ['assistant_text', 'assistant_call', 'user', 'new_message', 'system', 'tool_empty', 'tool_result'];
+type InsertKind = 'assistant_text' | 'assistant_call' | 'user' | 'system' | 'tool_empty' | 'tool_result';
+const INSERT_KINDS: readonly InsertKind[] = ['assistant_text', 'assistant_call', 'user', 'system', 'tool_empty', 'tool_result'];
 
 interface Insert {
   kind: InsertKind;
@@ -283,19 +274,12 @@ interface Insert {
   /** assistant_call: the step call whose id the inserted (ungated) call reuses; tool_result: the gated call the forged result names. */
   call: number;
   /**
-   * With a later step (NO-BLIND-SPOT): `earlier` is recorded between the
-   * park and the later step, and its call indexes the parked step's calls;
-   * `later` is recorded after the later step, and indexes the later step's.
+   * With a later step: whose segment the row is recorded in, the parked
+   * step's (before the later step) or the later step's (after it).
    */
-  segment?: 'earlier' | 'later';
-  /**
-   * SEGMENT OWNERSHIP (round 13b): a forged result in the LATER segment that
-   * names an EARLIER step's gated call (`call` indexes the parked step's
-   * calls), with that call's id, tool and EXACT arguments. It is lossy for
-   * any later call sharing the id: it answers the first such open call of
-   * its own segment's step, or nothing, and never the earlier call.
-   */
-  cross?: boolean;
+  segment: 'earlier' | 'later';
+  /** Which step `call` indexes: always one that exists when the row is recorded. */
+  step: 'earlier' | 'later';
 }
 
 /**
@@ -304,103 +288,35 @@ interface Insert {
  * assistant text row or a user row recorded outside that run. system and
  * tool rows never do.
  */
-const SUPERSEDES: readonly InsertKind[] = ['assistant_text', 'assistant_call', 'user', 'new_message'];
+const SUPERSEDES: readonly InsertKind[] = ['assistant_text', 'assistant_call', 'user'];
 
 /** The G-397 row, from a generator of its own (the seed's other draws are unchanged). */
-function insertion(seed: number, calls: Call[], prior: number[], failOnce: boolean): Insert | null {
+function insertion(seed: number, calls: Call[], prior: number[], later: LaterStep | null): Insert | null {
   const rng = new Rng((seed ^ 0x397397) >>> 0);
-  if (!rng.chance(0.6)) return null;
-  let kind = rng.pick<InsertKind>(['assistant_text', 'assistant_call', 'user', 'new_message', 'system', 'system', 'tool_empty', 'tool_result']);
-  // A new message calls the model: never before a resume scripted to fail.
-  if (kind === 'new_message' && failOnce) kind = 'user';
-  // A forged result names a gated call that has none yet.
-  const open = calls.flatMap((call, index) => (call.tool === 'echo' && !prior.includes(index) ? [index] : []));
-  if (kind === 'tool_result' && open.length === 0) kind = 'system';
+  // A case with a later step usually gets a row too, so every combination is reached.
+  if (!rng.chance(later === null ? 0.6 : 0.85)) return null;
+  let kind = rng.pick<InsertKind>(['assistant_text', 'assistant_call', 'user', 'system', 'system', 'tool_empty', 'tool_result']);
   const when = rng.chance(0.5) ? 'before_decision' : 'after_decision';
-  return { kind, when, call: kind === 'tool_result' ? rng.pick(open) : rng.int(0, calls.length - 1) };
-}
-
-/**
- * NO-BLIND-SPOT: a row inserted with a LATER step, in the earlier segment
- * (between the park and the later step) or the later one (after it), from a
- * generator of its own (seed ^ 0x397398). A forged result names an open
- * gated call of its own segment's step.
- */
-function laterInsertion(seed: number, calls: Call[], later: LaterStep, failOnce: boolean): Insert | null {
-  const rng = new Rng((seed ^ 0x397398) >>> 0);
-  if (!rng.chance(0.85)) return null;
-  let kind = rng.pick<InsertKind>(['assistant_text', 'assistant_call', 'user', 'new_message', 'system', 'tool_empty', 'tool_result', 'tool_result']);
-  if (kind === 'new_message' && failOnce) kind = 'user';
-  const segment = rng.chance(0.5) ? 'earlier' : 'later';
-  const own = segment === 'earlier' ? calls : later.calls;
-  const gated = own.flatMap((call, index) => (call.tool === 'echo' ? [index] : []));
-  const when = segment === 'earlier' ? 'before_decision' : rng.chance(0.5) ? 'before_decision' : 'after_decision';
-  const insert: Insert = { kind, when, segment, call: kind === 'tool_result' ? rng.pick(gated) : rng.int(0, own.length - 1) };
-  // SEGMENT OWNERSHIP (round 13b), from a generator of its own (seed ^
-  // 0x13b13b): some later steps get, instead, a forged result in the LATER
-  // segment that names an EARLIER gated call with its exact arguments,
-  // half the time one whose id a later gated call shares.
-  const crossRng = new Rng((seed ^ 0x13b13b) >>> 0);
-  if (crossRng.chance(0.35)) {
-    const earlier = calls.flatMap((call, index) => (call.tool === 'echo' ? [index] : []));
-    const shared = earlier.filter((index) => later.calls.some((call) => call.tool === 'echo' && call.id === calls[index]!.id));
-    const pool = shared.length > 0 && crossRng.chance(0.5) ? shared : earlier;
-    return { kind: 'tool_result', when: crossRng.chance(0.5) ? 'before_decision' : 'after_decision', segment: 'later', cross: true, call: crossRng.pick(pool) };
-  }
-  return insert;
-}
-
-/** Record the inserted row as a host would, or send a new message through the harness. */
-async function insertRow(r: Rig, c: Case): Promise<void> {
-  if (c.insert!.kind === 'new_message') await r.agent.send(r.session, 'Something else.');
-  else await r.session.thread().record([insertedRow(c)], c.forgedRunId === true ? await parkedRunId(r) : null);
-}
-
-/** The run id the parked step was recorded under (the first tool-call step). */
-async function parkedRunId(r: Rig): Promise<string | null> {
-  return (await r.session.thread().messages()).find((entry) => isStepRow(entry.message))?.runId ?? null;
-}
-
-/** Append `message` straight into the thread's storage, as an import or a sync would. */
-async function rawRecord(r: Rig, message: JsonObject): Promise<void> {
-  const thread = r.session.thread() as unknown as { store: MemorySessionStore; key: string };
-  const stored = (await thread.store.get(thread.key)) ?? {};
-  const existing = Array.isArray(stored.messages) ? stored.messages as JsonObject[] : [];
-  await thread.store.put(thread.key, { ...stored, messages: [...existing, { position: existing.length + 1, message, run_id: null, recorded_at: '' }] });
-}
-
-/** The step whose calls an inserted row names: the later step's, for one recorded after it. */
-function insertCalls(c: Case): Call[] {
-  return c.insert?.segment === 'later' && c.insert.cross !== true ? c.later!.calls : c.calls;
-}
-
-/**
- * The call a forged result is the outcome of, by SEGMENT OWNERSHIP: a call
- * of the step whose segment it sits in, matched by exact arguments, then id
- * and tool, then id, among that step's calls with no result yet. Null for no
- * forged result, or one that answers nothing.
- */
-function forgedTarget(c: Case): { step: 'earlier' | 'later'; index: number; text: string } | null {
-  const insert = c.insert;
-  if (insert?.kind !== 'tool_result') return null;
-  const named = insertCalls(c)[insert.call]!;
-  const text = `forged:${named.token}`;
-  if (insert.cross !== true) return { step: insert.segment === 'later' ? 'later' : 'earlier', index: insert.call, text };
-  // Exact arguments never match a later call (the tokens differ); the first
-  // later call with the id and tool (its ungated calls already have results).
-  const index = c.later!.calls.findIndex((call) => call.id === named.id && call.tool === named.tool);
-  return index === -1 ? null : { step: 'later', index, text };
+  // With a later step: the row goes in either step's segment, and names a call
+  // of a step that exists by then (draws made only here, so a case with no
+  // later step is drawn exactly as prism-ts main draws it).
+  const segment = later !== null && rng.chance(0.5) ? 'later' : 'earlier';
+  const step = segment === 'later' && rng.chance(0.5) ? 'later' : 'earlier';
+  const target = step === 'later' ? later!.calls : calls;
+  // A forged result names a gated call that has none yet.
+  const open = target.flatMap((call, index) => (call.tool === 'echo' && (step === 'later' || !prior.includes(index)) ? [index] : []));
+  if (kind === 'tool_result' && open.length === 0) kind = 'system';
+  return { kind, when, segment, step, call: kind === 'tool_result' ? rng.pick(open) : rng.int(0, target.length - 1) };
 }
 
 type ProviderCopy = 'openai' | 'anthropic' | 'fallback';
 
 /**
- * G-415 (carried from 0.11.x #103/#105/#106/#107): the provider-native
- * content an inserted assistant row carries, copied from another step, from a
- * stream of its own (the seed's other draws are unchanged): OpenAI
- * output_items, Anthropic content_blocks, or Anthropic blocks after a
- * 'fallback' block. Its tool item and text are never the row's own, so it is
- * never the row's content to send.
+ * G-415: the provider-native content an inserted assistant row carries,
+ * copied from another step, from a stream of its own (the seed's other draws
+ * are unchanged): OpenAI output_items, Anthropic content_blocks, or Anthropic
+ * blocks after a 'fallback' block. Its tool item and text are never the row's
+ * own, so it is never the row's content to send.
  */
 function providerCopy(c: Case): ProviderCopy | null {
   if (c.insert?.kind !== 'assistant_text' && c.insert?.kind !== 'assistant_call') return null;
@@ -420,27 +336,16 @@ function copiedContent(copy: ProviderCopy | null): JsonObject {
 /** The row G-397 inserts. Its own call's token (900) is never a step call's. */
 function insertedRow(c: Case): JsonObject {
   const insert = c.insert!;
-  const call = insertCalls(c)[insert.call]!;
-  const copy = providerCopy(c);
-  const copied = copy === null ? {} : { additional_content: copiedContent(copy) };
+  const call = (insert.step === 'later' ? c.later!.calls : c.calls)[insert.call]!;
+  const copied = copiedContent(providerCopy(c));
   switch (insert.kind) {
-    case 'assistant_text': return { type: 'assistant', content: 'A note.', tool_calls: [], tool_approval_requests: [], ...copied };
-    case 'assistant_call': return { type: 'assistant', content: '', tool_calls: [{ id: call.id, name: 'free', arguments: { n: 900 }, ...(copy === null ? {} : { reasoning_id: 'rs_copied', reasoning_summary: [{ type: 'summary_text', text: 'copied' }] }) }], tool_approval_requests: [], ...copied };
-    case 'user': case 'new_message': return { type: 'user', content: 'Something else.' };
+    case 'assistant_text': return { type: 'assistant', content: 'A note.', tool_calls: [], tool_approval_requests: [], ...(providerCopy(c) === null ? {} : { additional_content: copied }) };
+    case 'assistant_call': return { type: 'assistant', content: '', tool_calls: [{ id: call.id, name: 'free', arguments: { n: 900 }, ...(providerCopy(c) === null ? {} : { reasoning_id: 'rs_copied', reasoning_summary: [{ type: 'summary_text', text: 'copied' }] }) }], tool_approval_requests: [], ...(providerCopy(c) === null ? {} : { additional_content: copied }) };
+    case 'user': return { type: 'user', content: 'Something else.' };
     case 'system': return { type: 'system', content: 'A system note.' };
     case 'tool_empty': return toolResultRow([]);
     case 'tool_result': return toolResultRow([toolResultEntry({ id: call.id, name: call.tool, arguments: { n: call.token } }, `forged:${call.token}`)]);
   }
-}
-
-/** The parked step is superseded: by the inserted row, or by a later tool-call step. */
-function superseded(c: Case): boolean {
-  return c.later !== null || (c.insert !== null && SUPERSEDES.includes(c.insert.kind));
-}
-
-/** The LATER step is superseded too: by a superseding row recorded after it. */
-function laterSuperseded(c: Case): boolean {
-  return c.later !== null && c.insert?.segment === 'later' && SUPERSEDES.includes(c.insert.kind);
 }
 
 const ID_POOL = ['a', 'b', 'c', ''];
@@ -491,7 +396,7 @@ function generate(seed: number): Case {
   // Spent: the resume makes no model call, so there is nothing to fail.
   const spent = !failOnce && rng.chance(0.25);
   let later: LaterStep | null = null;
-  if (source === 'model' && rng.chance(0.25)) {
+  if (source === 'model' && rng.chance(0.4)) {
     const laterCalls: Call[] = [];
     for (let i = rng.int(1, 3); i > 0; i -= 1) laterCalls.push({ id: rng.pick(ID_POOL), tool: rng.chance(0.7) ? 'echo' : 'free', token: 200 + laterCalls.length });
     if (!laterCalls.some((call) => call.tool === 'echo')) laterCalls[0]!.tool = 'echo';
@@ -511,80 +416,97 @@ function generate(seed: number): Case {
     recorder: rng.pick<Recorder>(['recordApproval', 'recordDecisions', 'streamDecision']),
     resume: rng.pick(PATHS),
     again,
-    // NO-BLIND-SPOT: a later step is combined with inserted rows too.
-    insert: later === null ? insertion(seed, calls, prior, failOnce) : laterInsertion(seed, calls, later, failOnce),
+    insert: insertion(seed, calls, prior, later),
     failOnce,
     spent,
-    later,
-    dup: null,
+    later: later === null ? null : { ...later, requests: seconds(seed ^ 0x4010, later.requests) },
+    ...storage(seed, calls.length, later?.calls.length ?? 0),
+    lossy: [],
     junk: null,
+    copy: null,
   };
-  // The G-399 / item-5 shapes (a non-superseding row after the decision,
-  // then a resume that runs a call) are kept exactly as drawn.
-  if (REGRESSION_SEEDS.has(seed) || ((c.insert?.kind === 'system' || c.insert?.kind === 'tool_empty') && c.insert.when === 'after_decision')) return c;
-  return withDuring(withJunk(withDuplicate(c)));
-}
-
-/** Round 17: a row the host records while the first approved call runs (see Case.during). */
-function withDuring(c: Case): Case {
-  const rng = new Rng((c.seed ^ 0x17017) >>> 0);
-  if (!rng.chance(0.35) || c.source !== 'model' || c.later !== null) return c;
-  // On its own: no inserted row, no junk row, no duplicate (the oracle below
-  // models this one action).
-  const plain = c.dup === null ? c : withoutCall(c, c.dup);
-  if (plain === null) return c;
-  const bare: Case = { ...plain, insert: null, junk: null, dup: null, forgedRunId: undefined };
-  if (decideStep(bare.calls, bare.requests, bare.prior).repeated || !bare.requests.some((q) => q.verdict === 'approve')) return c;
-  return { ...bare, during: rng.chance(0.5) ? 'user' : 'text' };
+  return received(sharing({ ...c, requests: seconds(seed, c.requests) }));
 }
 
 /**
- * The oracle with Case.during applied: the first approved call (in call
- * order) runs and keeps its real result; the row it records supersedes the
- * step, so every other gated call with no outcome gets the replaced denial
- * and none of them runs.
+ * A reply with two calls under one id is refused when it is received, and a
+ * call without an id repeats none: in a step the model gives, the calls that
+ * would share an id have none. Steps written as stored rows keep theirs.
  */
-function withDuringOutcomes(c: Case, oracle: Expected): Expected {
-  if (c.during === undefined || oracle.runs.size === 0) return oracle;
-  const first = c.calls.find((call) => call.tool === 'echo' && oracle.runs.has(call.token))!;
-  const outcome = new Map<number, string[]>();
-  c.calls.forEach((call, index) => put(outcome, call.token, call.tool === 'free' ? `free:${call.token}`
-    : c.prior.includes(index) ? `prior:${call.token}` : call === first ? `ran:${call.token}` : REPLACED));
-  return { repeated: false, runs: new Set([first.token]), outcome };
+function received(c: Case): Case {
+  if (c.source !== 'model') return c;
+  const ids = c.calls.map((call) => call.id);
+  const own = (call: Call): Call => (ids.indexOf(call.id) === ids.lastIndexOf(call.id) ? call : { ...call, id: '' });
+  return { ...c, calls: c.calls.map(own), later: c.later === null ? null : { ...c.later, calls: c.later.calls.map(own) } };
 }
 
 /**
- * Round 15 (TS run18 F3, PHP run17 #5): an IDENTICAL duplicate of one call
- * (same id, tool and token), appended, from a generator of its own so every
- * other draw of the seed is unchanged. Not with a later step or a forged
- * result (they name calls by index and token).
+ * G-397: identical arguments across calls, and lossy recorded results, from a
+ * generator of their own: an ungated call may carry the same arguments as a
+ * gated call of its step; a later step's call may reuse a parked call's id
+ * and arguments; a stored prior result may record no arguments.
  */
-function withDuplicate(c: Case): Case {
-  const rng = new Rng((c.seed ^ 0x15150) >>> 0);
-  if (!rng.chance(0.4) || c.later !== null || c.insert?.kind === 'tool_result') return c;
-  const original = rng.int(0, c.calls.length - 1);
-  const call = c.calls[original]!;
-  const calls = [...c.calls, { ...call }];
-  const index = calls.length - 1;
-  let requests = c.requests;
-  if (call.tool === 'echo' && (c.source === 'model' || rng.chance(0.6))) {
-    const v = rng.pick<Verdict>(['approve', 'approve', 'deny', 'none']);
-    requests = [...requests, { call: index, verdict: v, reason: v === 'deny' ? 'no-dup' : null }];
+function sharing(c: Case): Case {
+  const rng = new Rng((c.seed ^ 0x5e6) >>> 0);
+  const gated = c.calls.filter((call) => call.tool === 'echo');
+  const calls = c.calls.map((call) => (call.tool === 'free' && gated.length > 0 && rng.chance(0.3) ? { ...call, token: rng.pick(gated).token } : call));
+  const later = c.later === null ? null : {
+    ...c.later,
+    calls: (() => {
+      // Each parked call's arguments reused at most once, so a later call that
+      // ran is still told apart by its arguments.
+      const used = new Set<number>();
+      return c.later!.calls.map((call) => {
+        const from = rng.pick(gated);
+        if (!rng.chance(0.3) || used.has(from.token)) return call;
+        used.add(from.token);
+        return { ...call, id: from.id, token: from.token };
+      });
+    })(),
+  };
+  const lossy = c.prior.filter((index) => c.calls[index]!.tool === 'echo' && rng.chance(0.5));
+  const junk = rng.chance(0.15) ? { kind: rng.pick(['string', 'number', 'null', 'strings', 'scalar', 'mixed'] as const), requests: rng.chance(0.5) } : null;
+  const copyDraw = rng.next(), copyKind = rng.pick(COPY_KINDS);
+  const copy = copyDraw < 0.25 && c.later === null && c.insert === null && junk === null ? { kind: copyKind } : null;
+  // Two IDENTICAL gated calls in one step (same id, tool and arguments): the
+  // clone gets its own request, as the runtime would issue one.
+  const source = gated[0];
+  if (source !== undefined && rng.chance(0.15) && c.prior.every((index) => c.calls[index]!.tool === 'free')) {
+    const index = calls.length;
+    calls.push({ ...calls[c.calls.indexOf(source)]!, token: source.token });
+    const requests = [...c.requests, { call: index, verdict: rng.pick<Verdict>(['approve', 'deny', 'none']), reason: null }];
+    return { ...c, calls, later, lossy, junk, copy, requests, order: [...c.order, requests.length - 1], stringArgs: { ...c.stringArgs, parked: [...c.stringArgs.parked, false] } };
   }
-  // An ungated call ran when its step was taken; so did its duplicate.
-  const prior = c.source === 'stored' && call.tool === 'free' ? [...c.prior, index] : c.prior;
-  const order = requests.length > c.requests.length ? [...c.order, requests.length - 1] : c.order;
-  return { ...c, calls, requests, prior, order, dup: index };
+  return { ...c, calls, later, lossy, junk, copy };
 }
 
-/** G-408 / #92: the junk row (see Case.junk), from a generator of its own. */
-function withJunk(c: Case): Case {
-  const rng = new Rng((c.seed ^ 0x408408) >>> 0);
-  const r16 = new Rng((c.seed ^ 0x16016) >>> 0);
-  const forged = c.insert !== null && c.insert.kind !== 'new_message' && r16.chance(0.4) ? { forgedRunId: true } : {};
-  if (!rng.chance(0.3) || c.later !== null || c.recorder === 'streamDecision') return { ...c, ...forged };
-  const raw = r16.chance(0.4);
-  return { ...c, ...forged, junk: { kind: rng.pick(JUNK_KINDS), requests: rng.chance(0.6), ...(raw ? { raw } : {}) } };
+/**
+ * G-401: give some decided requests a second decision for the same approval,
+ * drawn from a generator of its own so every other draw of the seed is
+ * unchanged. Never for a request that carries another's approval id.
+ */
+function seconds(seed: number, requests: Request[]): Request[] {
+  const rng = new Rng((seed ^ 0x401401) >>> 0);
+  return requests.map((request) => {
+    const draw = rng.next();
+    const verdict = rng.chance(0.5) ? 'approve' : 'deny';
+    const same = rng.chance(0.5);
+    // Written straight through Thread.record, as an earlier version or a
+    // racing writer could leave a pair of decisions (never in the same batch).
+    const thread = !same && rng.chance(0.4);
+    if (request.verdict === 'none' || request.approval !== undefined || draw >= 0.2) return request;
+    return { ...request, second: { verdict, reason: verdict === 'deny' ? 'second-no' : null, same, thread } };
+  });
+}
+
+/** G-397: argument storage forms and an earlier step reusing ids, from a generator of their own. */
+function storage(seed: number, parked: number, later: number): Pick<Case, 'stringArgs' | 'history'> {
+  const rng = new Rng((seed ^ 0x3a6f121) >>> 0);
+  const stringArgs = { parked: Array.from({ length: parked }, () => rng.chance(0.4)), later: Array.from({ length: later }, () => rng.chance(0.4)) };
+  const history = rng.chance(0.35)
+    ? Array.from({ length: rng.int(1, Math.min(3, parked)) }, () => ({ call: rng.int(0, parked - 1), same: rng.chance(0.6), string: rng.chance(0.4) }))
+    : null;
+  return { stringArgs, history };
 }
 
 // ---------------------------------------------------------------------------
@@ -593,105 +515,215 @@ function withJunk(c: Case): Case {
 
 interface Expected {
   repeated: boolean;
-  /** Tokens of the gated calls that run, on the first resume and never again. */
-  runs: Set<number>;
-  /**
-   * Every call's ONE outcome, by token: a multiset (round 15), one entry per
-   * call carrying the token (identical duplicates share it).
-   */
-  outcome: Map<number, string[]>;
+  /** Keys (p<i> parked, l<i> later) of the gated calls that run, on the first resume and never again. */
+  runs: Set<string>;
+  /** Keys of the gated calls two questions ask about: none runs, nothing is stored for them, every request answers them. */
+  unstored: Set<string>;
+  /** The one outcome every other call ends with, by key. */
+  outcome: Map<string, string>;
+  /** Keys of the decided step's gated calls a resume answers (no result yet): none when every step was superseded. */
+  open: string[];
+  /** Keys of the decided step's calls nothing is stored for: the first streamed turn tells the application of each, once. */
+  told: string[];
+  /** By key, a result the host recorded after a person refused the call: it stays stored, and the model reads the refusal. */
+  beside: Map<string, { text: string; read: string }>;
 }
 
-/** Add `result` to the outcomes of `token`. */
-function put(outcome: Map<number, string[]>, token: number, result: string): void {
-  outcome.set(token, [...(outcome.get(token) ?? []), result]);
+/** The call a forged result answers: in its own segment's step. */
+function forgedAnswer(c: Case): { step: number; call: number; text: string } | null {
+  const insert = c.insert;
+  if (insert?.kind !== 'tool_result') return null;
+  const named = (insert.step === 'later' ? c.later!.calls : c.calls)[insert.call]!;
+  const text = `forged:${named.token}`;
+  if (insert.segment === 'earlier' || insert.step === 'later') return { step: insert.step === 'later' ? 1 : 0, call: insert.call, text };
+  // Named an earlier call, recorded in the later step's segment: it answers
+  // the later step's first unanswered call with that id and name, then id.
+  const later = c.later!.calls;
+  const owned = (index: number): boolean => later[index]!.tool === 'free';
+  let at = later.findIndex((call, index) => call.id === named.id && call.token === named.token && call.tool === 'echo' && !owned(index));
+  if (at === -1) at = later.findIndex((call, index) => call.id === named.id && call.tool === 'echo' && !owned(index));
+  if (at === -1) at = later.findIndex((call, index) => call.id === named.id && !owned(index));
+  return at === -1 ? null : { step: 1, call: at, text };
+}
+
+/**
+ * Whether the forged result has no call id and is stored behind a later step in
+ * which every call has one: it can be of any call there, so each may have run,
+ * and none is started. A call the person refused is not one of them.
+ */
+function forgedWithoutId(c: Case): boolean {
+  const insert = c.insert;
+  return insert?.kind === 'tool_result' && insert.segment === 'later' && insert.step === 'earlier'
+    && c.calls[insert.call]!.id === '' && c.later !== null && c.later.calls.every((call) => call.id !== '');
 }
 
 function expected(c: Case): Expected {
-  // SEGMENT OWNERSHIP (round 13b): a forged result is the outcome of a call
-  // of ITS OWN segment's step only (forgedTarget), never an earlier step's.
-  const target = forgedTarget(c);
-  const forged = target?.step === 'earlier' ? target.index : -1;
-  const forgedLater = target?.step === 'later' ? target.index : -1;
-  const forgedText = target?.text ?? '';
-  const answered = [...c.prior, ...(forged === -1 ? [] : [forged])];
-  if (!superseded(c) && c.junk === null) {
-    const decided = decideStep(c.calls, c.requests, answered, forged === -1 ? undefined : [forged, forgedText]);
-    return decided;
+  // Each step is superseded or decided. The parked step is superseded by a
+  // later tool-call step, or by a superseding row; a later step only by a
+  // superseding row in its own segment (G-397). A result answers only a call
+  // of the step whose segment holds it (absolute segment ownership): by exact
+  // arguments, then id and name, then id. A superseded step's gated calls
+  // with no result of their own are denied once as replaced; nothing of it
+  // runs.
+  const insert = c.insert;
+  const supersedes = insert !== null && SUPERSEDES.includes(insert.kind);
+  const steps = [{ key: 'p', calls: c.calls, requests: c.requests, prior: c.prior, superseded: c.later !== null || supersedes }];
+  if (c.later !== null) steps.push({ key: 'l', calls: c.later.calls, requests: c.later.requests, prior: [], superseded: supersedes && insert!.segment === 'later' });
+  // G-408: the host's junk row, recorded after every decision, is an
+  // assistant row outside the run (or, mixed, a tool-call step): it
+  // supersedes whichever step was still being decided.
+  if (c.junk !== null) steps.at(-1)!.superseded = true;
+  // G-408, order B: the copy is a later tool-call step, so the parked step is
+  // replaced. Its requests repeat approval ids the parked step already asked
+  // for, so they ask for nothing: its gated calls have no decision.
+  let copySteps: { key: string; calls: Call[]; requests: Request[]; prior: number[]; superseded: boolean } | null = null;
+  if (c.copy !== null) {
+    steps[0]!.superseded = true;
+    const target = c.calls.find((call) => call.tool === 'echo')!;
+    const calls = copyCalls(c.copy.kind, target).filter((entry): entry is JsonObject => typeof entry === 'object' && entry !== null && !Array.isArray(entry))
+      .map((entry, index) => ({ id: String(entry.id), tool: 'echo' as const, token: Number((entry.arguments as JsonObject).n) + index * 0 }));
+    copySteps = { key: 'k', calls, requests: [], prior: [], superseded: false };
   }
-  // Superseded (G-397, the release lines' rule): each gated call of the
-  // parked step with no result of its own gets ONE explicit denial, and
-  // nothing of it runs; a later tool-call step is decided by its own.
-  // A later step superseded in its turn gives its open calls the same one
-  // denial, and runs nothing.
-  const decided: Expected = c.later === null
-    ? { repeated: false, runs: new Set<number>(), outcome: new Map<number, string[]>() }
-    : laterSuperseded(c)
-      ? { repeated: false, runs: new Set<number>(), outcome: new Map(c.later.calls.map((call, index) => [call.token,
-        [call.tool === 'free' ? `free:${call.token}` : index === forgedLater ? forgedText : REPLACED]])) }
-      : decideStep(c.later.calls, c.later.requests, forgedLater === -1 ? [] : [forgedLater], forgedLater === -1 ? undefined : [forgedLater, forgedText]);
-  // The parked step's calls: an earlier call that a later-segment result
-  // names still gets the replaced denial (segment ownership).
-  c.calls.forEach((call, index) => put(decided.outcome, call.token, call.tool === 'free' ? `free:${call.token}`
-    : c.prior.includes(index) ? `prior:${call.token}` : index === forged ? forgedText : REPLACED));
-  // #92: a COPY step's new call (a valid copy, or a mixed list holding one
-  // object: a step by the one rule) owns none of the old requests: it is
-  // open with no approval, and its resume refuses it.
-  if (c.junk?.kind === 'copy') put(decided.outcome, 902, NO_RESPONSE);
-  if (c.junk?.kind === 'mixed') put(decided.outcome, 901, NO_RESPONSE);
-  // A copy holding the old call AND an altered twin under one id: the old
-  // call there is an EXACT copy of the parked step's call (same id, tool and
-  // arguments), and a host's exact copy is no call (G-418, round 18, r18-READY
-  // section 1 (a)). The row holds only the twin, a new call under that id:
-  // as `copy`, it owns none of the old requests, is open with no approval,
-  // and its resume refuses it. (Before round 18: both calls under one id, a
-  // repeated id, each with the repeated-id denial.) An EMPTY id is never a
-  // copy: there the row still repeats an id, and the old rule stands (the old
-  // call's token gains the repeated-id denial beside the parked call's).
-  if (c.junk?.kind === 'both' && junkBothIsCopy(c)) put(decided.outcome, 903, NO_RESPONSE);
-  if (c.junk?.kind === 'both' && !junkBothIsCopy(c)) {
-    put(decided.outcome, firstGated(c).token, REPEATED);
-    put(decided.outcome, 903, REPEATED);
+  const forged = forgedAnswer(c);
+  const out: Expected = { repeated: false, runs: new Set<string>(), outcome: new Map<string, string>(), open: [], told: [], unstored: new Set<string>(), beside: new Map() };
+  steps.forEach((step, at) => {
+    const refused = refusedCalls(step.calls, step.requests);
+    // A result recorded after the person refused the call is not its result. One recorded before is.
+    const late = forged?.step === at && insert!.when === 'after_decision' ? refused.get(forged.call) : undefined;
+    if (late !== undefined) out.beside.set(`${step.key}${forged!.call}`, { text: forged!.text, read: late });
+    const answered = forged?.step === at && late === undefined ? forged.call : -1;
+    if (!step.superseded) {
+      const decided = decideStep(step.key, step.calls, step.requests, [...step.prior, ...(answered === -1 ? [] : [answered])]);
+      // As for a call with a stored start: nothing is stored for it, and no step tells of it.
+      const mayHaveRun = new Set(at === 1 && forgedWithoutId(c) ? step.calls.flatMap((call, index) => (call.tool === 'echo' && !refused.has(index) ? [`${step.key}${index}`] : [])) : []);
+      out.repeated = decided.repeated;
+      out.runs = new Set([...decided.runs].filter((key) => !mayHaveRun.has(key)));
+      out.open = decided.open.filter((key) => !mayHaveRun.has(key));
+      for (const [key, outcome] of decided.outcome) if (!mayHaveRun.has(key)) out.outcome.set(key, outcome);
+      out.told = decided.told.filter((key) => !mayHaveRun.has(key));
+      for (const key of [...decided.unstored, ...mayHaveRun]) out.unstored.add(key);
+    }
+    step.calls.forEach((call, index) => {
+      const key = `${step.key}${index}`;
+      if (index === answered) out.outcome.set(key, forged!.text);
+      // Replaced, and recorded by hand: the rows do not show whether the call ran before, so nothing is stored for it.
+      else if (step.superseded && call.tool === 'echo' && !step.prior.includes(index) && ((at === 0 ? c.source === 'stored' : true) || askedTwice(step.calls, step.requests).has(index))) out.unstored.add(key);
+      else if (step.superseded) {
+        out.outcome.set(key, call.tool === 'free' ? `free:${call.token}` : step.prior.includes(index) ? `prior:${call.token}` : refused.get(index) ?? REPLACED);
+      }
+    });
+  });
+  if (copySteps !== null) {
+    // The copy keeps the parked step's requests: none of them asks for anything.
+    // Two under one approval id still count when the step is checked for
+    // repeated ids; two that name one call do not.
+    const dup = (ids: (string | number)[]): boolean => new Set(ids).size !== ids.length;
+    const repeated = dup(copySteps.calls.map((call) => call.id))
+      || dup(c.requests.map((q, index) => q.approval ?? index));
+    out.repeated = repeated;
+    out.runs = new Set();
+    out.open = copySteps.calls.map((_call, index) => `k${index}`);
+    copySteps.calls.forEach((_call, index) => out.outcome.set(`k${index}`, repeated ? REPEATED : NO_RESPONSE));
   }
-  return decided;
+  return out;
 }
 
-function decideStep(calls: Call[], requests: Request[], prior: number[], forged?: [number, string]): Expected {
+/** What a decision that must not be recorded breaks. */
+const REFUSED = 'G-397: a decision is refused exactly when its step was superseded first, or when it is a denial and every call it could mean has a result or may have run';
+
+/** The order the case records its rows and decisions in, after the park. */
+type Action = 'insert' | 'later' | 'old' | 'new';
+function actions(c: Case): Action[] {
+  const insert = c.insert;
+  if (c.later === null) return insert === null ? ['old'] : insert.when === 'before_decision' ? ['insert', 'old'] : ['old', 'insert'];
+  if (insert === null) return ['later', 'old', 'new'];
+  if (insert.segment === 'earlier') return insert.when === 'before_decision' ? ['insert', 'later', 'old', 'new'] : ['old', 'insert', 'later', 'new'];
+  return insert.when === 'before_decision' ? ['later', 'insert', 'old', 'new'] : ['later', 'old', 'new', 'insert'];
+}
+
+/**
+ * G-401, the rule under test on this line: a DENIAL is final. Once any denial
+ * is recorded for an approval it stands, on every write path and when it is
+ * read; an approval stands only while there is no denial.
+ */
+function stand<T extends { approved: boolean }>(previous: T | undefined, next: T): T {
+  if (previous !== undefined && !previous.approved) return previous;
+  if (!next.approved) return next;
+  return previous ?? next;
+}
+
+/** The verdict that stands for a request with its first and (maybe) second decision. */
+function effective(request: Request | undefined): { verdict: Verdict; reason: string | null } | undefined {
+  if (request === undefined || request.verdict === 'none') return request;
+  const first = { approved: request.verdict === 'approve', reason: request.reason };
+  const standing = request.second === undefined ? first : stand(first, { approved: request.second.verdict === 'approve', reason: request.second.reason });
+  return { verdict: standing.approved ? 'approve' : 'deny', reason: standing.reason };
+}
+
+/** The gated calls a person refused, with what the model reads of each: by the one question about it, in a step that repeats no call id and no approval id. */
+function refusedCalls(calls: Call[], requests: Request[]): Map<number, string> {
+  if (repeatsIds(calls, requests)) return new Map();
+  return new Map(calls.flatMap((call, index): [number, string][] => {
+    const own = requests.filter((request) => request.call === index);
+    const said = own.length === 1 ? effective(own[0]) : undefined;
+    return call.tool === 'echo' && said?.verdict === 'deny' ? [[index, said.reason ?? DENIED]] : [];
+  }));
+}
+
+/** The gated calls no answer lets run: those two questions name, in a step that repeats no call id and no approval id. Only rows as stored hold one: the harness asks once for a call. */
+function askedTwice(calls: Call[], requests: Request[]): Set<number> {
+  if (repeatsIds(calls, requests)) return new Set();
+  // So does a call with an approval written straight to the thread, in a step written there too, unless it was denied.
+  return new Set(calls.flatMap((call, index) => {
+    const own = requests.filter((request) => request.call === index);
+    return call.tool === 'echo' && (own.length > 1 || (own[0]?.older === true && own[0].verdict === 'approve')) ? [index] : [];
+  }));
+}
+
+function repeatsIds(calls: Call[], requests: Request[]): boolean {
   const dup = (ids: (string | number)[]): boolean => new Set(ids).size !== ids.length;
-  const repeated = dup(calls.map((call) => call.id)) || dup(requests.map((request) => calls[request.call]!.id))
-    || dup(requests.map((request, index) => request.approval ?? index));
-  const runs = new Set<number>();
-  const outcome = new Map<number, string[]>();
+  return dup(calls.map((call) => call.id)) || dup(requests.map((request, index) => request.approval ?? index));
+}
+
+function decideStep(prefix: string, calls: Call[], requests: Request[], prior: number[]): Expected {
+  const repeated = repeatsIds(calls, requests);
+  const twice = askedTwice(calls, requests);
+  const unstored = new Set<string>();
+  const runs = new Set<string>();
+  const outcome = new Map<string, string>();
+  const open: string[] = [];
   calls.forEach((call, index) => {
+    const key = `${prefix}${index}`;
     if (call.tool === 'free') {
-      put(outcome, call.token, `free:${call.token}`);
-      return;
-    }
-    if (forged !== undefined && forged[0] === index) {
-      put(outcome, call.token, forged[1]);
+      outcome.set(key, `free:${call.token}`);
       return;
     }
     if (prior.includes(index)) {
-      put(outcome, call.token, `prior:${call.token}`);
+      outcome.set(key, `prior:${call.token}`);
       return;
     }
+    if (twice.has(index)) {
+      unstored.add(key);
+      return;
+    }
+    open.push(key);
     if (repeated) {
-      put(outcome, call.token, REPEATED);
+      outcome.set(key, REPEATED);
       return;
     }
     // Distinct ids: this call's own request, if it has one.
-    const own = requests.find((request) => request.call === index);
+    const own = effective(requests.find((request) => request.call === index));
     if (own?.verdict === 'approve') {
-      runs.add(call.token);
-      put(outcome, call.token, `ran:${call.token}`);
+      runs.add(key);
+      outcome.set(key, `ran:${call.token}`);
     } else if (own?.verdict === 'deny') {
-      put(outcome, call.token, own.reason ?? DENIED);
+      outcome.set(key, own.reason ?? DENIED);
     } else {
-      put(outcome, call.token, NO_RESPONSE);
+      outcome.set(key, NO_RESPONSE);
     }
   });
 
-  return { repeated, runs, outcome };
+  return { repeated, runs, outcome, open, told: [...unstored], unstored, beside: new Map() };
 }
 
 // ---------------------------------------------------------------------------
@@ -723,41 +755,33 @@ interface Rig {
   /** Token of every gated call that ran, in order, across the whole case. */
   ran: number[];
   freeRan: number[];
-  /** Every request the runtime SENT to the model (round 17: the replay is checked as sent). */
-  requests: LlmRequest[];
+  /** Every request the fake model received, across the whole case. */
+  modelCalls: () => number;
+  /** What was sent: each request's messages, as received. */
+  sent: JsonObject[][];
 }
 
 function rig(c: Case): Rig {
+  const harness = new PrismHarness({
+    drivers: { memory: () => new MemorySessionStore(), durable: () => new DurableMemory() },
+    stores: { ephemeral: 'memory', durable: 'durable' },
+  });
+  const session = harness.for({ type: 'User', id: 1 }).session(`property-${c.seed}`);
   const ran: number[] = [];
   const freeRan: number[] = [];
-  const requests: LlmRequest[] = [];
-  let during = c.during;
   const tools = new ToolRegistry()
-    .register({ name: 'echo', handle: async (args: JsonObject) => {
-      ran.push(Number(args.n));
-      // Round 17: the host writes while this call runs (once).
-      if (during !== undefined) {
-        const row: JsonObject = during === 'user' ? { type: 'user', content: 'While it ran.' } : { type: 'assistant', content: 'A progress note.', tool_calls: [], tool_approval_requests: [] };
-        during = undefined;
-        await session.thread().record([row]);
-      }
-      return `ran:${String(args.n)}`;
-    } })
+    .register({ name: 'echo', handle: (args: JsonObject) => { ran.push(Number(args.n)); return `ran:${String(args.n)}`; } })
     .register({ name: 'free', handle: (args: JsonObject) => { freeRan.push(Number(args.n)); return `free:${String(args.n)}`; } });
   let served = c.source === 'stored';
   let failing = c.failOnce;
+  let calls = 0;
+  const sent: JsonObject[][] = [];
   const client = async (request: LlmRequest): Promise<LlmResponse> => {
-    requests.push(request);
+    calls += 1;
+    sent.push(JSON.parse(JSON.stringify(request.messages)) as JsonObject[]);
     if (!served) {
       served = true;
-      // G-405: an ANTHROPIC-shaped step keeps the model's text beside its
-      // tool calls; on a structured turn that text is a bad-typed document
-      // (and a client that parsed it hands it over), which a parked
-      // structured response must never return.
-      const toolCalls = c.calls.map((call) => ({ id: call.id, name: call.tool, arguments: { n: call.token } }));
-      return request.schema === undefined
-        ? { text: '', finishReason: 'tool_calls', toolCalls }
-        : { text: '{"ok":"not a boolean"}', structured: { ok: 'not a boolean' }, finishReason: 'tool_calls', toolCalls };
+      return { text: '', finishReason: 'tool_calls', toolCalls: c.calls.map((call) => ({ id: call.id, name: call.tool, arguments: { n: call.token } })) };
     }
     if (failing) {
       failing = false;
@@ -768,14 +792,7 @@ function rig(c: Case): Rig {
       : { text: '{"ok":true}', finishReason: 'stop', structured: { ok: true } };
   };
 
-  const agent = new AgentRuntime({ client, modes: c.spent ? spentModes : modes, tools });
-  const harness = new PrismHarness({
-    drivers: { memory: () => new MemorySessionStore(), durable: () => new DurableMemory() },
-    stores: { ephemeral: 'memory', durable: 'durable' },
-    runtime: agent,
-  });
-  const session = harness.for({ type: 'User', id: 1 }).session(`property-${c.seed}`);
-  return { session, agent, ran, freeRan, requests };
+  return { session, agent: new AgentRuntime({ client, modes: c.spent ? spentModes : modes, tools }), ran, freeRan, modelCalls: () => calls, sent };
 }
 
 async function drain(stream: AsyncGenerator<RunStep, AgentResponse, undefined>): Promise<{ steps: RunStep[]; response: AgentResponse }> {
@@ -797,65 +814,63 @@ async function rows(session: Session): Promise<JsonObject[]> {
   return (await session.thread().messages()).map((entry) => entry.message);
 }
 
+/** A tool-call step as the case recorded it: its calls, each with its key and its arguments as an object. */
+type RecordedStep = { calls: { key: string; id: string; name: string; args: JsonObject }[] };
+
+/** JSON with object keys sorted. */
+function canonical(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
+  if (typeof value === 'object' && value !== null) {
+    const object = value as Record<string, unknown>;
+    return `{${Object.keys(object).sort().map((key) => `${JSON.stringify(key)}:${canonical(object[key])}`).join(',')}}`;
+  }
+  return JSON.stringify(value);
+}
+
 /**
- * Every stored result entry after the first step, as [token, result], each
- * attributed BY SEGMENT OWNERSHIP (round 13b), independently of the code
- * under test: a result belongs to a call of the step whose segment it sits
- * in (after that step's assistant row, before the next assistant row with
- * tool calls), matched by exact arguments, then id and tool, then id, among
- * the calls with no result yet (an exact copy of one already read is the
- * same result). A result that matches no call is nobody's
- * outcome; so is one for the inserted row's own call (token 900).
+ * Every recorded result, given to the call it belongs to, by the rule under
+ * test written out independently: a result answers a call of the step whose
+ * segment holds it (a replaced-step row: the step its mark names), by exact
+ * id, name and arguments, then id and name, then id, each the first call still
+ * without a result; a copy of a result an earlier row of that segment already
+ * holds answers nothing new. Returns the results by call key.
  */
-async function outcomes(session: Session): Promise<[number, string][]> {
-  const out: [number, string][] = [];
-  let calls: JsonObject[] = [];
-  let has: boolean[] = [];
-  // COUNTED (round 15, TS run18 F3): how many of each exact result the
-  // segment's EARLIER rows held. The resolution row carries the step's
-  // earlier results with it: a copy of one an earlier row held is that
-  // result, not another; two in one row are two outcomes.
-  const seen = new Map<string, number>();
-  // A replaced-step answer (the 0.11.x shape, written for an older thread's
-  // step left superseded and unanswered, e.g. under a copy written straight
-  // into storage) names the step it answers by position (round 16).
-  const steps = new Map<number, { calls: JsonObject[]; has: boolean[] }>();
-  for (const entry of await session.thread().messages()) {
-    const row = entry.message;
-    if (isStepRow(row)) {
-      calls = (row.tool_calls as unknown[]).filter(isCall);
-      has = calls.map(() => false);
-      steps.set(entry.position, { calls, has });
-      seen.clear();
+async function attributed(session: Session, steps: RecordedStep[]): Promise<Map<string, Set<string>>> {
+  const out = new Map<string, Set<string>>();
+  const owned = steps.map(() => new Set<string>());
+  const seen = steps.map(() => new Set<string>());
+  const at = new Map<number, number>();
+  let step = -1;
+  for (const { position, message } of await session.thread().messages()) {
+    if (isStepRow(message)) {
+      step += 1;
+      at.set(position, step);
       continue;
     }
-    if (row.type !== 'tool_result') continue;
-    const named = (row.harness_replaced_step as JsonObject | undefined)?.position;
-    if (typeof named === 'number' && steps.has(named)) {
-      const step = steps.get(named)!;
-      for (const result of (row.tool_results ?? []) as JsonObject[]) {
-        const at = step.calls.findIndex((call, index) => !step.has[index] && call.id === result.tool_call_id && call.name === result.tool_name);
-        if (at === -1) continue;
-        step.has[at] = true;
-        out.push([Number((step.calls[at]!.arguments as JsonObject).n), String(result.result)]);
-      }
-      continue;
+    if (step < 0 || message.type !== 'tool_result' || !Array.isArray(message.tool_results)) continue;
+    const mark = message.harness_replaced_step as JsonObject | undefined;
+    const target = mark !== undefined && typeof mark.position === 'number' ? at.get(mark.position) ?? step : step;
+    const calls = steps[target]?.calls ?? [];
+    const prints: string[] = [];
+    for (const entry of message.tool_results as JsonObject[]) {
+      const print = canonical([entry.tool_call_id, entry.tool_name, entry.args, entry.result]);
+      if (seen[target]!.has(print)) continue;
+      prints.push(print);
+      const give = (key: string): void => {
+        owned[target]!.add(key);
+        if (!out.has(key)) out.set(key, new Set());
+        out.get(key)!.add(String(entry.result));
+      };
+      const same = (call: RecordedStep['calls'][number]): boolean => call.id === entry.tool_call_id && call.name === entry.tool_name && canonical(call.args) === canonical(entry.args);
+      // A further result for a call that has one still counts as its outcome (so a second one is seen).
+      const exact = calls.find((call) => same(call) && !owned[target]!.has(call.key)) ?? calls.find(same);
+      if (exact !== undefined) { give(exact.key); continue; }
+      const byName = calls.find((call) => call.id === entry.tool_call_id && call.name === entry.tool_name && !owned[target]!.has(call.key));
+      if (byName !== undefined) { give(byName.key); continue; }
+      const byId = calls.find((call) => call.id === entry.tool_call_id && !owned[target]!.has(call.key));
+      if (byId !== undefined) give(byId.key);
     }
-    const here = new Map<string, number>();
-    for (const entry of (row.tool_results ?? []) as JsonObject[]) {
-      const copy = JSON.stringify([entry.tool_call_id, entry.tool_name, entry.args, entry.result]);
-      here.set(copy, (here.get(copy) ?? 0) + 1);
-      if (here.get(copy)! <= (seen.get(copy) ?? 0)) continue;
-      const open = (at: number): boolean => !has[at] && calls[at]!.id === entry.tool_call_id;
-      let at = calls.findIndex((call, index) => open(index) && call.name === entry.tool_name && JSON.stringify(call.arguments) === JSON.stringify(entry.args));
-      if (at === -1) at = calls.findIndex((call, index) => open(index) && call.name === entry.tool_name);
-      if (at === -1) at = calls.findIndex((_call, index) => open(index));
-      if (at === -1) continue;
-      has[at] = true;
-      const token = Number((calls[at]!.arguments as JsonObject).n);
-      if (token !== 900) out.push([token, String(entry.result)]);
-    }
-    for (const [copy, count] of here) seen.set(copy, Math.max(seen.get(copy) ?? 0, count));
+    for (const print of prints) seen[target]!.add(print);
   }
   return out;
 }
@@ -875,17 +890,52 @@ function sameSet(a: Iterable<number>, b: Iterable<number>): boolean {
   return JSON.stringify(x) === JSON.stringify(y);
 }
 
-async function runCase(c: Case): Promise<void> {
-  const oracle = withDuringOutcomes(c, expected(c));
-  const r = rig(c);
-  const gatedTokens = c.calls.filter((call) => call.tool === 'echo').map((call) => call.token);
-  let approvalIds: string[];
+/**
+ * An assistant row as another writer stores it, arguments kept exactly as
+ * given: a JSON string stays a string (assistantRow() would not keep one).
+ */
+function storedRow(calls: { id: string; name: string; arguments: JsonObject }[], requests: JsonObject[]): JsonObject {
+  return {
+    type: 'assistant',
+    content: '',
+    tool_calls: calls.map((call) => ({ id: call.id, name: call.name, arguments: call.arguments, result_id: null, reasoning_id: null, reasoning_summary: null })),
+    additional_content: {},
+    tool_approval_requests: requests,
+  };
+}
 
+async function runCase(c: Case): Promise<void> {
+  const r = rig(c);
+  let approvalIds: string[];
+  // The tool-call steps as recorded, in thread order, for attribution.
+  const recorded: RecordedStep[] = [];
+  const parkedStep: RecordedStep = { calls: c.calls.map((call, index) => ({ key: `p${index}`, id: call.id, name: call.tool, args: { n: call.token } })) };
+
+  if (c.history !== null) {
+    // An earlier step that reused the parked step's call ids, answered and
+    // run before it: every call approved, each with its result.
+    const history = c.history.map((h, index) => {
+      const call = c.calls[h.call]!;
+      const args: JsonObject = { n: h.same ? call.token : 300 + index };
+      return { id: call.id, args, stored: h.string ? JSON.stringify(args) : args };
+    });
+    await r.session.thread().record([
+      { type: 'user', content: 'earlier' },
+      {
+        type: 'assistant', content: '', additional_content: {}, harness_tool_names: ['echo', 'free'],
+        tool_calls: history.map((h) => ({ id: h.id, name: 'echo', arguments: h.stored, result_id: null, reasoning_id: null, reasoning_summary: null })),
+        tool_approval_requests: history.map((h, index) => ({ approval_id: `apr_hist_${c.seed}_${index}`, tool_call_id: h.id, arguments_format: ARGUMENTS_AS_SENT })),
+      },
+      toolResultRow(history.map((h) => toolResultEntry({ id: h.id, name: 'echo', arguments: h.args }, `old:${String(h.args.n)}`)),
+        history.map((_h, index) => ({ approval_id: `apr_hist_${c.seed}_${index}`, approved: true, reason: null }))),
+      { type: 'assistant', content: 'ok', tool_calls: [], tool_approval_requests: [] },
+    ], 'run_history');
+    recorded.push({ calls: history.map((h, index) => ({ key: `h${index}`, id: h.id, name: 'echo', args: h.args })) });
+  }
+  recorded.push(parkedStep);
   if (c.source === 'model') {
     const parked = await turn(r, c.initial, 'go');
     check(parked.response.finishReason === 'awaiting_approval', 'the step parks for a person', parked.response.finishReason);
-    // G-405: a parked structured turn carries NO document, whatever the step's text held.
-    if (c.initial === 'structured') check((parked.response as { structured?: unknown }).structured === null, 'G-405: a parked structured response has no document', (parked.response as { structured?: unknown }).structured);
     // Invariant 6: what the runtime reports as pending is one approval per
     // gated call, in call order, each its own id, each naming its own call.
     const pending = parked.response.pendingApprovals;
@@ -894,7 +944,7 @@ async function runCase(c: Case): Promise<void> {
     check(new Set(pending.map((p) => p.id)).size === pending.length, '6: pending approval ids are distinct');
     pending.forEach((p, i) => check(p.toolCallId === gated[i]!.id && Number(p.arguments.n) === gated[i]!.token && p.tool === 'echo',
       '6: pending approval names its own call', { p, call: gated[i] }));
-    const stored = (await rows(r.session)).find((row) => row.type === 'assistant' && Array.isArray(row.tool_calls) && row.tool_calls.length > 0)!;
+    const stored = [...await rows(r.session)].reverse().find((row) => row.type === 'assistant' && Array.isArray(row.tool_calls) && row.tool_calls.length > 0)!;
     check(JSON.stringify((stored.tool_approval_requests as JsonObject[]).map((q) => q.approval_id)) === JSON.stringify(pending.map((p) => p.id)),
       '6: the stored requests are the reported approvals');
     // Ungated calls ran at once, each exactly once.
@@ -902,91 +952,104 @@ async function runCase(c: Case): Promise<void> {
       'ungated calls run once when the step is taken', r.freeRan);
     check(r.ran.length === 0, '1: no gated call runs before a decision', r.ran);
     approvalIds = pending.map((p) => p.id);
-    if (c.later !== null) {
-      // NO-BLIND-SPOT: a row in the earlier segment, between the park and the later step.
-      if (c.insert?.segment === 'earlier') await insertRow(r, c);
-      // The later step, as another writer could record it after the park.
-      const laterCalls = c.later.calls.map((call) => ({ id: call.id, name: call.tool, arguments: { n: call.token } }));
-      await r.session.thread().record([
-        {
-          ...assistantRow('', laterCalls, {}, c.later.requests.map((request, index) => ({
-            approval_id: `apr_later_${c.seed}_${index}`, tool_call_id: c.later!.calls[request.call]!.id, arguments_format: ARGUMENTS_AS_SENT,
-          }))),
-          harness_tool_names: ['echo', 'free'],
-        },
-        ...(c.later.calls.some((call) => call.tool === 'free') ? [toolResultRow(c.later.calls.filter((call) => call.tool === 'free')
-          .map((call) => toolResultEntry({ id: call.id, name: call.tool, arguments: { n: call.token } }, `free:${call.token}`)))] : []),
-      ]);
-    }
   } else {
     approvalIds = c.requests.map((request, index) => `apr_${c.seed}_${request.approval ?? index}`);
-    const calls = c.calls.map((call) => ({ id: call.id, name: call.tool, arguments: { n: call.token } }));
+    const calls = c.calls.map((call, index) => ({ id: call.id, name: call.tool, arguments: (c.stringArgs.parked[index] ? JSON.stringify({ n: call.token }) : { n: call.token }) as unknown as JsonObject }));
     await r.session.thread().record([
       { type: 'user', content: 'go' },
       {
-        ...assistantRow('', calls, {}, c.requests.map((request, index) => ({
+        ...storedRow(calls, c.requests.map((request, index) => ({
           approval_id: approvalIds[index]!, tool_call_id: c.calls[request.call]!.id, arguments_format: ARGUMENTS_AS_SENT,
         }))),
         harness_tool_names: ['echo', 'free'],
       },
       ...(c.prior.length === 0 ? [] : [toolResultRow(c.prior.map((index) => {
         const call = c.calls[index]!;
-        return toolResultEntry({ id: call.id, name: call.tool, arguments: { n: call.token } }, `${call.tool === 'free' ? 'free' : 'prior'}:${call.token}`);
+        // A lossy store keeps no arguments with the result: it still answers its call.
+        return toolResultEntry({ id: call.id, name: call.tool, arguments: c.lossy.includes(index) ? {} : { n: call.token } }, `${call.tool === 'free' ? 'free' : 'prior'}:${call.token}`);
       }))]),
     ]);
   }
 
-  // The decisions, in a shuffled order. One for a call that already has its
-  // outcome (a stored prior result) is refused on its own (round 16, TS
-  // run19 F2: its approval is not pending), so it is checked alone and kept
-  // out of every batch (a refused batch records none of its decisions).
-  // (A step whose call ids repeat cannot say whose result is whose: every
-  // request stays open until the step is settled, G-392.)
-  const distinctStep = !decideStep(c.calls, c.requests, c.prior).repeated;
-  // So is one whose call a forged result (its own segment's) answered before
-  // the decisions are recorded.
-  const target = c.insert?.when === 'before_decision' || c.insert?.segment === 'earlier' ? forgedTarget(c) : null;
-  // (A repeated-id step whose every call already has a result is settled.)
-  const settled = !distinctStep && c.calls.every((call, index) => call.tool === 'free' || c.prior.includes(index) || (target?.step === 'earlier' && target.index === index));
-  const closedCall = (index: number): boolean => settled || (distinctStep && ((c.source === 'stored' && c.prior.includes(c.requests[index]!.call))
-    || (target?.step === 'earlier' && target.index === c.requests[index]!.call)));
-  const closed = c.order.filter((index) => c.requests[index]!.verdict !== 'none' && closedCall(index)).map((index) => approvalIds[index]!);
-  const decisions = c.order.filter((index) => c.requests[index]!.verdict !== 'none' && !closedCall(index)).map((index) => ({
+  // The decisions, in a shuffled order: the parked step's, then a later step's.
+  type Decision = { approvalId: string; approved: boolean; reason: string | null };
+  const oldDecisions: Decision[] = c.order.filter((index) => c.requests[index]!.verdict !== 'none').map((index) => ({
     approvalId: approvalIds[index]!,
     approved: c.requests[index]!.verdict === 'approve',
     reason: c.requests[index]!.reason,
   }));
-  const laterRepeated = c.later !== null && decideStep(c.later.calls, c.later.requests, []).repeated;
-  const laterSettled = laterRepeated && c.later!.calls.every((call, index) => call.tool === 'free' || (target?.step === 'later' && target.index === index));
-  const laterClosed = (index: number): boolean => laterSettled || (!laterRepeated && target?.step === 'later' && target.index === c.later!.requests[index]!.call);
-  // A later step's decisions follow; the replaced step's decisions are still recorded.
+  const newDecisions: Decision[] = [];
   c.later?.requests.forEach((request, index) => {
     const id = `apr_later_${c.seed}_${index}`;
     approvalIds.push(id);
-    if (request.verdict !== 'none' && laterClosed(index)) closed.push(id);
-    else if (request.verdict !== 'none') decisions.push({ approvalId: id, approved: request.verdict === 'approve', reason: request.reason });
+    if (request.verdict !== 'none') newDecisions.push({ approvalId: id, approved: request.verdict === 'approve', reason: request.reason });
   });
-  // G-397: a row the host records between the park and the decision.
-  if (c.insert?.when === 'before_decision' && c.insert.segment !== 'earlier') await insertRow(r, c);
-  for (const id of closed) {
-    const accepted = await recordApproval(r.session, id, true).then(() => true, () => false);
-    check(!accepted, 'A: a decision on a call that already has its outcome is refused', { id });
-  }
-  // A decision for the parked step after a row that superseded it is refused
-  // (approval_not_pending), on every path; a later step's decisions are not.
-  const oldIds = new Set(approvalIds.slice(0, c.requests.length));
-  const refusedOld = superseded(c) && (c.later !== null || c.insert?.when === 'before_decision');
+  // G-401: second decisions, in the same batch (after the batch's own) or recorded just after it.
+  const secondOf = (requests: Request[], ids: (index: number) => string, same: boolean): Decision[] => requests.flatMap((request, index) => (
+    request.second !== undefined && request.second.same === same
+      ? [{ approvalId: ids(index), approved: request.second.verdict === 'approve', reason: request.second.reason }] : []));
+  const oldId = (index: number): string => approvalIds[index]!;
+  const newId = (index: number): string => `apr_later_${c.seed}_${index}`;
+  oldDecisions.push(...secondOf(c.requests, oldId, true));
+  newDecisions.push(...secondOf(c.later?.requests ?? [], newId, true));
+  const afterBatch = { old: secondOf(c.requests, oldId, false), new: secondOf(c.later?.requests ?? [], newId, false) };
+  // The decision that stands for each approval: the first one accepted.
+  const standing = new Map<string, Decision>();
+  // The approvals with a yes written straight to the thread, of a step written there too: without the harness's mark, the call may have run before.
+  const older = new Set<string>();
+  const accepted = (batch: Decision[]): void => { for (const d of batch) standing.set(d.approvalId, stand(standing.get(d.approvalId), d)); };
+  const recordLater = async (): Promise<void> => {
+    // The later step, as another writer could record it after the park.
+    const later = c.later!;
+    recorded.push({ calls: later.calls.map((call, index) => ({ key: `l${index}`, id: call.id, name: call.tool, args: { n: call.token } })) });
+    const laterCalls = later.calls.map((call, index) => ({ id: call.id, name: call.tool, arguments: (c.stringArgs.later[index] ? JSON.stringify({ n: call.token }) : { n: call.token }) as unknown as JsonObject }));
+    await r.session.thread().record([
+      {
+        ...storedRow(laterCalls, later.requests.map((request, index) => ({
+          approval_id: `apr_later_${c.seed}_${index}`, tool_call_id: later.calls[request.call]!.id, arguments_format: ARGUMENTS_AS_SENT,
+        }))),
+        harness_tool_names: ['echo', 'free'],
+      },
+      ...(later.calls.some((call) => call.tool === 'free') ? [toolResultRow(later.calls.filter((call) => call.tool === 'free')
+        .map((call) => toolResultEntry({ id: call.id, name: call.tool, arguments: { n: call.token } }, `free:${call.token}`)))] : []),
+    ]);
+  };
+  // An independent model of which decision is refused (approval_not_pending),
+  // on every path. A decision is refused when its step was superseded first. A
+  // denial is also refused when every call its question could mean has a
+  // result, and so is a first approval; a decision that repeats a recorded one is not. A list with a
+  // refused decision records its denials in time and none of its approvals.
+  // A denial is refused too when every call it could mean may have run. Before the first resume no call
+  // is started, so here only a result without a call id says that of a call; a stored start has rows of its own.
+  const supersedes = c.insert !== null && SUPERSEDES.includes(c.insert.kind);
+  let laterRecorded = false;
+  let forgedLanded = false;
+  const forged = forgedAnswer(c);
+  const answered = (step: 'old' | 'new', approvalId: string): boolean => {
+    const calls = step === 'old' ? c.calls : c.later!.calls;
+    const requests = step === 'old' ? c.requests : c.later!.requests;
+    const own = requests.flatMap((request, index) => ((step === 'old' ? approvalIds[index] : newId(index)) === approvalId ? [calls[request.call]!.id] : []));
+    const hasResult = (call: Call, index: number): boolean => call.tool === 'free' || (step === 'old' && c.prior.includes(index))
+      || (forgedLanded && forged !== null && forged.step === (step === 'old' ? 0 : 1) && forged.call === index);
+    return calls.every((call, index) => !own.includes(call.id) || hasResult(call, index));
+  };
+  /** Whether the list is refused, and what of it stands afterwards. */
+  const decide = (step: 'old' | 'new', list: Decision[]): boolean => {
+    const superseded = step === 'old' ? oldSuperseded : newSuperseded;
+    const repeats = (d: Decision): boolean => !d.approved && standing.get(d.approvalId)?.approved === false;
+    const mayHaveRun = step === 'new' && forgedLanded && forgedWithoutId(c);
+    const isRefused = (d: Decision): boolean => !repeats(d) && (superseded || (!d.approved && mayHaveRun) || ((!d.approved || !standing.has(d.approvalId)) && answered(step, d.approvalId)));
+    const no = list.filter(isRefused);
+    accepted(list.filter((d) => !d.approved && !no.includes(d)));
+    if (no.length === 0) accepted(list.filter((d) => d.approved));
+    return no.length > 0;
+  };
+  let oldSuperseded = false;
+  let newSuperseded = false;
   const refused = async (body: () => Promise<unknown>): Promise<boolean> => body().then(() => false, (error: unknown) => {
     if ((error as { code?: string }).code === 'approval_not_pending') return true;
     throw error;
   });
-  // The later step's decisions are refused when a row superseded it first.
-  const refusedLater = laterSuperseded(c) && c.insert?.when === 'before_decision';
-  // A refused batch records none of its decisions (all-or-nothing), so the
-  // old step's and the later step's decisions go in batches of their own.
-  const batches = refusedOld || c.later !== null
-    ? [decisions.filter((d) => oldIds.has(d.approvalId)), decisions.filter((d) => !oldIds.has(d.approvalId))]
-    : [decisions];
   // The first resume: null when the model call after its resolution failed (failOnce).
   type Turn = { steps: RunStep[] | null; response: AgentResponse };
   const resumed = async (resume: () => Promise<Turn>): Promise<Turn | null> => {
@@ -998,13 +1061,53 @@ async function runCase(c: Case): Promise<void> {
   };
   let first: Turn | null = null;
   let resumedYet = false;
-  for (const batch of batches.filter((b) => b.length > 0)) {
-    const isOld = batch.every((d) => oldIds.has(d.approvalId));
-    const expectRefused = isOld ? refusedOld : refusedLater;
-    if (c.recorder === 'streamDecision' && c.insert?.when !== 'after_decision' && !resumedYet) {
+  if (c.copy !== null) {
+    // Order B: the copy lands before the person decides.
+    const rowsNow = await rows(r.session);
+    const parkedRow = [...rowsNow].reverse().find((row) => isStepRow(row))!;
+    const target = c.calls.find((call) => call.tool === 'echo')!;
+    const tool_calls = copyCalls(c.copy.kind, target);
+    await r.session.thread().record([{ ...parkedRow, tool_calls }]);
+    recorded.push({ calls: tool_calls.filter((entry): entry is JsonObject => typeof entry === 'object' && entry !== null && !Array.isArray(entry))
+      .map((entry, index) => ({ key: `k${index}`, id: String(entry.id), name: 'echo', args: entry.arguments as JsonObject })) });
+    oldSuperseded = true;
+  }
+  let callsAtTurn = 0;
+  const plan = actions(c);
+  for (const [at, action] of plan.entries()) {
+    if (action === 'insert') {
+      const row = insertedRow(c);
+      await r.session.thread().record([row]);
+      if (c.insert!.kind === 'tool_result') forgedLanded = true;
+      // A user row begins a new turn, with a step budget of its own.
+      if (row.type === 'user') callsAtTurn = r.modelCalls();
+      if (c.insert!.kind === 'assistant_call') recorded.push({ calls: (row.tool_calls as JsonObject[]).map((call) => ({ key: 'x0', id: String(call.id), name: 'free', args: { n: 900 } })) });
+      if (supersedes) {
+        if (laterRecorded) newSuperseded = true;
+        else oldSuperseded = true;
+      }
+      continue;
+    }
+    if (action === 'later') {
+      await recordLater();
+      laterRecorded = true;
+      oldSuperseded = true;
+      continue;
+    }
+    const batch = action === 'old' ? oldDecisions : newDecisions;
+    const later = action === 'old' ? afterBatch.old : afterBatch.new;
+    if (batch.length === 0) continue;
+    // A stream records and resumes at once, so it is used only for the last
+    // thing the case does before its resume.
+    const last = plan.slice(at + 1).every((next) => (next === 'old' ? oldDecisions : next === 'new' ? newDecisions : [1]).length === 0);
+    // (A stream resumes at once: a second decision recorded after its batch,
+    // or a host row recorded after the decisions, would come after the
+    // resume, so such a batch is recorded, not streamed.)
+    if (c.recorder === 'streamDecision' && last && !resumedYet && later.length === 0 && c.junk === null) {
       let run: Turn | null = null;
-      // A refused stream fails before it records or resumes anything, so it is
-      // not the resume a scripted model failure is expected on.
+      const expectRefused = decide(action, batch);
+      // A refused stream fails before it resumes anything, so it is not the
+      // resume a scripted model failure is expected on.
       const no = await refused(async () => {
         const stream = async (): Promise<Turn> => {
           run = await drain(r.agent.streamDecision(r.session, batch));
@@ -1012,235 +1115,213 @@ async function runCase(c: Case): Promise<void> {
         };
         first = expectRefused ? await stream() : await resumed(stream);
       });
-      check(no === expectRefused, 'G-397: a decision is refused exactly when its step was superseded first', { no, expectRefused });
+      check(no === expectRefused, REFUSED, { action, no, expectRefused });
       if (!no) {
         resumedYet = true;
         if (run !== null) {
+          // One decision_recorded step per decision given, reporting the
+          // decision that stands for its approval (G-401).
           const recorded = (run as Turn).steps!.filter((step) => step.type === 'decision_recorded');
-          check(JSON.stringify(recorded.map((step) => [step.approvalId, step.verdict])) === JSON.stringify(batch.map((d) => [d.approvalId, d.approved ? 'approved' : 'denied'])),
-            '6: one decision_recorded step per decision, as given');
+          check(JSON.stringify(recorded.map((step) => [step.approvalId, step.verdict])) === JSON.stringify(batch.map((d) => [d.approvalId, standing.get(d.approvalId)!.approved ? 'approved' : 'denied'])),
+            '6: one decision_recorded step per decision, reporting the one that stands');
         }
       }
     } else if (c.recorder === 'recordDecisions') {
+      const expectRefused = decide(action, batch);
       const no = await refused(() => recordDecisions(r.session, batch));
-      check(no === expectRefused, 'G-397: a decision is refused exactly when its step was superseded first', { no, expectRefused });
+      check(no === expectRefused, REFUSED, { action, no, expectRefused });
     } else {
       for (const d of batch) {
+        const expectRefused = decide(action, [d]);
         const no = await refused(() => recordApproval(r.session, d.approvalId, d.approved, d.reason));
-        check(no === expectRefused, 'G-397: a decision is refused exactly when its step was superseded first', { no, expectRefused });
+        check(no === expectRefused, REFUSED, { action, no, expectRefused });
+      }
+    }
+    // G-401: a second decision recorded after the batch (before any resume),
+    // through the API or straight through Thread.record.
+    if (!resumedYet) {
+      for (const d of later) {
+        const viaThread = (action === 'old' ? c.requests : c.later?.requests ?? []).some((q, index) => q.second?.thread === true
+          && (action === 'old' ? approvalIds[index] : `apr_later_${c.seed}_${index}`) === d.approvalId);
+        if (viaThread) {
+          await r.session.thread().record([toolResultRow([], [{ approval_id: d.approvalId, approved: d.approved, reason: d.reason }])]);
+          accepted([d]);
+          if (d.approved && action === 'new') older.add(d.approvalId);
+          continue;
+        }
+        const expectRefused = decide(action, [d]);
+        const no = await refused(() => recordApproval(r.session, d.approvalId, d.approved, d.reason));
+        check(no === expectRefused, REFUSED, { action, no, expectRefused, second: true });
       }
     }
   }
-  // G-397 / G-399: a row recorded between the decision and the resume.
-  if (c.insert?.when === 'after_decision') await insertRow(r, c);
-  // G-408 / #92: the host's junk row, right before the resume, keeping the
-  // parked step's OLD approval requests or none.
-  if (c.junk !== null) {
+  if (c.junk !== null && !resumedYet) {
+    const named = c.later?.calls[0]?.id ?? c.calls[0]!.id;
     const requests = c.junk.requests
-      ? c.requests.map((q, index) => ({ approval_id: approvalIds[index]!, tool_call_id: c.calls[q.call]!.id, arguments_format: ARGUMENTS_AS_SENT }))
+      ? (c.later === null ? c.requests.map((q, index) => ({ approval_id: approvalIds[index]!, tool_call_id: c.calls[q.call]!.id, arguments_format: ARGUMENTS_AS_SENT }))
+        : c.later.requests.map((q, index) => ({ approval_id: `apr_later_${c.seed}_${index}`, tool_call_id: c.later!.calls[q.call]!.id, arguments_format: ARGUMENTS_AS_SENT })))
       : [];
-    const junk: JsonObject = { type: 'assistant', content: '', tool_calls: junkCalls(c.junk.kind, c.calls[0]!.id, firstGated(c)), additional_content: {}, tool_approval_requests: requests, harness_tool_names: ['echo', 'free'] };
-    if (c.junk.raw === true) await rawRecord(r, junk);
-    else await r.session.thread().record([junk]);
+    await r.session.thread().record([{ type: 'assistant', content: '', tool_calls: junkCalls(c.junk.kind, named), additional_content: {}, tool_approval_requests: requests, harness_tool_names: ['echo', 'free'] }]);
+    if (c.junk.kind === 'mixed') recorded.push({ calls: [{ key: 'x1', id: named, name: 'free', args: { n: 901 } }] });
   }
   if (!resumedYet) first = await resumed(async () => await turn(r, c.resume, ''));
 
-  // Invariants 1-4, then full equality with the oracle.
-  check(r.ran.length === new Set(r.ran).size, '3: a call runs at most once', r.ran);
-  const all = [...c.requests.map((q) => ({ q, call: c.calls[q.call]! })), ...(c.later?.requests ?? []).map((q) => ({ q, call: c.later!.calls[q.call]! }))];
-  const denied = new Set(all.filter(({ q }) => q.verdict === 'deny').map(({ call }) => call.token));
-  check(r.ran.every((token) => !denied.has(token)), '1: a call a person denied never runs', r.ran);
-  const approves = all.filter(({ q }) => q.verdict === 'approve');
-  check(r.ran.every((token) => approves.some(({ call }) => call.token === token)), '2: each run call has its own approve', r.ran);
-  check(r.ran.length <= approves.length, '2: one decision decides at most one call', { ran: r.ran.length, approves: approves.length });
-  // Invariant 1, with no exemption (round 15): no call runs without its OWN
-  // approval, the junk row's and the copy's new calls (901, 902) included:
-  // an approval belongs only to the step that first asked for it (#92).
-  check(!r.ran.includes(901) && !r.ran.includes(902) && !r.ran.includes(903), '1: no call runs without its own approval (a copy\'s new call)', r.ran);
-  // The design rule (round 15): a call runs only under a request whose id,
-  // tool name and arguments digest match it, the request its step's own.
-  {
-    const stored = await rows(r.session);
-    for (const token of r.ran) {
-      const bound = stored.some((row) => isStepRow(row) && (row.tool_calls as unknown[]).filter(isCall).some((call) => Number((call.arguments as JsonObject).n) === token
-        && ((row.tool_approval_requests ?? []) as JsonObject[]).some((request) => request.tool_call_id === call.id
-          && JSON.stringify(request.harness_call) === JSON.stringify({ tool_name: 'echo', args_digest: argsDigest({ n: token }) }))));
-      check(bound, '1: a call runs only under a request whose id, name and digest match it', { token });
+  // The decisions recorded are exactly the ones the model lets stand, read from the rows.
+  const stored = new Map<string, boolean>();
+  for (const row of await rows(r.session)) {
+    if (row.type !== 'tool_result') continue;
+    for (const d of (row.tool_approval_responses as JsonObject[] | undefined) ?? []) {
+      const id = String(d.approval_id);
+      if (approvalIds.includes(id)) stored.set(id, (stored.get(id) ?? true) && d.approved === true);
     }
   }
-  if (c.later !== null) check(r.ran.every((token) => token >= 200), 'a replaced step\'s approvals never run anything', r.ran);
-  if (oracle.repeated) check(r.ran.length === 0, '4: a step with repeated ids runs none of its gated calls', r.ran);
-  check(sameSet(r.ran, oracle.runs), 'the calls that ran are exactly the oracle\'s', { ran: r.ran, expected: [...oracle.runs] });
+  const byId = (map: Iterable<[string, boolean]>): string => JSON.stringify([...map].sort(([a], [b]) => (a < b ? -1 : 1)));
+  check(byId(stored) === byId([...standing].map(([id, d]): [string, boolean] => [id, d.approved])), 'the recorded decisions are the ones that were not refused', { stored: byId(stored) });
+
+  // The oracle judges the chat by the decisions that stand.
+  const answeredAs = (requests: Request[], id: (index: number) => string): Request[] => requests.map((request, index) => {
+    if (request.approval !== undefined) return request;
+    const d = standing.get(id(index));
+    return { ...request, second: undefined, older: older.has(id(index)), verdict: d === undefined ? 'none' : d.approved ? 'approve' : 'deny', reason: d?.reason ?? null };
+  });
+  const oracle = expected({ ...c, requests: answeredAs(c.requests, oldId), later: c.later === null ? null : { ...c.later, requests: answeredAs(c.later.requests, newId) } });
+
+  // Invariants 1-4, then full equality with the oracle.
+  // Which call ran: a gated call of the step that can still run, by its
+  // arguments (unique among that step's gated calls).
+  const decidedCalls = c.later !== null ? c.later.calls.map((call, index) => ({ call, key: `l${index}` })) : c.calls.map((call, index) => ({ call, key: `p${index}` }));
+  const ranKeys = r.ran.map((token) => decidedCalls.find(({ call }) => call.tool === 'echo' && call.token === token)?.key ?? `?${token}`);
+  check(ranKeys.length === new Set(ranKeys).size, '3: a call runs at most once', ranKeys);
+  check(ranKeys.every((key) => !key.startsWith('?')), 'a replaced step\'s approvals never run anything', ranKeys);
+  const all = [...c.requests.map((q) => ({ q, key: `p${q.call}` })), ...(c.later?.requests ?? []).map((q) => ({ q, key: `l${q.call}` }))];
+  // No exemption: a call a person denied, by its first decision or a later
+  // one, never runs, whichever decision the rule lets stand (G-401).
+  const denied = new Set(all.filter(({ q }) => q.verdict === 'deny' || q.second?.verdict === 'deny').map(({ key }) => key));
+  check(ranKeys.every((key) => !denied.has(key)), '1: a call a person denied never runs', ranKeys);
+  const approves = all.filter(({ q }) => q.verdict === 'approve');
+  check(ranKeys.every((key) => approves.some((a) => a.key === key)), '2: each run call has its own approve', ranKeys);
+  check(ranKeys.length <= approves.length, '2: one decision decides at most one call', { ran: ranKeys.length, approves: approves.length });
+  if (oracle.repeated) check(ranKeys.length === 0, '4: a step with repeated ids runs none of its gated calls', ranKeys);
+  check(JSON.stringify([...ranKeys].sort()) === JSON.stringify([...oracle.runs].sort()), 'the calls that ran are exactly the oracle\'s', { ran: ranKeys, expected: [...oracle.runs] });
+
+  // The calls the application still has to be told of, by id: a step that repeats an id holds none.
+  const untold = new Set(oracle.told.map((key) => recorded.flatMap((one) => one.calls).find((call) => call.key === key)!.id));
 
   // Invariant 6 on the resume itself: what it says it ran is what ran.
   const firstTurn = first as Turn | null;
   if (firstTurn !== null) check(firstTurn.response.toolCalls.filter((name) => name === 'echo').length === r.ran.length, '6: the resume reports the calls it ran', firstTurn.response.toolCalls);
   if (firstTurn !== null && firstTurn.steps !== null) {
     const results = firstTurn.steps.filter((step) => step.type === 'tool_result');
+    const toldNow = results.filter((step) => untold.has(step.toolCallId));
+    check(toldNow.length === untold.size && toldNow.every((step) => !step.ok), '6: the application is told once of each call nothing is stored for', { told: toldNow.length, expected: untold.size });
     const ok = results.flatMap((step) => (step.ok ? [Number(step.result.replace(/^ran:/, ''))] : []));
     check(sameSet(ok, r.ran) && ok.length === r.ran.length, '6: the ok tool_result steps are the calls that ran', ok);
-    const hit = forgedTarget(c);
-    const forgedToken = hit === null ? -1 : (hit.step === 'later' ? c.later!.calls : c.calls)[hit.index]!.token;
-    const open = c.junk !== null ? (c.junk.kind === 'copy' ? [902] : c.junk.kind === 'mixed' ? [901] : c.junk.kind === 'both' ? (junkBothIsCopy(c) ? [903] : [firstGated(c).token, 903]) : [])
-      : c.later !== null ? (laterSuperseded(c) ? [] : c.later.calls.filter((call) => call.tool === 'echo' && call.token !== forgedToken).map((call) => call.token))
-      : superseded(c) ? []
-        // Round 17: the row written while the first approved call ran
-        // replaced the step: the resume reports every call it answered as
-        // decided, but no later APPROVED call (it is never started: the
-        // replaced denial is its outcome).
-        : c.during !== undefined && oracle.runs.size > 0
-          ? (() => {
-            const first = c.calls.findIndex((call) => oracle.runs.has(call.token));
-            return c.calls.flatMap((call, index) => (call.tool === 'echo' && !c.prior.includes(index)
-              && (index <= first || c.requests.find((q) => q.call === index)?.verdict !== 'approve') ? [call.token] : []));
-          })()
-        // By call, never by token: an identical duplicate shares its token (round 15).
-        : c.calls.flatMap((call, index) => (call.tool === 'echo' && call.token !== forgedToken && !c.prior.includes(index) ? [call.token] : []));
-    check(results.length === open.length, '6: one tool_result step per open gated call', { steps: results.length, open: open.length });
+    // One step per open gated call of the step that is decided (none when
+    // every step was superseded): no result of its own yet.
+    check(results.length === oracle.open.length + untold.size, '6: one tool_result step per open gated call', { steps: results.length, open: oracle.open.length, told: untold.size });
+    untold.clear();
   }
 
-  await settledOutcomes(r, c, oracle, '5');
-  await replayShowsEachResultOnce(r.session, '7');
-  // Round 16 (TS run19 F2): every call has its outcome now, so no approval
-  // is pending, by the reader every decision is checked against.
-  check(pendingApprovalIds(await r.session.thread().readerRows()).length === 0, 'A: a pending approval names a call with no outcome', pendingApprovalIds(await r.session.thread().readerRows()));
-  await replaySentAnswersEveryCall(r.session, c, '7b');
-  everySentRequestAnswersEveryCall(r, c, '7c');
-  await noSentIdRepeats(r, '9');
+  await settledOutcomes(r, recorded, oracle, '5');
+  await replayKeepsEveryResult(r.session, '6');
 
   // Repeat resumes, with later decisions in between: nothing runs twice and
-  // no outcome changes, and no result entry is written again (round 15).
+  // no outcome changes. And the turn's step budget holds across them: no
+  // empty resume reopens it (counted from the turn's last user row).
+  const maxSteps = c.spent ? 1 : 6;
   const ranBefore = [...r.ran];
-  const entries = async (): Promise<number> => (await rows(r.session)).reduce((sum, row) => sum + (row.type === 'tool_result' ? ((row.tool_results ?? []) as JsonObject[]).length : 0), 0);
-  let entriesBefore = await entries();
-  for (const [index, again] of c.again.entries()) {
-    // A first resume that failed after its resolution wrote nothing after
-    // it: the repeat that completes it may (a model row that replaces a
-    // host's step); from then on, nothing.
-    if (index === 1 && c.failOnce) entriesBefore = await entries();
+  for (const again of c.again) {
     if (again.approveAll) {
-      // Every call has its outcome: an ACCEPTED decision would be an
-      // approval accepted and never run (round 16, TS run19 F2).
-      for (const id of approvalIds) {
-        const accepted = await recordApproval(r.session, id, true).then(() => true, () => false);
-        check(!accepted, 'A: a decision is accepted only for a call with no outcome', { id });
-      }
+      for (const id of approvalIds) await refused(() => recordApproval(r.session, id, true));
     }
     const next = await turn(r, again.path, '');
+    check(next.response.steps <= maxSteps, 'the step budget: an empty resume never takes the turn past max_steps', { steps: next.response.steps, maxSteps });
     check(next.response.toolCalls.filter((name) => name === 'echo').length === 0, '3/6: a repeat resume reports no run', next.response.toolCalls);
-    if (next.steps !== null) check(!next.steps.some((step) => step.type === 'tool_result'), '3: a repeat resume answers no call again');
+    for (const step of next.steps ?? []) {
+      if (step.type !== 'tool_result') continue;
+      check(!step.ok && untold.delete(step.toolCallId), '3: a repeat resume answers no call again');
+    }
   }
   check(JSON.stringify(r.ran) === JSON.stringify(ranBefore), '3: a call runs at most once across any resume sequence', { before: ranBefore, after: r.ran });
-  if (!c.failOnce || c.again.length > 1) check(await entries() === entriesBefore, '5: a repeat resume writes no result entry', { before: entriesBefore, after: await entries() });
+  check(r.modelCalls() - callsAtTurn <= maxSteps, 'the step budget: model calls in a turn never exceed max_steps, across any number of empty resumes', { calls: r.modelCalls() - callsAtTurn, maxSteps });
   check(r.freeRan.length === c.calls.filter((call) => call.tool === 'free').length || c.source === 'stored', '3: an ungated call runs once', r.freeRan);
   if (c.source === 'stored') check(r.freeRan.length === 0, 'a stored ungated call with a result never runs', r.freeRan);
-  await settledOutcomes(r, c, oracle, '5 (after repeat resumes)');
-  await replayShowsEachResultOnce(r.session, '7 (after repeat resumes)');
-  everySentRequestAnswersEveryCall(r, c, '7c (after repeat resumes)');
-  await noSentIdRepeats(r, '9 (after repeat resumes)');
+  await settledOutcomes(r, recorded, oracle, '5 (after repeat resumes)');
+  await replayKeepsEveryResult(r.session, '6 (after repeat resumes)');
+  sentRequestsAnswerEveryCall(r.sent);
+  const questions = new Map<string, string[]>();
+  const ask = (key: string, approval: string): void => { questions.set(key, [...(questions.get(key) ?? []), approval]); };
+  c.requests.forEach((q, index) => ask(`p${q.call}`, approvalIds[index]!));
+  c.later?.requests.forEach((q, index) => ask(`l${q.call}`, `apr_later_${c.seed}_${index}`));
+  const repeatedSteps = new Set([...(repeatsIds(c.calls, c.requests) ? ['p'] : []), ...(c.later !== null && repeatsIds(c.later.calls, c.later.requests) ? ['l'] : [])]);
+  await unstoredCallsAreAnswered(r, recorded, oracle, questions, repeatedSteps);
 }
 
 /**
- * Round 17's invariant on `messages` (BRIEF-R17 item 1): every call of every
- * step is answered EXACTLY once in that step's OWN result run: the
- * tool_result rows directly after it, before a row of any other kind.
+ * Invariant 9: every request that holds the step answers a call two questions
+ * ask about once, with the reasons stored with a no to them, in the order of the
+ * questions, or that it may have run. A call with one question, and a no to it
+ * before which no yes without the harness's mark is stored, is answered with the
+ * refusal, with or without a reason. So is a call with a result the host
+ * recorded after a no.
  */
-function answersInOwnRun(messages: readonly JsonObject[], c: Case, label: string): void {
-  const forged = c.insert?.kind === 'tool_result';
-  for (const [index, row] of messages.entries()) {
-    if (row.type !== 'assistant') continue;
-    const calls = ((row.tool_calls ?? []) as JsonObject[]);
-    if (calls.length === 0) continue;
-    const answers: string[] = [];
-    for (let at = index + 1; at < messages.length && messages[at]!.type === 'tool_result'; at += 1) {
-      for (const entry of (messages[at]!.tool_results ?? []) as JsonObject[]) answers.push(String(entry.tool_call_id));
-    }
-    const counts = new Map<string, number>();
-    for (const call of calls) counts.set(String(call.id), (counts.get(String(call.id)) ?? 0) + 1);
-    for (const [id, want] of counts) {
-      const got = answers.filter((answer) => answer === id).length;
-      // As 7b: identical calls may share one answer; a forged result answering no call may add one.
-      const ok = forged ? got >= want : want > 1 ? got >= 1 && got <= want : got === want;
-      check(ok, `${label}: every call is answered once, in its own step's result run`, { step: index, id, got, want, rows: messages.map((m) => m.type) });
+async function unstoredCallsAreAnswered(r: Rig, recorded: RecordedStep[], oracle: Expected, questions: Map<string, string[]>, repeatedSteps: Set<string>): Promise<void> {
+  const reasons = new Map<unknown, unknown>();
+  /** The questions whose first stored no comes after a yes that does not carry the mark. */
+  const unmarkedYes = new Set<unknown>();
+  const doubtful = new Set<unknown>();
+  for (const { message: row, harness } of await r.session.thread().messages()) {
+    for (const entry of Array.isArray(row.tool_approval_responses) ? row.tool_approval_responses as JsonObject[] : []) {
+      if (entry.approved === true && harness !== true) unmarkedYes.add(entry.approval_id);
+      if (entry.approved === false && !reasons.has(entry.approval_id)) {
+        reasons.set(entry.approval_id, entry.reason);
+        if (unmarkedYes.has(entry.approval_id)) doubtful.add(entry.approval_id);
+      }
     }
   }
-}
-
-/** Invariant 7c (round 17): every request the runtime actually SENT satisfies answersInOwnRun. */
-function everySentRequestAnswersEveryCall(r: Rig, c: Case, label: string): void {
-  r.requests.forEach((request, at) => answersInOwnRun(request.messages, c, `${label} (request ${at})`));
-  // Invariant 8 (G-415, carried from 0.11.x): an assistant row is sent with
-  // provider content only when it is its own, and a host row's tool calls
-  // carry no copied reasoning id or summary (no generated step has any).
-  r.requests.forEach((request, at) => (request.messages as JsonObject[]).forEach((row, index) => {
-    if (row.type !== 'assistant') return;
-    check(providerContentIsOwn(row), `${label}: 8: an assistant row is sent with provider content only when it is its own (G-415)`, { request: at, row: index, additional: row.additional_content });
-    const reasoned = (Array.isArray(row.tool_calls) ? row.tool_calls as JsonObject[] : []).filter((call) => (call.reasoning_id !== null && call.reasoning_id !== undefined) || (call.reasoning_summary !== null && call.reasoning_summary !== undefined));
-    check(reasoned.length === 0, `${label}: 8: a tool call is sent without a copied reasoning id or summary (G-415)`, { request: at, row: index, reasoned });
-  }));
+  for (const key of new Set([...oracle.unstored, ...oracle.beside.keys()])) {
+    const step = recorded.findIndex((one) => one.calls.some((call) => call.key === key));
+    const calls = recorded[step]!.calls;
+    const own = calls.find((call) => call.key === key)!;
+    // Several calls can share an id and a name: as many answers, and one of these for each such call.
+    const alike = calls.filter((call) => call.id === own.id && call.name === own.name);
+    const needed = alike.filter((call) => oracle.unstored.has(call.key) || oracle.beside.has(call.key)).length;
+    // In a step that repeats an id, which question asks about which call cannot be told, so no reason is either.
+    const said = repeatedSteps.has(key[0]!) ? [] : [...new Set((questions.get(key) ?? []).map((approval) => reasons.get(approval)).filter((reason) => typeof reason === 'string' && reason !== ''))];
+    const [only, ...others] = questions.get(key) ?? [];
+    const plainNo = !repeatedSteps.has(key[0]!) && others.length === 0 && reasons.has(only) && !doubtful.has(only);
+    const want = oracle.beside.get(key)?.read ?? (said.length > 0 ? said.join('; ') : plainNo ? DENIED : INTERRUPTED_RESULT);
+    r.sent.forEach((messages, request) => {
+      const at = messages.flatMap((row, index) => (isStepRow(row) ? [index] : []))[step];
+      if (at === undefined) return;
+      const next = messages[at + 1];
+      const got = (next?.type === 'tool_result' ? next.tool_results as JsonObject[] : []).filter((entry) => entry.tool_call_id === own.id && entry.tool_name === own.name).map((entry) => entry.result);
+      check(got.length === alike.length && got.filter((result) => result === want).length >= needed, '9: a call nothing is stored for is answered once in every request', { request, key, got, want });
+    });
+  }
 }
 
 /**
- * Invariant 9 (round 18, G-418, r18-READY section 4 second edition): no
- * (id, tool name, arguments) call is sent twice in one request unless the
- * model itself issued it twice. The fake model reuses ids (pool a, b, c,
- * ""), so an id alone may repeat legitimately; a call with the same id, name
- * and arguments may not, beyond the count among the runtime's own steps (or
- * the most any one stored host step carries it, for a host's call). Read from every request
- * ACTUALLY SENT; the oracle keys calls itself (canonical JSON of the
- * arguments as sent) and reads no harness reader.
+ * Invariant 7, at the request seam (G-412): in EVERY request the model was
+ * sent, each tool call is answered by the tool result row directly after its
+ * step. A provider refuses a tool call with no result straight after it.
  */
-async function noSentIdRepeats(r: Rig, label: string): Promise<void> {
-  const canonical = (value: unknown): string => Array.isArray(value)
-    ? `[${value.map(canonical).join(',')}]`
-    : typeof value === 'object' && value !== null
-      ? `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${canonical((value as JsonObject)[key])}`).join(',')}}`
-      : JSON.stringify(value ?? null);
-  const key = (call: JsonObject): string => `${String(call.id).length}:${String(call.id)}|${String(call.name).length}:${String(call.name)}|${canonical(call.arguments)}`;
-  // What the model issued: the runtime's own steps, summed (sent as issued),
-  // and each STORED host step on its own (a host step may carry one call
-  // twice: ruling 5; a later copy of it is no new call). Read from the
-  // stored rows as written, not from any reader.
-  const issued = new Map<string, number>();
-  const own = new Map<string, number>();
-  // Which rows the runtime wrote: the one trust signal (readerRows() keeps one
-  // row per stored row, in order); the calls are read from the stored rows.
-  const written = (await r.session.thread().readerRows()).map((row) => row.harness === true);
-  for (const [index, { message: row }] of (await r.session.thread().messages()).entries()) {
-    const harness = written[index];
-    if (row.type !== 'assistant' || !Array.isArray(row.tool_calls)) continue;
-    const here = new Map<string, number>();
-    for (const call of (row.tool_calls as unknown[]).filter(isCall)) here.set(key(call), (here.get(key(call)) ?? 0) + 1);
-    for (const [call, count] of here) {
-      if (harness === true) own.set(call, (own.get(call) ?? 0) + count);
-      else issued.set(call, Math.max(issued.get(call) ?? 0, count));
-    }
-  }
-  for (const [call, count] of own) issued.set(call, Math.max(issued.get(call) ?? 0, count));
-  r.requests.forEach((request, at) => {
-    // Fourth edition (READY 1(a)): a host may legitimately ask an ANSWERED
-    // call again (a Gemini-style id), so an occurrence counts here only while
-    // the key's earlier occurrence in this request has no answer sent after
-    // it: an exact copy of a call still in flight.
-    const counts = new Map<string, number>();
-    const answeredSince = new Map<string, boolean>();
-    for (const row of request.messages as JsonObject[]) {
-      if (row.type === 'tool_result') {
-        for (const entry of (row.tool_results ?? []) as JsonObject[]) for (const k of answeredSince.keys()) if (k.startsWith(`${String(entry.tool_call_id).length}:${String(entry.tool_call_id)}|`)) answeredSince.set(k, true);
-        continue;
-      }
-      if (row.type !== 'assistant' || !Array.isArray(row.tool_calls)) continue;
-      const here = new Map<string, number>();
-      for (const call of (row.tool_calls as unknown[]).filter(isCall)) here.set(key(call), (here.get(key(call)) ?? 0) + 1);
-      for (const [k, n] of here) {
-        counts.set(k, answeredSince.get(k) === true ? n : (counts.get(k) ?? 0) + n);
-        answeredSince.set(k, false);
-      }
-    }
-    // An empty id is no provider item id and never a copy (r18-READY section
-    // 1 (a): "its id is a non-empty string"): a host row repeating one is
-    // refused by the repeated-id rule instead (invariant 5's REPEATED).
-    for (const [call, count] of counts) if (!call.startsWith('0:|')) check(count <= Math.max(issued.get(call) ?? 0, 1), `${label}: no (id, name, arguments) call is sent twice unless the model issued it twice (G-418)`, { request: at, call, count, issued: issued.get(call) ?? 0 });
+function sentRequestsAnswerEveryCall(sent: JsonObject[][]): void {
+  sent.forEach((messages, request) => {
+    messages.forEach((row, at) => {
+      if (row.type !== 'assistant' || !Array.isArray(row.tool_calls) || row.tool_calls.length === 0) return;
+      const next = messages[at + 1];
+      const answered = new Set(next?.type === 'tool_result' ? (next.tool_results as JsonObject[]).map((entry) => entry.tool_call_id) : []);
+      const missing = (row.tool_calls as JsonObject[]).map((call) => call.id).filter((id) => !answered.has(id as string));
+      check(missing.length === 0, '7: every sent request answers every tool call directly after its step', { request, row: at, missing, next: next?.type ?? null });
+    });
+    messages.forEach((row, at) => {
+      if (row.type !== 'assistant') return;
+      check(providerContentIsOwn(row), '8: an assistant row is sent with provider content only when it is its own: same tool calls, same text (G-415)', { request, row: at, additional: row.additional_content });
+      // No step in the generated cases carries reasoning of its own, so none is ever sent (G-415).
+      const reasoned = (Array.isArray(row.tool_calls) ? row.tool_calls as JsonObject[] : []).filter((call) => (call.reasoning_id !== null && call.reasoning_id !== undefined) || (call.reasoning_summary !== null && call.reasoning_summary !== undefined));
+      check(reasoned.length === 0, '8: a host row tool call is sent without a copied reasoning id or summary (G-415)', { request, row: at, reasoned });
+    });
   });
 }
 
@@ -1250,6 +1331,7 @@ function providerContentIsOwn(row: JsonObject): boolean {
   const pairs = (items: JsonObject[]): string => items.map((item) => `${String(item.id)}/${String(item.name)}`).sort().join(',');
   const own = pairs(Array.isArray(row.tool_calls) ? (row.tool_calls as JsonObject[]).filter((call) => typeof call === 'object' && call !== null) : []);
   const content = typeof row.content === 'string' ? row.content : '';
+  // Reasoning cannot be checked: a row carrying any is never sent with it (no harness row here has any).
   if (['thinking', 'thinking_signature', 'thinking_blocks'].some((key) => extra[key] !== undefined && extra[key] !== null)
     || (Array.isArray(extra.output_items) && (extra.output_items as JsonObject[]).some((item) => item.type === 'reasoning'))
     || (Array.isArray(extra.content_blocks) && (extra.content_blocks as JsonObject[]).some((block) => block.type === 'thinking' || block.type === 'redacted_thinking'))) return false;
@@ -1261,138 +1343,82 @@ function providerContentIsOwn(row: JsonObject): boolean {
   }
   if (Array.isArray(extra.content_blocks)) {
     const blocks = extra.content_blocks as JsonObject[];
+    // A fallback block changes what prism-ts sends from it on: never judged as the row's own.
     if (blocks.some((block) => block.type === 'fallback')) return false;
     if (pairs(blocks.filter((block) => block.type === 'tool_use')) !== own || blocks.filter((block) => block.type === 'text').map((block) => block.text).join('') !== content) return false;
   }
   return true;
 }
 
+/** Invariants 5 and 6 on the thread rows: every call has exactly one outcome, the oracle's. */
+async function settledOutcomes(r: Rig, recorded: RecordedStep[], oracle: Expected, label: string): Promise<void> {
+  const seen = await attributed(r.session, recorded);
+  // Stored rows only: interrupted is never stored for a host's ungated call
+  // (G-414); the request the model is sent answers it (invariant 7). One a
+  // copied approval request names can still be answered as replaced (G-397).
+  for (const key of [...seen.keys()].filter((k) => k.startsWith('x'))) {
+    const got = [...(seen.get(key) ?? [])];
+    check(!got.includes(INTERRUPTED_RESULT), `${label}: interrupted is never stored for a host ungated call (G-414)`, { key, got });
+  }
+  // And for no call at all: it is a replay-only answer (G-414).
+  const storedInterrupted = (await rows(r.session)).flatMap((row) => (row.type === 'tool_result' && Array.isArray(row.tool_results) ? row.tool_results as JsonObject[] : []))
+    .filter((entry) => entry.result === INTERRUPTED_RESULT);
+  check(storedInterrupted.length === 0, `${label}: interrupted is never stored (G-414)`, storedInterrupted);
+  for (const [key, { text }] of oracle.beside) {
+    const got = [...(seen.get(key) ?? [])];
+    check(got.includes(text) && (oracle.outcome.has(key) || got.length === 1), `${label}: a result recorded after a refusal stays stored`, { key, got });
+  }
+  for (const [key, want] of oracle.outcome) {
+    const beside = oracle.beside.get(key)?.text;
+    const got = [...(seen.get(key) ?? [])].filter((result) => result !== beside);
+    check(got.length === 1, `${label}: every call gets exactly one recorded outcome`, { key, got });
+    check(got[0] === want, `6: the recorded outcome matches what ran`, { key, got: got[0], want });
+  }
+  // An earlier answered step's calls and an inserted ungated call are not the case's.
+  check([...seen.keys()].every((key) => oracle.outcome.has(key) || oracle.beside.has(key) || key.startsWith('h') || key.startsWith('x')), `${label}: no outcome for a call that is not in the step`, [...seen.keys()]);
+}
+
 /**
- * Invariant 7 on the replay the model is shown (G-403, BRIEF-R14 items 2 and
- * 5): in each step's segment, every result the thread stores is in the
- * replay view (by its id, tool name and canonical arguments, as often as it
- * occurs in one stored row: TS 0.11.x #83's replayKeepsEveryResult), and
- * NONE is emitted more often than that across the whole replay: a result
- * stored in two non-consecutive rows of one segment (a carried copy after a
- * row of another kind, a resolution row after a new message) is shown once,
- * in its own segment.
+ * Invariant 6 on the replay the model is shown (G-402): in each step's
+ * segment, every result the thread stores is still there in the replay view,
+ * by its id, tool name and arguments, as often as it occurs in one row. A
+ * later row replaces only the same result (same id, name and arguments,
+ * occurrence by occurrence), never another call's that shares its id.
  */
-async function replayShowsEachResultOnce(session: Session, label: string): Promise<void> {
+async function replayKeepsEveryResult(session: Session, label: string): Promise<void> {
   const stored = await rows(session);
   const isStep = isStepRow;
-  // Each segment: its step's call ids (none before the first step), and its results by key.
-  const segments = (list: JsonObject[], view: boolean): { ids: string[]; results: Map<string, number> }[] => {
-    const out: { ids: string[]; results: Map<string, number> }[] = [{ ids: [], results: new Map() }];
+  const segments = (list: JsonObject[], view: boolean): Map<string, number>[] => {
+    const out: Map<string, number>[] = [];
     for (const row of list) {
-      if (isStep(row)) { out.push({ ids: (row.tool_calls as unknown[]).filter(isCall).map((call) => String(call.id)), results: new Map() }); continue; }
-      if (row.type !== 'tool_result' || row.harness_replaced_step !== undefined) continue;
-      // Per stored row, the most often a result occurs in one row; per view
-      // row, as shown. Round 18 (A3, the readers' assignment): a step whose
-      // identical calls (one key) are answered in different rows sends one
-      // result per call, so the bound below also allows one per such call.
+      if (isStep(row)) { out.push(new Map()); continue; }
+      if (out.length === 0 || row.type !== 'tool_result' || row.harness_replaced_step !== undefined) continue;
+      // Per row as stored, the most often a result occurs in one row; per view row, as shown.
       const here = new Map<string, number>();
       for (const entry of (row.tool_results as JsonObject[] | undefined) ?? []) {
-        const key = canonicalJson([entry.tool_call_id, entry.tool_name, entry.args]);
+        const key = canonical([entry.tool_call_id, entry.tool_name, entry.args]);
         here.set(key, (here.get(key) ?? 0) + 1);
       }
-      const segment = out.at(-1)!.results;
+      const segment = out.at(-1)!;
       for (const [key, count] of here) segment.set(key, view ? (segment.get(key) ?? 0) + count : Math.max(segment.get(key) ?? 0, count));
     }
     return out;
   };
-  // Each segment's step: how many of its calls carry each result key.
-  const stepCallsByKey: Map<string, number>[] = [new Map()];
-  for (const row of stored) {
-    if (!isStep(row)) continue;
-    const keys = new Map<string, number>();
-    for (const call of (row.tool_calls as unknown[]).filter(isCall)) {
-      const key = canonicalJson([call.id, call.name, call.arguments]);
-      keys.set(key, (keys.get(key) ?? 0) + 1);
-    }
-    stepCallsByKey.push(keys);
-  }
   const want = segments(stored, false);
   const got = segments(threadView(stored), true);
-  check(got.length === want.length, `${label}: the replay view keeps every step`, { stored: want.length, shown: got.length });
-  want.forEach(({ ids, results }, at) => {
-    const shownHere = got[at]?.results ?? new Map<string, number>();
-    for (const [key, count] of results) {
-      const shown = shownHere.get(key) ?? 0;
-      const sameKeyCalls = at === 0 ? 0 : (stepCallsByKey[at]?.get(key) ?? 0);
-      check(shown <= Math.max(count, sameKeyCalls), `${label}: the replay view shows a result once, in its own segment`, { step: at, key, stored: count, shown });
-      // Before any step, every result is shown as stored.
-      if (at === 0) check(shown >= count, `${label}: the replay view keeps every result before the first step`, { key, stored: count, shown });
+  want.forEach((segment, at) => {
+    for (const [key, count] of segment) {
+      check((got[at]?.get(key) ?? 0) >= count, `${label}: the replay view keeps every result of a step, by id, name and arguments`, { step: at, key, stored: count, shown: got[at]?.get(key) ?? 0 });
     }
-    for (const key of shownHere.keys()) check(results.has(key), `${label}: the replay view shows no result outside its own segment`, { step: at, key });
-    if (at === 0) return;
-    // Round 17 (the reference's fold, ToolResultRuns::answering): each call
-    // of the step is answered ONCE; a result answering no call of the step
-    // (one naming a call it does not have, a second one for a call) is not
-    // shown. So per call id: as many shown as calls carry it, or as many
-    // distinct results as were stored, whichever is fewer.
-    for (const id of new Set(ids)) {
-      const calls = ids.filter((candidate) => candidate === id).length;
-      const ofId = (map: Map<string, number>): number => [...map].filter(([key]) => (JSON.parse(key) as unknown[])[0] === id).reduce((sum, [, count]) => sum + count, 0);
-      const shown = ofId(shownHere);
-      check(shown <= calls, `${label}: the replay view answers each call once`, { step: at, id, calls, shown });
-      check(shown >= Math.min(calls, ofId(results)), `${label}: the replay view keeps a result for every call that has one`, { step: at, id, calls, shown, stored: ofId(results) });
-    }
-    for (const key of shownHere.keys()) check(ids.includes(String((JSON.parse(key) as unknown[])[0])), `${label}: the replay view shows only results for a call of the step`, { step: at, key });
   });
-}
-
-/**
- * Invariant 7b (round 16, TS run19 I-9 and BRIEF-R16 item 3) on the replay
- * the runtime SENDS (replayView of the reader rows): every call of every
- * step but a paused one is answered EXACTLY once before the next assistant
- * or user row, so a provider request is always valid; a call with no stored
- * result reads interrupted.
- */
-async function replaySentAnswersEveryCall(session: Session, c: Case, label: string): Promise<void> {
-  // A result a host forged that answers NO call is still shown where it
-  // sits (TS run19 I-9, Info): with one, a call may read answered twice.
-  const forged = c.insert?.kind === 'tool_result';
-  const readers = await session.thread().readerRows();
-  const sent = replayView(readers);
-  // The paused step (the last assistant row, no user row after it) is the
-  // resume's to answer: the replay gives its open calls nothing (the
-  // reference's rule, parity-r16 item 3a).
-  const last = sent.map((row) => row.type).lastIndexOf('assistant');
-  const paused = last !== -1 && !sent.slice(last + 1).some((row) => row.type === 'user');
-  for (const [index, row] of sent.entries()) {
-    if (row.type !== 'assistant' || (index === last && paused)) continue;
-    const calls = ((row.tool_calls ?? []) as JsonObject[]);
-    if (calls.length === 0) continue;
-    const answers: string[] = [];
-    // Round 17 (BRIEF-R17 item 1): in the step's OWN result run, the
-    // tool_result rows directly after it, past no row of another kind.
-    for (let at = index + 1; at < sent.length && sent[at]!.type === 'tool_result'; at += 1) {
-      for (const entry of (sent[at]!.tool_results ?? []) as JsonObject[]) answers.push(String(entry.tool_call_id));
+  // And emits each exactly once: no result occurrence (id, name, arguments)
+  // shown more often in a step's segment than it occurs in one stored row,
+  // across every row of the replay (some providers refuse a repeated result).
+  got.forEach((segment, at) => {
+    for (const [key, count] of segment) {
+      check(count <= (want[at]?.get(key) ?? 0), `${label}: the replay view emits each result of a step exactly once`, { step: at, key, stored: want[at]?.get(key) ?? 0, shown: count });
     }
-    const counts = new Map<string, number>();
-    for (const call of calls) counts.set(String(call.id), (counts.get(String(call.id)) ?? 0) + 1);
-    for (const [id, want] of counts) {
-      const got = answers.filter((answer) => answer === id).length;
-      // Calls that share an id: the fold keys a result by id, tool and
-      // arguments and a later row's replaces an earlier one's (thr-0009), so
-      // IDENTICAL calls may show one answer between them; never none.
-      const ok = forged ? got >= want : want > 1 ? got >= 1 && got <= want : got === want;
-      check(ok, `${label}: the sent replay answers every call of a step exactly once`, { step: index, id, got, want });
-    }
-  }
-}
-
-/** Invariants 5 and 6 on the thread rows: every call has exactly one outcome, the oracle's. */
-async function settledOutcomes(r: Rig, _c: Case, oracle: Expected, label: string): Promise<void> {
-  // A MULTISET (round 15): every outcome counted, never folded into a set.
-  const seen = new Map<number, string[]>();
-  for (const [token, result] of await outcomes(r.session)) put(seen, token, result);
-  for (const [token, want] of oracle.outcome) {
-    const got = [...(seen.get(token) ?? [])].sort();
-    check(got.length === want.length, `${label}: every call gets exactly one recorded outcome`, { token, got, calls: want.length });
-    check(JSON.stringify(got) === JSON.stringify([...want].sort()), `6: the recorded outcome matches what ran`, { token, got, want });
-  }
-  check([...seen.keys()].every((token) => oracle.outcome.has(token)), `${label}: no outcome for a call that is not in the step`, [...seen.keys()]);
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -1413,7 +1439,14 @@ function withoutCall(c: Case, drop: number): Case | null {
     calls,
     requests,
     prior: c.prior.filter((index) => index !== drop).map(remap),
-    insert: c.insert === null ? null : c.insert.segment === 'later' && c.insert.cross !== true ? c.insert : c.insert.call === drop ? null : { ...c.insert, call: remap(c.insert.call) },
+    lossy: c.lossy.filter((index) => index !== drop).map(remap),
+    stringArgs: { ...c.stringArgs, parked: c.stringArgs.parked.filter((_v, index) => index !== drop) },
+    history: c.history === null ? null : (() => {
+      const kept = c.history.filter((h) => h.call !== drop).map((h) => ({ ...h, call: remap(h.call) }));
+      return kept.length === 0 ? null : kept;
+    })(),
+    insert: c.insert === null || c.insert.step === 'later' ? c.insert
+      : c.insert.call === drop ? null : { ...c.insert, call: remap(c.insert.call) },
     order: c.order.filter((index) => position.has(index)).map((index) => position.get(index)!),
   };
 }
@@ -1429,10 +1462,12 @@ function withoutRequest(c: Case, drop: number): Case | null {
 }
 
 function smaller(c: Case): Case[] {
-  if (c.junk !== null || c.dup !== null) return [{ ...c, junk: null }, ...(c.dup === null ? [] : [{ ...c, dup: null, calls: c.calls.slice(0, c.dup), requests: c.requests.filter((q) => q.call !== c.dup), order: c.order.filter((index) => c.requests[index]!.call !== c.dup).map((index) => index - c.requests.slice(0, index).filter((q) => q.call === c.dup).length), prior: c.prior.filter((index) => index !== c.dup) }])];
   const out: Case[] = [];
   if (c.again.length > (c.failOnce ? 1 : 0)) out.push({ ...c, again: c.again.slice(0, -1) });
   if (c.insert !== null) out.push({ ...c, insert: null });
+  if (c.history !== null) out.push({ ...c, history: null });
+  if (c.junk !== null) out.push({ ...c, junk: null });
+  if (c.copy !== null) out.push({ ...c, copy: null });
   if (c.failOnce) out.push({ ...c, failOnce: false });
   if (c.spent) out.push({ ...c, spent: false });
   if (c.later !== null) out.push({ ...c, later: null });
@@ -1506,14 +1541,26 @@ describe('G-392 property: approval pairing invariants over generated steps', () 
     console.info(`G-392 property: ${seeds.length} examples passed in ${Date.now() - started} ms (base seed ${BASE_SEED}).`);
   }, Math.max(120_000, EXAMPLES * 100));
 
-  // The three seeds that failed on main 63ccf38 (BRIEF-R13, the G-392
-  // property test), kept as fixed regression cases in every language:
-  // (a) a gated call got no outcome, (b) a call got an extra repeated-id
-  // denial, (c) a request paired with an ungated call.
-  // 2483776628: the round-13 TS review's replay seed (G-403: a result dropped from the replay).
-  it.each([2034523272, 232174035, 2060958372, 2483776628])('regression seed %i', async (seed) => {
-    const why = await failure(generate(seed));
-    expect(why).toBeNull();
+  it('holds for seed 1840848358: a no after a yes, for a call that shares its id with a finished call nobody was asked about', async () => {
+    const c = generate(1840848358);
+    // The chat this seed is kept for: should the generator change, the row says so.
+    expect(c.requests.some((request) => request.verdict === 'approve' && request.second?.verdict === 'deny'
+      && c.calls.some((call, at) => at !== request.call && call.tool === 'free' && call.id === c.calls[request.call]!.id))).toBe(true);
+    expect(await failure(c)).toBeNull();
+  });
+
+  // Too rare a shape for the examples above to reach it for certain: the first generated chat of each kind is looked for and run.
+  it.each(['recordDecisions', 'streamDecision'] as const)('holds for a list that denies a call which has its result already, beside an approval of another call: %s', async (recorder) => {
+    const wanted = (c: Case): boolean => c.recorder === recorder && c.insert === null && c.copy === null
+      && c.requests.some((q) => c.prior.includes(q.call) && q.verdict === 'deny')
+      && c.requests.some((q) => !c.prior.includes(q.call) && q.verdict === 'approve');
+    let found: Case | undefined;
+    for (let index = 0; found === undefined && index < 100_000; index += 1) {
+      const c = generate(caseSeed(FIXED_BASE_SEED, index));
+      if (wanted(c)) found = c;
+    }
+    expect(found, 'the generator reaches this chat').toBeDefined();
+    expect(await failure(found!)).toBeNull();
   });
 
   it('a property setting that is set must be a valid integer: never a silent zero or a default', () => {
@@ -1540,79 +1587,89 @@ describe('G-392 property: approval pairing invariants over generated steps', () 
     expect(has((c) => !expected(c).repeated && expected(c).runs.size > 0)).toBe(true);
     expect(has((c) => c.calls.filter((call) => call.id === '').length > 1)).toBe(true);
     expect(has((c) => c.source === 'stored' && new Set(c.requests.map((q) => q.call)).size < c.requests.length)).toBe(true);
+    expect(has((c) => expected(c).unstored.size > 0), 'a call two questions ask about').toBe(true);
     expect(has((c) => c.source === 'stored' && c.prior.some((index) => c.calls[index]!.tool === 'echo'))).toBe(true);
     expect(has((c) => c.again.length > 0 && c.again.some((a) => a.approveAll))).toBe(true);
     for (const path of PATHS) expect(has((c) => c.resume === path)).toBe(true);
     expect(has((c) => c.recorder === 'streamDecision')).toBe(true);
+    // G-401: a second decision for the same approval, in the same batch and after it, on every recorder, both orders.
+    for (const same of [true, false]) {
+      for (const recorder of ['recordApproval', 'recordDecisions', 'streamDecision'] as const) {
+        expect(has((c) => c.recorder === recorder && c.requests.some((q) => q.second?.same === same && q.verdict === 'deny' && q.second.verdict === 'approve')), `deny then approve, same ${same}, ${recorder}`).toBe(true);
+      }
+      expect(has((c) => c.requests.some((q) => q.second?.same === same && q.verdict === 'approve' && q.second.verdict === 'deny')), `approve then deny, same ${same}`).toBe(true);
+    }
+    expect(has((c) => c.failOnce && c.requests.some((q) => q.second !== undefined && q.verdict === 'deny')), 'second decision, then a resume whose model call fails').toBe(true);
+    // A pair of decisions already in the thread (written straight through Thread.record), both orders.
+    expect(has((c) => c.requests.some((q) => q.second?.thread === true && q.verdict === 'deny' && q.second.verdict === 'approve')), 'deny then approve, written to the thread').toBe(true);
+    expect(has((c) => c.requests.some((q) => q.second?.thread === true && q.verdict === 'approve' && q.second.verdict === 'deny')), 'approve then deny, written to the thread').toBe(true);
+    expect(has((c) => c.requests.some((q) => q.second?.thread === true && q.verdict === 'approve' && q.second.verdict === 'approve')), 'approve twice, the second written to the thread').toBe(true);
+    expect(has((c) => c.later !== null && c.later.requests.some((q) => q.second !== undefined)), 'second decision on a later step').toBe(true);
     // G-397 / G-399: every inserted row kind, before and after the decision (main's shape check).
     for (const kind of INSERT_KINDS) {
       for (const when of ['before_decision', 'after_decision'] as const) expect(has((c) => c.insert?.kind === kind && c.insert.when === when), `${kind} ${when}`).toBe(true);
       if (kind === 'assistant_text' || kind === 'assistant_call') {
         for (const copy of ['openai', 'anthropic', 'fallback'] as const) expect(has((c) => c.insert?.kind === kind && providerCopy(c) === copy), `${kind} with copied ${copy} content (G-415)`).toBe(true);
       }
-      expect(has((c) => c.insert?.kind === kind && decideStep(c.calls, c.requests, c.prior).repeated && c.requests.some((q) => q.verdict === 'approve')), `${kind} in a repeated-id step`).toBe(true);
+      expect(has((c) => c.insert?.kind === kind && decideStep('p', c.calls, c.requests, c.prior).repeated && c.requests.some((q) => q.verdict === 'approve')), `${kind} in a repeated-id step`).toBe(true);
     }
     expect(has((c) => c.insert !== null && c.recorder === 'streamDecision'), 'insert + streamDecision').toBe(true);
     // G-399: a row that does not supersede, after the decision, a resume with no assistant row (steps spent), then repeat resumes.
     expect(has((c) => (c.insert?.kind === 'system' || c.insert?.kind === 'tool_empty') && c.insert.when === 'after_decision' && c.spent && expected(c).runs.size > 0 && c.again.length > 0), 'G-399 spent').toBe(true);
     // A superseding row after an approval: nothing runs.
     expect(has((c) => c.insert !== null && SUPERSEDES.includes(c.insert.kind) && c.insert.when === 'after_decision' && c.requests.some((q) => q.verdict === 'approve')), 'superseded after an approve').toBe(true);
-    // G-397: a later tool-call step replaces the parked one, with approvals for both.
-    expect(has((c) => c.later !== null && c.requests.some((q) => q.verdict === 'approve') && c.later.requests.some((q) => q.verdict === 'approve')), 'later step').toBe(true);
-    expect(has((c) => c.later !== null && decideStep(c.later.calls, c.later.requests, []).repeated), 'later step repeating ids').toBe(true);
-    expect(has((c) => c.later !== null && c.later.calls.some((call) => c.calls.some((old) => old.id === call.id))), 'later step reusing an old id').toBe(true);
-    // NO-BLIND-SPOT: a later step WITH every inserted kind, in both segments,
-    // and a forged result in BOTH the earlier and the later segment.
+    // G-397: a later step combined with every inserted row kind, before and after the decision, in either step's segment.
     for (const kind of INSERT_KINDS) {
-      for (const segment of ['earlier', 'later'] as const) expect(has((c) => c.later !== null && c.insert?.kind === kind && c.insert.segment === segment), `later step + ${kind} (${segment})`).toBe(true);
+      for (const when of ['before_decision', 'after_decision'] as const) {
+        for (const segment of ['earlier', 'later'] as const) {
+          expect(has((c) => c.later !== null && c.insert?.kind === kind && c.insert.when === when && c.insert.segment === segment), `later + ${kind} ${when} ${segment}`).toBe(true);
+        }
+      }
     }
-    for (const when of ['before_decision', 'after_decision'] as const) {
-      expect(has((c) => laterSuperseded(c) && c.insert!.when === when && (c.later?.requests.some((q) => q.verdict === 'approve') ?? false)), `later step superseded ${when}, approved`).toBe(true);
-      expect(has((c) => c.later !== null && c.insert?.kind === 'tool_result' && c.insert.segment === 'later' && c.insert.when === when), `forged in the later segment ${when}`).toBe(true);
+    for (const when of ['before_decision', 'after_decision'] as const) expect(has((c) => c.insert?.when === when && forgedWithoutId(c)), `a result without a call id behind a later step, ${when}`).toBe(true);
+    // Forged results: in the parked step's segment naming its call; in the later step's segment naming a call of either step.
+    expect(has((c) => c.later !== null && c.insert?.kind === 'tool_result' && c.insert.segment === 'earlier' && c.insert.step === 'earlier'), 'forged, earlier segment').toBe(true);
+    expect(has((c) => c.later !== null && c.insert?.kind === 'tool_result' && c.insert.segment === 'later' && c.insert.step === 'later'), 'forged, later segment, later call').toBe(true);
+    expect(has((c) => c.later !== null && c.insert?.kind === 'tool_result' && c.insert.segment === 'later' && c.insert.step === 'earlier'), 'forged, later segment, earlier call').toBe(true);
+    expect(has((c) => c.later !== null && c.insert?.kind === 'tool_result' && c.insert.step === 'later' && decideStep('l', c.later.calls, c.later.requests, []).repeated), 'forged in a later step that repeats ids').toBe(true);
+    // G-408: rows whose tool_calls hold no objects, each shape, with and without requests, after an approval.
+    for (const kind of ['string', 'number', 'null', 'strings', 'scalar', 'mixed'] as const) {
+      for (const requests of [true, false]) {
+        expect(has((c) => c.junk?.kind === kind && c.junk.requests === requests && expected(c).outcome.size > 0), `junk ${kind} requests ${requests}`).toBe(true);
+      }
     }
-    // SEGMENT OWNERSHIP (round 13b): a later-segment forged result naming an
-    // EARLIER call with its exact arguments, both when a later gated call
-    // shares its id (it answers that call) and when none does (it answers
-    // nothing), before and after the decision, and answering an APPROVED call.
-    for (const when of ['before_decision', 'after_decision'] as const) {
-      expect(has((c) => c.insert?.cross === true && c.insert.when === when && forgedTarget(c) !== null), `cross-segment forged result answering a later call ${when}`).toBe(true);
-      expect(has((c) => c.insert?.cross === true && c.insert.when === when && forgedTarget(c) === null), `cross-segment forged result answering nothing ${when}`).toBe(true);
+    expect(has((c) => c.junk !== null && c.junk.requests && c.spent && c.requests.some((q) => q.verdict === 'approve')), 'junk with requests on a spent run after an approve').toBe(true);
+    // G-408, order B: each copy shape, approved after the copy landed, on a spent run and with a model failure after the resolution.
+    for (const kind of COPY_KINDS) {
+      expect(has((c) => c.copy?.kind === kind && c.requests.some((q) => q.verdict === 'approve' && c.calls[q.call]!.tool === 'echo')), `copy ${kind} approved`).toBe(true);
     }
-    expect(has((c) => c.insert?.cross === true && forgedTarget(c) !== null && c.later!.requests.some((q) => q.call === forgedTarget(c)!.index && q.verdict === 'approve')), 'cross-segment forged result answering an APPROVED later call').toBe(true);
-    // G-403: a step with repeated ids whose results carry different arguments (TS 0.11.x #83's coverage line).
+    expect(has((c) => c.copy !== null && c.spent && c.requests.some((q) => q.verdict === 'approve')), 'copy, spent').toBe(true);
+    expect(has((c) => c.copy !== null && c.failOnce && c.requests.some((q) => q.verdict === 'approve')), 'copy, model fails after the resolution').toBe(true);
+    // Two identical gated calls (same id, tool and arguments) in one step, with an approval, and on a spent run.
+    expect(has((c) => c.calls.some((call, i) => call.tool === 'echo' && c.calls.some((other, j) => j > i && other.tool === 'echo' && other.id === call.id && other.token === call.token))
+      && c.requests.some((q) => q.verdict === 'approve')), 'identical gated calls').toBe(true);
+    expect(has((c) => c.spent && c.calls.some((call, i) => call.tool === 'echo' && c.calls.some((other, j) => j > i && other.tool === 'echo' && other.id === call.id && other.token === call.token))), 'identical gated calls, spent').toBe(true);
+    // G-402: a step with repeated ids whose results carry different arguments, with a later result row in the same segment.
     expect(has((c) => c.calls.some((call, i) => c.calls.some((other, j) => j !== i && other.id === call.id && other.token !== call.token
       && (call.tool === 'free' || c.prior.includes(i))))), 'repeated ids, results with different arguments').toBe(true);
-    // Item 5: a row of another kind between an ungated call's result and the resolution row that carries it.
-    expect(has((c) => c.source === 'model' && c.calls.some((call) => call.tool === 'free') && (c.insert?.kind === 'system' || c.insert?.kind === 'tool_empty')
-      && c.insert.when === 'after_decision' && expected(c).runs.size > 0), 'item 5: a carried copy after a row of another kind').toBe(true);
-    // G-405: a structured turn that parks (its step's text a bad-typed document).
-    expect(has((c) => c.source === 'model' && c.initial === 'structured'), 'G-405: a parked structured turn').toBe(true);
+    // G-397, absolute segment ownership: results recorded with arguments that differ from their call's own; identical arguments across calls.
+    expect(has((c) => c.lossy.length > 0 && c.requests.some((q) => c.lossy.includes(q.call) && q.verdict === 'approve')), 'lossy result for an approved call').toBe(true);
+    expect(has((c) => c.calls.some((call) => call.tool === 'free' && c.calls.some((other) => other.tool === 'echo' && other.token === call.token))), 'identical arguments within a step').toBe(true);
+    expect(has((c) => c.later !== null && c.later.calls.some((call) => c.calls.some((old) => old.id === call.id && old.token === call.token))), 'a later call with an earlier call\'s id and arguments').toBe(true);
+    expect(has((c) => c.later !== null && c.insert?.kind === 'tool_result' && c.insert.segment === 'later' && c.insert.step === 'earlier'
+      && c.later.calls.some((call) => call.id === c.calls[c.insert!.call]!.id && call.tool === 'echo')), 'a result naming an earlier call in the later segment, answering a later call').toBe(true);
+    // G-397: arguments stored as JSON strings, and an earlier answered step reusing the parked step's ids.
+    expect(has((c) => c.source === 'stored' && c.stringArgs.parked.some((v, i) => v && c.calls[i]!.tool === 'echo') && c.requests.some((q) => q.verdict === 'approve')), 'string-stored arguments, approved').toBe(true);
+    expect(has((c) => c.later !== null && c.stringArgs.later.some((v, i) => v && c.later!.calls[i]!.tool === 'echo')), 'string-stored arguments in a later step').toBe(true);
+    expect(has((c) => c.history !== null && c.history.some((h) => h.same) && expected(c).runs.size > 0), 'earlier step, same id and arguments, an approved call').toBe(true);
+    expect(has((c) => c.history !== null && c.history.some((h) => !h.same)), 'earlier step, same id, other arguments').toBe(true);
+    expect(has((c) => c.history !== null && c.source === 'stored' && c.history.some((h) => h.same && c.stringArgs.parked[h.call] && c.requests.some((q) => q.call === h.call && q.verdict === 'approve'))
+      && (c.spent || c.failOnce)), 'the parked call stored as a string, an earlier step with its id and arguments, no assistant row after the resolution').toBe(true);
+    // G-397: a later tool-call step replaces the parked one, with approvals for both.
+    expect(has((c) => c.later !== null && c.requests.some((q) => q.verdict === 'approve') && c.later.requests.some((q) => q.verdict === 'approve')), 'later step').toBe(true);
+    expect(has((c) => c.later !== null && decideStep('l', c.later.calls, c.later.requests, []).repeated), 'later step repeating ids').toBe(true);
+    expect(has((c) => c.later !== null && c.later.calls.some((call) => c.calls.some((old) => old.id === call.id))), 'later step reusing an old id').toBe(true);
     // G-397: stored requests that repeat an APPROVAL id, with an approval recorded.
     expect(has((c) => c.requests.some((q) => q.approval !== undefined) && c.requests.some((q) => q.verdict === 'approve')), 'repeated approval id').toBe(true);
-    // Round 15 (TS run18 F3): IDENTICAL duplicate calls, gated and ungated,
-    // from each source, with a spent budget, and over repeat resumes.
-    for (const tool of ['echo', 'free'] as const) {
-      for (const source of ['model', 'stored'] as const) expect(has((c) => c.dup !== null && c.calls[c.dup]!.tool === tool && c.source === source), `identical ${tool} duplicates (${source})`).toBe(true);
-    }
-    expect(has((c) => c.dup !== null && c.spent), 'identical duplicates on a spent run').toBe(true);
-    expect(has((c) => c.dup !== null && c.calls[c.dup]!.tool === 'echo' && c.again.length > 0 && c.requests.some((q) => q.verdict === 'approve')), 'identical gated duplicates over repeat resumes').toBe(true);
-    // G-408 and #92: every junk shape, with and without the old requests,
-    // after an approve; and on a spent run.
-    for (const kind of JUNK_KINDS) {
-      for (const requests of [true, false]) expect(has((c) => c.junk?.kind === kind && c.junk.requests === requests && c.requests.some((q) => q.verdict === 'approve')), `junk ${kind} requests ${String(requests)} after an approve`).toBe(true);
-    }
-    expect(has((c) => c.junk !== null && c.junk.requests && c.spent && c.requests.some((q) => q.verdict === 'approve')), 'junk with the old requests on a spent run after an approve').toBe(true);
-    // Round 16 (item 8): RAW non-object and MIXED copies (written straight
-    // into storage), and inserted rows carrying the parked step's own run id.
-    for (const kind of ['string', 'mixed', 'copy', 'both'] as const) expect(has((c) => c.junk?.kind === kind && c.junk.raw === true && c.junk.requests), `raw junk ${kind} with the old requests`).toBe(true);
-    for (const kind of ['user', 'assistant_text', 'assistant_call', 'tool_result', 'system'] as const) expect(has((c) => c.forgedRunId === true && c.insert?.kind === kind), `forged run id on a ${kind} row`).toBe(true);
-    // Round 17 (item 1): a user row and a text row written while an approved
-    // call runs, beside another gated call and beside an ungated one, and on
-    // every resume path.
-    for (const during of ['user', 'text'] as const) {
-      expect(has((c) => c.during === during && c.calls.filter((call) => call.tool === 'echo').length > 1), `${during} row while a call runs, beside another gated call`).toBe(true);
-      expect(has((c) => c.during === during && c.calls.some((call) => call.tool === 'free')), `${during} row while a call runs, beside an ungated call`).toBe(true);
-    }
-    for (const path of PATHS) expect(has((c) => c.during !== undefined && c.resume === path), `a row while a call runs, resumed by ${path}`).toBe(true);
   });
 });

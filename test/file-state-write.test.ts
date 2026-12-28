@@ -3,9 +3,9 @@ import { spawn } from 'node:child_process';
 import { mkdtemp, readFile, readdir, rename } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { FileSessionStore } from '../src/index.js';
-import { REPLACE_WINDOW_MS, replaceStateFile } from '../src/stores/file-session-store.js';
 
 vi.mock('node:fs/promises', async (importActual) => {
   const actual = await importActual<typeof import('node:fs/promises')>();
@@ -38,23 +38,29 @@ async function heldReader(path: string, sharing: string): Promise<() => Promise<
   return async () => { if (!closed) { closed = true; child.stdin.end(); } await exited; };
 }
 
+/** FileSessionStore's retry window for a replace refused by a reader (src/stores/file-session-store.ts). */
+const RETRY_WINDOW_MS = 750;
+
 for (const sharing of ['ordinary', 'share-delete']) {
   it(`publishes complete state after a native ${sharing} reader closes`, async () => {
     const directory = await mkdtemp(join(tmpdir(), 'prism-state-write-')), store = new FileSessionStore(directory);
     await store.put('k', { revision: 0 });
     const target = join(directory, createHash('sha256').update('k').digest('hex').slice(0, 32) + '.json');
     const close = await heldReader(target, sharing);
+    let blocked!: () => void;
+    const failedAttempt = new Promise<void>(done => { blocked = done; });
     const errors: unknown[] = [];
-    // The reader closes INSIDE the failed attempt, before the store sees the
-    // failure and starts its retry window: how long the reader takes to exit
-    // (PowerShell on a loaded runner can take longer than the window) then
-    // has no bearing on the outcome.
     replace.mockImplementation(async (from, to) => {
-      try { await actual.rename(from, to); } catch (error) { errors.push(error); await close(); throw error; }
+      try { await actual.rename(from, to); } catch (error) { errors.push(error); blocked(); throw error; }
     });
     const payload = { revision: 1, body: '界'.repeat(70000) };
+    const write = store.put('k', payload).then(() => ({ error: undefined }), (error: unknown) => ({ error }));
     try {
-      expect(await store.put('k', payload).then(() => undefined, (error: unknown) => error)).toBeUndefined();
+      if (process.platform === 'win32') {
+        await Promise.race([failedAttempt, delay(3000).then(() => { throw Error('Missing real permission failure'); })]);
+        await close();
+      }
+      expect((await write).error).toBeUndefined();
     } finally { await close(); }
     expect(errors.length > 0).toBe(process.platform === 'win32');
     expect(await store.get('k')).toEqual(payload);
@@ -74,11 +80,11 @@ for (const sharing of ['ordinary', 'share-delete']) {
     try { await store.put('k', { revision: 1 }); } catch (error) { failure = error; }
     try {
       if (process.platform === 'win32') {
-        // Retried for the store's window (750 ms), then given up: bounded, so
-        // well inside the test's own timeout. The upper bound is not a speed
-        // claim; a loaded Windows runner has taken over 4 s for the same work.
-        expect(performance.now() - started).toBeGreaterThanOrEqual(700);
-        expect(performance.now() - started).toBeLessThan(10000);
+        // The store retries a refused replace for its retry window, then gives
+        // up: at least the window, and bounded by a multiple of it rather than
+        // a fixed wall-clock figure that a loaded CI runner can miss.
+        expect(performance.now() - started).toBeGreaterThanOrEqual(RETRY_WINDOW_MS - 50);
+        expect(performance.now() - started).toBeLessThan(RETRY_WINDOW_MS * 4);
         expect(errors.length).toBeGreaterThan(1);
         expect(failure).toBe(errors[0]);
         expect(failure).toMatchObject({ code: expect.stringMatching(/^(EPERM|EACCES)$/) });
@@ -117,9 +123,8 @@ it('keeps an otherwise idle child alive until the awaited write settles', async 
     const result = JSON.parse(stdout);
     if (process.platform === 'win32') {
       expect(result.code).toMatch(/^(EPERM|EACCES)$/);
-      // A lower bound only: the deadline itself is tested in-process below
-      // with an injected clock, and the spawn timeout bounds a hang.
-      expect(result.elapsedMs).toBeGreaterThanOrEqual(700);
+      expect(result.elapsedMs).toBeGreaterThanOrEqual(RETRY_WINDOW_MS - 50);
+      expect(result.elapsedMs).toBeLessThan(RETRY_WINDOW_MS * 4);
       expect(await readFile(target)).toEqual(originalBytes);
     } else expect(result.code).toBeNull();
     expect((await readdir(directory)).filter(name => name.endsWith('.tmp'))).toEqual([]);
@@ -135,32 +140,4 @@ it.each(['EPERM', 'EACCES'])('does not retry POSIX %s errors', async code => {
   await expect(store.put('k', { revision: 1 })).rejects.toBe(failure);
   expect(replace).toHaveBeenCalledTimes(1);
   expect((await readdir(directory)).filter(name => name.endsWith('.tmp'))).toEqual([]);
-});
-
-// The retry deadline, deterministic (round 15): an injected clock that moves
-// only when the store waits, and a rename that always reports a sharing
-// violation. No wall-clock time is measured.
-it('retries a Windows sharing violation until its deadline on the injected clock, then rethrows the FIRST error', async () => {
-  vi.stubGlobal('process', { ...process, platform: 'win32' });
-  const errors: Error[] = [];
-  replace.mockClear().mockImplementation(async () => { const error = Object.assign(new Error(`violation ${errors.length}`), { code: 'EPERM' }); errors.push(error); throw error; });
-  let now = 0;
-  const waits: number[] = [];
-  const clock = { now: () => now, wait: async (ms: number) => { waits.push(ms); now += ms; } };
-  await expect(replaceStateFile('a.tmp', 'a.json', clock)).rejects.toBe(errors[0]);
-  // One first attempt, then one per 10 ms wait that ends before the deadline.
-  expect(waits.reduce((sum, ms) => sum + ms, 0)).toBe(REPLACE_WINDOW_MS);
-  expect(waits.every((ms) => ms === 10)).toBe(true);
-  expect(replace).toHaveBeenCalledTimes(REPLACE_WINDOW_MS / 10);
-});
-
-it('stops retrying the moment a replace succeeds, before the deadline', async () => {
-  vi.stubGlobal('process', { ...process, platform: 'win32' });
-  let calls = 0;
-  replace.mockClear().mockImplementation(async () => { calls += 1; if (calls < 4) throw Object.assign(new Error('violation'), { code: 'EACCES' }); });
-  let now = 0;
-  const clock = { now: () => now, wait: async (ms: number) => { now += ms; } };
-  await expect(replaceStateFile('a.tmp', 'a.json', clock)).resolves.toBeUndefined();
-  expect(replace).toHaveBeenCalledTimes(4);
-  expect(now).toBe(30);
 });

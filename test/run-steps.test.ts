@@ -190,7 +190,7 @@ describe('send() is unchanged', () => {
       const session = await sessionOf(h);
       const response = await runtimeWith(scripted([toolStep([['c1', 'tick']]), FINAL]), { events, stepEvents }).send(session, 'go');
       const rows = (await session.thread().messages()).map((entry) => entry.message);
-      shapes.push({ response: { ...response, runId: 'x' }, rows, run: { ...(await session.run()), id: 'x', started_at: 'x', finished_at: 'x', last_seq: 'x', tree: 'x', owner: 'x', root_run_id: 'x' } });
+      shapes.push({ response: { ...response, runId: 'x' }, rows, run: { ...(await session.run()), id: 'x', started_at: 'x', finished_at: 'x', last_seq: 'x' } });
       const types = seen.map((event) => event.type);
       if (stepEvents) {
         expect(types[0]).toBe('run.started');
@@ -358,10 +358,8 @@ describe('refused versus failed', () => {
     } finally {
       process.emitWarning = quiet;
     }
-    // Isolated, not swallowed: the failure is still reported, by its class
-    // name only, never the listener's own text (G-387 round 12).
-    expect(warnings.some((warning) => warning.includes('A prism-harness event listener threw') && warning.includes('Error'))).toBe(true);
-    expect(warnings.some((warning) => warning.includes('a broken renderer'))).toBe(false);
+    // Isolated, not swallowed: the failure is still reported.
+    expect(warnings.some((warning) => warning.includes('a broken renderer'))).toBe(true);
   });
 
   it('emits no run.stepped by default, so content never reaches apps that record every event', async () => {
@@ -567,20 +565,16 @@ describe('streamDecision', () => {
     expect((await decisionRow(viaStream))?.tool_approval_responses).toEqual([{ approval_id: idOf(viaStream), approved: false, reason: 'no' }]);
   });
 
-  it('refuses the same decision streamed again, and runs nothing twice', async () => {
+  it('runs nothing twice when the same decision is streamed again', async () => {
     const { session, parked, ran, rt } = await parkOnApproval(2);
     const approvalId = ofType(parked, 'approval_request')[0]!.approvalId;
 
     await collect(rt.streamDecision(session, [{ approvalId, approved: true }]));
-    const rows = (await session.thread().messages()).length;
-
-    // Already answered, so no longer pending: refused before anything is
-    // recorded or sent (G-354).
-    await expect(collect(rt.streamDecision(session, [{ approvalId, approved: true }])))
-      .rejects.toMatchObject({ code: 'approval_not_pending' });
+    const { steps: again } = await collect(rt.streamDecision(session, [{ approvalId, approved: true }]));
 
     expect(ran.tick).toBe(1);
-    expect((await session.thread().messages()).length).toBe(rows);
+    expect(again[0]!.type).toBe('decision_recorded');
+    expect(ofType(again, 'tool_result')).toEqual([]);
   });
 
   it('reports a denied decision, and the call it denied as refused', async () => {
@@ -614,7 +608,7 @@ describe('streamDecision', () => {
 
     expect(() => rt.streamDecision(session, [])).toThrow(TypeError);
     expect(() => rt.streamDecision(session, [{ approvalId: '', approved: true }])).toThrow(TypeError);
-    expect(() => rt.streamDecision(session, [{ approvalId: 'a', approved: 'yes' as unknown as boolean }])).toThrow(TypeError);
+    expect(() => rt.streamDecision(session, [{ approvalId: 7 as unknown as string, approved: true }])).toThrow(TypeError);
     expect(await session.thread().count()).toBe(before);
   });
 
@@ -634,7 +628,7 @@ describe('streamDecision', () => {
     seen.length = 0;
 
     await collect(rt.streamDecision(session, [{ approvalId, approved: true }], RunContext.root('approval-root', new RunBudget(10))));
-    const runEvents = seen.filter((event) => event.type.startsWith('run.') && event.type !== 'run.stepped');
+    const runEvents = seen.filter((event) => event.type !== 'run.stepped');
 
     expect(runEvents.map((event) => event.type)).toEqual(['run.resumed', 'run.finished']);
     expect(runEvents[0]).toMatchObject({ runId: parkedRunId, rootRunId: 'approval-root' });

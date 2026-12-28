@@ -1,0 +1,10 @@
+test/fixtures/agent-task-claim.json -text
+test/fixtures/harness-agent-addresses.json -text
+test/fixtures/harness-session-key.json -text
+test/fixtures/harness-thread-rows.json -text
+test/fixtures/harness-tool-list-default.json -text
+test/fixtures/harness-turn-attachments.json -text
+tools/check-release-notes.sh -text
+tools/check-release-notes.test.sh -text
+tools/file-owner-native/windows-native.cs -text
+tools/file-owner-native/windows-context-contract.mjs -text

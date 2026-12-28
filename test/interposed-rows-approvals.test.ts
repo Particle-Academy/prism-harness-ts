@@ -16,6 +16,7 @@ import {
   type RunStep,
   type Session,
 } from '../src/index.js';
+import { storedStep } from './support/stored-step.js';
 
 // G-392 / G-397: the step whose repeated ids are checked must be exactly the
 // step whose decisions are resolved, whatever rows were recorded between the
@@ -144,9 +145,8 @@ describe('G-397: a row between the park and the decision never makes a repeated-
     for (const [how, where] of PLACES) {
       for (const verdicts of [[true, true], [false, true], [true, false]]) {
         it(`${label} ${where} the decisions (${how}, ${verdicts.map((v) => (v ? 'approve' : 'deny')).join('/')}): neither same-id call runs, each is denied once`, async () => {
-          const r = rig([echo('weather', 1), echo('weather', 2)]);
-          const parked = await r.agent.send(r.session, 'go');
-          expect(parked.finishReason).toBe('awaiting_approval');
+          const r = rig([]);
+          const parked = await storedStep(r.session, [echo('weather', 1), echo('weather', 2)], ['echo', 'free']);
           expect(parked.pendingApprovals).toHaveLength(2);
           const decisions = parked.pendingApprovals.map((p, i) => ({ approvalId: p.id, approved: verdicts[i]!, reason: verdicts[i] ? null : 'no' }));
 
@@ -190,10 +190,11 @@ describe('G-397 control: distinct ids with a row between are decided per call, n
         await recordApproval(r.session, one!.id, true).catch(() => undefined);
         await r.agent.send(r.session, '');
 
-        // Superseded: neither runs, each is denied as replaced. Otherwise each
-        // is decided by its own approval, once.
+        // Superseded: neither runs, and each is denied as replaced, unless the
+        // person refused it before that. Otherwise each is decided by its own
+        // approval, once.
         expect(r.ran).toEqual(SUPERSEDING.has(label) ? [] : [2]);
-        expect(await outcomesOf(r.session, 1)).toEqual([SUPERSEDING.has(label) ? REPLACED : 'no']);
+        expect(await outcomesOf(r.session, 1)).toEqual([SUPERSEDING.has(label) && where === 'before' ? REPLACED : 'no']);
         expect(await outcomesOf(r.session, 2)).toEqual([SUPERSEDING.has(label) ? REPLACED : 'ran:2']);
       });
     }
@@ -236,7 +237,7 @@ describe('G-397: a resolved call is never run again because a row sits between i
 
         expect(ran).toEqual(supersedes ? [] : [2]);
         expect(again.toolCalls).toEqual([]);
-        expect(await outcomesOf(session, 1)).toEqual([supersedes ? REPLACED : 'no']);
+        expect(await outcomesOf(session, 1)).toEqual(['no']);
         expect(await outcomesOf(session, 2)).toEqual([supersedes ? REPLACED : 'ran:2']);
       });
     }

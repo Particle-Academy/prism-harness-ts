@@ -16,14 +16,6 @@ const CONTROL_ESCAPES: Readonly<Record<string, string>> = {
 };
 
 /**
- * What a record holds in place of unusable arguments (round 18, thr-0055; the
- * reference's ToolCall::UNUSABLE_ARGUMENTS_RECORD, spelled the same): text
- * that no repair or appended text can turn into valid JSON, so a record read
- * back is refused, never run. The raw text the model sent is never stored.
- */
-export const UNUSABLE_ARGUMENTS_RECORD = ']';
-
-/**
  * A tool call's arguments as a map of named values, or null when they are
  * unusable. This package has no dependency on prism core, so this is core's
  * classification, spelled the same way in each language.
@@ -71,7 +63,7 @@ function canBeSentBack(root: JsonObject): boolean {
     for (const value of level) {
       if (Array.isArray(value)) {
         for (const item of value) {
-          if (!admitsValue(item, depth, next, true)) return false;
+          if (!admitsValue(item, depth, next)) return false;
         }
 
         continue;
@@ -81,7 +73,7 @@ function canBeSentBack(root: JsonObject): boolean {
 
       for (const key of Object.keys(map)) {
         if (key.startsWith('\u0000') || LONE_SURROGATE.test(key)) return false;
-        if (!admitsValue(map[key], depth, next, false)) return false;
+        if (!admitsValue(map[key], depth, next)) return false;
       }
     }
 
@@ -95,28 +87,11 @@ function canBeSentBack(root: JsonObject): boolean {
   }
 }
 
-/**
- * Checks a scalar in place and holds only a nested value for the next level.
- *
- * Admits exactly what `canonicalJson()` can represent, so every usable call can
- * be digested for its decision events without serialising it a second time.
- * Widen one, widen both.
- */
-function admitsValue(item: unknown, depth: number, next: object[], inList: boolean): boolean {
+/** Checks a scalar in place and holds only a nested value for the next level. */
+function admitsValue(item: unknown, depth: number, next: object[]): boolean {
   if (typeof item === 'number') return Number.isFinite(item);
   if (typeof item === 'string') return !LONE_SURROGATE.test(item);
-  if (item === null || typeof item === 'boolean') return true;
-  // An undefined property is an absent one, in JSON and in the digest alike. In
-  // a list it would be sent back as null and has no digest. A function, symbol
-  // or bigint has no JSON form at all.
-  if (item === undefined) return !inList;
-  if (typeof item !== 'object') return false;
-  // Only a list or a plain object: anything else (a Date, a Map, a class
-  // instance) is sent back as one value and digested as another.
-  if (!Array.isArray(item)) {
-    const prototype: unknown = Object.getPrototypeOf(item);
-    if (prototype !== Object.prototype && prototype !== null) return false;
-  }
+  if (typeof item !== 'object' || item === null) return true;
   if (depth >= MAX_ARGUMENT_DEPTH) return false;
 
   next.push(item);
@@ -139,7 +114,7 @@ function isIntegerKey(key: string): boolean {
  * left as it is, so that the decode refuses it: a control character outside a
  * string, or straight after a backslash, has no value it can be repaired to.
  */
-export function escapeControlCharactersInStrings(json: string): string {
+function escapeControlCharactersInStrings(json: string): string {
   let result = '';
   let inString = false;
   let escaped = false;
@@ -168,6 +143,3 @@ export function escapeControlCharactersInStrings(json: string): string {
 
   return result;
 }
-
-/** @internal */
-export { phpArgumentsJson } from './php-json.js';

@@ -44,6 +44,14 @@ async function fixture(): Promise<{ directory: string; file: string; index: stri
 }
 
 describe('streamed file session logs', () => {
+  it('control: a log file read whole is counted', async () => {
+    const { file } = await fixture();
+    await writeFile(file, '{"n":1}\n');
+    io.wholeLogReads = 0;
+    expect(await readFile(file, 'utf8')).toBe('{"n":1}\n');
+    expect(io.wholeLogReads).toBe(1);
+  });
+
   it('counts newline boundaries on a cache miss without readLog, readFile or decoding log JSON', async () => {
     const { file, store } = await fixture();
     await writeFile(file, 'not JSON\n{"torn":');

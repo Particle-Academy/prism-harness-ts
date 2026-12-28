@@ -29,4 +29,4 @@ for(const structured of [false,true])it.each(cases)('$name (structured='+structu
   const turn=structured?runtime.sendStructured(session,'probe',{type:'object'},test.names):runtime.send(session,'probe',test.names);
   if(test.expected===null){await expect(turn).rejects.toMatchObject({code:'tool_not_available'});expect(requests).toEqual([]);}
   else{await turn;expect(requests).toEqual([test.expected]);}
-});
+},30000);

@@ -13,6 +13,7 @@ import {
   type Session,
 } from '../src/index.js';
 import { ARGUMENTS_AS_SENT } from '../src/thread-rows.js';
+import { storedStep } from './support/stored-step.js';
 
 // A call's result belongs to the step that asked for it, even when another
 // tool-call step was recorded while the call ran: the harness's result row
@@ -88,9 +89,7 @@ describe('a tool-call step recorded while an approved call runs', () => {
       const [pending] = (await r.agent.send(r.session, 'go')).pendingApprovals;
       await recordApproval(r.session, pending!.id, true);
       r.during = async () => { await r.session.thread().record([hostStep([[reused ? 'c1' : 'c9', 3, 'apr_later']])]); };
-      // main (0.12, round 16 nested park): the newer step waits on approval,
-      // so the resumed run takes no further model step: parked_elsewhere.
-      await expect(r.agent.send(r.session, '')).rejects.toMatchObject({ code: 'parked_elsewhere' });
+      await r.agent.send(r.session, '');
       await recordApproval(r.session, 'apr_later', false, 'not this');
       for (let i = 0; i < 2; i += 1) await r.agent.send(r.session, '');
 
@@ -118,8 +117,8 @@ describe('a tool-call step recorded while an approved call runs', () => {
 
 describe('two identical gated calls in one step', () => {
   it('same id, tool and arguments: one outcome each, nothing runs, and a spent run writes nothing on later resumes', async () => {
-    const r = rig([{ id: 'c1', name: 'echo', arguments: { n: 1 } }, { id: 'c1', name: 'echo', arguments: { n: 1 } }], 1);
-    const parked = await r.agent.send(r.session, 'go');
+    const r = rig([], 1);
+    const parked = await storedStep(r.session, [{ id: 'c1', name: 'echo', arguments: { n: 1 } }, { id: 'c1', name: 'echo', arguments: { n: 1 } }], ['echo', 'free']);
     await recordDecisions(r.session, parked.pendingApprovals.map((p) => ({ approvalId: p.id, approved: true })));
     await r.agent.send(r.session, '');
     const rows = (await r.session.thread().messages()).length;
@@ -166,42 +165,27 @@ describe('an approved call that outlives the lock TTL', () => {
     });
     const one = build(), other = build();
     const agent = runtime(), worker = runtime();
-    // The clock is held still for the whole test and moved only by the jump
-    // below. A run lease is held only while its run's entry is unexpired on
-    // the clock (a lapsed lease is refused even when nobody retook it), and
-    // with a 1 s ttl on a moving wall clock any turn that crosses a second
-    // boundary between two renewals would lose its lease. (Before: the clock
-    // was faked only around the jump, which a lapsed-but-untaken lease
-    // tolerated.)
-    vi.useFakeTimers({ toFake: ['Date'] });
-    try {
     const [pending] = (await agent.send(one.session, 'go')).pendingApprovals;
     await recordApproval(one.session, pending!.id, true);
     let stolen: unknown = 'not tried';
-    {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
       during = async () => {
         // Well past the 1 s TTL, without waiting.
         vi.setSystemTime(Date.now() + 60_000);
         await one.session.thread().record([hostStep([['c1', 3, 'apr_later']])]);
         stolen = await worker.send(other.session, '').then(() => 'resumed', (error: unknown) => (error as { code?: string }).code);
       };
-      // Round 18 (A1, G-414): the call outlived its run lease and the other
-      // worker's resume began a turn (it then failed session_locked at the
-      // resolution, writing nothing), so this run no longer holds the lease:
-      // its result write is refused, session_lock_lost. (Before round 18:
-      // parked_elsewhere, its result appended after the host's step.)
-      await expect(agent.send(one.session, '')).rejects.toMatchObject({ code: 'session_lock_lost' });
+      await agent.send(one.session, '');
+    } finally {
+      vi.useRealTimers();
     }
     await recordApproval(one.session, 'apr_later', false, 'not this');
     for (let i = 0; i < 2; i += 1) await agent.send(one.session, '');
 
     expect(stolen).toBe('session_locked');
     expect(ran).toEqual([1]);
-    // Its one outcome is its started row, read and sent as interrupted: no result is stored for it.
-    expect([...new Set(await results(one.session, 1))]).toEqual([]);
+    expect([...new Set(await results(one.session, 1))]).toEqual(['ran:1']);
     expect([...new Set(await results(one.session, 3))]).toEqual(['not this']);
-    } finally {
-      vi.useRealTimers();
-    }
   });
 });

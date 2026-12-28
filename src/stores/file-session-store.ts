@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { mkdir, open, readFile, rename, rm, stat, truncate, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -8,49 +8,6 @@ import { isJsonObject } from '../json.js';
 import { HarnessError } from '../errors.js';
 import { withFileOwnerLock, pendingFileOwnerReleases } from './file-owner-lock.js';
 import { fileLockIdentityStatus } from './file-lock-identity.js';
-
-/**
- * JSON.parse, keeping the approval marker's number AS WRITTEN.
- *
- * `arguments_format: 1` marks an approval request whose call was stored as the
- * model sent it. JavaScript reads `1.0` as the same number, where the PHP and
- * Python harnesses read it as no marker; a request whose marker is not the
- * exact text `1` keeps that text, a string, so it is not read as the marker
- * here either. Only the requests on thread messages are touched: a key of the
- * same name inside a tool call's arguments is the model's data.
- */
-function parseStored(text: string): unknown {
-  // Nearly every line holds no request: parse those without a reviver. A key
-  // spelled with escapes cannot hide from this, since it then holds a "\u".
-  if (!text.includes('arguments_format') && !text.includes('\\u')) return JSON.parse(text);
-  const written = new WeakMap<object, string>();
-  const value: unknown = JSON.parse(text, function (this: unknown, key: string, parsed: unknown, context?: { source?: string }) {
-    if (key === 'arguments_format' && typeof parsed === 'number' && typeof this === 'object' && this !== null && typeof context?.source === 'string') {
-      written.set(this, context.source);
-    }
-
-    return parsed;
-  } as (this: unknown, key: string, value: unknown) => unknown);
-
-  const requests = (message: unknown): void => {
-    if (!isJsonObject(message) || !Array.isArray(message.tool_approval_requests)) return;
-    for (const request of message.tool_approval_requests) {
-      if (!isJsonObject(request)) continue;
-      const source = written.get(request);
-      if (source !== undefined && source !== String(request.arguments_format)) request.arguments_format = source;
-    }
-  };
-  const entry = (candidate: unknown): void => {
-    if (isJsonObject(candidate)) requests(candidate.message);
-  };
-
-  if (isJsonObject(value)) {
-    entry(value);
-    if (Array.isArray(value.messages)) value.messages.forEach(entry);
-  }
-
-  return value;
-}
 import type { FileLockIdentityStatus } from './file-lock-identity.js';
 import type { PendingFileLockRelease } from './file-owner-lock.js';
 import type { AppendLogStore, Durability, SessionStore } from './session-store.js';
@@ -118,15 +75,15 @@ export class FileSessionStore implements SessionStore, AppendLogStore {
     let document: unknown;
 
     try {
-      document = parseStored(raw);
+      document = JSON.parse(raw);
     } catch (error) {
-      throw HarnessError.unmappableContent(`the stored payload for [${key}] is not valid JSON`, {
+      throw HarnessError.unmappableContent('the stored payload is not valid JSON', {
         cause: error,
       });
     }
 
     if (!isJsonObject(document)) {
-      throw HarnessError.unmappableContent(`the stored payload for [${key}] is not an object`);
+      throw HarnessError.unmappableContent('the stored payload is not an object');
     }
 
     const expiresAt = document.expires_at;
@@ -137,14 +94,16 @@ export class FileSessionStore implements SessionStore, AppendLogStore {
       return null;
     }
 
-    return isJsonObject(document.payload) ? document.payload : null;
+    if (isJsonObject(document.payload)) return document.payload;
+    // A session's mode decides who is asked about a call: such an entry is not the same as none.
+    if (key.endsWith(':mode')) throw HarnessError.unmappableContent('the stored payload is not an object');
+
+    return null;
   }
 
   async put(key: string, payload: JsonObject, ttlSeconds: number | null = null): Promise<void> {
     const target = this.#pathFor(key);
-    // Unique per write: two writes of one key in the same millisecond would
-    // otherwise share a temporary file, and the second rename finds it gone.
-    const temporary = `${target}.${process.pid}.${randomUUID()}.tmp`;
+    const temporary = `${target}.${process.pid}.${Date.now()}.tmp`;
     const document = JSON.stringify({
       key,
       payload,
@@ -186,11 +145,16 @@ export class FileSessionStore implements SessionStore, AppendLogStore {
       if (isMissing(error)) return null;
       throw error;
     });
-    const data = entries.map((entry) => `${JSON.stringify(entry)}\n`).join('');
+    const data = Buffer.from(entries.map((entry) => `${JSON.stringify(entry)}\n`).join(''));
     const handle = await open(path, 'a');
 
     try {
-      if (data !== '') await handle.write(data);
+      // One write can take only a part, on a full disk for instance: the rest follows, or the error reaches the caller.
+      for (let at = 0; at < data.length;) {
+        const { bytesWritten } = await handle.write(data, at);
+        if (bytesWritten === 0) throw new Error('The thread log could not be written completely.');
+        at += bytesWritten;
+      }
       await handle.sync();
     } finally {
       await handle.close();
@@ -201,7 +165,7 @@ export class FileSessionStore implements SessionStore, AppendLogStore {
       : known !== undefined && beforeStat !== null && matchesLog(known, beforeStat) ? known.count : null;
     if (previousCount !== null) {
       const after = await stat(path);
-      if (after.size === before + Buffer.byteLength(data)) {
+      if (after.size === before + data.length) {
         await this.#rememberLog(key, { size: after.size, mtimeMs: after.mtimeMs, ctimeMs: after.ctimeMs,
           ino: after.ino, dev: after.dev, count: previousCount + entries.length });
       } else this.#logs.delete(key);
@@ -217,12 +181,12 @@ export class FileSessionStore implements SessionStore, AppendLogStore {
       index = await scanLog(this.#logPathFor(key), (line, number) => {
         let entry: unknown;
         try {
-          entry = parseStored(line);
+          entry = JSON.parse(line);
         } catch (error) {
-          throw HarnessError.unmappableContent(`line ${number} of the thread log for [${key}] is not valid JSON`, { cause: error });
+          throw HarnessError.unmappableContent(`line ${number} of the thread log is not valid JSON`, { cause: error });
         }
         if (!isJsonObject(entry)) {
-          throw HarnessError.unmappableContent(`line ${number} of the thread log for [${key}] is not an object`);
+          throw HarnessError.unmappableContent(`line ${number} of the thread log is not an object`);
         }
         entries.push(entry);
       });
@@ -324,29 +288,6 @@ export class FileSessionStore implements SessionStore, AppendLogStore {
     }
   }
 
-  /**
-   * G-472 W2b: the lease check and the put under `<leaseKey>-lock`, the lock
-   * the harness holds to change that lease record, so the token cannot change
-   * between them. Nothing is written when it is not the run's.
-   */
-  async putIfLease(key: string, payload: JsonObject, leaseKey: string, token: string, ttlSeconds: number | null = null): Promise<boolean> {
-    return this.#ifLease(leaseKey, token, () => this.put(key, payload, ttlSeconds));
-  }
-
-  /** G-472 W2b: appendLog() under the same lease check as putIfLease. */
-  async appendLogIfLease(key: string, entries: readonly JsonObject[], leaseKey: string, token: string): Promise<boolean> {
-    return this.#ifLease(leaseKey, token, () => this.appendLog(key, entries));
-  }
-
-  async #ifLease(leaseKey: string, token: string, write: () => Promise<void>): Promise<boolean> {
-    return this.withLock(`${leaseKey}-lock`, async () => {
-      const stored = await this.get(leaseKey);
-      if (stored === null || stored.token !== token) return false;
-      await write();
-      return true;
-    }, 10, 5);
-  }
-
   async withLock<T>(
     key: string,
     callback: () => T | Promise<T>,
@@ -389,28 +330,19 @@ function isMissing(error: unknown): boolean {
 }
 
 /** An open Windows target can block replacement even with delete sharing. */
-/** The clock a state-file replace retries by: injectable so its deadline is tested without wall-clock time. @internal */
-export type ReplaceClock = { now: () => number; wait: (ms: number) => Promise<unknown> };
-
-const REAL_CLOCK: ReplaceClock = { now: () => performance.now(), wait: (ms) => delay(ms) };
-
-/** The window a Windows replace is retried for, on a sharing violation. @internal */
-export const REPLACE_WINDOW_MS = 750;
-
-/** @internal Exported for its deadline test only. */
-export async function replaceStateFile(temporary: string, target: string, clock: ReplaceClock = REAL_CLOCK): Promise<void> {
+async function replaceStateFile(temporary: string, target: string): Promise<void> {
   try {
     await rename(temporary, target);
     return;
   } catch (original) {
     if (process.platform !== 'win32' || !isReplacePermissionError(original)) throw original;
-    const deadline = clock.now() + REPLACE_WINDOW_MS;
+    const deadline = performance.now() + 750;
     while (true) {
-      const remaining = deadline - clock.now();
+      const remaining = deadline - performance.now();
       if (remaining <= 0) throw original;
       // This timer stays referenced: an awaited write must keep the process alive.
-      await clock.wait(Math.min(10, remaining));
-      if (clock.now() >= deadline) throw original;
+      await delay(Math.min(10, remaining));
+      if (performance.now() >= deadline) throw original;
       try {
         await rename(temporary, target);
         return;

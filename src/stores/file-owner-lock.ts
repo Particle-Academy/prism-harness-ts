@@ -3,6 +3,7 @@ import { lstat, mkdir, readdir, readFile, rename, rmdir, unlink, writeFile } fro
 import { basename, dirname, join, resolve } from 'node:path';
 import { HarnessError } from '../errors.js';
 import { nativeLockIdentity, sameLockIdentity, lockPidIsDead } from './file-lock-identity.js';
+import { ownerBoot } from './file-lock-boot-history.js';
 import type { LockIdentity } from './file-lock-identity.js';
 
 export interface FileLockOwner {
@@ -95,7 +96,7 @@ export async function cleanFileLockOwner(lockPath: string, owner: FileLockOwner,
   }
 }
 
-async function inspect(lockPath: string, local: LockIdentity | null): Promise<'legacy' | 'held' | 'retry'> {
+async function inspect(lockPath: string, local: LockIdentity | null): Promise<'legacy' | 'held' | 'running' | 'retry'> {
   let owner: FileLockOwner | null, temporary: boolean;
   try {
     const info = await lstat(lockPath);
@@ -113,9 +114,15 @@ async function inspect(lockPath: string, local: LockIdentity | null): Promise<'l
       if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 4096) return 'held';
     }
     owner = parseFileLockOwner(await readFile(join(lockPath, name)), name);
-    // Entire established identity must match BEFORE the first liveness probe.
-    if (!owner || !local || !sameLockIdentity(owner.identity, local)) return 'held';
-    if (!owner.released && !lockPidIsDead(owner.pid)) return 'held';
+    if (!owner || !local) return 'held';
+    // Anything the machine's records do not show may be alive elsewhere.
+    const boot = sameLockIdentity(owner.identity, local) ? 'current' : await ownerBoot(owner.identity, local);
+    if (boot === 'unknown') return 'held';
+    // The PID realm must match BEFORE the first liveness probe.
+    if (boot === 'current' && owner.identity.pid_namespace !== local.pid_namespace) return 'held';
+    // On Linux an 'earlier' owner can still live: a container in this PID
+    // namespace with a boot_id of its own. A reused PID holds the lock too.
+    if ((boot === 'current' || local.platform === 'linux') && !owner.released && !lockPidIsDead(owner.pid)) return 'running';
     // A proven stale owner's temporary file may still be open on Windows.
     // Cleanup errors use inspection's held handling and the existing wait budget.
     await cleanFileLockOwner(lockPath, owner, temporary);
@@ -180,7 +187,7 @@ export async function withFileOwnerLock<T>(path: string, key: string, callback: 
   if (dirname(candidate) !== dirname(lockPath) || basename(candidate) === basename(lockPath)) throw new Error('Lock publication must stay inside its parent');
   const deadline = performance.now() + wait * 1000;
   await mkdir(candidate);
-  let published = false;
+  let published = false, last = false;
   try {
     await writeFile(join(candidate, filename(owner)), payload(owner), { encoding:'utf8', flag:'wx' });
     for (;;) {
@@ -196,8 +203,9 @@ export async function withFileOwnerLock<T>(path: string, key: string, callback: 
       catch (error) { if (!HELD.has(code(error) ?? '')) throw error; }
       const state = await inspect(lockPath, identity);
       if (state === 'legacy') throw new HarnessError('session_locked', 'legacy_lock_requires_maintenance: ' + lockPath + '; stop_old_workers_then_inspect_and_archive');
-      if (state === 'retry' && performance.now() < deadline) continue;
-      if (performance.now() >= deadline) throw HarnessError.sessionLocked(key, wait);
+      // A dead owner removed at the deadline leaves a free lock: try it once more.
+      if (state === 'retry' && (performance.now() < deadline || !last)) { last = performance.now() >= deadline; continue; }
+      if (performance.now() >= deadline) throw state === 'retry' ? HarnessError.sessionLocked(key, wait) : HarnessError.sessionLockOwned(wait, state === 'running' ? 'running' : 'unproven');
       await sleep(25);
     }
   } finally {

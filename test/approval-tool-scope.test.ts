@@ -5,7 +5,6 @@ import {afterEach, describe, expect, it, vi} from 'vitest';
 import {AgentRuntime, FileSessionStore, HarnessError, MemorySessionStore, ModeRegistry, PrismHarness, ToolRegistry, recordApproval,
   type JsonObject, type JsonValue, type LlmRequest, type LlmResponse, type Session} from '../src/index.js';
 import {approvalToolScope, assistantRow} from '../src/thread-rows.js';
-import { recordingInRunLeased } from './support/run-own-rows.js';
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -15,7 +14,7 @@ async function exercise(options: {
 }) {
   const directory = await mkdtemp(join(tmpdir(), 'prism-approval-scope-'));
   const open = async () => {
-    const harness = new PrismHarness({drivers: {memory: () => new MemorySessionStore(), files: () => new FileSessionStore(directory)}, stores: {ephemeral: 'memory', durable: 'files'}, runtime: runtime()});
+    const harness = new PrismHarness({drivers: {memory: () => new MemorySessionStore(), files: () => new FileSessionStore(directory)}, stores: {ephemeral: 'memory', durable: 'files'}});
     const session = harness.for({type: 'User', id: 1}).session('scope');
     await session.usingMode('chat'); await session.usingProvider('synthetic'); await session.usingModel('offline');
     return session;
@@ -48,17 +47,12 @@ async function exercise(options: {
   let pendingId: string | undefined;
   let storedScope: JsonValue | undefined;
   let refusal: string | null = null;
+  let scheduled = false;
   try {
     if (options.seed) {
       const row: JsonObject = assistantRow('', [{id: 'safe-call', name: 'scope_safe', arguments: {}}], {}, [{approval_id: 'approval-1', tool_call_id: 'safe-call', arguments_format: 1}]);
-      // A stored list is honoured only on a row the runtime wrote (round 17,
-      // TS run20 F2): a scoped seed is written as the runtime's own row.
-      if ('scope' in options.seed) {
-        row.harness_tool_names = options.seed.scope!;
-        await recordingInRunLeased(session, 'seed-run', () => session.thread().record([row], 'seed-run'));
-      } else {
-        await session.thread().record([row]);
-      }
+      if ('scope' in options.seed) row.harness_tool_names = options.seed.scope!;
+      await session.thread().record([row]);
       pendingId = 'approval-1';
     } else {
       const first = await runtime().send(session, 'A test turn.', options.requested);
@@ -76,20 +70,17 @@ async function exercise(options: {
       await recordApproval(fresh, pendingId!, options.decision);
       if (options.refreshBeforeLock) {
         const nativeLock: typeof fresh.lock = fresh.lock.bind(fresh);
-        let scheduled = false;
         vi.spyOn(fresh, 'lock').mockImplementation(async <T>(callback: (session: Session) => T | Promise<T>, ttl = 10, wait = 5): Promise<T> => {
           if (!scheduled) {
             scheduled = true;
             // Schedule a concurrent durable writer before the real lock. Its
             // native pending row belongs to a narrower turn, even if a person
             // affirms the model's request for an unoffered gated tool.
-            // Another runtime turn's own rows (a stored list is honoured
-            // only on a row the runtime wrote, round 17).
-            await recordingInRunLeased(fresh, 'concurrent-run', () => fresh.thread().record([
+            await fresh.thread().record([
               {type: 'user', content: 'A concurrent narrowed turn.'},
               {...assistantRow('', [{id: 'new-call', name: 'scope_ceiling', arguments: {}}], {}, [{approval_id: 'new-approval', tool_call_id: 'new-call', arguments_format: 1}]), harness_tool_names: ['scope_safe']},
               {type: 'tool_result', tool_results: [], tool_approval_responses: [{approval_id: 'new-approval', approved: true, reason: null}]},
-            ], 'concurrent-run'));
+            ]);
           }
           return nativeLock(callback, ttl, wait);
         });
@@ -102,6 +93,7 @@ async function exercise(options: {
     refusal = failure.code;
   }
   expect(offers.length).toBeGreaterThan(0);
+  expect(scheduled).toBe(options.refreshBeforeLock === true);
   return {counts, offers, storedScope, refusal};
 }
 
@@ -127,9 +119,8 @@ describe('durable approval tool scope', () => {
     const warning = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     const row = await exercise({seed: {}, decision});
     expect(row.counts.scope_safe).toBe(decision ? 1 : 0); expect(row.counts.scope_ceiling).toBe(0);
-    // Round 17 (the reference's rule): the requested tools, approved or not; a call still runs only on its own approval.
-    expect(row.offers[0]).toEqual(['scope_safe']);
-    expect(warning).toHaveBeenCalledExactlyOnceWith('Pending approval has no valid stored tool scope; offering the requested tools only.');
+    expect(row.offers[0]).toEqual(decision ? ['scope_safe'] : []);
+    expect(warning).toHaveBeenCalledExactlyOnceWith('Pending approval has no valid stored tool scope; offering approved requests only.');
   });
   it('preserves an empty stored list', async () => {
     const row = await exercise({seed: {scope: []}, decision: true});
@@ -138,8 +129,7 @@ describe('durable approval tool scope', () => {
   it('does not interpret a malformed stored wildcard as authority', async () => {
     vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     const row = await exercise({seed: {scope: ['*']}, decision: false});
-    // Read as no stored list: the requested tools only (round 17, the reference's rule), never the wildcard.
-    expect(row.counts.scope_ceiling).toBe(0); expect(row.counts.scope_safe).toBe(0); expect(row.offers[0]).toEqual(['scope_safe']);
+    expect(row.counts.scope_ceiling).toBe(0); expect(row.offers[0]).toEqual([]);
   });
   it('freezes actual names when the mode is a wildcard', async () => {
     const row = await exercise({ceiling: ['*'], decision: true, lateAfter: true});

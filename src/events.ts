@@ -1,4 +1,3 @@
-import { failureName } from './failures.js';
 import type { JsonObject } from './json.js';
 import type { RunStep } from './steps.js';
 
@@ -21,94 +20,26 @@ import type { RunStep } from './steps.js';
  * The one exception is `run.stepped`, which carries a run step whole and is
  * therefore OFF unless the runtime is built with `stepEvents: true`.
  */
-export type HarnessEvent =
-  | RunStarted
-  | RunResumed
-  | RunFinished
-  | RunFailed
-  | RunReaped
-  | RunSuspect
-  | RunIndexOverflowed
-  | RunCancelRequested
-  | RunCancelled
-  | RunStepped
-  | ToolAutoAllowed
-  | ToolApprovalAsked
-  | ToolApproved
-  | ToolDenied
-  | ToolApprovalExpired
-  | PlanUpdated
-  | PlanBudgetExhausted
-  | ToolsActivated
-  | RunInputInjected;
+export type HarnessEvent = RunStarted | RunResumed | RunFinished | RunFailed | RunStepped | ToolApprovalExpired;
 
 /**
- * One decision about a call to a tool that needs approval (G-326).
+ * A person approved the call, but the approval has expired. The approval no
+ * longer runs the call.
  *
- * Carries the arguments' DIGEST, never the arguments or the result: the sha256
- * of their RFC 8785 canonical JSON, so the same call digests identically in
- * every language. `policyRevision` is the revision of the host policy in force
- * when the decision was made.
+ * Carries the arguments' DIGEST, never the arguments: `argsDigest` is the
+ * sha256 of the RFC 8785 canonical JSON of the call's arguments as they are
+ * read.
  */
-export interface ToolDecisionEvent {
+export interface ToolApprovalExpired {
+  type: 'tool_approval_expired';
   runId: string;
   sessionKey: string;
-  policyRevision: string;
-  server: string | null;
   tool: string;
   argsDigest: string;
-  decidedBy: 'policy' | 'person';
-  harnessAgent: string | null;
+  decidedBy: 'policy';
 }
 
-/** The host policy let the call run without asking. */
-export interface ToolAutoAllowed extends ToolDecisionEvent {
-  type: 'tool_auto_allowed';
-}
-
-/** The call is waiting on a person. */
-export interface ToolApprovalAsked extends ToolDecisionEvent {
-  type: 'tool_approval_asked';
-}
-
-/** A person approved the call; it runs now. */
-export interface ToolApproved extends ToolDecisionEvent {
-  type: 'tool_approved';
-}
-
-/**
- * The call does not run: a person denied it or never answered
- * (`decidedBy: person`), or the host revoked the policy that had let it run
- * before it started (`decidedBy: policy`).
- */
-export interface ToolDenied extends ToolDecisionEvent {
-  type: 'tool_denied';
-}
-
-/**
- * A person approved the call, but the approval was stored by 0.11.0 or earlier
- * without a marker, on a call stored as no arguments, which cannot be told
- * apart from a garbled call. The call does not run and the model is told to
- * call again. `argsDigest` is the digest of no arguments.
- */
-export interface ToolApprovalExpired extends ToolDecisionEvent {
-  type: 'tool_approval_expired';
-}
-
-/**
- * The named agent a run belongs to (G-321 E), on every event of a named
- * agent's run and ABSENT for the legacy namespace, so a legacy event is the
- * same object it always was.
- *
- * Its own name on purpose: it is the harness agent id, unrelated to the
- * presence `agentId` agent-integrations uses, and the harness never maps one
- * onto the other.
- */
-export interface HarnessAgentTag {
-  harnessAgent?: string;
-}
-
-export interface RunStarted extends HarnessAgentTag {
+export interface RunStarted {
   type: 'run.started';
   runId: string;
   sessionKey: string;
@@ -142,7 +73,7 @@ export interface RunResumed extends Omit<RunStarted, 'type'> {
  * ask for it. `streamSteps()` and `streamDecision()` yield steps either way.
  * Observation only: a listener that throws is isolated, as for every event.
  */
-export interface RunStepped extends HarnessAgentTag {
+export interface RunStepped {
   type: 'run.stepped';
   runId: string;
   sessionKey: string;
@@ -151,7 +82,7 @@ export interface RunStepped extends HarnessAgentTag {
   step: RunStep;
 }
 
-export interface RunFinished extends HarnessAgentTag {
+export interface RunFinished {
   type: 'run.finished';
   runId: string;
   sessionKey: string;
@@ -161,185 +92,18 @@ export interface RunFinished extends HarnessAgentTag {
   steps: number;
   costUsd: number | null;
   at: string;
-  /** Injected messages (G-391.4) still undelivered when the run ended; the next turn opens with them. */
-  injectionsCarried: number;
 }
 
-/**
- * The run reaper ended a `running` run whose worker is provably dead
- * (G-391.5). Terminal, INSTEAD of `run.failed`: the record reads status
- * `failed`, failure `reaped`. `reason`: `process_gone`, `host_expired` or
- * `worker_gone`.
- */
-export interface RunReaped extends HarnessAgentTag {
-  type: 'run.reaped';
-  sessionKey: string;
-  runId: string;
-  parentRunId: string | null;
-  rootRunId: string | null;
-  turnId: string | null;
-  reason: string;
-}
-
-/**
- * A `running` run's lease has ended with NO positive death signal (G-391.5):
- * reported, never ended. `reason`: `process_alive`, `process_unknown`,
- * `host_live` or `host_unknown`.
- */
-export interface RunSuspect extends Omit<RunReaped, 'type'> {
-  type: 'run.suspect';
-}
-
-/**
- * The run reaper's index was full (G-391.5): `dropped` running runs were pushed
- * out of it since the last sweep that said so, and the reaper will never look
- * at them. Emitted once per sweep that finds any, so the cap is never silent.
- * `max` is the index's cap (5000). Not a run's event: no run lineage.
- * `sessionKey` is the index's own record key (`prism-harness:runs:running`),
- * so every event in the union still carries a `sessionKey`.
- */
-export interface RunIndexOverflowed {
-  type: 'run.index_overflowed';
-  sessionKey: string;
-  dropped: number;
-  max: number;
-}
-
-/**
- * A run ended cancelled (G-285's shape). The reaper emits it, instead of
- * `run.reaped`, for a dead run whose cancel had been requested.
- */
-export interface RunFailed extends HarnessAgentTag {
+export interface RunFailed {
   type: 'run.failed';
   runId: string;
   sessionKey: string;
-  /**
-   * Why it failed, as the harness describes it: a fixed text with the
-   * error's class name and harness code, never the exception's message
-   * (this package has no content-capture setting), or a structured run's
-   * error code.
-   */
+  /** Why it stopped: a budget reason, a cancellation, or a provider failure. */
   failure: string;
+  /** Which tool calls of the turn were started before the error, as one sentence. Left out when none was. */
+  startedToolCalls?: string;
   steps: number;
   at: string;
-}
-
-/**
- * A person asked for a run to stop, and the flag is now durable (G-285).
- *
- * Emitted by `Session.cancel()` the moment the flag is written, in the process
- * that wrote it, once, and always BEFORE the run's `run.cancelled`. The run
- * may be executing in another process: it stops at its next step or tool, and
- * that process emits `run.cancelled`. A tool call already running is not
- * interrupted. The tags are the ones the run recorded when it began.
- */
-export interface RunCancelRequested extends HarnessAgentTag {
-  type: 'run.cancel_requested';
-  runId: string;
-  sessionKey: string;
-  parentRunId: string | null;
-  rootRunId: string | null;
-  /** The ACP turn the run serves, when it serves one. */
-  turnId: string | null;
-  /** `running`: the run stops at its next check. `parked`: it was waiting on a person and is now settled. */
-  state: 'running' | 'parked';
-  at: string;
-}
-
-/**
- * A run ended because a person cancelled it, or the run tree it belongs to
- * (G-285). Terminal: the run never resumes, and any approval it was waiting
- * on reads as settled-cancelled.
- *
- * Emitted INSTEAD of `run.finished` or `run.failed`, never beside them, and
- * after its `run.cancel_requested`. A run parked on a person is settled by
- * `Session.cancel()`, which emits both.
- */
-export interface RunCancelled extends HarnessAgentTag {
-  type: 'run.cancelled';
-  runId: string;
-  sessionKey: string;
-  parentRunId: string | null;
-  rootRunId: string | null;
-  turnId: string | null;
-  at: string;
-}
-
-/**
- * A plan was written (G-360): drafted, decided, settled, answered, resumed,
- * cancelled or swept, inside a run or outside one.
- *
- * COUNTS AND IDS ONLY, and a fixed size, so it fits a broadcast payload cap
- * with room to spare. A client that sees a new revision fetches the plan from
- * the host (`PlanHandle.current()`). No title, instruction, note, question or
- * answer travels here. `runId` is the run that made the write, or '' for a
- * host call made outside a run.
- */
-export interface PlanUpdated extends HarnessAgentTag {
-  type: 'plan.updated';
-  sessionKey: string;
-  runId: string;
-  planId: string;
-  revision: number;
-  status: string;
-  holdingApprovalId: string | null;
-  counts: { total: number; todo: number; running: number; held: number; waiting: number; done: number; failed: number; skipped: number };
-}
-
-/**
- * A plan stopped because its shared budget is spent (G-366). Emitted once,
- * when `advance()` blocks the plan for it; `resume()` refuses such a plan.
- * Counts only; no plan text.
- */
-export interface PlanBudgetExhausted extends HarnessAgentTag {
-  type: 'plan.budget_exhausted';
-  sessionKey: string;
-  planId: string;
-  /** Always `plan_budget_exhausted`, the code all three languages use. */
-  code: 'plan_budget_exhausted';
-  /** Which limit: `steps`, `cost` or `cost_unmetered`. */
-  limit: string;
-  steps: number;
-  costUsd: number;
-  at: string;
-}
-
-/**
- * A skill the run read brought tools into its offer mid-turn (G-391.4).
- *
- * Only ever tools the run was authorised to offer when it started: the
- * skill's declared tools that went through the same resolution, approval
- * gating and authorisation as the rest of the offer, and were held back
- * until the skill was read. Emitted when the next provider request offers
- * them. Names only, in declared order.
- */
-export interface ToolsActivated extends HarnessAgentTag {
-  type: 'tools.activated';
-  sessionKey: string;
-  runId: string;
-  skill: string;
-  names: readonly string[];
-  parentRunId: string | null;
-  rootRunId: string;
-}
-
-/**
- * A person's message, injected while the run was working, was delivered to
- * the model at a step boundary (G-391.4).
- *
- * Emitted once per message, AFTER the message is recorded in the thread and
- * before the provider request that carries it. It names the step the message
- * followed and nothing else: never the text, which is the person's content
- * and is in the thread for anyone allowed to read it.
- */
-export interface RunInputInjected extends HarnessAgentTag {
-  type: 'run.input_injected';
-  sessionKey: string;
-  runId: string;
-  /** The number of model steps the run had taken when the message was delivered. */
-  step: number;
-  parentRunId: string | null;
-  rootRunId: string;
 }
 
 export type HarnessListener = (event: HarnessEvent) => void;
@@ -376,17 +140,11 @@ export class HarnessEvents {
       }
     }
 
-    // Reported by the named-class rule (G-387 round 12): never String() of
-    // what was thrown, which itself throws for a value with no prototype or
-    // a throwing toString, and would carry the listener's own text. Nothing
-    // here may throw, so emit() never breaks the run it reports on.
     if (failures.length > 0 && typeof process !== 'undefined') {
       for (const failure of failures) {
-        try {
-          process.emitWarning(`A prism-harness event listener threw while handling [${event.type}]: ${failureName(failure)}.`);
-        } catch {
-          // A host's warning handler that throws is the host's; the run goes on.
-        }
+        process.emitWarning(
+          `A prism-harness event listener threw while handling [${event.type}]: ${String(failure)}`,
+        );
       }
     }
   }

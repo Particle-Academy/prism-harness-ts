@@ -64,7 +64,7 @@ async function aSession(mode = 'chat'): Promise<Session> {
   const session = harness.for({ type: 'User', id: 1 }).session('support');
   await session.usingMode(mode);
   await session.usingProvider('anthropic');
-  await session.usingModel('claude-sonnet-5-5');
+  await session.usingModel('claude-sonnet-4-5');
 
   return session;
 }
@@ -105,12 +105,11 @@ describe('failed model steps are terminal', () => {
       expect(context.ledger.steps).toBe(1);
       expect(context.ledger.costUsd).toBe(0.04);
       expect(failure).toMatchObject({ code: 'model_step_failed', finishReason, message: `Model step failed: ${finishReason}.` });
-      expect(await session.run()).toMatchObject({ status: 'failed', failure: 'The run failed (HarnessError model_step_failed).' });
+      expect(await session.run()).toMatchObject({ status: 'failed', failure: `Model step failed: ${finishReason}.` });
       const rows = (await session.thread().messages()).map(entry => entry.message);
       const assistant = rows.find(row => row.type === 'assistant');
       expect(assistant?.tool_approval_requests).toEqual([]);
       expect(rows.some(row => row.type === 'tool_result' && JSON.stringify(row).includes('Not run'))).toBe(withTools);
-      // The failed step issued no approval, so this answers nothing (G-354).
       await expect(recordApproval(session, 'failed-call', true)).rejects.toMatchObject({ code: 'approval_not_pending' });
       await rt.send(session, '');
       expect(modelCalls).toBe(2);
@@ -241,9 +240,7 @@ describe('what the next step is sent back (G-58)', () => {
 
     await runtime(client).send(session, 'go');
 
-    // Round 16: each ungated call's write-ahead started row precedes its
-    // batch; it holds no result and is never replayed.
-    const rows = (await session.thread().messages()).map((m) => m.message).filter((row) => row.harness_started === undefined);
+    const rows = (await session.thread().messages()).map((m) => m.message);
 
     expect(rows.map((row) => row.type)).toEqual(['user', 'assistant', 'tool_result', 'assistant']);
     expect((rows[2]?.tool_results as { result: string }[]).map((entry) => entry.result)).toEqual(['echoed:a', 'echoed:b']);
@@ -345,8 +342,7 @@ describe('approvals', () => {
     const response = await guardedRuntime(once([{ id: 'c1', name: 'echo', arguments: {} }]), {}).send(session, 'go');
 
     const assistant = (await session.thread().messages()).find((m) => m.message.type === 'assistant')?.message;
-    // Round 15: each request is bound to its own call (its tool and arguments digest), the binding last.
-    expect(assistant?.tool_approval_requests).toEqual([{ approval_id: response.pendingApprovals[0]!.id, tool_call_id: 'c1', arguments_format: 1, harness_call: { tool_name: 'echo', args_digest: expect.stringMatching(/^sha256:[0-9a-f]{64}$/) } }]);
+    expect(assistant?.tool_approval_requests).toEqual([{ approval_id: response.pendingApprovals[0]!.id, tool_call_id: 'c1', arguments_format: 1 }]);
   });
 
   it('runs the calls that need nobody, and records their results, before stopping for the rest', async () => {
@@ -363,8 +359,7 @@ describe('approvals', () => {
 
     expect(counts).toEqual({ shout: 1 });
     expect(response.pendingApprovals.map((pending) => pending.toolCallId)).toEqual(['c1']);
-    // Round 16: the ungated call's write-ahead started row precedes its result.
-    expect((await session.thread().messages()).map((m) => m.message).filter((row) => row.harness_started === undefined).map((row) => row.type)).toEqual(['user', 'assistant', 'tool_result']);
+    expect((await session.thread().messages()).map((m) => m.message.type)).toEqual(['user', 'assistant', 'tool_result']);
   });
 
   it('runs an approved call ONCE on the resumed turn, without asking the model again', async () => {
@@ -513,9 +508,10 @@ describe('approvals', () => {
     expect(JSON.stringify(results)).toContain('Not run: echo is not available to this run.');
   });
 
-  it('resumes an approval recorded by 0.3.0, in the rows it wrote', async () => {
-    // 0.3.0 kept the request in its own row, keyed by the CALL id, and answered
-    // it in a tool_approval_response row.
+  it('does not carry out an approval in rows without the mark of the harness, and tells the model that the call may have run', async () => {
+    // The request stands in its own row, keyed by the CALL id, and the answer
+    // in a tool_approval_response row. Nothing shows whether the call started,
+    // so it may have run already.
     const session = await aSession('guarded');
     const counts: Record<string, number> = {};
 
@@ -526,9 +522,11 @@ describe('approvals', () => {
       { type: 'tool_approval_response', approval_id: 'c1', approved: true, reason: null },
     ]);
 
-    const resumed = await guardedRuntime(async () => ({ text: 'Finished.', finishReason: 'stop' }), counts).send(session, '');
+    const requests: LlmRequest[] = [];
+    const resumed = await guardedRuntime(async (request) => { requests.push(request); return { text: 'Finished.', finishReason: 'stop' }; }, counts).send(session, '');
 
-    expect(counts).toEqual({ echo: 1 });
+    expect(counts).toEqual({});
+    expect(JSON.stringify(requests[0]!.messages)).toContain('"result":"Tool call was interrupted, it may have run"');
     expect(resumed.text).toBe('Finished.');
   });
 });
@@ -547,8 +545,7 @@ describe('tools', () => {
     const response = await runtime(client, { tools }).send(session, 'go');
 
     expect(response.text).toBe('Recovered.');
-    // The results row (round 16: after the call's write-ahead started row).
-    const result = (await session.thread().messages()).find((m) => m.message.type === 'tool_result' && m.message.harness_started === undefined);
+    const result = (await session.thread().messages()).find((m) => m.message.type === 'tool_result');
     expect(String((result?.message.tool_results as { result: string }[])[0]?.result)).toContain('exploded');
   });
 

@@ -88,9 +88,7 @@ describe('G-401: a denial for an approval is final', () => {
   it('recordApproval twice, deny then approve: the denial stands, nothing runs', async () => {
     const r = await parked();
     await recordApproval(r.session, r.approvalId, false, 'no');
-    // main (0.12): a decision for an approval already answered is REFUSED
-    // (approval_not_pending) instead of recorded and ignored; the denial stands.
-    await expect(recordApproval(r.session, r.approvalId, true)).rejects.toMatchObject({ code: 'approval_not_pending' });
+    await recordApproval(r.session, r.approvalId, true);
     await r.agent.send(r.session, '');
 
     expect(r.ran).toEqual([]);
@@ -100,21 +98,17 @@ describe('G-401: a denial for an approval is final', () => {
 
   it('one recordDecisions batch [deny, approve]: the denial stands', async () => {
     const r = await parked();
-    // main (0.12): a batch naming one approval twice is refused whole, so
-    // nothing is recorded; the call is never approved and never runs.
-    await expect(recordDecisions(r.session, [{ approvalId: r.approvalId, approved: false, reason: 'no' }, { approvalId: r.approvalId, approved: true }])).rejects.toMatchObject({ code: 'approval_not_pending' });
+    await recordDecisions(r.session, [{ approvalId: r.approvalId, approved: false, reason: 'no' }, { approvalId: r.approvalId, approved: true }]);
     await r.agent.send(r.session, '');
 
     expect(r.ran).toEqual([]);
-    expect(await outcome(r.session)).not.toContain('ran:1');
+    expect(await outcome(r.session)).toEqual(['no']);
   });
 
   it('recordDecisions twice, deny then approve: the denial stands', async () => {
     const r = await parked();
     await recordDecisions(r.session, [{ approvalId: r.approvalId, approved: false, reason: 'no' }]);
-    // main (0.12): a decision for an approval already answered is REFUSED
-    // (approval_not_pending) instead of recorded and ignored; the denial stands.
-    await expect(recordDecisions(r.session, [{ approvalId: r.approvalId, approved: true }])).rejects.toMatchObject({ code: 'approval_not_pending' });
+    await recordDecisions(r.session, [{ approvalId: r.approvalId, approved: true }]);
     await r.agent.send(r.session, '');
 
     expect(r.ran).toEqual([]);
@@ -124,20 +118,19 @@ describe('G-401: a denial for an approval is final', () => {
   it('recordApproval(deny) then streamDecision([approve]): the denial stands, and the stream reports it', async () => {
     const r = await parked();
     await recordApproval(r.session, r.approvalId, false, 'no');
-    // main (0.12): a decision for an approval already answered is REFUSED
-    // (approval_not_pending) instead of recorded and ignored; the denial stands.
-    await expect(drain(r.agent.streamDecision(r.session, [{ approvalId: r.approvalId, approved: true }]))).rejects.toMatchObject({ code: 'approval_not_pending' });
-    await r.agent.send(r.session, '');
+    const steps = await drain(r.agent.streamDecision(r.session, [{ approvalId: r.approvalId, approved: true }]));
 
     expect(r.ran).toEqual([]);
     expect(await outcome(r.session)).toEqual(['no']);
+    const recorded = steps.filter((step) => step.type === 'decision_recorded');
+    expect(recorded.map((step) => [step.approvalId, step.verdict, step.reason])).toEqual([[r.approvalId, 'denied', 'no']]);
   });
 
   it('deny, a turn that fails before acting, then approve: the denial stands', async () => {
     const r = await parked();
     await recordApproval(r.session, r.approvalId, false, 'no');
     await expect(r.agent.send(r.session, '', undefined, undefined, [{ type: 'image', url: 'https://example.test/x.png' }])).rejects.toThrow();
-    await expect(recordApproval(r.session, r.approvalId, true)).rejects.toMatchObject({ code: 'approval_not_pending' });
+    await recordApproval(r.session, r.approvalId, true);
     await r.agent.send(r.session, '');
 
     expect(r.ran).toEqual([]);
@@ -157,12 +150,11 @@ describe('G-401: a denial for an approval is final', () => {
 
   it('one recordDecisions batch [approve, deny]: the denial stands', async () => {
     const r = await parked();
-    // main (0.12): a batch naming one approval twice is refused whole.
-    await expect(recordDecisions(r.session, [{ approvalId: r.approvalId, approved: true }, { approvalId: r.approvalId, approved: false, reason: 'no' }])).rejects.toMatchObject({ code: 'approval_not_pending' });
+    await recordDecisions(r.session, [{ approvalId: r.approvalId, approved: true }, { approvalId: r.approvalId, approved: false, reason: 'no' }]);
     await r.agent.send(r.session, '');
 
     expect(r.ran).toEqual([]);
-    expect(await outcome(r.session)).not.toContain('ran:1');
+    expect(await outcome(r.session)).toEqual(['no']);
   });
 
   it('recordApproval(approve) then streamDecision([deny]): the denial stands, and the stream reports it', async () => {
@@ -175,13 +167,12 @@ describe('G-401: a denial for an approval is final', () => {
     expect(steps.filter((step) => step.type === 'decision_recorded').map((step) => [step.verdict, step.reason])).toEqual([['denied', 'no']]);
   });
 
-  it('a denial after the call ran records it, and the call does not run again', async () => {
+  it('a denial after the call ran is refused and not recorded, and the call does not run again', async () => {
     const r = await parked();
     await recordApproval(r.session, r.approvalId, true);
     await r.agent.send(r.session, '');
-    // main (0.12): a decision for an approval already answered is REFUSED
-    // (approval_not_pending) instead of recorded and ignored; the denial stands.
     await expect(recordApproval(r.session, r.approvalId, false, 'too late')).rejects.toMatchObject({ code: 'approval_not_pending' });
+    expect(await decisionsFor(r.session, r.approvalId)).not.toContain(false);
     await r.agent.send(r.session, '');
 
     expect(r.ran).toEqual([1]);
@@ -232,13 +223,12 @@ describe('G-401: a denial for an approval is final', () => {
     const r = await parked();
     await recordApproval(r.session, r.approvalId, true);
     const before = (await r.session.thread().messages()).length;
-    // main (0.12): an identical re-send is refused (approval_not_pending), and records nothing.
-    await expect(recordApproval(r.session, r.approvalId, true)).rejects.toMatchObject({ code: 'approval_not_pending' });
-    await expect(recordDecisions(r.session, [{ approvalId: r.approvalId, approved: true }])).rejects.toMatchObject({ code: 'approval_not_pending' });
+    await recordApproval(r.session, r.approvalId, true);
+    await recordDecisions(r.session, [{ approvalId: r.approvalId, approved: true }]);
 
     expect((await r.session.thread().messages()).length).toBe(before);
     await r.agent.send(r.session, '');
-    await expect(drain(r.agent.streamDecision(r.session, [{ approvalId: r.approvalId, approved: true }]))).rejects.toMatchObject({ code: 'approval_not_pending' });
+    await drain(r.agent.streamDecision(r.session, [{ approvalId: r.approvalId, approved: true }]));
     expect(r.ran).toEqual([1]);
     expect(await decisionsFor(r.session, r.approvalId)).toEqual([true, true]);
   });

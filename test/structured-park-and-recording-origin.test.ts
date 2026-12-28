@@ -67,8 +67,7 @@ describe('a structured turn that parks for approval', () => {
 
       expect(parked.finishReason).toBe('awaiting_approval');
       expect(parked.pendingApprovals.map((p) => [p.toolCallId, p.tool])).toEqual([['c1', 'echo']]);
-      // main (0.12): a parked structured response carries `structured: null`, never a document.
-      expect((parked as { structured?: unknown }).structured ?? null).toBeNull();
+      expect((parked as { structured?: unknown }).structured).toBeUndefined();
       expect(ran).toEqual([]);
     });
   }
@@ -111,21 +110,16 @@ describe('the harness\'s own recording is per write, never a window', () => {
         ? { text: '', finishReason: 'tool_calls', toolCalls: [{ id: 'c1', name: 'echo', arguments: { n: 1 } }] }
         : { text: 'done', finishReason: 'stop' }),
     });
-    const response = await agent.send(s, 'go');
+    const [approval] = (await agent.send(s, 'go')).pendingApprovals;
     await Promise.all(pending);
     expect(pending).toHaveLength(1);
-    // main (0.12, round 17 decision 8): the listener's row replaced the step
-    // after the run's end events, so the response is not awaiting approval.
-    expect([response.finishReason, response.pendingApprovals]).toEqual(['replaced', []]);
-    const approval = { id: String(((await s.thread().messages()).find((entry) => entry.message.type === 'assistant')!.message.tool_approval_requests as JsonObject[])[0]!.approval_id) };
 
     const rows = await s.thread().messages();
     const user = rows.find((entry) => entry.message.type === 'user' && entry.message.content === 'From a listener.')!;
     expect(user.runId).toBe(rows.find((entry) => entry.message.type === 'assistant')!.runId);
-    // main (0.12): the trust flag is read from readerRows().
-    expect((await s.thread().readerRows())[user.position - 1]!.harness).toBeUndefined();
+    expect(user.harness).toBeUndefined();
 
-    await expect(recordApproval(s, approval.id, true)).rejects.toMatchObject({ code: 'approval_not_pending' });
+    await expect(recordApproval(s, approval!.id, true)).rejects.toMatchObject({ code: 'approval_not_pending' });
     await agent.send(s, '');
     expect(ran).toEqual([]);
     const results = (await s.thread().messages()).flatMap((entry) => entry.message.type === 'tool_result' ? entry.message.tool_results as JsonObject[] : []);

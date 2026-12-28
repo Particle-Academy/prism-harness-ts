@@ -1,10 +1,9 @@
-import type { ToolDeclaration, ToolTier } from './tool-policy.js';
 import type { JsonObject } from './json.js';
 import { HarnessError } from './errors.js';
+import { markStarted } from './refusals.js';
 import type { Session } from './session.js';
 import { validateAgent } from './address.js';
 import { RegistrationCollision, registrationOwner } from './registration.js';
-import { carryPlanApprovalGate } from './plans/gates.js';
 
 /**
  * The shape this package needs from a tool.
@@ -17,18 +16,6 @@ import { carryPlanApprovalGate } from './plans/gates.js';
 export interface HarnessTool {
   readonly name: string;
   readonly description?: string;
-  /**
-   * The MCP server this tool comes from. Absent for a native harness tool. A
-   * tool policy entry without `server` never matches a tool that has one.
-   *
-   * For a tool that arrives through `registerProvider`, the REGISTRY sets this
-   * to the provider's registered name, whatever the tool itself says: a bridge
-   * that forgets to set it, or a tool that claims another server, cannot make
-   * a provider's tool look native or look like it came from somewhere else.
-   */
-  readonly server?: string;
-  /** Advisory: how much this tool can change. `destructive` is never auto-allowed. */
-  readonly tier?: ToolTier;
   handle(args: JsonObject): unknown | Promise<unknown>;
 }
 
@@ -145,15 +132,6 @@ export class ToolRegistry {
   }
   #strict(): boolean { return this.namespace !== null || this.#refuseDuplicates; }
 
-  /** What the statically registered tools declare about themselves. */
-  declarations(): ToolDeclaration[] {
-    return [...this.#tools.values()].map((tool) => ({
-      name: tool.name,
-      ...(tool.server === undefined ? {} : { server: tool.server }),
-      ...(tool.tier === undefined ? {} : { tier: tool.tier }),
-    }));
-  }
-
   /** Every name this registry can produce without a session. */
   names(): string[] {
     return [...new Set([...this.#tools.keys(), ...this.#factories.keys()])].sort();
@@ -162,10 +140,10 @@ export class ToolRegistry {
   /**
    * Resolve the named tools for a session.
    *
-   * `'*'` means every tool this registry can produce. A name nothing
-   * supplies is left out of the result, never granted (the PHP reference's
-   * default). An agent namespace's registry refuses a name it does not
-   * register (`tool_not_available`), as the reference's namespace does.
+   * `'*'` means every tool this registry can produce. A name that resolves to
+   * nothing is an ERROR rather than a silent omission: a mode that lists a tool
+   * it cannot get is a misconfiguration, and dropping it quietly would leave a
+   * run wondering why the model never called it.
    */
   async resolve(names: readonly string[], session?: Session): Promise<Map<string, HarnessTool>> {
     const detailed = await this.resolveDetailed(names, session);
@@ -181,11 +159,11 @@ export class ToolRegistry {
     const provided = new Map<string, HarnessTool>(), metadata = new Map(this.#metadata);
 
     if (session !== undefined) {
-      for (const [server, { provider, owner }] of this.#providers) {
+      for (const { provider, owner } of this.#providers.values()) {
         for (const tool of await provider(session)) {
           const previous = metadata.get(tool.name);
           if (this.#strict() && previous) throw new RegistrationCollision(this.namespace, tool.name, previous.owner, owner);
-          provided.set(tool.name, scopedTool(tool, server)); metadata.set(tool.name, { owner, source: 'provider' });
+          provided.set(tool.name, tool); metadata.set(tool.name, { owner, source: 'provider' });
         }
       }
     }
@@ -208,8 +186,7 @@ export class ToolRegistry {
       const factory = this.#factories.get(name);
 
       if (factory === undefined) {
-        if (this.namespace !== null) throw HarnessError.toolNotAvailable(name, available);
-        continue;
+        throw HarnessError.toolNotAvailable(name, available);
       }
 
       if (session === undefined) {
@@ -228,41 +205,6 @@ export class ToolRegistry {
 
     return resolved;
   }
-}
-
-/**
- * A provider's tool, scoped to the provider's registered name (G-326).
- *
- * OVERRIDES rather than refuses a tool that claims another server: refusing
- * would let one tool with a bad claim take every tool of every provider out of
- * the run, and once overridden the claim has no effect anyway, because the tool
- * can then only match an entry that names the provider it really came from.
- *
- * A Proxy over an empty target rather than a copy, so the tool keeps every
- * field a model adapter reads (a parameter schema, say) and its methods run
- * against the original object; and an empty target so that a frozen tool that
- * claims a server cannot trip the Proxy invariants.
- */
-export function scopedTool(tool: HarnessTool, server: string): HarnessTool {
-  if (tool.server === server) return tool;
-
-  return new Proxy(Object.create(Object.getPrototypeOf(tool) as object | null) as HarnessTool, {
-    get(_target, key) {
-      if (key === 'server') return server;
-      const value: unknown = Reflect.get(tool, key, tool);
-      return typeof value === 'function' ? (value as (...args: unknown[]) => unknown).bind(tool) : value;
-    },
-    has: (_target, key) => key === 'server' || Reflect.has(tool, key),
-    ownKeys: () => [...new Set([...Reflect.ownKeys(tool), 'server'])],
-    getOwnPropertyDescriptor(_target, key) {
-      if (key === 'server') return { value: server, writable: false, enumerable: true, configurable: true };
-      const descriptor = Reflect.getOwnPropertyDescriptor(tool, key);
-      return descriptor === undefined ? undefined : { ...descriptor, configurable: true };
-    },
-    set: () => false,
-    defineProperty: () => false,
-    deleteProperty: () => false,
-  });
 }
 
 /** Whether a tool may be OFFERED to a run. */
@@ -361,6 +303,20 @@ export class ToolAuthorizer {
     return allowed;
   }
 
+  /** Whether a tool this authorizer offered may still be offered: the policy that decided the offer, asked again. @internal */
+  async stillOffers(session: Session, tool: HarnessTool): Promise<boolean> {
+    if (session.agent !== this.namespace) {
+      if (this.namespace !== null) throw new Error('Harness authorizer/session agent mismatch.');
+      return this.forAgent(session.agent).stillOffers(session, tool);
+    }
+    return !this.enabled || this.#offer === undefined || await this.#offer(session, wrapped.get(tool) ?? tool);
+  }
+
+  /** Whether both are one authorizer, whichever agent each was scoped to. @internal */
+  isOneWith(other: ToolAuthorizer | undefined): boolean {
+    return (this.root ?? this) === (other?.root ?? other);
+  }
+
   /**
    * Whether this call may proceed.
    *
@@ -377,8 +333,57 @@ export class ToolAuthorizer {
       return true;
     }
 
-    return this.#call(session, tool, args);
+    // Its own copy: what the policy does to it changes neither what the tool receives nor what another policy sees.
+    let own: JsonObject;
+    try {
+      own = structuredClone(args);
+    } catch {
+      throw new TypeError(`The arguments for [${tool.name}] could not be copied, so the call did not run.`);
+    }
+    return this.#call(session, tool, own);
   }
+}
+
+/** Each authorized tool, and the tool it asks its policy for. */
+const wrapped = new WeakMap<HarnessTool, HarnessTool>();
+/** Each refusal the call-time policy raised: the authorized tool that raised it. */
+const refusals = new WeakMap<object, HarnessTool>();
+/** What each authorized tool asks, by its `handle`: a copy of the tool asks the same, and one given another `handle` asks when it runs. */
+const guards = new WeakMap<HarnessTool['handle'], { tool: HarnessTool; session: Session; authorizer: ToolAuthorizer }>();
+
+/**
+ * Asks the policies of every authorized tool around `tool`, the outer one
+ * first and each once, whether this call may run, before it counts as started.
+ * What a policy throws is thrown here. Returns the tool behind them, which
+ * asks nothing again, or which policy said no. The offer policy of `asked` is
+ * left out: the runtime has asked it for this call.
+ *
+ * @internal
+ */
+export async function behindPolicies(tool: HarnessTool, args: JsonObject, asked: ToolAuthorizer | undefined): Promise<HarnessTool | 'not offered' | 'not authorized'> {
+  let at = tool;
+  for (let guard = guards.get(at.handle); guard !== undefined; guard = guards.get(at.handle)) {
+    const { authorizer, session } = guard;
+    if (!authorizer.isOneWith(asked) && !(await authorizer.stillOffers(session, guard.tool))) return 'not offered';
+    if (!(await authorizer.allowsCall(session, guard.tool, args))) return 'not authorized';
+    at = guard.tool;
+  }
+  return at;
+}
+
+/**
+ * Whether `error` is the call-time policy refusing this very call of `tool`,
+ * before its handler started. The same refusal raised from inside a handler,
+ * by a tool it called or by the handler itself, is not: the handler may have
+ * done work by then.
+ *
+ * @internal
+ */
+export function refusedBeforeStart(error: unknown, tool: HarnessTool, started: boolean): boolean {
+  const by = typeof error === 'object' && error !== null ? refusals.get(error) : undefined;
+  if (by === undefined || started) return false;
+  for (let at: HarnessTool | undefined = tool; at !== undefined; at = wrapped.get(at)) if (at === by) return true;
+  return false;
 }
 
 /**
@@ -394,24 +399,22 @@ export function authorizedTool(
   session: Session,
   authorizer: ToolAuthorizer,
 ): HarnessTool {
-  const wrapped: HarnessTool = {
+  const authorized: HarnessTool = {
     name: tool.name,
     description: tool.description,
-    // Carried through, because the host tool policy decides on them: a wrapper
-    // that dropped `server` would let an unscoped entry match an MCP tool, and
-    // one that dropped `tier` would let a destructive tool run unasked.
-    ...(tool.server === undefined ? {} : { server: tool.server }),
-    ...(tool.tier === undefined ? {} : { tier: tool.tier }),
     async handle(args: JsonObject): Promise<unknown> {
       if (!(await authorizer.allowsCall(session, tool, args))) {
-        throw HarnessError.callNotAuthorized(tool.name);
+        const refusal = HarnessError.callNotAuthorized(tool.name);
+        refusals.set(refusal, authorized);
+        throw refusal;
       }
 
+      // Another authorized tool asks its own policy before the handler starts.
+      if (!wrapped.has(tool)) markStarted();
       return tool.handle(args);
     },
   };
-  // A plan tool keeps its own approval gate through this wrapper (G-360).
-  carryPlanApprovalGate(tool, wrapped);
-
-  return wrapped;
+  wrapped.set(authorized, tool);
+  guards.set(authorized.handle, { tool, session, authorizer });
+  return authorized;
 }

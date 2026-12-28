@@ -72,7 +72,7 @@ async function aSession(): Promise<Session> {
   const session = harness.for({ type: 'User', id: 1 }).session('support');
   await session.usingMode('chat');
   await session.usingProvider('anthropic');
-  await session.usingModel('claude-sonnet-5-5');
+  await session.usingModel('claude-sonnet-4-5');
 
   return session;
 }
@@ -235,8 +235,7 @@ describe('a structured turn', () => {
     const response = await runtime(client).sendStructured(session, 'Plan the release', planSchema);
 
     expect(response.toolCalls).toEqual(['echo']);
-    // Round 16: the ungated call's write-ahead started row is left out.
-    expect((await rows(session)).filter((row) => row.harness_started === undefined).map((row) => row.type)).toEqual([
+    expect((await rows(session)).map((row) => row.type)).toEqual([
       'user',
       'assistant',
       'tool_result',
