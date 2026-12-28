@@ -1,0 +1,63 @@
+name: Memory of a long argument list
+
+# How much heap one turn with a list of a million numbers needs, for two
+# versions of this package on several versions of Node. It measures and decides
+# nothing: a limit that is too small is a line in the log, not a red run.
+
+on:
+  push:
+    branches: ["checks/memory-0.11.4"]
+
+permissions:
+  contents: read
+
+jobs:
+  memory:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: 911574658baa75e9f76c42564fea8ebd19cff5f9
+          path: v0.11.3
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: 83808b992ab0b4d6a400a16bdfe5fa6169978172
+          path: v0.11.4
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+      - name: Build both versions
+        run: |
+          for v in v0.11.3 v0.11.4; do
+            git -C "$v" rev-parse HEAD
+            (cd "$v" && npm ci && npm run build)
+          done
+          cat > measure.sh <<'EOF'
+          for v in v0.11.3 v0.11.4; do
+            f="$v/test/tool-arguments-memory.test.ts"
+            for mb in 56 60 64 68 72 76 80 88 96 112 128; do
+              sed -E -i "s/^const HEAP_LIMIT_MB = [0-9]+;/const HEAP_LIMIT_MB = $mb;/" "$f"
+              grep -q "^const HEAP_LIMIT_MB = $mb;" "$f"
+              good=0
+              for again in 1 2; do
+                if (cd "$v" && npx vitest run test/tool-arguments-memory.test.ts > "$RUNNER_TEMP/one.txt" 2>&1); then good=$((good + 1)); fi
+              done
+              echo "node $(node --version) $v heap $mb MB: $good of 2 passed"
+            done
+          done
+          EOF
+      - run: bash -e measure.sh
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 26.13.1
+      - run: bash -e measure.sh
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 26.15.0
+      - run: bash -e measure.sh
