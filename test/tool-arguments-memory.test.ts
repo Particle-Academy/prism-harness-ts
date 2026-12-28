@@ -3,10 +3,16 @@ import {fileURLToPath} from 'node:url';
 import {describe, expect, it} from 'vitest';
 
 const DIST = new URL('../dist/index.js', import.meta.url).href;
+const CHECK = new URL('../dist/tool-arguments.js', import.meta.url).href;
 
 // A hard limit on the heap of a separate process: the engine either fits or
 // exits, so the result does not depend on when a collection happens to run.
-const HEAP_LIMIT_MB = 72;
+// Measured for a whole turn: Node 22 and 24 need up to 56 MB, Node 26 needs 84.
+const HEAP_LIMIT_MB = Number(process.versions.node.split('.')[0]) >= 26 ? 96 : 72;
+
+// The check of the arguments alone, on a list so long that a second one, of the
+// numbers it only has to look at, does not fit beside it.
+const CHECK_LIMIT_MB = 88;
 
 const SCRIPT = `
   import {mkdtempSync} from 'node:fs';
@@ -35,15 +41,30 @@ const SCRIPT = `
   console.log(JSON.stringify({finish: response.finishReason, modelCalls, toolRuns}));
 `;
 
+const CHECK_SCRIPT = `
+  const {usableArguments} = await import(${JSON.stringify(CHECK)});
+  const given = {a: new Array(4000000).fill(0)};
+  console.log(JSON.stringify({same: usableArguments(given) === given}));
+`;
+
+const run = (script: string, limit: number) => spawnSync(
+  process.execPath,
+  [`--max-old-space-size=${limit}`, '--input-type=module', '-e', script],
+  {cwd: fileURLToPath(new URL('..', import.meta.url)), encoding: 'utf8', timeout: 60_000},
+);
+
 describe('a long argument list', () => {
   it('completes a turn inside a bounded heap', () => {
-    const run = spawnSync(
-      process.execPath,
-      [`--max-old-space-size=${HEAP_LIMIT_MB}`, '--input-type=module', '-e', SCRIPT],
-      {cwd: fileURLToPath(new URL('..', import.meta.url)), encoding: 'utf8', timeout: 60_000},
-    );
+    const turn = run(SCRIPT, HEAP_LIMIT_MB);
 
-    expect(run.status, String(run.stderr).slice(-3000)).toBe(0);
-    expect(JSON.parse(run.stdout.trim())).toEqual({finish: 'stop', modelCalls: 2, toolRuns: 1});
+    expect(turn.status, String(turn.stderr).slice(-3000)).toBe(0);
+    expect(JSON.parse(turn.stdout.trim())).toEqual({finish: 'stop', modelCalls: 2, toolRuns: 1});
+  }, 70_000);
+
+  it('is checked without holding its numbers a second time', () => {
+    const check = run(CHECK_SCRIPT, CHECK_LIMIT_MB);
+
+    expect(check.status, String(check.stderr).slice(-3000)).toBe(0);
+    expect(JSON.parse(check.stdout.trim())).toEqual({same: true});
   }, 70_000);
 });
