@@ -73,7 +73,7 @@ describe('controls', () => {
   });
 });
 
-it('control: a question stored in a row of its own, as 0.1.0 to 0.3.0 did, about a call that is there: the approval is accepted and runs it', async () => {
+it('control: a question in a row of its own, about a call that is there, in a chat without the mark of the harness: the approval is accepted and runs it', async () => {
   const r = await app([
     { type: 'user', content: 'go' },
     { type: 'assistant', content: '', tool_calls: [{ id: 'c2', name: 'pay', arguments: { to: 'BOB' } }], additional_content: {} },

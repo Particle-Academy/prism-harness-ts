@@ -49,7 +49,7 @@ const step = (id: string, approval: string | null): JsonObject => ({
   tool_approval_requests: approval === null ? [] : [{ approval_id: approval, tool_call_id: id, arguments_format: 1 }],
 });
 
-describe('a call with an approval of 0.11.2 or older, which may have run already', () => {
+describe('a call with an approval without the mark of the harness, which may have run already', () => {
   it('is denied now with a reason: the model reads that the call may have run, and that reason', async () => {
     const r = app();
     await r.session.thread().record([{ type: 'user', content: 'go' }, step('c1', 'a1'), { type: 'tool_result', tool_results: [], tool_approval_responses: [{ approval_id: 'a1', approved: true, reason: null }] }], 'run_old');

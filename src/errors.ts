@@ -188,7 +188,7 @@ export class HarnessError extends Error {
    * back because of them; and the denials of the same list that do stand.
    */
   static decisionsNotRecorded(
-    refused: readonly { approvalId: string; why: 'never asked' | 'replaced' | 'too late' | 'answered' }[],
+    refused: readonly { approvalId: string; why: 'never asked' | 'replaced' | 'too late' | 'answered' | 'may have run' }[],
     heldBack: readonly string[],
     denied: readonly string[],
   ): HarnessError {
@@ -197,9 +197,10 @@ export class HarnessError extends Error {
       replaced: 'a later row replaced the step that asked for it, so a decision on it is not recorded.',
       'too late': 'its call has started or already has a result, so a denial does not stop it and is not recorded.',
       answered: 'no call of its step waits for this answer, so an approval runs nothing and is not recorded.',
+      'may have run': 'its call may already have run, so an approval does not start it and is not recorded.',
     };
     return new HarnessError('approval_not_pending', [
-      ...refused.map((one) => `The approval [${one.approvalId}] is ${one.why === 'never asked' ? 'not' : 'no longer'} pending: ${why[one.why]}`),
+      ...refused.map((one) => `The approval [${one.approvalId}] is ${one.why === 'never asked' || one.why === 'may have run' ? 'not' : 'no longer'} pending: ${why[one.why]}`),
       ...(heldBack.length === 0 ? [] : [`Not recorded because of that: the approval of [${heldBack.join(', ')}]. Send it again.`]),
       ...(denied.length === 0 ? [] : [`Recorded: the denial of [${denied.join(', ')}].`]),
     ].join(' '));

@@ -551,6 +551,33 @@ function answeredStep(row: JsonObject): number | undefined {
 }
 
 /**
+ * The stored rows without each yes that is no answer to its question. A yes in a
+ * row before the first one that asks under its id was given before anybody asked.
+ * A row of the harness that names its step, or holds a result, only repeats the
+ * decisions stored when that step was resolved: each of them stands in a row of
+ * its own too, and counts there or not at all. A person's decision is stored
+ * without a mark and without a result. A yes under an id nobody asks under stays,
+ * and so does every no. Every reader that acts on a yes reads these rows. Nothing
+ * stored is changed.
+ *
+ * @internal
+ */
+export function withOwnYeses<T extends StoredRow>(messages: readonly T[]): T[] {
+  const asked = new Map([...once(messages, questionsAsked)].reverse().map(({ approvalId, row }): [string, number] => [approvalId, row]));
+  return messages.map((entry, index) => {
+    const { message, harness } = entry;
+    const repeats = harness === true && (answeredStep(message) !== undefined || list(message.tool_results).length > 0);
+    const counts = (one: JsonObject): boolean => one.approved !== true || (repeats ? !asked.has(text(one.approval_id)) : index >= (asked.get(text(one.approval_id)) ?? 0));
+    // The form of 0.3.0: the row itself is the answer.
+    if (message.type === 'tool_approval_response') return counts(message) ? entry : { ...entry, message: toolResultRow([]) };
+    const { tool_approval_responses: answers } = message;
+    if (!Array.isArray(answers)) return entry;
+    const left = answers.filter((one) => !isObject(one) || counts(one));
+    return left.length === answers.length ? entry : { ...entry, message: { ...message, tool_approval_responses: left } };
+  });
+}
+
+/**
  * G-410: what the model reads of a call that may have run and has no result. A
  * call whose start is stored is not started again.
  *
@@ -1359,10 +1386,26 @@ export function unclearTexts(messages: readonly StoredRow[], index: number, step
 }
 
 /**
+ * The calls of a step the harness recorded that only a question in a row of its
+ * own asks about, by their place. The harness stores its questions in the step, so
+ * it asked nobody about such a call: it may have run, and no start is stored for a
+ * call that needed no approval.
+ */
+function askedInARowOnly(messages: readonly StoredRow[], index: number, step: JsonObject): Set<number> {
+  const { message, harness } = messages[index]!;
+  if (harness !== true || list(step.tool_approval_requests).length === list(message.tool_approval_requests).length) return new Set();
+  const calls = list(step.tool_calls);
+  const meant = (questions: JsonValue | undefined): number[] => list(questions).flatMap((question) => callsMeant(calls, text(question.tool_call_id)));
+  const inStep = meant(message.tool_approval_requests);
+  return new Set(meant(step.tool_approval_requests).filter((place) => !inStep.includes(place)));
+}
+
+/**
  * The calls of the step at `index` that no answer lets run, by their place:
  * those `unclearTexts` describes, those with an approval where neither its row
  * nor the step has the harness's mark or that may be for another question
- * (`approvedForAnother`), those a question names in a step with an
+ * (`approvedForAnother`), those only a question in a row of its own asks about in
+ * a step of the harness (`askedInARowOnly`), those a question names in a step with an
  * answer that cannot be read, and every call of a replaced step without that mark. Version
  * 0.11.2 and older, and applications, write such rows and no started row, so
  * the call may have run already. `stored` is false where it may: nothing is
@@ -1376,10 +1419,11 @@ function withheldCalls(messages: readonly StoredRow[], index: number, step: Json
   const unclear = unclearQuestions(calls, requests);
   const older = requests.length === 0 ? new Set<string>() : new Set([...approvedWithoutMark(messages, index), ...approvedForAnother(messages, index)]);
   const replaced = harness !== true && supersededAt(messages, index) !== -1;
+  const added = askedInARowOnly(messages, index, step);
   const { stray, bySecondId, forAny } = strayNoes(messages, index, step);
   const unreadable = forAny || asksAboutNoCall(messages, index, step) || [messages[index]!, ...ownRows(messages, index)].some(({ message }) => holdsUnreadableQuestion(message));
-  if (unclear.size === 0 && older.size === 0 && !replaced && !unreadable && stray.size === 0 && bySecondId.size === 0) return new Map();
-  if (repeatsCallIds(calls, questionsApart(requests))) return new Map(replaced ? calls.map((_call, place) => [place, { read: INTERRUPTED_RESULT, stored: false }]) : []);
+  if (unclear.size === 0 && older.size === 0 && !replaced && added.size === 0 && !unreadable && stray.size === 0 && bySecondId.size === 0) return new Map();
+  if (repeatsCallIds(calls, questionsApart(requests))) return new Map((replaced ? [...calls.keys()] : [...added]).map((place) => [place, { read: INTERRUPTED_RESULT, stored: false }]));
   const askedBefore = askedEarlier(messages, index);
   const noes = new Map<string, { at: number; reason: string | null }>();
   // The first no stands (G-401).
@@ -1398,6 +1442,12 @@ function withheldCalls(messages: readonly StoredRow[], index: number, step: Json
     const stored = harness === true;
     return read === null ? [] : [[place, { read: reasons.length > 0 ? reasons.join('; ') : stored ? read : INTERRUPTED_RESULT, stored }]];
   }));
+  // Nothing shows whether such a call ran: the model reads that, followed by the reason of a no.
+  for (const place of added) {
+    const no = requests.filter((request) => !askedBefore.has(text(request.approval_id)) && callsMeant(calls, text(request.tool_call_id)).includes(place))
+      .flatMap((request) => noes.get(text(request.approval_id)) ?? [])[0] ?? stray.get(place);
+    withheld.set(place, { read: withReason(no?.reason ?? null), stored: false });
+  }
   for (const [place, found] of stray) {
     if (withheld.has(place)) continue;
     // The first no stands, wherever each of them is stored.
@@ -1447,7 +1497,7 @@ function asksAboutNoCall(messages: readonly StoredRow[], index: number, step: Js
   const asked = once(messages, questionsAsked).filter(({ step: at, callId }) => at >= index && callsMeant(calls, callId).length === 0 && !calls.some((call) => names(call, callId)));
   if (asked.length === 0) return false;
   const askedBefore = askedEarlier(messages, index);
-  const answers = answersAfter(messages, index);
+  const answers = answersAfter(withOwnYeses(messages), index);
   const inTime = (at: number): boolean => !messages.slice(index + 1, at).some(({ message }) => message.type === 'user' || message.type === 'assistant');
   const earlier = messages.slice(0, index).flatMap(({ message }) => (isToolCallStep(message) ? list(message.tool_calls) : []));
   return asked.some(({ row, approvalId, callId }) => !askedBefore.has(approvalId)
@@ -1525,12 +1575,14 @@ function withReason(reason: string | null): string {
  * Whether nothing shows if the call at `place` of the step at `index` had
  * started when the no at `at` came: a yes stood before that no, and neither the
  * step nor the row of that yes carries the harness's mark, so no start was
- * recorded; or the harness itself had stored that the call may have run.
+ * recorded; or the harness itself had stored that the call may have run; or only a
+ * question in a row of its own asks about the call of a step of the harness.
  */
 function startUnknown(messages: readonly StoredRow[], index: number, step: JsonObject): (place: number, at: number) => boolean {
   const calls = list(step.tool_calls);
   const yeses = messages[index]!.harness === true ? [] : answersAfter(messages, index).filter(({ at, answer }) => answer.approved && messages[at]!.harness !== true);
-  return (place, at) => list(step.tool_approval_requests).some((request) => callsMeant(calls, text(request.tool_call_id)).includes(place) && yeses.some((yes) => yes.at < at && yes.answer.approval_id === text(request.approval_id)))
+  const added = askedInARowOnly(messages, index, step);
+  return (place, at) => added.has(place) || list(step.tool_approval_requests).some((request) => callsMeant(calls, text(request.tool_call_id)).includes(place) && yeses.some((yes) => yes.at < at && yes.answer.approval_id === text(request.approval_id)))
     || ownRows(messages, index).slice(0, Math.max(0, at - index - 1)).some(({ message, harness }) => harness === true && message.type === 'tool_result'
       && list(message.tool_results).some((entry) => entry.result === INTERRUPTED_RESULT && text(entry.tool_call_id) === text(calls[place]?.id)));
 }
@@ -1981,6 +2033,21 @@ export function noComesTooLate(messages: readonly StoredRow[], approvalId: strin
 export function answeredWithout(messages: readonly StoredRow[], approvalId: string): boolean {
   const done = resultOwners(messages);
   return meantBy(messages, approvalId).some(({ step, places }) => places.every((place) => done.get(step)?.has(place) === true));
+}
+
+/**
+ * Whether a question under `approvalId` stands in a row of its own and is the only
+ * one about a call of a step the harness recorded, and the call has no result: it
+ * may have run, so a yes does not start it.
+ *
+ * @internal
+ */
+export function mayHaveRunUnasked(messages: readonly StoredRow[], approvalId: string): boolean {
+  const done = resultOwners(messages);
+  return meantBy(messages, approvalId).some(({ step, view, places }) => {
+    const added = askedInARowOnly(messages, step, view);
+    return places.some((place) => added.has(place) && done.get(step)?.has(place) !== true);
+  });
 }
 
 /** JSON with object keys sorted, so equal values compare equal. */

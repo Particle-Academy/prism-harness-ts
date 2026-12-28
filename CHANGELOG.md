@@ -31,10 +31,13 @@
   result the id of its call.
 - An approval that your application stores itself with `thread().record()` runs nothing in a
   step that your application stored too, or that harness 0.11.2 or older stored. The model
-  reads that the call may have run. In a step that harness 0.11.3 or later stored, such an
-  approval still runs its call when it stands in the list of a `tool_result` row or on a
-  `tool_approval_response` row itself. Give the approval with `recordApproval()`,
-  `recordDecisions()` or `streamDecision()` instead.
+  reads that the call may have run. In a step that harness 0.11.3 or later stored with its
+  question, such an approval still runs its call when it stands in the list of a `tool_result`
+  row or on a `tool_approval_response` row itself. Give the approval with `recordApproval()`,
+  `recordDecisions()` or `streamDecision()` instead. In a step that your application or harness
+  0.11.2 or older stored, an approval that a person gives after such an approval raises no error
+  as long as the conversation has not gone on, but it changes nothing and does not run the call
+  either.
 
 ### Changed
 
@@ -188,6 +191,14 @@
   approved call can then start, and the model reads the reason of a denial. One that
   comes later is refused with `approval_not_pending`. 0.11.3 stored that nobody had
   answered.
+- An approval stored before its question does not start the call, also when your application stored
+  the step with the question while an approved call of an earlier step ran. Approve after the
+  question, under an id that no earlier step asked under. A denial stored before its question still
+  stops the call.
+- When an approval was stored before its question, and no earlier step asked under that id, 0.11.3
+  accepted a second one, given after the question, but did not store it and raised no error. After
+  the update the second one does not count either: the call does not start, and the model usually
+  reads "No approval response provided". Approve it again before the next `send()`.
 - A denial whose reason is an empty text now reads "User denied tool execution". 0.11.3
   gave the model an empty result.
 - An approved call whose stored arguments cannot be read does not run, as before. In a
@@ -336,13 +347,18 @@
   update. Until then, the mode a process stored before counts there and can replace a newer
   one.
 - If a PHP app shares the store, it must not serve the same sessions as 0.11.4 until it runs
-  `particle-academy/prism-harness` 0.26.12 or later.
+  `particle-academy/prism-harness` 0.26.12 or later, nor a Python app until it runs
+  `prism-ai-harness` 0.5.5 or later.
 - An approval that is pending when you upgrade can expire once, as described
   above. The model is told that it can call the tool again.
 - Approvals that were given under 0.11.2 or older and have not been acted on yet are not
   carried out after the update when your application, or 0.11.2 or older, stored the step. The
   model is told that the call may have run, and the approval has to be given again when it asks
-  again. When 0.11.3 stored the step, the call runs.
+  again. When 0.11.3 stored the step with its question, the call runs. When your application added
+  the question in a row of its own to a step that harness 0.11.3 or later stored, no approval runs
+  the call: the model reads that it may have run, followed by your reason if you deny it before the
+  conversation goes on, and `recordApproval()`, `recordDecisions()` and `streamDecision()` refuse
+  the approval with `approval_not_pending`.
 - If a conversation was stored by 0.4.0 to 0.6.0, a question can appear again although its
   tool already ran: those versions could lose a stored yes when two processes wrote the
   same conversation. Check whether the tool ran before you approve it again. With the
@@ -372,10 +388,18 @@
 - Store approval ids as text. When one is stored as a number of 2^53 or more, an approved call may
   not run, because the id can be the same as that of another question.
 - Use a new approval id for each question: the harness cannot know the id of a question that your
-  application removed from the chat. When your application records a step in which two approval
+  application removed from the chat. An approval under an id that an earlier step asked under is
+  refused with `approval_not_pending`, and the call of the later question does not run. When your
+  application records a step in which two approval
   requests have the same approval id, none of the step's calls that wait for approval runs, not
   even one with an approval of its own. The model can then read "Tool call was not run because
   another call in this step has the same id" also of a call whose id no other call has.
+- When harness 0.11.2 or older stored a step and your application later adds a question in a row of
+  its own about a call that needed no approval, an approval of that question can run the call
+  again: check first whether its tool ran, and if it did, deny the approval.
+- When your application stores a step itself and runs one of its calls, the harness does not know that
+  the call ran, and an approval given after that can run it again. Store the result of each call your
+  application runs before you ask for an approval.
 - When a denial counts for two questions and the call of one of them has already run,
   `recordApproval()` throws `approval_not_pending`. The denial is still stored for the other
   question and stops its call.
@@ -422,8 +446,10 @@
   model can read that result instead of the call's own. No error says so when the approval was
   already stored. Behind one more step with tool calls, the result counts for neither call and is
   sent with one of the two only when its arguments fit that call alone. When only the id is the same
-  and the tools differ, the later call does not run either, but the result is sent with the earlier
-  call. Record each result directly after its step, or give every call its own id.
+  and the tools differ, the later call does not run either. If the result is sent to the model, it
+  goes with the earlier call when it has that call's tool name, and with the later call when it has
+  none, or the later call's, and is recorded before the next step with tool calls. Record each
+  result directly after its step, or give every call its own id.
 - With OpenAI Responses, when two calls of a conversation have the same second id (`result_id`),
   prism refuses every later request of that conversation with `duplicate_tool_call_id`. Start a
   new session.
@@ -447,9 +473,9 @@
   stored as the call's result in the thread, and `streamSteps()` and `streamDecision()`
   show the call as refused in that turn; with `send()`, build the runtime with
   `stepEvents: true` to get those steps as `run.stepped` events. There is no such step
-  when a later step or message replaced the call's step: then only the stored result says
-  so. When your application recorded a result for the call, that result stands, and
-  nothing else says that the call did not run. For steps your application recorded, and
+  when a later step or message had replaced the call's step before the run came to answer it: then
+  only the stored result says so. When your application recorded a result for the call, that result
+  stands, and nothing else says that the call did not run. For steps your application recorded, and
   for approvals stored by 0.11.2 or older, the reason may not be stored at all.
 - An owner that may be alive is still not taken over: one from another machine
   or container, one the records do not show, and one whose record cannot be read

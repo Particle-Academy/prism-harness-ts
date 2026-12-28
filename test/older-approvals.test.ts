@@ -3,9 +3,9 @@ import type { JsonObject, JsonValue, LlmToolCall, Session } from '../src/index.j
 import { AgentRuntime, MemorySessionStore, ModeRegistry, PrismHarness, recordApproval, recordDecisions, ToolRegistry } from '../src/index.js';
 
 /**
- * Approvals in rows without the harness's mark, as 0.11.2 and older stored
- * them. Those versions wrote nothing when a call started, so an approved call
- * without a result may have run already. Judged by what ran, by the rows and
+ * Approvals in rows without the harness's mark. Such rows do not show whether
+ * a call started, so an approved call without a result may have run already.
+ * Judged by what ran, by the rows and
  * by what the next request says.
  */
 class Durable extends MemorySessionStore { override durability(): 'durable' { return 'durable'; } }

@@ -442,16 +442,28 @@ error names what was not. Send the remaining approvals again. A list with a
 malformed entry throws a `TypeError` and records nothing.
 
 Record an approval with one of these functions. One that stands in the thread without them, written
-with `thread().record()`, counts too where the harness recorded the step and it stands in the list
-of a `tool_result` row or on a `tool_approval_response` row itself: its call runs. Where your
+with `thread().record()`, counts too where the harness stored the step with its question and it stands
+in the list of a `tool_result` row or on a `tool_approval_response` row itself: its call runs. Where your
 application or 0.11.2 or older recorded the step, such an approval runs nothing: the call may have
 run already, and the model reads "Tool call was interrupted, it may have run". You can still deny
 it. The model then reads that sentence, followed by your reason if you gave one. If your application
-records a result for the call, the model reads that result instead.
+records a result for the call, the model reads that result instead. After such an approval in one of
+these steps, another approval of the same question, also one given with these functions, raises no
+error as long as the conversation has not gone on, but it changes nothing and does not run the call
+either.
+
+Store each question with the step that holds its call. When your application adds a question in a row
+of its own to a step that harness 0.11.3 or later stored, no approval runs the call, and these
+functions refuse the approval with `approval_not_pending`. The model reads "Tool call was interrupted,
+it may have run", followed by your reason if you deny it before the conversation goes on.
 
 Whoever can write an assistant message with tool calls and approval requests
 decides what a later approval runs. Never build such a message from client input
 or from an imported transcript.
+
+`threadView()` can show an approval behind a question it was not given for, in chats an earlier
+version left. To find out which questions are open, do not read them from the view: keep the
+`pendingApprovals` of the response that stopped for them, or the approval request steps of the stream.
 
 A paused step is replaced when a later step with tool calls is recorded after
 it, or when your application records a user or assistant message on the thread
@@ -475,8 +487,10 @@ when it was approved, and the model can read the result as that call's own. If t
 already run, the model can read that result instead of the call's own. No error says so when the
 approval was already stored. Behind one more step with tool calls, the result counts for neither
 call and is sent with one of the two only when its arguments fit that call alone. When only the id is
-the same and the tools differ, the later call does not run either, but the result is sent with the
-earlier call. Record each result directly after its step, or give every call its own id.
+the same and the tools differ, the later call does not run either. If the result is sent to the model,
+it goes with the earlier call when it has that call's tool name, and with the later call when it has
+none, or the later call's, and is recorded before the next step with tool calls. Record each result
+directly after its step, or give every call its own id.
 
 When two or more calls of one step have no id, need nobody's approval and have the same
 arguments, and your application records results for some of them while the step runs, nothing
@@ -509,9 +523,9 @@ When an approved call does not run, no event names the approval. Usually the rea
 stored as the call's result in the thread, and `streamSteps()` and `streamDecision()` show
 the call as refused in that turn; with `send()`, build the runtime with `stepEvents: true`
 to get those steps as `run.stepped` events. There is no such step when a later step or
-message replaced the call's step: then only the stored result says so. When your
-application recorded a result for the call, that result stands, and nothing else says that
-the call did not run. For steps your application recorded, and for approvals stored by
+message had replaced the call's step before the run came to answer it: then only the stored result
+says so. When your application recorded a result for the call, that result stands, and nothing else
+says that the call did not run. For steps your application recorded, and for approvals stored by
 0.11.2 or older, the reason may not be stored at all.
 
 A mode that is switched during a run counts for the calls that have not started: a

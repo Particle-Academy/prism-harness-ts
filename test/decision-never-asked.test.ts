@@ -236,7 +236,7 @@ describe('an id that was asked under keeps its answer', () => {
 });
 
 describe('a decision stored before its question', () => {
-  /** A decision for `a1` as 0.11.3 stored it, and only then the step that asks under `a1`. */
+  /** A decision for `a1`, and only then the step that asks under `a1`. */
   const decidedFirst = async (approved: boolean): Promise<App> => {
     const r = app();
     await r.waits({ type: 'tool_result', tool_results: [], tool_approval_responses: [{ approval_id: 'a1', approved, reason: null }] });

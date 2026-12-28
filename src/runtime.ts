@@ -44,6 +44,8 @@ import {
   isOutcome,
   repeatableRows,
   storedResult,
+  withOwnYeses,
+  mayHaveRunUnasked,
   NOT_OPEN_RESULT,
   turnStepsSoFar,
   INTERRUPTED_RESULT,
@@ -306,7 +308,7 @@ const inMode = (current: AgentMode, mode: AgentMode, tool: string): boolean => c
 
 /** Of the tools offered, those that the session's mode now (`current`) and the newest pause of the thread have. Never one more. */
 function stillOffered(offered: readonly HarnessTool[], mode: AgentMode, current: AgentMode, messages: readonly ThreadMessage[]): readonly HarnessTool[] {
-  const scope = approvalToolScope(messages.map(({ message }) => message));
+  const scope = approvalToolScope(withOwnYeses(messages).map(({ message }) => message));
   return offered.filter(({ name }) => inMode(current, mode, name) && (scope === null || scope.names.includes(name)));
 }
 
@@ -703,8 +705,7 @@ export class AgentRuntime {
         offered = this.#authorizer ? await this.#authorizer.allowed(session, resolved) : [...resolved.values()];
       } else offered = (await this.#offer(session, mode, toolNames)).tools;
       const storedMessages = await thread.messages();
-      const stored = storedMessages.map(entry => entry.message);
-      const scope = approvalToolScope(stored);
+      const scope = approvalToolScope(withOwnYeses(storedMessages).map(({ message }) => message));
       // A resume continues the paused run's step count; it never opens a new
       // allowance. Only for a root run: a child's steps are already on the
       // tree ledger its caller hands back in.
@@ -1159,7 +1160,7 @@ export class AgentRuntime {
 
       if (work === null) {
         // Nothing to answer in what is read now. A step whose call nothing is stored for still bounds the turn.
-        const scope = approvalToolScope((await live.thread().messages()).map(({ message }) => message));
+        const scope = approvalToolScope(withOwnYeses(await live.thread().messages()).map(({ message }) => message));
         return scope === null ? offered : offered.filter((tool) => scope.names.includes(tool.name));
       }
 
@@ -1336,7 +1337,7 @@ export class AgentRuntime {
       // the later result is the one that is read. One entry was made for each call, in order.
       await live.thread().recordDecided((messages) => {
         // A yes or a no stored since for a call nobody had answered is not lost: nothing is recorded for the call here.
-        const given = new Set(messages.slice(work.stepIndex + 1).flatMap(({ message }) => threadView([message]))
+        const given = new Set(withOwnYeses(messages).slice(work.stepIndex + 1).flatMap(({ message }) => threadView([message]))
           .flatMap((row) => (row.type === 'tool_result' ? (row as ToolResultRow).tool_approval_responses : [])).map(({ approval_id }) => approval_id));
         const reopened = new Set([...unanswered.keys()].filter((at) => {
           const asked = work.approvalIds.get(work.calls[work.indices.indexOf(at)]!.id);
@@ -1446,6 +1447,8 @@ export class AgentRuntime {
     const askedBefore = askedEarlier(messages, stored);
     const approvalIds = new Map(assistant.tool_approval_requests.filter((request) => !askedBefore.has(request.approval_id))
       .map((request) => [request.tool_call_id, request.approval_id]));
+    // A yes to any other question is not kept: it would be repeated beside the outcomes, behind the step that asks it.
+    const asksFirst = new Set(assistant.tool_approval_requests.map(({ approval_id }) => approval_id).filter((id) => !askedBefore.has(id)));
 
     // Read before any decision is used: a map keyed by a repeated call id
     // would hand one approval to every call carrying it (G-392).
@@ -1460,9 +1463,12 @@ export class AgentRuntime {
     // for an approval decides it, from a racing writer or a row recorded before
     // the rule too. Read row by row, as stored: the replay view folds rows.
     const decisions = new Map<string, ApprovalDecisionEntry>();
-    for (const row of rows.slice(stored + 1).flatMap((message) => threadView([message]))) {
+    for (const row of withOwnYeses(messages).slice(stored + 1).flatMap(({ message }) => threadView([message]))) {
       if (row.type !== 'tool_result') continue;
-      for (const entry of (row as ToolResultRow).tool_approval_responses) decisions.set(entry.approval_id, standingDecision(decisions.get(entry.approval_id), entry));
+      for (const entry of (row as ToolResultRow).tool_approval_responses) {
+        if (entry.approved && !asksFirst.has(entry.approval_id)) continue;
+        decisions.set(entry.approval_id, standingDecision(decisions.get(entry.approval_id), entry));
+      }
     }
     // A started call keeps the decision it started under: a decision written
     // after it started (straight into the thread) is not recorded beside its
@@ -1497,7 +1503,7 @@ export class AgentRuntime {
     const others = repeated ? results : results.filter(({ tool_call_id }) => !calls.some(({ id }) => id === tool_call_id));
     const indices = open.map(({ at }) => at);
 
-    return calls.length === 0 && replaced.length === 0 ? null : { step: assistant, calls, results: others, decisions, approvalIds, repeated, unclear, read: messages.length, replaced, stepIndex: stored, indices, position: messages[stored]?.position, scope: approvalToolScope(rows), unusable: unusableStoredCalls([rows[stored]!]), ambiguous: ambiguousCalls(assistant) };
+    return calls.length === 0 && replaced.length === 0 ? null : { step: assistant, calls, results: others, decisions, approvalIds, repeated, unclear, read: messages.length, replaced, stepIndex: stored, indices, position: messages[stored]?.position, scope: approvalToolScope(withOwnYeses(messages).map(({ message }) => message)), unusable: unusableStoredCalls([rows[stored]!]), ambiguous: ambiguousCalls(assistant) };
   }
 
   /**
@@ -1512,7 +1518,7 @@ export class AgentRuntime {
     if (unclearTexts(messages, stepIndex, stepAt(messages, stepIndex)).has(at)) return false;
     let approved = false;
     let seen = false;
-    for (const row of messages.slice(stepIndex + 1).flatMap((entry) => threadView([entry.message]))) {
+    for (const row of withOwnYeses(messages).slice(stepIndex + 1).flatMap((entry) => threadView([entry.message]))) {
       if (row.type !== 'tool_result') continue;
       // The decision that stands (G-401): a denial is final.
       for (const entry of (row as ToolResultRow).tool_approval_responses) {
@@ -1737,7 +1743,8 @@ function questionsDenied(decision: ApprovalDecision, asked: ReadonlyMap<string, 
  * under and no stored decision names, but not a denial whose id shows nothing or looks
  * like the id of a question (`questionsDenied`); a decision for a step that was replaced
  * (G-397), a denial that comes too late, a first approval of a call that already
- * has a result. A denial that is recorded already never is. When one
+ * has a result, an approval of a call that may have run without one (`mayHaveRunUnasked`).
+ * A denial that is recorded already never is. When one
  * decision of a list is refused, no approval of the list is recorded; its
  * denials that are in time are recorded FIRST, and only then the caller is told.
  *
@@ -1746,7 +1753,7 @@ function questionsDenied(decision: ApprovalDecision, asked: ReadonlyMap<string, 
 async function writeDecisions(session: Session, decisions: readonly ApprovalDecision[], only?: 'denials'): Promise<ApprovalDecision[]> {
   const run = await session.run();
   const standing = new Map<string, ApprovalDecision>();
-  const refused: { approvalId: string; why: 'never asked' | 'replaced' | 'too late' | 'answered' }[] = [];
+  const refused: { approvalId: string; why: 'never asked' | 'replaced' | 'too late' | 'answered' | 'may have run' }[] = [];
   const denials: ApprovalDecision[] = [];
   const approvals: ApprovalDecision[] = [];
   let given: readonly ApprovalDecision[] = decisions;
@@ -1757,7 +1764,7 @@ async function writeDecisions(session: Session, decisions: readonly ApprovalDeci
     // Denials first: in one list a denial wins over an approval of the same question, in any order.
     const ordered = [...given.filter((decision) => !decision.approved), ...given.filter((decision) => decision.approved)];
     const newest = messages.reduce((last, { message }, index) => (isToolCallStep(message) ? index : last), -1);
-    for (const [index, { message }] of messages.entries()) {
+    for (const [index, { message }] of withOwnYeses(messages).entries()) {
       for (const row of threadView([message])) {
         if (row.type !== 'tool_result') continue;
         for (const response of (row as ToolResultRow).tool_approval_responses) {
@@ -1775,7 +1782,8 @@ async function writeDecisions(session: Session, decisions: readonly ApprovalDeci
       // A denial whose id shows nothing is stored: it stops the whole step.
       const why = previous === undefined && !asked.has(approvalId) && (approved || !showsNothing(approvalId)) ? 'never asked' as const : approvalSuperseded(messages, approvalId) ? 'replaced' as const
         : !approved && noComesTooLate(messages, approvalId) ? 'too late' as const
-          : approved && previous === undefined && answeredWithout(messages, approvalId) ? 'answered' as const : null;
+          : approved && previous === undefined && answeredWithout(messages, approvalId) ? 'answered' as const
+            : approved && mayHaveRunUnasked(messages, approvalId) ? 'may have run' as const : null;
       if (why !== null) { refused.push({ approvalId, why }); continue; }
       const next = standingDecision(previous, decision);
       if (next === previous) continue;
