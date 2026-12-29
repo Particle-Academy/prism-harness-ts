@@ -1,6 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
-import { isDeepStrictEqual } from 'node:util';
 import { validateAgent } from './address.js';
 import type { JsonObject, JsonValue } from './json.js';
 import { clone, isJsonObject } from './json.js';
@@ -109,7 +108,7 @@ import { errorCode, failureName, runFailure } from './failures.js';
 import type { HarnessEvent, HarnessEvents, ToolDecisionEvent } from './events.js';
 import { ToolPolicy, argsDigest } from './tool-policy.js';
 import type { AgentMode, ModeRegistry } from './modes.js';
-import { inOwnTurnScope, type ChildRefs, type Session } from './session.js';
+import { inOwnTurnScope, type ChildRefs, type RunState, type Session } from './session.js';
 import { underAncestors, type RunWriteFence } from './lease-write.js';
 import { schemaName, schemaProblems } from './structured.js';
 import { MAX_DEPTH, RunBudget, RunContext, RunLedger, bindingRoute, type ModelBinding, type RunStop, type Subagent } from './subagents.js';
@@ -117,6 +116,7 @@ import { RunTrees, type RunTreeRef, type TreeMembership } from './run-trees.js';
 import { RunStarts, StartRefused } from './run-starts.js';
 import { RunBudgets, type AllowanceFacts } from './run-budgets.js';
 import { PLAN_BUDGET_EXHAUSTED, type RunContextKind } from './plans/budget.js';
+import { ASKED_SUBAGENTS_KEY, askedSubagents, sameSubagent, subagentIn, wasAskedAbout } from './asked-subagents.js';
 import { behindPolicies, refusedBeforeStart, subagentOf, type HarnessTool, type ResolvedTool, type ToolAuthorizer, type ToolRegistry } from './tools.js';
 import { settleWithRefusalScope } from './refusals.js';
 import { RunStepTagger, StepChannel, type RunStep, type ToolCallOutcome } from './steps.js';
@@ -925,7 +925,7 @@ export class AgentRuntime {
       // G-391.4: the mode's skill reader, offered like any other tool.
       const reader = this.#reader(session, mode, names);
       const detailed = await this.#resolveForTurn(reader === null ? names : names.filter((name) => name !== 'skill_read'), view, resume, mode.tools);
-      const tools = new Map([...detailed].map(([name, entry]) => [name, entry.tool]));
+      const tools = this.#withoutOtherSubagents(mode, new Map([...detailed].map(([name, entry]) => [name, entry.tool])));
       const owners = new Map<string, { owner: string; source: string }>([...detailed.values()].map(entry => [entry.tool.name, { owner: entry.owner, source: entry.source }]));
       if (reader !== null) {
         tools.set(reader.name, reader);
@@ -1492,7 +1492,8 @@ export class AgentRuntime {
     // The run an empty-prompt turn continues, read before this run begins
     // (G-285): a cancel written for it while this turn waited on the session
     // lock must stop this turn too. Null for a new prompt.
-    const resumedFrom = prompt === '' ? (await session.run())?.id ?? null : null;
+    let before = prompt === '' ? await session.run() : null;
+    const resumedFrom = before?.id ?? null;
     // A runner start runs in the mode the runner names; it is written on the
     // child only once the start has committed (G-387 round 7).
     const start = context != null && RunTrees.contextKind(context) === 'runner' ? RunStarts.startOf(context) : null;
@@ -1641,6 +1642,8 @@ export class AgentRuntime {
       if (steps !== undefined && stepping?.watchPlan === true) unwatchPlan = await this.#watchPlan(session, steps);
       // A runner start wrote the child's mode with its records (b).
       // A runner start's run is provisional until its task row (round 9).
+      // The run a waiting step may have been asked in, before this one takes its place.
+      if (prompt !== '' && (start !== null || tail !== null)) before = await session.run();
       await session.beginRun(runId, mode.name, provider, model, membership.tree, membership.depth, started !== null,
         { parentRunId: run.parentRunId, rootRunId: run.rootRunId, turnId: context?.turnId ?? null, answers: started?.answers === true },
         this.#setting(session, 'lock_ttl') ?? RESOLUTION_LOCK_SECONDS);
@@ -1738,7 +1741,7 @@ export class AgentRuntime {
       if (session.agent === null && !this.#narrowRequestedTools) {
         const names = toolNames ?? mode.tools;
         const reader = this.#reader(session, mode, names);
-        const resolved = new Map([...(await this.#resolveForTurn(reader === null ? names : names.filter((name) => name !== 'skill_read'), session, resuming, mode.tools))].map(([name, entry]) => [name, entry.tool]));
+        const resolved = this.#withoutOtherSubagents(mode, new Map([...(await this.#resolveForTurn(reader === null ? names : names.filter((name) => name !== 'skill_read'), session, resuming, mode.tools))].map(([name, entry]) => [name, entry.tool])));
         if (reader !== null) resolved.set(reader.name, reader);
         for (const tool of planTools) resolved.set(tool.name, tool);
         offered = this.#authorizer ? await this.#authorizer.allowed(session, resolved) : [...resolved.values()];
@@ -1907,7 +1910,7 @@ export class AgentRuntime {
         // The rows this turn goes on from: what is written behind them, a newer step waiting on a person included, stops it.
         let history = stored.length;
         const cancelRequested = (): Promise<boolean> => turn.ledger.cancelRequested();
-        if (started === null && prompt === '' && !(await cancelRequested()) && !turn.ledger.cancelled && !outOfTime) offered = await this.#resolveApprovals(session, mode, offered, runId, turn, called, startedTools, scope?.legacy === true, left, steps, stepping?.locked === true, toolNames, toolOffer);
+        if (started === null && prompt === '' && !(await cancelRequested()) && !turn.ledger.cancelled && !outOfTime) offered = await this.#resolveApprovals(session, mode, offered, runId, turn, called, startedTools, scope?.legacy === true, left, steps, stepping?.locked === true, toolNames, toolOffer, before);
         // Beside a new message: the calls a person said yes to run first, each
         // once, and the message is stored behind their results. Where the turn
         // is stopped before one of them starts, its yes stays stored and the
@@ -1916,7 +1919,7 @@ export class AgentRuntime {
           if (await cancelRequested() || turn.ledger.cancelled || outOfTime) left.open = true;
           else {
             if (gates !== null) this.#resumeGates.set(runId, gates);
-            const carry = (): Promise<HarnessTool[]> => this.#resolveApprovals(session, mode, carried, runId, turn, called, startedTools, false, left, steps, stepping?.locked === true, toolNames, carryOffer);
+            const carry = (): Promise<HarnessTool[]> => this.#resolveApprovals(session, mode, carried, runId, turn, called, startedTools, false, left, steps, stepping?.locked === true, toolNames, carryOffer, before);
             const borrows = !linked && (contextKind === 'none' || contextKind === 'metadata');
             try {
               await (borrows ? this.#asTheRunThatAsked(session, mode, planned.planLeft !== null, { runId, run: turn, fence: runFence, renew: renewLease }, tail, stored, holdTtl, carry) : carry());
@@ -2365,6 +2368,8 @@ export class AgentRuntime {
       Object.assign(row, storedAsRun(row));
       if (requests.length > 0) {
         row.harness_tool_names = offered.map(tool => tool.name);
+        // What each question is about: a yes starts nothing else.
+        row[ASKED_SUBAGENTS_KEY] = askedSubagents(gated.map(({ name }) => name), (name) => this.#subagentUnder(session, current, offered.find((tool) => tool.name === name) ?? name));
         // The steps this run has used, its children's included, which its
         // resume continues from; and what it has left of its allowance, plan
         // narrowing included, which nothing reads to decide a budget (G-387).
@@ -2677,14 +2682,35 @@ export class AgentRuntime {
       for (const { name } of await plans.tools(session, mode.name)) comes.set(name, now.includes(name));
     }
     if (this.#reader(session, mode, mode.tools) !== null) comes.set('skill_read', this.#reader(session, current, current.tools) !== null);
-    const declared = ({ subagents }: AgentMode, name: string): Subagent | undefined => (Object.hasOwn(subagents, name) ? subagents[name] : undefined);
     return (tool) => {
       const come = comes.get(tool.name);
       if (come !== undefined) return come;
       if (!listed(current, tool.name)) return false;
-      const [before, now] = [declared(mode, tool.name), declared(current, tool.name)];
-      return (before === undefined && now === undefined) || isDeepStrictEqual(subagentOf(tool) ?? before, now);
+      const [before, now] = [subagentIn(mode, tool.name), subagentIn(current, tool.name)];
+      return (before === undefined && now === undefined) || sameSubagent(subagentOf(tool) ?? before, now);
     };
+  }
+
+  /**
+   * The subagent the mode has under the name of a tool, or undefined for none: a plan tool, the skill reader and a
+   * registered tool are none, and neither is a subagent the mode of a named agent declares and does not list.
+   */
+  #subagentUnder(session: Session, mode: AgentMode, tool: HarnessTool | string): Subagent | undefined {
+    const name = typeof tool === 'string' ? tool : tool.name;
+    if (typeof tool !== 'string' && planApprovalGate(tool) !== null) return undefined;
+    if (name === 'skill_read' && this.#reader(session, mode, mode.tools) !== null) return undefined;
+    return session.agent !== null && !listed(mode, name) ? undefined : subagentIn(mode, name);
+  }
+
+  /**
+   * The tools without those of a subagent the mode declares otherwise: a subagent comes with the mode, and its tool counts
+   * only for the same whole declaration. One the mode does not declare is a tool like any other.
+   */
+  #withoutOtherSubagents(mode: AgentMode, tools: Map<string, HarnessTool>): Map<string, HarnessTool> {
+    return new Map([...tools].filter(([, tool]) => {
+      const [runs, declared] = [subagentOf(tool), subagentIn(mode, tool.name)];
+      return runs === null || declared === undefined || sameSubagent(runs, declared);
+    }));
   }
 
   /**
@@ -2881,6 +2907,8 @@ export class AgentRuntime {
     alreadyLocked = false,
     requested?: readonly string[],
     toolOffer?: ToolOffer,
+    /** The run the session had before this one. */
+    before: RunState | null = null,
   ): Promise<HarnessTool[]> {
     // A read without the lock first: nearly every send() has nothing to resolve
     // and should not wait on the session lock to find that out.
@@ -2942,7 +2970,17 @@ export class AgentRuntime {
       // runtime wrote names its run (the reference's Thread::stepRunId): a run
       // id a host wrote is never a trust signal, so a host's step or a legacy
       // child's resumes as before.
-      const stepEntry = (await thread.messages()).find((entry) => entry.position === position && entry.harness === true);
+      const asking = (await thread.messages()).find((entry) => entry.position === position);
+      const stepEntry = asking?.harness === true ? asking : undefined;
+      // Whether the step asked about what `now` has under the tool's name. Of a step the application recorded that is not
+      // known. A row that names a run and does not say that the harness wrote it is taken as one without the declaration.
+      const askedAbout = (name: string, now: AgentMode): boolean => {
+        if (asking === undefined || (stepEntry === undefined && asking.runId === null)) return true;
+        const { [ASKED_SUBAGENTS_KEY]: _claimed, ...unsaid } = asking.message;
+        return wasAskedAbout(stepEntry === undefined ? unsaid : asking.message, name, this.#subagentUnder(live, now, bounded.find((tool) => tool.name === name) ?? name), {
+          runId: asking.runId, before, mode: mode.name, declaredSomewhere: this.#modes.forAgent(live.agent).declaresSubagent(name),
+        });
+      };
       const asked = stepEntry?.runId ?? null;
       // The step's park mark, read only from a row the runtime wrote. A step
       // stamped by this build (UNSUPPLIED_AT_PARK_KEY or a mark) is never
@@ -3064,6 +3102,12 @@ export class AgentRuntime {
               answer(toolResultEntry(input, UNACCOUNTED_APPROVAL_RESULT), denied);
               continue;
             }
+            // The yes was given for another declaration of the subagent, or for another tool of this name.
+            if (open && !askedAbout(call.name, mode)) {
+              this.#toolDecision('tool_denied', live, runId, input, declared, 'policy');
+              answer(toolResultEntry(input, NOT_OFFERED_RESULT), unavailable);
+              continue;
+            }
             // The policies are asked first, outside the thread's lock, and only about a call that could start: where one
             // throws, the approval stands and no start is recorded. The person's yes stands under a new mode too, but the
             // tool has to be one of it.
@@ -3087,7 +3131,7 @@ export class AgentRuntime {
               await live.rememberResolving(runId, asked);
               resolving = true;
             }
-            const start = ready === null ? 'closed' : await this.#start(live, runId, run, mode, bounded, work, at, input, approvalId);
+            const start = ready === null ? 'closed' : await this.#start(live, runId, run, mode, bounded, work, at, input, approvalId, (now) => askedAbout(call.name, now));
             if (start === 'stopped') { left.open = true; break; }
             if (start === 'cancelled') { answer(toolResultEntry(input, CANCELLED_TOOL_RESULT), REFUSED_CALL); continue; }
             if (start === 'gone') { answer(toolResultEntry(input, notAvailable(call.name)), unavailable); continue; }
@@ -3214,11 +3258,11 @@ export class AgentRuntime {
    * it read in the thread lock with the write: both readings of the stored
    * rows have the call open and its approval STANDING (a denial recorded by any
    * channel before this row revoked it, round 16), the session's mode has the
-   * tool, and the run was not stopped. A person's Stop is asked last: on this
+   * tool the question was about, and the run was not stopped. A person's Stop is asked last: on this
    * run, on the run that asked, and on one that began to carry the answers
    * out. Anything else writes nothing, and the call does not run.
    */
-  async #start(session: Session, runId: string, run: RunContext, mode: AgentMode, offered: readonly HarnessTool[], work: { position: number; stepIndex: number }, at: number, call: LlmToolCall, approvalId: string): Promise<'started' | 'closed' | 'gone' | 'cancelled' | 'stopped'> {
+  async #start(session: Session, runId: string, run: RunContext, mode: AgentMode, offered: readonly HarnessTool[], work: { position: number; stepIndex: number }, at: number, call: LlmToolCall, approvalId: string, askedAbout: (now: AgentMode) => boolean): Promise<'started' | 'closed' | 'gone' | 'cancelled' | 'stopped'> {
     const { position, stepIndex } = work;
     let why: 'started' | 'closed' | 'gone' | 'cancelled' | 'stopped' = 'closed';
     await recordingInRun(runId, () => session.thread().record([toolResultRow([])], runId, {
@@ -3227,7 +3271,8 @@ export class AgentRuntime {
         if (!this.#stillOpen(stored(), stepIndex, at, approvalId)) return [];
         if (answeredCalls(rows, indexAt(rows, position))[at] !== false || turnDecisions(rows).get(approvalId)?.approved !== true) return [];
         // The mode can have been switched while the policies were asked.
-        why = await this.#inModeNow(session, mode, offered, call.name, rows) === null ? 'gone'
+        const now = await this.#inModeNow(session, mode, offered, call.name, rows);
+        why = now === null || !askedAbout(now.current) ? 'gone'
           : await run.ledger.cancelRequested() || run.ledger.stopped(run.budget) ? 'stopped' : 'started';
         // Asked last: a person's Stop that landed since, on this run or on what the approval was asked for.
         if (why !== 'gone' && await this.#stoppedByPerson(session, runId, approvalId)) why = 'cancelled';

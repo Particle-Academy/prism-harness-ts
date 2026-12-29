@@ -203,9 +203,10 @@ describe('the declaration the tool runs is what is compared', () => {
     }
   });
 
-  it.each([false, true])('its tool runs another declaration than both modes have: it does not run after the switch (behind a policy: %s)', async (wrapped) => {
+  it.each([false, true])('its tool runs another declaration than both modes have: it is not offered and does not run (behind a policy: %s)', async (wrapped) => {
     const r = rig('general', same, { wrapped, runs: new Subagent('worker', 'Does the work.', 'other', new RunBudget(4)) });
-    await r.turn(['flip'], TASK);
+    await expect(r.turn(['flip'], TASK)).rejects.toMatchObject({ code: 'tool_not_available' });
+    expect(r.offers()[0]).not.toContain('worker');
     expect((await r.ran()).worker).toBe(0);
   });
 });

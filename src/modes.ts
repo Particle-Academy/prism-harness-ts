@@ -137,6 +137,11 @@ export class ModeRegistry {
     return Object.keys(this.config.modes ?? {});
   }
 
+  /** Whether any mode of this registry declares a subagent under `name`, read as configured: also a mode that cannot be resolved. @internal */
+  declaresSubagent(name: string): boolean {
+    return Object.values(this.config.modes ?? {}).some((mode: unknown) => isJsonObject(mode) && isJsonObject(mode.subagents) && Object.hasOwn(mode.subagents, name));
+  }
+
   /**
    * Every mode, RESOLVED.
    *
