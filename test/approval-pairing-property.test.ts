@@ -1592,6 +1592,17 @@ describe('G-392 property: approval pairing invariants over generated steps', () 
     console.info(`G-392 property: ${seeds.length} examples passed in ${Date.now() - started} ms (base seed ${BASE_SEED}).`);
   }, Math.max(120_000, EXAMPLES * 100));
 
+  // The generated cases seldom send a new message after a yes that can still
+  // be carried out, so each fixed seed whose step allows it is run once more so.
+  it('holds for a new message sent after a yes, in every generated step that can carry it out', async () => {
+    const cases = Array.from({ length: DEFAULT_EXAMPLES }, (_unused, index) => generate(caseSeed(FIXED_BASE_SEED, index)))
+      .filter((c) => c.dup === null && new Set(c.calls.map((call) => call.id)).size === c.calls.length && c.requests.every((q) => q.approval === undefined)
+        && c.requests.some((q) => q.verdict === 'approve' && !c.prior.includes(q.call)))
+      .map((c): Case => ({ ...c, insert: { kind: 'new_message', when: 'after_decision', call: 0 }, later: null, junk: null, during: undefined, forgedRunId: undefined, failOnce: false }));
+    expect(cases.length).toBeGreaterThan(10);
+    for (const c of cases) expect(await failure(c), `seed ${c.seed}`).toBeNull();
+  }, 120_000);
+
   // The three seeds that failed on main 63ccf38 (BRIEF-R13, the G-392
   // property test), kept as fixed regression cases in every language:
   // (a) a gated call got no outcome, (b) a call got an extra repeated-id
@@ -1640,11 +1651,8 @@ describe('G-392 property: approval pairing invariants over generated steps', () 
     expect(has((c) => c.insert !== null && c.recorder === 'streamDecision'), 'insert + streamDecision').toBe(true);
     // G-399: a row that does not supersede, after the decision, a resume with no assistant row (steps spent), then repeat resumes.
     expect(has((c) => (c.insert?.kind === 'system' || c.insert?.kind === 'tool_empty') && c.insert.when === 'after_decision' && c.spent && expected(c).runs.size > 0 && c.again.length > 0), 'G-399 spent').toBe(true);
-    // A superseding row after an approval: nothing runs.
+    // A superseding row after an approval: nothing runs, except in the turn of a new message.
     expect(has((c) => c.insert !== null && SUPERSEDES.includes(c.insert.kind) && c.insert.when === 'after_decision' && c.requests.some((q) => q.verdict === 'approve')), 'superseded after an approve').toBe(true);
-    // A new message after a yes, in a step that can carry it out: no id twice, and one approved call with no result.
-    expect(has((c) => c.insert?.kind === 'new_message' && c.insert.when === 'after_decision' && c.later === null && new Set(c.calls.map((call) => call.id)).size === c.calls.length
-      && c.requests.every((q) => q.approval === undefined) && c.requests.some((q) => q.verdict === 'approve' && !c.prior.includes(q.call))), 'a new message after a yes').toBe(true);
     // G-397: a later tool-call step replaces the parked one, with approvals for both.
     expect(has((c) => c.later !== null && c.requests.some((q) => q.verdict === 'approve') && c.later.requests.some((q) => q.verdict === 'approve')), 'later step').toBe(true);
     expect(has((c) => c.later !== null && decideStep(c.later.calls, c.later.requests, []).repeated), 'later step repeating ids').toBe(true);
