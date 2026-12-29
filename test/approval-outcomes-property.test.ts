@@ -147,6 +147,8 @@ interface Request {
   approval?: number;
   /** One of its approvals was written straight to the thread, without the harness's mark (set from what a run recorded). */
   older?: boolean;
+  /** Its no was written straight to the thread after the step was replaced (set from what a run recorded): what is stored for the call stands, and the model reads the no. */
+  late?: boolean;
   /**
    * G-401: a SECOND decision for the same approval, in the same batch or
    * recorded after it. The first decision stands; the second records nothing.
@@ -469,7 +471,7 @@ function sharing(c: Case): Case {
     })(),
   };
   const history = c.history === null || c.source !== 'stored' ? c.history
-    : c.history.map((h) => (copies(calls, 'echo', c.calls[h.call]!.id, c.calls[h.call]!.token) ? { ...h, same: false } : h));
+    : c.history.map((h) => (copies(calls, 'echo', calls[h.call]!.id, calls[h.call]!.token) ? { ...h, same: false } : h));
   const lossy = c.prior.filter((index) => c.calls[index]!.tool === 'echo' && rng.chance(0.5));
   const junk = rng.chance(0.15) ? { kind: rng.pick(['string', 'number', 'null', 'strings', 'scalar', 'mixed'] as const), requests: rng.chance(0.5) } : null;
   const copyDraw = rng.next(), copyKind = rng.pick(COPY_KINDS);
@@ -587,7 +589,7 @@ function expected(c: Case): Expected {
     steps[0]!.superseded = true;
     const target = c.calls.find((call) => call.tool === 'echo')!;
     const calls = copyCalls(c.copy.kind, target).filter((entry): entry is JsonObject => typeof entry === 'object' && entry !== null && !Array.isArray(entry))
-      .map((entry, index) => ({ id: String(entry.id), tool: 'echo' as const, token: Number((entry.arguments as JsonObject).n) + index * 0 }));
+      .map((entry) => ({ id: String(entry.id), tool: 'echo' as const, token: Number((entry.arguments as JsonObject).n) }));
     copySteps = { key: 'k', calls, requests: [], prior: [], superseded: false };
   }
   const forged = forgedAnswer(c);
@@ -615,7 +617,8 @@ function expected(c: Case): Expected {
       // Replaced, and recorded by hand: the rows do not show whether the call ran before, so nothing is stored for it.
       else if (step.superseded && call.tool === 'echo' && !step.prior.includes(index) && ((at === 0 ? c.source === 'stored' : true) || askedTwice(step.calls, step.requests).has(index))) out.unstored.add(key);
       else if (step.superseded) {
-        out.outcome.set(key, call.tool === 'free' ? `free:${call.token}` : step.prior.includes(index) ? `prior:${call.token}` : refused.get(index) ?? REPLACED);
+        out.outcome.set(key, call.tool === 'free' ? `free:${call.token}` : step.prior.includes(index) ? `prior:${call.token}`
+          : step.requests.some((request) => request.call === index && request.late === true) ? REPLACED : refused.get(index) ?? REPLACED);
       }
     });
   });
@@ -624,12 +627,15 @@ function expected(c: Case): Expected {
     // Two under one approval id still count when the step is checked for
     // repeated ids; two that name one call do not.
     const dup = (ids: (string | number)[]): boolean => new Set(ids).size !== ids.length;
-    const repeated = dup(copySteps.calls.map((call) => call.id))
+    // A call with an id that repeats the parked call's id, tool and arguments copies it: it is no call, and the new one beside it repeats no id.
+    const target = c.calls.find((call) => call.tool === 'echo')!;
+    const own = copySteps.calls.flatMap((call, index) => (call.id !== '' && call.token === target.token ? [] : [{ call, key: `k${index}` }]));
+    const repeated = dup(own.map(({ call }) => call.id))
       || dup(c.requests.map((q, index) => q.approval ?? index));
     out.repeated = repeated;
     out.runs = new Set();
-    out.open = copySteps.calls.map((_call, index) => `k${index}`);
-    copySteps.calls.forEach((_call, index) => out.outcome.set(`k${index}`, repeated ? REPEATED : NO_RESPONSE));
+    out.open = own.map(({ key }) => key);
+    for (const { key } of own) out.outcome.set(key, repeated ? REPEATED : NO_RESPONSE);
   }
   return out;
 }
@@ -1003,6 +1009,8 @@ async function runCase(c: Case): Promise<void> {
   const standing = new Map<string, Decision>();
   // The approvals with a yes written straight to the thread, of a step written there too: without the harness's mark, the call may have run before.
   const older = new Set<string>();
+  // The approvals whose no was written straight to the thread after the parked step was replaced.
+  const late = new Set<string>();
   const accepted = (batch: Decision[]): void => { for (const d of batch) standing.set(d.approvalId, stand(standing.get(d.approvalId), d)); };
   const recordLater = async (): Promise<void> => {
     // The later step, as another writer could record it after the park.
@@ -1082,12 +1090,14 @@ async function runCase(c: Case): Promise<void> {
     oldSuperseded = true;
   }
   let callsAtTurn = 0;
+  /** How many requests had been made when the host's result was stored. */
+  let sentBefore = Number.POSITIVE_INFINITY;
   const plan = actions(c);
   for (const [at, action] of plan.entries()) {
     if (action === 'insert') {
       const row = insertedRow(c);
       await r.session.thread().record([row]);
-      if (c.insert!.kind === 'tool_result') forgedLanded = true;
+      if (c.insert!.kind === 'tool_result') { forgedLanded = true; sentBefore = r.modelCalls(); }
       // A user row begins a new turn, with a step budget of its own.
       if (row.type === 'user') callsAtTurn = r.modelCalls();
       if (c.insert!.kind === 'assistant_call') recorded.push({ calls: (row.tool_calls as JsonObject[]).map((call) => ({ key: 'x0', id: String(call.id), name: 'free', args: { n: 900 } })) });
@@ -1154,6 +1164,7 @@ async function runCase(c: Case): Promise<void> {
           && (action === 'old' ? approvalIds[index] : `apr_later_${c.seed}_${index}`) === d.approvalId);
         if (viaThread) {
           await r.session.thread().record([toolResultRow([], [{ approval_id: d.approvalId, approved: d.approved, reason: d.reason }])]);
+          if (action === 'old' && oldSuperseded && !d.approved && standing.get(d.approvalId)?.approved !== false) late.add(d.approvalId);
           accepted([d]);
           if (d.approved && (action === 'new' || c.source === 'stored')) older.add(d.approvalId);
           continue;
@@ -1191,7 +1202,7 @@ async function runCase(c: Case): Promise<void> {
   const answeredAs = (requests: Request[], id: (index: number) => string): Request[] => requests.map((request, index) => {
     if (request.approval !== undefined) return request;
     const d = standing.get(id(index));
-    return { ...request, second: undefined, older: older.has(id(index)), verdict: d === undefined ? 'none' : d.approved ? 'approve' : 'deny', reason: d?.reason ?? null };
+    return { ...request, second: undefined, older: older.has(id(index)), late: late.has(id(index)), verdict: d === undefined ? 'none' : d.approved ? 'approve' : 'deny', reason: d?.reason ?? null };
   });
   const oracle = expected({ ...c, requests: answeredAs(c.requests, oldId), later: c.later === null ? null : { ...c.later, requests: answeredAs(c.later.requests, newId) } });
 
@@ -1244,6 +1255,8 @@ async function runCase(c: Case): Promise<void> {
       for (const id of approvalIds) await refused(() => recordApproval(r.session, id, true));
     }
     const next = await turn(r, again.path, '');
+    check(JSON.stringify(r.ran) === JSON.stringify(ranBefore), '3: a call runs at most once across any resume sequence', { before: ranBefore, after: r.ran });
+    check(r.modelCalls() - callsAtTurn <= maxSteps, 'the step budget: model calls in a turn never exceed max_steps, across any number of empty resumes', { calls: r.modelCalls() - callsAtTurn, maxSteps });
     check(next.response.steps <= maxSteps, 'the step budget: an empty resume never takes the turn past max_steps', { steps: next.response.steps, maxSteps });
     check(next.response.toolCalls.filter((name) => name === 'echo').length === 0, '3/6: a repeat resume reports no run', next.response.toolCalls);
     for (const step of next.steps ?? []) {
@@ -1258,6 +1271,8 @@ async function runCase(c: Case): Promise<void> {
   await settledOutcomes(r, recorded, oracle, '5 (after repeat resumes)');
   await replayKeepsEveryResult(r.session, '6 (after repeat resumes)');
   sentRequestsAnswerEveryCall(r.sent);
+  hostResultIsSent(r, c, recorded, oracle, sentBefore);
+  lateNoIsRead(r, c, recorded, answeredAs(c.requests, oldId));
   const questions = new Map<string, string[]>();
   const ask = (key: string, approval: string): void => { questions.set(key, [...(questions.get(key) ?? []), approval]); };
   c.requests.forEach((q, index) => ask(`p${q.call}`, approvalIds[index]!));
@@ -1307,6 +1322,44 @@ async function unstoredCallsAreAnswered(r: Rig, recorded: RecordedStep[], oracle
       const got = (next?.type === 'tool_result' ? next.tool_results as JsonObject[] : []).filter((entry) => entry.tool_call_id === own.id && entry.tool_name === own.name).map((entry) => entry.result);
       check(got.length === alike.length && got.filter((result) => result === want).length >= needed, '9: a call nothing is stored for is answered once in every request', { request, key, got, want });
     });
+  }
+}
+
+/** The results a sent request holds directly behind the step at `step` (its place among the tool-call steps), or none where it does not hold the step. */
+function sentBehind(messages: JsonObject[], step: number): JsonObject[] {
+  const at = messages.flatMap((row, index) => (isStepRow(row) ? [index] : []))[step];
+  const next = at === undefined ? undefined : messages[at + 1];
+  return next?.type === 'tool_result' ? next.tool_results as JsonObject[] : [];
+}
+
+/**
+ * Invariant 10, at the request seam: a result the host stored for a call whose
+ * id and tool only one step holds is in the last request, once, behind that
+ * step, wherever it was stored. Not one stored after a person refused the call.
+ */
+function hostResultIsSent(r: Rig, c: Case, recorded: RecordedStep[], oracle: Expected, sentBefore: number): void {
+  if (c.insert?.kind !== 'tool_result' || r.sent.length <= sentBefore || oracle.beside.size > 0) return;
+  const later = c.insert.step === 'later';
+  const named = (later ? c.later!.calls : c.calls)[c.insert.call]!;
+  const holding = recorded.flatMap((step, at) => (step.calls.some((call) => call.id === named.id && call.name === named.tool) ? [at] : []));
+  if (holding.length !== 1) return;
+  const calls = later ? c.later!.calls : c.calls, requests = later ? c.later!.requests : c.requests;
+  const refused = requests.some((q) => q.call === c.insert!.call && (q.verdict === 'deny' || q.second?.verdict === 'deny'));
+  if (refused && !repeatsIds(calls, requests)) return;
+  const text = `forged:${named.token}`;
+  const got = sentBehind(r.sent.at(-1)!, holding[0]!).filter((entry) => entry.result === text);
+  check(got.length === 1, '10: a result the host stored is sent once, behind the step whose call it names', { step: holding[0], text, got: got.length });
+}
+
+/** Invariant 11, at the request seam: a no written straight to the thread after the step was replaced is what the model reads of the call. */
+function lateNoIsRead(r: Rig, c: Case, recorded: RecordedStep[], requests: Request[]): void {
+  if (c.source !== 'model' || c.insert?.kind === 'tool_result' || repeatsIds(c.calls, c.requests)) return;
+  const step = recorded.findIndex((one) => one.calls.some((call) => call.key === 'p0'));
+  for (const request of requests) {
+    if (request.late !== true || r.sent.length < 2) continue;
+    const { id } = c.calls[request.call]!;
+    const got = sentBehind(r.sent.at(-1)!, step).filter((entry) => entry.tool_call_id === id).map((entry) => entry.result);
+    check(got.length === 1 && got[0] === (request.reason ?? DENIED), '11: a no given after the step was replaced is what the model reads', { id, got, want: request.reason ?? DENIED });
   }
 }
 
@@ -1392,7 +1445,10 @@ async function settledOutcomes(r: Rig, recorded: RecordedStep[], oracle: Expecte
  * segment, every result the thread stores is still there in the replay view,
  * by its id, tool name and arguments, as often as it occurs in one row. A
  * later row replaces only the same result (same id, name and arguments,
- * occurrence by occurrence), never another call's that shares its id.
+ * occurrence by occurrence), never another call's that shares its id. The view
+ * answers each call once: a result is left out only where every call of the
+ * step with its id has an answer (what is sent is checked by invariant 10), and
+ * calls equal in id, name and arguments each keep one, also from two rows.
  */
 async function replayKeepsEveryResult(session: Session, label: string): Promise<void> {
   const stored = await rows(session);
@@ -1415,9 +1471,15 @@ async function replayKeepsEveryResult(session: Session, label: string): Promise<
   };
   const want = segments(stored, false);
   const got = segments(threadView(stored), true);
+  const steps = stored.filter(isStep).map((row) => (row.tool_calls as JsonValue[]).filter((call): call is JsonObject => typeof call === 'object' && call !== null && !Array.isArray(call)));
+  const withId = (at: number, id: unknown): number => (steps[at] ?? []).filter((call) => call.id === id).length;
+  const alike = (at: number, key: string): number => (steps[at] ?? [])
+    .filter((call) => canonical([call.id, call.name, typeof call.arguments === 'string' ? JSON.parse(call.arguments) : call.arguments]) === key).length;
+  const shownFor = (at: number, id: unknown): number => [...got[at] ?? []].filter(([key]) => (JSON.parse(key) as unknown[])[0] === id).reduce((sum, [, count]) => sum + count, 0);
   want.forEach((segment, at) => {
     for (const [key, count] of segment) {
-      check((got[at]?.get(key) ?? 0) >= count, `${label}: the replay view keeps every result of a step, by id, name and arguments`, { step: at, key, stored: count, shown: got[at]?.get(key) ?? 0 });
+      const id = (JSON.parse(key) as unknown[])[0];
+      check((got[at]?.get(key) ?? 0) >= count || shownFor(at, id) >= withId(at, id), `${label}: the replay view keeps every result of a step, by id, name and arguments`, { step: at, key, stored: count, shown: got[at]?.get(key) ?? 0 });
     }
   });
   // And emits each exactly once: no result occurrence (id, name, arguments)
@@ -1425,7 +1487,7 @@ async function replayKeepsEveryResult(session: Session, label: string): Promise<
   // across every row of the replay (some providers refuse a repeated result).
   got.forEach((segment, at) => {
     for (const [key, count] of segment) {
-      check(count <= (want[at]?.get(key) ?? 0), `${label}: the replay view emits each result of a step exactly once`, { step: at, key, stored: want[at]?.get(key) ?? 0, shown: count });
+      check(count <= Math.max(want[at]?.get(key) ?? 0, want[at]?.has(key) === true ? alike(at, key) : 0), `${label}: the replay view emits each result of a step exactly once`, { step: at, key, stored: want[at]?.get(key) ?? 0, shown: count });
     }
   });
 }
