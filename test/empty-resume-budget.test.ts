@@ -56,6 +56,29 @@ describe('the step budget across empty resumes', () => {
     });
   }
 
+  it('a step the application records behind a waiting one counts against the budget, never above it: an empty send asks the model nothing and reports max_steps', async () => {
+    const harness = new PrismHarness({
+      drivers: { memory: () => new MemorySessionStore(), durable: () => new DurableMemory() },
+      stores: { ephemeral: 'memory', durable: 'durable' },
+    });
+    const session = harness.for({ type: 'User', id: 1 }).session('budget-own-step');
+    let model = 0, gated = 0;
+    const agent = new AgentRuntime({
+      modes: new ModeRegistry({ default: 'guarded', modes: { guarded: { system_prompt: 'Careful.', tools: ['echo'], max_steps: 1, requires_approval: ['echo'] } } }),
+      tools: new ToolRegistry().register({ name: 'echo', handle: () => { gated += 1; return 'ok'; } }),
+      client: async (): Promise<LlmResponse> => { model += 1; return { text: '', finishReason: 'tool_calls', toolCalls: [{ id: 'c1', name: 'echo', arguments: { n: 1 } }] }; },
+    });
+    expect((await agent.send(session, 'go')).finishReason).toBe('awaiting_approval');
+    await session.thread().record([{
+      type: 'assistant', content: '', additional_content: {}, harness_tool_names: ['echo'],
+      tool_calls: [{ id: 'c2', name: 'echo', arguments: { n: 2 }, result_id: null, reasoning_id: null, reasoning_summary: null }],
+      tool_approval_requests: [{ approval_id: 'apr_own', tool_call_id: 'c2' }],
+    }]);
+    for (let i = 0; i < 3; i += 1) expect(await agent.send(session, '')).toMatchObject({ finishReason: 'budget_exhausted', steps: 1 });
+    expect(model).toBe(1);
+    expect(gated).toBe(0);
+  });
+
   it('a new message after the turn ends begins a new turn, with a budget of its own', async () => {
     const harness = new PrismHarness({
       drivers: { memory: () => new MemorySessionStore(), durable: () => new DurableMemory() },

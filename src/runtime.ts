@@ -741,12 +741,14 @@ export class AgentRuntime {
     // A session that saved a child's ceiling was written by a version that
     // also writes the row count: an absent one there is not a legacy row.
     const rowClosed = resumed !== null && (resumed.stepsUsed === 'invalid' || (resumed.stepsUsed === null && facts.savedCeiling !== null));
-    const rowUsed = resumed === null || rowClosed ? 0 : Math.max(resumed.stepsUsed === 'invalid' ? 0 : resumed.stepsUsed ?? 0, approvalRunSteps(rows) ?? 0);
+    // Steps read from the rows can be the application's own: they count against the ceiling, never above it.
+    const fromRows = (steps: number): number => (continues ? Math.min(steps, RunBudgets.allowance({ ...facts, used: 0 }).ceiling) : steps);
+    const rowUsed = resumed === null || rowClosed ? 0 : Math.max(resumed.stepsUsed === 'invalid' ? 0 : resumed.stepsUsed ?? 0, fromRows(approvalRunSteps(rows) ?? 0));
     // G-409 (carried from 0.11.x #95): an empty send with no run context
     // CONTINUES the turn at the transcript tail, paused or not, so it starts
     // from the model steps that turn has taken (turnSteps(), capped at the
     // ceiling): no number of empty sends takes a turn past its step budget.
-    const turnUsed = continues ? Math.min(turnSteps(rows), RunBudgets.allowance({ ...facts, used: 0 }).ceiling) : 0;
+    const turnUsed = continues ? fromRows(turnSteps(rows)) : 0;
     if (facts.savedCeiling === null) return { facts: rowClosed ? closed(facts) : { ...facts, used: Math.max(rowUsed, turnUsed) }, claimed: false, readSteps };
 
     let claimedFacts: AllowanceFacts = closed(facts);
