@@ -86,10 +86,9 @@ export interface ToolDenied extends ToolDecisionEvent {
 }
 
 /**
- * A person approved the call, but the approval was stored by 0.11.0 or earlier
- * without a marker, on a call stored as no arguments, which cannot be told
- * apart from a garbled call. The call does not run and the model is told to
- * call again. `argsDigest` is the digest of no arguments.
+ * A person approved the call, but the approval has expired. The approval no
+ * longer runs the call. `argsDigest` is the digest of the call's arguments as
+ * they are read.
  */
 export interface ToolApprovalExpired extends ToolDecisionEvent {
   type: 'tool_approval_expired';
@@ -220,6 +219,8 @@ export interface RunFailed extends HarnessAgentTag {
    * error code.
    */
   failure: string;
+  /** Which tool calls of the turn were started before the error, as one sentence. Left out when none was. */
+  startedToolCalls?: string;
   steps: number;
   at: string;
 }

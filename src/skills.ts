@@ -79,7 +79,7 @@ export class SkillRegistry {
       return systemPrompt;
     }
 
-    return `${systemPrompt}\n\nThe following Harness-owned skills are available. Follow their routing instructions and use skill_read for referenced files. Do not copy skill files into the project workspace.\n\n${sections.join('\n\n')}`.trim();
+    return `${systemPrompt}\n\nThe following Harness-owned skills are available. Follow their routing instructions. Do not copy skill files into the project workspace.\n\n${sections.join('\n\n')}`.trim();
   }
 
   /** Read one file from inside a skill. See the class docblock for the guard. */

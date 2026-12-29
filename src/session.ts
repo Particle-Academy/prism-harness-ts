@@ -11,6 +11,7 @@ import type { StoreTaskSourceOptions } from './store-task-source.js';
 import { HarnessError } from './errors.js';
 import { Thread, forgetThreadSnapshot, takeParkedIn } from './thread.js';
 import { endedByStart, pausedApprovalIds, pendingApprovalIds, revocableApprovalIds, standingDecisions, stepRequests, storedBinding, supersededApprovals, unresolvedApprovalIds } from './thread-rows.js';
+import { lateNo } from './stored-outcomes.js';
 import type { ThreadMessage } from './thread.js';
 import type { HarnessEvent } from './events.js';
 import { RunTrees } from './run-trees.js';
@@ -175,8 +176,10 @@ export interface SessionOptions {
  *
  * State is split deliberately:
  *
- *  - mode, model, provider and run bookkeeping are EPHEMERAL. Lose them and the
+ *  - model, provider and run bookkeeping are EPHEMERAL. Lose them and the
  *    next turn falls back to a default, which is a shrug.
+ *  - the mode is DURABLE, with a copy in the ephemeral half: it decides which
+ *    tools a run has and which of them ask a person.
  *  - the thread and stored capabilities are DURABLE.
  */
 export class Session {
@@ -200,7 +203,6 @@ export class Session {
   #runtime: AgentRuntime | null;
   readonly #runOwners: RunOwners;
 
-  #cachedState: JsonObject | null = null;
   #resolutionOnly = false;
   #resolvedMode: string | null = null;
   /**
@@ -263,33 +265,63 @@ export class Session {
   // -- ephemeral half --------------------------------------------------------
 
   async mode(): Promise<string | null> {
-    if (this.#resolvedMode !== null) return this.#resolvedMode;
-    return this.#modeIn(await this.state());
+    // While tools are resolved, the mode they are resolved for; to a policy asked later, the mode of that moment.
+    if (this.#resolutionOnly && this.#resolvedMode !== null) return this.#resolvedMode;
+    return (await this.#modeIn(await this.state())).mode ?? this.#resolvedMode;
   }
 
-  /** The mode `state` holds, read as mode() reads it. */
-  async #modeIn(state: JsonObject): Promise<string | null> {
+  /**
+   * The one place that says which copy of the mode counts. `mode` and `mode_kept` are written together, right after the
+   * durable copy, so a short-lived state in which they agree only repeats that copy, and the durable one counts: another
+   * process, with a short-lived store of its own, can have switched it since. `keep` is the short-lived mode where the
+   * durable copy has to be brought up to it. The mode is null when none was chosen, or after `forget()`. What is there and
+   * names no mode gives an empty name, which is no configured mode, so nothing runs in it.
+   */
+  async #modeIn(state: JsonObject): Promise<{ mode: string | null; keep: string | null }> {
+    let { mode } = state;
     // A mode a runner start wrote is provisional until its task row (G-387
     // round 9): until then the mode is the one the session had before it.
     if (Object.hasOwn(state, 'mode_provisional')) {
       const mark = state.mode_provisional;
-      const confirmed = isJsonObject(mark) && await this.#taskRecorded(mark.run);
-      if (!confirmed) {
+      if (!(isJsonObject(mark) && await this.#taskRecorded(mark.run))) {
         const prior = isJsonObject(mark) ? mark.prior : null;
-        return typeof prior === 'string' ? prior : null;
+        if (typeof prior === 'string') return { mode: prior, keep: null };
+        mode = undefined;
       }
     }
-    return typeof state.mode === 'string' ? state.mode : null;
+    // A runner start, or 0.11.3 or older, switched it: they write `mode` alone.
+    if (typeof mode === 'string' && mode !== state.mode_kept) return { mode, keep: mode };
+    const kept = await this.#durable.get(this.#modeKey());
+    // Not kept although it was written: the entry was lost, or the store does not take its key. `forget()` leaves a mark.
+    if (kept === null && typeof mode === 'string') return { mode, keep: mode };
+    if (typeof kept?.mode === 'string') return { mode: kept.mode, keep: null };
+    const none = (mode === undefined || mode === null || typeof mode === 'string') && (kept === null || (kept.mode === null && kept.forgotten === true));
+    return { mode: none ? null : '', keep: null };
   }
 
   async usingMode(mode: string): Promise<this> {
     this.#assertWritable();
-    await this.#changeState((state) => {
-      const { mode_provisional: _mark, ...rest } = state;
-      return { ...rest, mode };
-    });
+    // The durable copy first, both under one lock: a turn that starts meanwhile cannot put the old mode back.
+    await this.#durable.withLock(this.#modeKey(), async () => {
+      await this.#durable.put(this.#modeKey(), { mode });
+      await this.#putState((state) => {
+        const { mode_provisional: _mark, ...rest } = state;
+        return { ...rest, mode, mode_kept: mode };
+      });
+    }, 10, 5);
 
     return this;
+  }
+
+  /** At the start of a turn, before the mode is read: brings the durable copy up to a short-lived one it does not have. @internal */
+  async keepMode(): Promise<void> {
+    if ((await this.#modeIn(await this.state())).keep === null) return;
+    await this.#durable.withLock(this.#modeKey(), async () => {
+      const { keep } = await this.#modeIn(await this.state());
+      if (keep === null) return;
+      await this.#durable.put(this.#modeKey(), { mode: keep });
+      await this.#putState((state) => ({ ...state, mode_kept: keep }));
+    }, 10, 5);
   }
 
   async model(): Promise<string | null> {
@@ -308,21 +340,27 @@ export class Session {
     return this.#write('provider', provider);
   }
 
+  /** Read from the store every time: another worker, or another object of the same session, can have changed it since. */
   async state(): Promise<JsonObject> {
-    this.#cachedState ??= (await this.#ephemeral.get(this.#ephemeralKey())) ?? {};
+    const state = (await this.#ephemeral.get(this.#ephemeralKey())) ?? {};
 
-    return this.#resolutionOnly ? structuredClone(this.#cachedState) : this.#cachedState;
+    return this.#resolutionOnly ? structuredClone(state) : state;
   }
 
-  /** Drop the ephemeral half. THE CONVERSATION IS UNTOUCHED. */
+  /**
+   * Drop the ephemeral half and the mode. THE CONVERSATION IS UNTOUCHED. The entry of the mode stays, as a mark that it was
+   * forgotten: another process can still hold the mode, and without the mark it could not tell this from a lost entry.
+   */
   async forget(): Promise<this> {
     this.#assertWritable();
     // Under the state key's lock, the lock every state write holds between
     // its read and its write, so a forget and a state write apply one after
     // the other and a forget is never followed by a write of what it removed.
     const name = this.#ephemeralKey();
-    await this.#ephemeral.withLock(name, async () => { await this.#ephemeral.forget(name); }, 10, 5);
-    this.#cachedState = null;
+    await this.#durable.withLock(this.#modeKey(), async () => {
+      await this.#durable.put(this.#modeKey(), { mode: null, forgotten: true });
+      await this.#ephemeral.withLock(name, async () => { await this.#ephemeral.forget(name); }, 10, 5);
+    }, 10, 5);
 
     return this;
   }
@@ -730,8 +768,8 @@ export class Session {
           // prior is read from the state the write applies to, under its lock
           // (G-472 W2a F5): a mode another worker set before it is the one kept.
           await this.#changeState(async (state) => {
-            priorMode = this.#resolvedMode ?? await this.#modeIn(state);
-            const { mode_provisional: _old, ...kept } = state;
+            priorMode = this.#resolvedMode ?? (await this.#modeIn(state)).mode;
+            const { mode_provisional: _old, mode_kept: _kept, ...kept } = state;
             return { ...kept, mode, mode_provisional: { run: hold.runId, prior: priorMode } };
           }, undefined, fence);
         } catch (error) {
@@ -1026,6 +1064,30 @@ export class Session {
     return this.#writeCapabilities(({ [name]: _dropped, ...rest }) => rest);
   }
 
+  /**
+   * The places of those of the `calls` of `step` the application has not been
+   * told of yet, noted as told from now on. Only the newest step is kept: an
+   * earlier one is never told of again. After the thread was cleared another
+   * step can have its position, so when it was recorded and the id of each call
+   * count too; calls that share an id differ by their place. Call it inside
+   * `lock()`.
+   *
+   * @internal
+   */
+  async tellingOnce(step: { position: number; recordedAt: string }, calls: readonly { at: number; id: string }[]): Promise<number[]> {
+    let fresh: { at: number; id: string }[] = [];
+    await this.#writeDurable((stored) => {
+      const told = isJsonObject(stored.told_calls) && stored.told_calls.position === step.position && stored.told_calls.recorded_at === step.recordedAt
+        && Array.isArray(stored.told_calls.calls) ? stored.told_calls.calls : [];
+      const key = ({ at, id }: { at: number; id: string }): string => `${at}:${id}`;
+      fresh = calls.filter((call) => !told.includes(key(call)));
+      if (fresh.length === 0) return null;
+      return { ...stored, told_calls: { position: step.position, recorded_at: step.recordedAt, calls: [...told, ...fresh.map(key)] } };
+    });
+
+    return fresh.map(({ at }) => at);
+  }
+
   // -- runs ------------------------------------------------------------------
 
   /**
@@ -1170,7 +1232,6 @@ export class Session {
     const events: HarnessEvent[] = [];
     const outcome = await this.#underCancelLock(async (): Promise<CancelOutcome> => {
       // Read fresh: the run is written by whichever process executes it.
-      this.#cachedState = null;
       const state = await this.state();
       const stored = isJsonObject(state.run) && typeof state.run.id === 'string' ? state.run as RunState : null;
       // A runner start still running before its task row (G-387): its own
@@ -1280,7 +1341,6 @@ export class Session {
 
     return this.#underCancelLock(async (): Promise<InjectOutcome> => {
       // Read fresh: the run is written by whichever process executes it.
-      this.#cachedState = null;
       const state = await this.state();
       const run = await this.#currentRun();
       if (run === null || run.id !== runId) {
@@ -1397,7 +1457,12 @@ export class Session {
       // ran and now never will, so it is not `approved`.
       if (decided.approved && revocableApprovalIds(rows).includes(approvalId) && await this.cancelRequestedFor(runId)) return 'cancelled';
 
-      return decided.approved ? 'approved' : 'denied';
+      if (decided.approved) return 'approved';
+      // A no stored after the call had run, or may have, stopped nothing: the
+      // call never reads as denied.
+      const late = lateNo(await this.#threadOf().read(), approvalId);
+
+      return late === null ? 'denied' : late.approved ? 'approved' : 'superseded';
     }
     if (await this.cancelRequestedFor(runId)) return 'cancelled';
 
@@ -1785,9 +1850,8 @@ export class Session {
       async () => {
         // Re-read inside the lock. State written by whoever held it before us
         // is otherwise invisible to this instance, and acting on a stale read
-        // is the thing the lock exists to prevent. The thread too: the turn's
-        // snapshot of it (BRIEF-R16 item 7) ends here.
-        this.#cachedState = null;
+        // is the thing the lock exists to prevent: the turn's snapshot of the
+        // thread (BRIEF-R16 item 7) ends here. The state is read anew each time.
         forgetThreadSnapshot(`${this.key()}:thread`);
 
         return callback(this);
@@ -1980,7 +2044,6 @@ export class Session {
     } else {
       await this.#ephemeral.put(name, next, this.#ttlSeconds);
     }
-    this.#cachedState = next;
   }
 
   /**
@@ -2081,13 +2144,17 @@ export class Session {
     return `${this.key()}:durable`;
   }
 
+  #modeKey(): string {
+    return `${this.key()}:mode`;
+  }
+
   /** Refuse explicit logical mutations; ordinary get() retains expired-entry cleanup. */
   async resolveReadOnly<T>(mode: string, resolve: (session: Session) => T | Promise<T>): Promise<T> {
     const view = new Session({ participant: this.participant, scope: this.scope, agent: this.agent, actor: this.actor,
       ephemeral: this.#rawEphemeral, durable: this.#rawDurable, addressIndex: this.#addressIndex, ttlSeconds: this.#ttlSeconds });
     view.#resolutionOnly = true; view.#resolvedMode = mode; view.#ownStart = this.#ownStart;
     try { return await resolve(view); }
-    finally { view.#resolutionOnly = false; view.#cachedState = null; }
+    finally { view.#resolutionOnly = false; }
   }
 
   #assertWritable(): void {
@@ -2111,9 +2178,15 @@ export class Session {
    * Change ONE part of the ephemeral state from what is stored NOW, under the
    * key's lock (G-472 W2a): never from this object's cached copy, so a run's
    * own write (its run state, from beginRun to completeRun) never puts back a
-   * model, provider, mode or capability another worker changed meanwhile.
+   * model, provider, mode or capability another worker changed meanwhile. The
+   * lock of the mode is held around it: a change of the mode is two writes.
    */
   async #changeState(change: (state: JsonObject) => JsonObject | null | Promise<JsonObject | null>, runId?: string, given: RunWriteFence | null = null): Promise<void> {
+    await this.#durable.withLock(this.#modeKey(), async () => this.#putState(change, runId, given), 10, 5);
+  }
+
+  /** Only for a caller that holds the lock of the mode, which cannot be taken twice. */
+  async #putState(change: (state: JsonObject) => JsonObject | null | Promise<JsonObject | null>, runId?: string, given: RunWriteFence | null = null): Promise<void> {
     const name = this.#ephemeralKey();
     // `runId`: a write of that run's own state (G-472 W2b F2), made only
     // while the lease this Session object took for it still holds; `given`:
@@ -2130,7 +2203,6 @@ export class Session {
         return;
       }
       await writeAsRun(this.#ephemeral, name, next, fence, this.#ttlSeconds);
-      this.#cachedState = next;
     }, 10, 5);
   }
 
@@ -2148,13 +2220,14 @@ export class Session {
    * the host keeps, a child's binding and refs the runner saves) under one
    * lock on that record's key, so a write from one worker never undoes a
    * write from another: a capability revoked while a parent delegates stays
-   * revoked.
+   * revoked. Null writes nothing.
    */
-  async #writeDurable(change: (stored: JsonObject) => JsonObject, fence: RunWriteFence | null = null): Promise<this> {
+  async #writeDurable(change: (stored: JsonObject) => JsonObject | null, fence: RunWriteFence | null = null): Promise<this> {
     this.#assertWritable();
     const name = this.#durableKey();
     await this.#durable.withLock(name, async () => {
-      await writeAsRun(this.#durable, name, change((await this.#durable.get(name)) ?? {}), fence);
+      const next = change((await this.#durable.get(name)) ?? {});
+      if (next !== null) await writeAsRun(this.#durable, name, next, fence);
     }, 10, 5);
 
     return this;

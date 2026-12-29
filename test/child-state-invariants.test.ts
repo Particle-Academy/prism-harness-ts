@@ -808,8 +808,8 @@ describe('G-387 round 13: the matrix, extended (item 6) and the mixed repeated r
     expect(measured).toEqual(EXPECTED_R13.cancelled);
   });
 
-  it('repeated ids: two gated calls under one id; the start ends both, in call order, in one mark', async () => {
-    const { r, prior } = await prepared([['echo', { n: 1 }, 'dup'], ['echo', { n: 2 }, 'dup']]);
+  it('repeated ids: two gated calls without an id; the start ends both, in call order, in one mark', async () => {
+    const { r, prior } = await prepared([['echo', { n: 1 }, ''], ['echo', { n: 2 }, '']]);
     const [a0, a1] = await r.approvals();
     const s = captureStart();
     await second(r, () => r.text('Child done.'));
@@ -822,8 +822,8 @@ describe('G-387 round 13: the matrix, extended (item 6) and the mixed repeated r
     expect(r.echoed).toBe(0);
   });
 
-  it('mixed repeated: a gated and an ungated call share an id; the person decided while answerable; then a start: ended / not run / not offered again', async () => {
-    const { r, parked, prior } = await prepared([['echo', { n: 1 }, 'w'], ['probe', {}, 'w']], true);
+  it('mixed repeated: a gated and an ungated call, both without an id; the person decided while answerable; then a start: ended / not run / not offered again', async () => {
+    const { r, parked, prior } = await prepared([['echo', { n: 1 }, ''], ['probe', {}, '']], true);
     const s = captureStart();
     await second(r, () => r.text('Child done.'));
     vi.restoreAllMocks();

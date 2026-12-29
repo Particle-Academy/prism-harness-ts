@@ -167,18 +167,19 @@ describe('a decision for an approval that is not pending (G-354)', () => {
     expect(r.requests).toHaveLength(2);
   });
 
-  it.each(each)('%s: refuses a repeat of an id already answered: no request, nothing written', async (path) => {
+  it.each(each)('%s: a repeat of an approval already acted on is no error: nothing is recorded, and the call does not run again', async (path) => {
     const r = await rig();
     const first = await r.agent.send(r.session, 'go');
     await recordApproval(r.session, first.pendingApprovals[0]!.id, true);
     await r.agent.send(r.session, '');
     const before = await rows(r.session);
 
-    await expect(paths[path]!(r, [{ approvalId: first.pendingApprovals[0]!.id, approved: true }]))
-      .rejects.toMatchObject({ code: 'approval_not_pending' });
+    await paths[path]!(r, [{ approvalId: first.pendingApprovals[0]!.id, approved: true }]);
 
-    expect(r.requests).toHaveLength(2);
-    expect(await rows(r.session)).toBe(before);
+    // streamDecision goes on into a turn, as after any decision; nothing of the call is in it.
+    expect(r.requests).toHaveLength(path === 'streamDecision' ? 3 : 2);
+    if (path === 'streamDecision') expect((await rows(r.session)).startsWith(before.slice(0, -1))).toBe(true);
+    else expect(await rows(r.session)).toBe(before);
     expect(r.counts).toEqual({ echo: 1 });
   });
 
@@ -195,16 +196,17 @@ describe('a decision for an approval that is not pending (G-354)', () => {
     expect(await rows(r.session)).toBe(before);
   });
 
-  it('refuses the same id twice in one batch', async () => {
+  it('a denial and an approval of the same id in one batch: the denial is recorded alone, and the call does not run', async () => {
     const r = await rig();
     const first = await r.agent.send(r.session, 'go');
-    const before = await rows(r.session);
     const id = first.pendingApprovals[0]!.id;
 
-    await expect(recordDecisions(r.session, [{ approvalId: id, approved: false }, { approvalId: id, approved: true }]))
-      .rejects.toMatchObject({ code: 'approval_not_pending' });
+    await recordDecisions(r.session, [{ approvalId: id, approved: false }, { approvalId: id, approved: true }]);
 
+    const answers = (await r.session.thread().messages()).flatMap(({ message }) => (message.type === 'tool_result' ? message.tool_approval_responses as JsonObject[] : []));
+    expect(answers.map((entry) => [entry.approval_id, entry.approved])).toEqual([[id, false]]);
     expect(r.requests).toHaveLength(1);
-    expect(await rows(r.session)).toBe(before);
+    await r.agent.send(r.session, '');
+    expect(r.counts).toEqual({});
   });
 });

@@ -20,10 +20,10 @@ export interface StoreManagerOptions {
  * State is split into two named slots rather than one store, because the halves
  * have genuinely different requirements:
  *
- *  - `ephemeral` — active mode, selected model, run bookkeeping. Losing it
- *    degrades to a default.
- *  - `durable` — threads and pending tool approvals. Losing it is a correctness
- *    failure, not a cache miss.
+ *  - `ephemeral` — selected model, run bookkeeping, a copy of the active mode.
+ *    Losing it degrades to a default, or, for the mode, to the durable one.
+ *  - `durable` — threads, pending tool approvals and the active mode. Losing it
+ *    is a correctness failure, not a cache miss.
  *
  * The guard is the point of this class: a driver that reports itself volatile
  * is refused for the durable slot AT RESOLVE TIME. Accepting it and finding out

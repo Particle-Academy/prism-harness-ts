@@ -120,13 +120,13 @@ export class FileSessionStore implements SessionStore, AppendLogStore {
     try {
       document = parseStored(raw);
     } catch (error) {
-      throw HarnessError.unmappableContent(`the stored payload for [${key}] is not valid JSON`, {
+      throw HarnessError.unmappableContent('the stored payload is not valid JSON', {
         cause: error,
       });
     }
 
     if (!isJsonObject(document)) {
-      throw HarnessError.unmappableContent(`the stored payload for [${key}] is not an object`);
+      throw HarnessError.unmappableContent('the stored payload is not an object');
     }
 
     const expiresAt = document.expires_at;
@@ -137,7 +137,11 @@ export class FileSessionStore implements SessionStore, AppendLogStore {
       return null;
     }
 
-    return isJsonObject(document.payload) ? document.payload : null;
+    if (isJsonObject(document.payload)) return document.payload;
+    // A session's mode decides who is asked about a call: such an entry is not the same as none.
+    if (key.endsWith(':mode')) throw HarnessError.unmappableContent('the stored payload is not an object');
+
+    return null;
   }
 
   async put(key: string, payload: JsonObject, ttlSeconds: number | null = null): Promise<void> {
@@ -186,11 +190,16 @@ export class FileSessionStore implements SessionStore, AppendLogStore {
       if (isMissing(error)) return null;
       throw error;
     });
-    const data = entries.map((entry) => `${JSON.stringify(entry)}\n`).join('');
+    const data = Buffer.from(entries.map((entry) => `${JSON.stringify(entry)}\n`).join(''));
     const handle = await open(path, 'a');
 
     try {
-      if (data !== '') await handle.write(data);
+      // One write can take only a part, on a full disk for instance: the rest follows, or the error reaches the caller.
+      for (let at = 0; at < data.length;) {
+        const { bytesWritten } = await handle.write(data, at);
+        if (bytesWritten === 0) throw new Error('The thread log could not be written completely.');
+        at += bytesWritten;
+      }
       await handle.sync();
     } finally {
       await handle.close();
@@ -201,7 +210,7 @@ export class FileSessionStore implements SessionStore, AppendLogStore {
       : known !== undefined && beforeStat !== null && matchesLog(known, beforeStat) ? known.count : null;
     if (previousCount !== null) {
       const after = await stat(path);
-      if (after.size === before + Buffer.byteLength(data)) {
+      if (after.size === before + data.length) {
         await this.#rememberLog(key, { size: after.size, mtimeMs: after.mtimeMs, ctimeMs: after.ctimeMs,
           ino: after.ino, dev: after.dev, count: previousCount + entries.length });
       } else this.#logs.delete(key);
@@ -219,10 +228,10 @@ export class FileSessionStore implements SessionStore, AppendLogStore {
         try {
           entry = parseStored(line);
         } catch (error) {
-          throw HarnessError.unmappableContent(`line ${number} of the thread log for [${key}] is not valid JSON`, { cause: error });
+          throw HarnessError.unmappableContent(`line ${number} of the thread log is not valid JSON`, { cause: error });
         }
         if (!isJsonObject(entry)) {
-          throw HarnessError.unmappableContent(`line ${number} of the thread log for [${key}] is not an object`);
+          throw HarnessError.unmappableContent(`line ${number} of the thread log is not an object`);
         }
         entries.push(entry);
       });

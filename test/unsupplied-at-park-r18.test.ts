@@ -34,7 +34,6 @@ beforeEach(() => { vi.stubGlobal('fetch', network); });
 afterEach(() => { expect(network).not.toHaveBeenCalled(); vi.unstubAllGlobals(); });
 
 const NOT_OFFERED = 'Tool call was not run because its tool is not offered';
-const SUPERSEDED = 'Tool call was not run because a later step replaced it';
 const FLAG = 'harness_unsupplied';
 
 type Hook = (() => Promise<void>) | null;
@@ -104,16 +103,17 @@ describe('G-493: a call whose tool no source supplied when its step parked never
     expect(step[FLAG]).toEqual([{ tool_call_id: 'h1', approval_id: 'apr_h' }]);
   });
 
-  it('a parking step recorded with no runtime to ask what is offered is refused, offer_probe_required, and nothing is written', async () => {
+  it('a parking step recorded with no runtime to ask what is offered is stored without the flag, and its question waits', async () => {
     for (const write of ['a harness with no runtime registered', 'a thread reached without its session'] as const) {
       const r = rig(false);
       await r.session().thread().record([{ type: 'user', content: 'Weather?' }]);
       const thread = write === 'a harness with no runtime registered' ? r.session().thread() : new Thread(r.durable as SessionStore, `${r.session().key()}:thread`);
-      const refused = await thread.record([hostStep()]).then(() => 'recorded', (error: { code?: string }) => String(error.code));
+      await thread.record([{ ...hostStep(), [FLAG]: [] }]);
 
-      expect(refused, write).toBe('offer_probe_required');
-      expect((await r.session().thread().messages()).map(({ message }) => message.type), write).toEqual(['user']);
-      expect(pendingApprovalIds(await r.session().thread().readerRows()), write).toEqual([]);
+      const stored = (await r.session().thread().messages()).map(({ message }) => message);
+      expect(stored.map((message) => message.type), write).toEqual(['user', 'assistant']);
+      expect(Object.hasOwn(stored[1]!, FLAG), write).toBe(false);
+      expect(pendingApprovalIds(await r.session().thread().readerRows()), write).toEqual(['apr_h']);
     }
   });
 
@@ -147,13 +147,13 @@ describe('G-493: a call whose tool no source supplied when its step parked never
   });
 
   for (const then of ['(i) a resume', '(ii) a new message'] as const) {
-    it(`case B, ${then}: an approved call whose tool was registered only after its step parked is answered once and never runs`, async () => {
+    it(`case B, ${then}: an approved call whose tool was registered only after its step parked never runs, and a message stores nothing for a call of a step the application recorded`, async () => {
       const r = rig();
       await unsuppliedPark(r, (step) => r.session().thread().record([step]));
       const outcome = await r.runtime.send(r.session(), then === '(i) a resume' ? '' : 'Something else.').then((response) => response.finishReason, (error: { code?: string }) => String(error.code));
 
       expect(outcome).toBe('stop');
-      expect(await outcomes(r.session(), 'h1')).toEqual([then === '(i) a resume' ? NOT_OFFERED : SUPERSEDED]);
+      expect(await outcomes(r.session(), 'h1')).toEqual(then === '(i) a resume' ? [NOT_OFFERED] : []);
       expect(r.ran).toEqual([]);
       everyCallAnswered(r.requests);
     });

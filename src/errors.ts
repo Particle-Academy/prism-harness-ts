@@ -70,6 +70,8 @@ export type HarnessErrorCode =
   | 'plan_budget_exhausted'
   /** A model returned a terminal error/unknown finish; its tools must not run. */
   | 'model_step_failed'
+  /** A model reply gave two of its tool calls the same id: refused before any of them runs or is stored. */
+  | 'duplicate_tool_call_id'
   /** A stored payload could not be mapped back into a value object. */
   | 'unmappable_content'
   /** A session was asked to do something that needs a runtime it does not have. */
@@ -177,6 +179,8 @@ export interface HarnessErrorOptions {
   document?: string;
   /** Every way a document missed its schema, on a structured failure. */
   problems?: readonly string[];
+  /** What is known of a file lock's owner, on `session_locked`. See `HarnessError.lockOwner`. */
+  lockOwner?: 'running' | 'unproven';
 }
 
 /** The lease-loss errors the harness itself raised (HarnessError.isLeaseLost). */
@@ -200,6 +204,16 @@ export class HarnessError extends Error {
   /** Every way a document missed its schema, rather than only the first. */
   readonly problems: readonly string[];
 
+  /**
+   * On `session_locked` from a `FileSessionStore`: `running` when a process
+   * with the owner's PID runs on this machine (after a crash, possibly another
+   * one that got the same PID), `unproven` when the owner cannot be proved dead
+   * (another machine or container, or a record this machine cannot read or
+   * place). Either can outlive its owner and need an operator; the README says
+   * how. Undefined where no owner was established.
+   */
+  readonly lockOwner?: 'running' | 'unproven';
+
   constructor(code: HarnessErrorCode, message: string, options: HarnessErrorOptions = {}) {
     super(message, options);
     this.name = 'HarnessError';
@@ -210,6 +224,7 @@ export class HarnessError extends Error {
     this.finishReason = options.finishReason;
     this.document = options.document;
     this.problems = options.problems ?? [];
+    this.lockOwner = options.lockOwner;
   }
 
   static sessionLocked(_key: string, waitSeconds: number): HarnessError {
@@ -219,7 +234,7 @@ export class HarnessError extends Error {
     return new HarnessError(
       'session_locked',
       `Could not acquire the session lock within ${waitSeconds}s. ` +
-        'Another worker is holding it; the callback was NOT run.',
+        'Another worker is holding it, so nothing was done under the lock.',
     );
   }
 
@@ -238,6 +253,18 @@ export class HarnessError extends Error {
         'Durable state (threads, pending tool approvals) must survive a deploy. Either point this ' +
         'slot at a durable driver, or — if this store really does persist — declare it durable when ' +
         'you register it. That declaration is an assertion about your infrastructure, not a preference.',
+    );
+  }
+
+  /** `sessionLocked`, with what is known of the owner. Never the key, a path or a PID. */
+  static sessionLockOwned(waitSeconds: number, owner: 'running' | 'unproven'): HarnessError {
+    return new HarnessError(
+      'session_locked',
+      `Could not acquire the session lock within ${waitSeconds}s. ` +
+        (owner === 'running'
+          ? 'Another worker is holding it, so nothing was done under the lock.'
+          : 'Its owner cannot be proved dead, so it was not taken over and nothing was done under the lock.'),
+      { lockOwner: owner },
     );
   }
 
@@ -260,6 +287,30 @@ export class HarnessError extends Error {
     return new HarnessError('run_cancelled', 'This run may not proceed (run_cancelled): it was cancelled.');
   }
 
+  /**
+   * Decisions that were not recorded, each with its reason; the approvals held
+   * back because of them; and the denials of the same list that do stand.
+   */
+  static decisionsNotRecorded(
+    refused: readonly { approvalId: string; why: 'never asked' | 'replaced' | 'denied' | 'too late' | 'answered' | 'may have run' }[],
+    heldBack: readonly string[],
+    denied: readonly string[],
+  ): HarnessError {
+    const why = {
+      'never asked': 'no step of this chat asks for it, so a decision on it is not recorded. Record the step with its question first.',
+      replaced: 'a later row replaced the step that asked for it, so a decision on it is not recorded.',
+      denied: 'a denial is stored for it, so an approval does not change it and is not recorded.',
+      'too late': 'its call has started or already has a result, so a denial does not stop it and is not recorded.',
+      answered: 'no call of its step waits for this answer, so an approval runs nothing and is not recorded.',
+      'may have run': 'its call may already have run, so an approval does not start it and is not recorded.',
+    };
+    return new HarnessError('approval_not_pending', [
+      ...refused.map((one) => `The approval [${one.approvalId}] is ${one.why === 'never asked' || one.why === 'may have run' ? 'not' : 'no longer'} pending: ${why[one.why]}`),
+      ...(heldBack.length === 0 ? [] : [`Not recorded because of that: the approval of [${heldBack.join(', ')}]. Send it again.`]),
+      ...(denied.length === 0 ? [] : [`Recorded: the denial of [${denied.join(', ')}].`]),
+    ].join(' '));
+  }
+
   static runNotPermitted(reason: string): HarnessError {
     return new HarnessError('run_not_permitted', reason);
   }
@@ -269,7 +320,6 @@ export class HarnessError extends Error {
     return new HarnessError('run_id_taken', 'This run may not start (run_id_taken): a stored step already names this run id.');
   }
 
-  /** A parking step recorded with no runtime to ask what is offered (G-493): nothing was written. */
   /**
    * A resume whose paused step carries a park mark its run's record holds,
    * but whose offer record is not the one that park stored (or a mark with no
@@ -278,11 +328,6 @@ export class HarnessError extends Error {
   static offerUnverifiable(): HarnessError {
     return new HarnessError('offer_probe_required',
       'This run may not resume (offer_probe_required): the step it resumes has no offer record the harness can verify, so none of its calls may run.');
-  }
-
-  static offerProbeRequired(): HarnessError {
-    return new HarnessError('offer_probe_required',
-      'offer_probe_required: a step that asks for approval needs the runtime to record which of its tools are offered. Register it: new PrismHarness({ ..., runtime }). Nothing was written.');
   }
 
   /**
@@ -347,6 +392,11 @@ export class HarnessError extends Error {
       throw new TypeError('Model step finish reason must be error or unknown');
     }
     return new HarnessError('model_step_failed', `Model step failed: ${finishReason}.`, { finishReason });
+  }
+
+  /** A model reply whose tool calls repeat an id. A call without an id repeats none. */
+  static duplicateToolCallId(): HarnessError {
+    return new HarnessError('duplicate_tool_call_id', 'A provider step gave two of its tool calls the same id, so the step was refused and nothing of the step was stored.');
   }
 
   static unmappableContent(description: string, options: HarnessErrorOptions = {}): HarnessError {

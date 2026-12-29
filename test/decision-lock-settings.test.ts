@@ -6,9 +6,8 @@ import {AgentRuntime, FileSessionStore, MemorySessionStore, ModeRegistry, PrismH
   type LlmResponse, type RuntimeConfig} from '../src/index.js';
 
 /**
- * Recording a decision takes the session lock. Through the runtime it waits as
- * long as the host's `lock_wait` says, as a streamed decision does, not a fixed
- * thirty seconds.
+ * Recording a decision through the runtime does not wait for the session's lock:
+ * it is stored at once, and nothing runs until the next turn.
  */
 async function parked(config: RuntimeConfig) {
   const directory = await mkdtemp(join(tmpdir(), 'prism-decision-lock-'));
@@ -53,17 +52,17 @@ describe('a decision recorded through the runtime', () => {
     vi.unstubAllGlobals();
   });
 
-  it('honours lock_wait: refused at once with session_locked while another holder has the lock, recording nothing', async () => {
+  it('is recorded at once while another holder has the lock, and the call does not start there', async () => {
     const {session, holder, runtime, ran, approvalId} = await parked({lock_wait: 0});
     const before = await session.thread().count();
     const started = Date.now();
 
     await holder.lock(async () => {
-      await expect(runtime.decide(session, approvalId, true)).rejects.toMatchObject({code: 'session_locked'});
+      await runtime.decide(session, approvalId, true);
     }, 30, 0);
 
     expect(Date.now() - started).toBeLessThan(5000);
-    expect(await session.thread().count()).toBe(before);
+    expect(await session.thread().count()).toBe(before + 1);
     expect(ran).toEqual([]);
   });
 
@@ -71,9 +70,10 @@ describe('a decision recorded through the runtime', () => {
     const {session, runtime, ran, approvalId} = await parked({lock_wait: 0});
 
     await runtime.decide(session, approvalId, true);
-    // A second approval is refused (round 15: only a denial may still revoke
-    // an approval whose call has not started).
-    await expect(runtime.decide(session, approvalId, true)).rejects.toMatchObject({code: 'approval_not_pending'});
+    // The same approval again is no error, and nothing is recorded for it.
+    const recorded = await session.thread().count();
+    await runtime.decide(session, approvalId, true);
+    expect(await session.thread().count()).toBe(recorded);
 
     // A resume acts on it (a new message would supersede the step, DECISION B).
     const resumed = await runtime.send(session, '');

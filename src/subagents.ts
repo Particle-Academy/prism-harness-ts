@@ -47,8 +47,9 @@ export class RunBudget {
   ) {
     // A step cap that is not a whole, non-negative number of steps is no cap
     // at all: NaN compares false against every count, so a run under it would
-    // never be stopped. Refused here rather than read as unlimited (G-387),
-    // and a fraction is refused as the PHP and Python ports refuse it.
+    // never be stopped. Refused here rather than read as unlimited, and a
+    // fraction is refused as the PHP and Python ports refuse it. Zero is a
+    // limit: such a run ends before the model is asked.
     if (typeof maxSteps !== 'number' || !Number.isSafeInteger(maxSteps) || maxSteps < 0) throw new TypeError('A step budget must be a whole, non-negative number of steps.');
     if (maxOutputTokensPerCall !== null && (!Number.isSafeInteger(maxOutputTokensPerCall) || maxOutputTokensPerCall < 1)) throw new TypeError('Output ceilings must be positive integers or null.');
     // The same for cost and time (G-387 round 8): NaN compares false against
@@ -154,6 +155,8 @@ export class RunLedger {
 
   #probeSequence = 0;
 
+  #calls = 0;
+
   constructor(
     readonly rootRunId: string,
     private readonly startedAt: number = Date.now(),
@@ -180,7 +183,12 @@ export class RunLedger {
   }
 
   recordSteps(steps: number): void {
-    this.#steps += Math.max(0, steps);
+    if (!Number.isSafeInteger(steps) || steps < 0) {
+      // Used up first: an error inside a tool does not end the run. The largest count a limit can have, so that it can be stored.
+      this.#steps = Number.MAX_SAFE_INTEGER;
+      throw new TypeError('A step count must be a whole, non-negative number of steps.');
+    }
+    this.#steps += steps;
   }
 
   /**
@@ -191,18 +199,19 @@ export class RunLedger {
    * budget that can never trip — enforced in the documentation, absent at
    * runtime, and indistinguishable from a tree that genuinely spent nothing.
    * Counted separately so `exhaustion()` can say the cap is UNENFORCEABLE
-   * instead of quietly failing open.
+   * instead of quietly failing open. A cost that is not a finite number from
+   * zero up says as little as none.
    */
   recordCost(usd: number | null, agent: string | null = null): void {
-    if (usd === null) {
+    if (typeof usd !== 'number' || !Number.isFinite(this.#costUsd + usd) || usd < 0) {
       this.#unmeteredRuns += 1;
       if (agent !== null) this.#agentUnmetered.set(agent, (this.#agentUnmetered.get(agent) ?? 0) + 1);
 
       return;
     }
 
-    this.#costUsd += Math.max(0, usd);
-    if (agent !== null) this.#agentCost.set(agent, (this.#agentCost.get(agent) ?? 0) + Math.max(0, usd));
+    this.#costUsd += usd;
+    if (agent !== null) this.#agentCost.set(agent, (this.#agentCost.get(agent) ?? 0) + usd);
   }
 
   /**
@@ -319,6 +328,16 @@ export class RunLedger {
     return false;
   }
 
+  /** How many tool calls were started in this tree, approved ones too. @internal */
+  get calls(): number {
+    return this.#calls;
+  }
+
+  /** Recorded before the tool runs. @internal */
+  recordCall(): void {
+    this.#calls += 1;
+  }
+
   remainingCost(budget: RunBudget): number | null {
     return budget.maxCostUsd === null ? null : Math.max(0, budget.maxCostUsd - this.#costUsd);
   }
@@ -327,6 +346,11 @@ export class RunLedger {
     return budget.maxSeconds === null
       ? null
       : Math.max(0, Math.trunc(budget.maxSeconds - this.elapsedSeconds()));
+  }
+
+  /** Whether the tree was cancelled or its time is over: no approved call starts from then on. @internal */
+  stopped(budget: RunBudget): boolean {
+    return this.#cancelled || (budget.maxSeconds !== null && this.elapsedSeconds() >= budget.maxSeconds);
   }
 
   /**

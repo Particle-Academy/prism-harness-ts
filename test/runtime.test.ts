@@ -513,9 +513,10 @@ describe('approvals', () => {
     expect(JSON.stringify(results)).toContain('Not run: echo is not available to this run.');
   });
 
-  it('resumes an approval recorded by 0.3.0, in the rows it wrote', async () => {
-    // 0.3.0 kept the request in its own row, keyed by the CALL id, and answered
-    // it in a tool_approval_response row.
+  it('does not carry out an approval in rows without the mark of the harness, and tells the model that the call may have run', async () => {
+    // The request stands in its own row, keyed by the CALL id, and the answer
+    // in a tool_approval_response row. Nothing shows whether the call started,
+    // so it may have run already.
     const session = await aSession('guarded');
     const counts: Record<string, number> = {};
 
@@ -526,9 +527,11 @@ describe('approvals', () => {
       { type: 'tool_approval_response', approval_id: 'c1', approved: true, reason: null },
     ]);
 
-    const resumed = await guardedRuntime(async () => ({ text: 'Finished.', finishReason: 'stop' }), counts).send(session, '');
+    const requests: LlmRequest[] = [];
+    const resumed = await guardedRuntime(async (request) => { requests.push(request); return { text: 'Finished.', finishReason: 'stop' }; }, counts).send(session, '');
 
-    expect(counts).toEqual({ echo: 1 });
+    expect(counts).toEqual({});
+    expect(JSON.stringify(requests[0]!.messages)).toContain('"result":"Tool call was interrupted, it may have run"');
     expect(resumed.text).toBe('Finished.');
   });
 });

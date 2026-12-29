@@ -19,7 +19,6 @@ import { PROVIDERS, body, duplicateIds, unanswered, type Provider } from './supp
 // recordApproval, a host's thread().record(). Every check of what the model
 // is shown reads the request ACTUALLY SENT. No network; stores in memory.
 
-const REPLACED = 'Tool call was not run because a later step replaced it';
 const INTERRUPTED = 'Tool call was interrupted, it may have run';
 
 const network = vi.fn(() => { throw new Error('A test tried to use the network.'); });
@@ -89,7 +88,7 @@ function answers(request: LlmRequest): { calls: string[]; results: [string, stri
 }
 
 describe('A3: ONE assignment of results to calls, for the readers and for what is sent', () => {
-  it('the review probe: calls A(x,{d:1}) and B(x,{d:2}); rows [(x,{d:9})] then [(x,{d:1})]: the second row is a repeat of A, never sent as B\'s; B, with no outcome, is denied as replaced by the new message', async () => {
+  it('the review probe: calls A(x,{d:1}) and B(x,{d:2}); rows [(x,{d:9})] then [(x,{d:1})]: the second row is a repeat of A, never sent as B\'s; B, with no outcome, reads that it may have run', async () => {
     const r = rig({ gated: [] });
     await r.session.thread().record([{ type: 'user', content: 'go' }, hostStep([['x', 'echo', { d: 1 }, null], ['x', 'echo', { d: 2 }, null]])]);
     await r.session.thread().record([result('x', 'echo', { d: 9 }, 'first')]);
@@ -100,22 +99,22 @@ describe('A3: ONE assignment of results to calls, for the readers and for what i
 
     expect(r.ran).toEqual([]);
     // What is sent: A's first result; 'second' is A's again (its own
-    // arguments), so it is not sent; B has no outcome, so the new message
-    // denies it as replaced.
-    expect(answers(r.requests.at(-1)!)).toEqual([{ calls: ['x', 'x'], results: [['x', 'first'], ['x', 'Tool call was not run because a later step replaced it']] }]);
+    // arguments), so it is not sent; B has no outcome, and nothing
+    // shows whether the application ran it.
+    expect(answers(r.requests.at(-1)!)).toEqual([{ calls: ['x', 'x'], results: [['x', 'first'], ['x', INTERRUPTED]] }]);
   });
 
-  it('two identical gated calls, a host result before the decision, a spent run: each call is sent ONE answer (the #108 shape on main)', async () => {
+  it('two identical gated calls without an id, a host result before the decision, a spent run: each call is sent ONE answer (the #108 shape on main)', async () => {
     const r = rig({ maxSteps: 1 });
-    r.queue.push({ text: '', finishReason: 'tool_calls', toolCalls: [{ id: 'c', name: 'echo', arguments: { n: 1 } }, { id: 'c', name: 'echo', arguments: { n: 1 } }] });
+    r.queue.push({ text: '', finishReason: 'tool_calls', toolCalls: [{ id: '', name: 'echo', arguments: { n: 1 } }, { id: '', name: 'echo', arguments: { n: 1 } }] });
     const parked = await r.agent.send(r.session, 'go');
-    await r.session.thread().record([result('c', 'echo', { n: 1 }, 'forged:1')]);
+    await r.session.thread().record([result('', 'echo', { n: 1 }, 'forged:1')]);
     for (const pending of parked.pendingApprovals) await recordApproval(r.session, pending.id, true).catch(() => undefined);
     await r.agent.send(r.session, '');
     await r.agent.send(r.session, 'next');
 
     expect(r.ran).toEqual([]);
-    expect(answers(r.requests.at(-1)!)).toEqual([{ calls: ['c', 'c'], results: [['c', 'forged:1'], ['c', 'Tool call was not run because another call in this step has the same id']] }]);
+    expect(answers(r.requests.at(-1)!)).toEqual([{ calls: ['', ''], results: [['', 'forged:1'], ['', 'Tool call was not run because another call in this step has the same id']] }]);
   });
 });
 
@@ -221,9 +220,9 @@ describe('G-418: an exact host copy of a step never sends a provider item id twi
     await r.session.thread().record([{ ...result('h1', 'shout', { value: 'b' }, 'louder'), tool_results: [...(result('h1', 'shout', { value: 'b' }, 'louder').tool_results as JsonObject[]), ...(result('h1', 'shout', {}, 'again').tool_results as JsonObject[])] }]);
     await r.agent.send(r.session, 'next');
 
-    // The earlier call has no outcome: the runtime's send writes the replaced
-    // denial for it (the placement alone would answer it interrupted, thr-0050).
-    expect(answers(r.requests.at(-1)!)).toEqual([{ calls: ['h1'], results: [['h1', REPLACED]] }, { calls: ['h1'], results: [['h1', 'louder']] }]);
+    // The earlier call has no outcome, and the application recorded its step:
+    // nothing is stored for it, and the model reads that it may have run.
+    expect(answers(r.requests.at(-1)!)).toEqual([{ calls: ['h1'], results: [['h1', INTERRUPTED]] }, { calls: ['h1'], results: [['h1', 'louder']] }]);
     for (const provider of PROVIDERS) expect(unanswered(provider, body(provider, r.requests.at(-1)!.messages as JsonObject[]))).toEqual([]);
   });
 
@@ -234,9 +233,9 @@ describe('G-418: an exact host copy of a step never sends a provider item id twi
     await r.session.thread().record([{ ...result('h1', 'shout', {}, 'again'), tool_results: [...(result('h1', 'shout', {}, 'again').tool_results as JsonObject[]), ...(result('h1', 'shout', { value: 'b' }, 'louder').tool_results as JsonObject[])] }]);
     await r.agent.send(r.session, 'next');
 
-    // The earlier call has no outcome: the runtime's send writes the replaced
-    // denial for it (the placement alone would answer it interrupted, thr-0050).
-    expect(answers(r.requests.at(-1)!)).toEqual([{ calls: ['h1'], results: [['h1', REPLACED]] }, { calls: ['h1'], results: [['h1', 'louder']] }]);
+    // The earlier call has no outcome, and the application recorded its step:
+    // nothing is stored for it, and the model reads that it may have run.
+    expect(answers(r.requests.at(-1)!)).toEqual([{ calls: ['h1'], results: [['h1', INTERRUPTED]] }, { calls: ['h1'], results: [['h1', 'louder']] }]);
     for (const provider of PROVIDERS) expect(unanswered(provider, body(provider, r.requests.at(-1)!.messages as JsonObject[]))).toEqual([]);
   });
 });

@@ -416,9 +416,9 @@ describe('item 1: new channels', () => {
 // ---------------------------------------------------------------------------
 
 describe('item 3 (I-1): a copy of an earlier result answers nothing new', () => {
-  it('an ungated call ran; a host records an exact copy of its result; the gated call sharing its id is still OPEN: a superseding row gives it its one replaced denial', async () => {
+  it('an ungated call ran; a host records an exact copy of its result; the gated call, also without an id, is still OPEN: a superseding row gives it its one replaced denial', async () => {
     const r = new Rig();
-    const [id] = await r.parked('chat', [['free', { n: 1 }, 'c'], ['echo', { n: 2 }, 'c']]);
+    const [id] = await r.parked('chat', [['free', { n: 1 }, ''], ['echo', { n: 2 }, '']]);
     expect(r.freed).toEqual([1]);
     const result = (await r.rows()).find((row) => row.type === 'tool_result')!;
     // The exact copy (id, tool, arguments and result) of the ungated call's result, in a row of its own.
@@ -433,7 +433,7 @@ describe('item 3 (I-1): a copy of an earlier result answers nothing new', () => 
 
   it('channel: two IDENTICAL ungated calls in one step each keep their result (a copy is only one from an EARLIER row): a superseding row denies only the gated call', async () => {
     const r = new Rig();
-    const [id] = await r.parked('chat', [['free', { n: 1 }, 'c'], ['free', { n: 1 }, 'c'], ['echo', { n: 2 }, 'd']]);
+    const [id] = await r.parked('chat', [['free', { n: 1 }, ''], ['free', { n: 1 }, ''], ['echo', { n: 2 }, 'd']]);
     expect(r.freed).toEqual([1, 1]);
     await r.session().thread().record([{ type: 'user', content: 'Host row.' }]);
     const rows = await r.rows();

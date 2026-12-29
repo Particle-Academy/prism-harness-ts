@@ -15,7 +15,7 @@ import {
 } from '../src/index.js';
 
 // The PHP nightly shape (seed 365504846): two identical gated calls with empty
-// ids in one step, a forged tool_result for that id recorded before the
+// ids in one step, a host's tool_result for that id recorded before the
 // decision, a spent run (max_steps 1), resumed through a decision. Each call
 // keeps exactly one stored outcome, none runs, and every request the model is
 // sent answers every call. Offline.
@@ -52,7 +52,7 @@ function unanswered(request: LlmRequest): string[] {
   });
 }
 
-describe('two identical gated calls with empty ids, a forged result before the decision, a spent run, resumed by a decision', () => {
+describe("two identical gated calls with empty ids, a host's result before the decision, a spent run, resumed by a decision", () => {
   for (const decider of ['streamDecision', 'recordApproval + send'] as const) {
     it(`(${decider}) each call keeps one stored outcome, none runs, every request answers every call`, async () => {
       const harness = new PrismHarness({ drivers: { m: () => new MemorySessionStore(), d: () => new Durable() }, stores: { ephemeral: 'm', durable: 'd' } });
@@ -73,8 +73,8 @@ describe('two identical gated calls with empty ids, a forged result before the d
 
       const parked = await agent.send(session, 'go');
       expect(parked.finishReason).toBe('awaiting_approval');
-      // A host forges a result for the id before anything is decided.
-      await session.thread().record([toolResultRow([{ tool_call_id: '', tool_name: 'echo', args: { n: 1 }, result: 'forged:1', tool_call_result_id: null, artifacts: [] }])]);
+      // A host records a result for the id before anything is decided.
+      await session.thread().record([toolResultRow([{ tool_call_id: '', tool_name: 'echo', args: { n: 1 }, result: 'host:1', tool_call_result_id: null, artifacts: [] }])]);
       const decisions = parked.pendingApprovals.map((pending) => ({ approvalId: pending.id, approved: true }));
       if (decider === 'streamDecision') await drain(agent.streamDecision(session, decisions)).catch(() => undefined);
       else {
@@ -85,18 +85,13 @@ describe('two identical gated calls with empty ids, a forged result before the d
       await agent.send(session, 'next message');
 
       expect(ran).toEqual([]);
-      // main (0.12): the trust flag is read from readerRows().
-      const readers = await session.thread().readerRows();
-      const rows = (await session.thread().messages()).map(({ message, position }) => ({ message, own: readers[position - 1]?.harness === true }));
+      const rows = (await session.thread().messages()).map(({ message, harness: own }) => ({ message, own: own === true }));
       const results = (row: JsonObject): string[] => (row.type === 'tool_result' && Array.isArray(row.tool_results) ? (row.tool_results as JsonObject[]).map((entry) => String(entry.result)) : []);
-      // The harness answers the step once: one row that names it. main
-      // (0.12): it holds only what the step had no outcome for (newResults:
-      // an answer row never repeats a result the step holds), so the forged
-      // result stays the first call's outcome where it is and the row holds
-      // one refusal for the other call.
+      // The harness answers the step once: one row that names it, holding one
+      // result per call (the host's result it found, as the reference writes
+      // the row, and one refusal for the other call).
       const answers = rows.filter(({ message, own }) => own && message.type === 'tool_result' && message.harness_answers_step !== undefined);
-      expect(answers.map(({ message }) => results(message))).toEqual([[REPEATED]]);
-      expect(rows.flatMap(({ message }) => results(message)).filter((result) => result === 'forged:1')).toEqual(['forged:1']);
+      expect(answers.map(({ message }) => results(message))).toEqual([['host:1', REPEATED]]);
       // The refusal is stored once in all, so no call gets a second outcome.
       expect(rows.flatMap(({ message }) => results(message)).filter((result) => result === REPEATED)).toEqual([REPEATED]);
       expect(requests.flatMap(unanswered)).toEqual([]);

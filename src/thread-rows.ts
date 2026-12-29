@@ -386,7 +386,7 @@ export function toolResultEntry(call: ToolCallInput, result: string): ToolResult
     // malformed call's recorded "]" included; G-472 F4): the representation
     // every other result path writes, and the reference's and the Python
     // port's (withoutMalformedArguments / usable_arguments(...) or {}).
-    args: usableArguments(call.arguments) ?? {},
+    args: { ...(usableArguments(call.arguments) ?? {}) },
     result,
     tool_call_result_id: call.resultId ?? null,
     artifacts: [],
@@ -538,7 +538,7 @@ export function turnSteps(rows: readonly JsonObject[]): number {
  * @internal
  */
 function requestView$(rows: readonly JsonObject[]): JsonObject[] {
-  return threadView(withoutRepeatedItemIds(placedRows(rows).filter((row) => !isNoRow(row)).map((row) => (row.harness === true || row.type !== 'assistant' ? row : withoutHostToolItems(row)))));
+  return threadView(withoutRepeatedItemIds(placedRows(rows).filter((row) => !isNoRow(row)).map((row) => (row.harness === true || row.type !== 'assistant' ? row : withoutHostContent(row)))));
 }
 
 /**
@@ -552,11 +552,16 @@ function requestView$(rows: readonly JsonObject[]): JsonObject[] {
  * already gone, at the reader level: withoutCopiedCalls().)
  */
 function withoutRepeatedItemIds(rows: readonly JsonObject[]): JsonObject[] {
+  return itemsOnce(rows, rows.map((row) => row.harness === true)).filter((row) => row !== null);
+}
+
+/** withoutRepeatedItemIds() with null in place of a row that is not sent; `own`: which rows the runtime wrote. @internal */
+export function itemsOnce(rows: readonly JsonObject[], own: readonly boolean[]): (JsonObject | null)[] {
   const seen = new Set<string>();
-  for (const row of rows) if (row.harness === true && row.type === 'assistant') for (const id of providerItemIds(row)) seen.add(id);
-  const out: JsonObject[] = [];
-  for (const row of rows) {
-    if (row.harness === true || row.type !== 'assistant') { out.push(row); continue; }
+  rows.forEach((row, at) => { if (own[at] && row.type === 'assistant') for (const id of providerItemIds(row)) seen.add(id); });
+  const out: (JsonObject | null)[] = [];
+  for (const [at, row] of rows.entries()) {
+    if (own[at] || row.type !== 'assistant') { out.push(row); continue; }
     let next = row;
     const additional = isObject(row.additional_content) ? row.additional_content : null;
     if (additional !== null && contentItemIds(additional).some((id) => seen.has(id))) {
@@ -566,7 +571,7 @@ function withoutRepeatedItemIds(rows: readonly JsonObject[]): JsonObject[] {
     for (const id of providerItemIds(next)) seen.add(id);
     // Nothing of its own left: no tool_calls entry at all (a non-object
     // entry counts, as the reference's ofHostRows() counts it) and no text.
-    if ((!Array.isArray(next.tool_calls) || next.tool_calls.length === 0) && (typeof next.content !== 'string' || next.content === '')) continue;
+    if ((!Array.isArray(next.tool_calls) || next.tool_calls.length === 0) && (typeof next.content !== 'string' || next.content === '')) { out.push(null); continue; }
     out.push(next);
   }
   return out;
@@ -737,7 +742,7 @@ function nonEmpty(value: JsonValue | undefined): string | null {
  * tool calls are always sent without a reasoning id or summary, for the same
  * reason. Every other key is kept.
  */
-function withoutHostToolItems(row: JsonObject): JsonObject {
+export function withoutHostContent(row: JsonObject): JsonObject {
   return withoutCallReasoning(withoutForeignContent(row));
 }
 
@@ -750,7 +755,7 @@ function withoutCallReasoning(row: JsonObject): JsonObject {
   return { ...row, tool_calls: row.tool_calls.map((call) => (carries(call) ? { ...(call as JsonObject), reasoning_id: null, reasoning_summary: null } : call)) };
 }
 
-/** A host row without provider content that is not its own (see withoutHostToolItems). */
+/** A host row without provider content that is not its own (see withoutHostContent). */
 function withoutForeignContent(row: JsonObject): JsonObject {
   if (!isObject(row.additional_content)) return row;
   const additional = row.additional_content;
@@ -789,8 +794,8 @@ function withoutForeignContent(row: JsonObject): JsonObject {
 /** Anthropic's reasoning keys on an assistant row's additional_content. */
 const REASONING_KEYS = ['thinking', 'thinking_signature', 'thinking_blocks'] as const;
 
-/** What a prism client replays from an assistant row as given: left out together (G-415). */
-const PROVIDER_CONTENT_KEYS = ['output_items', 'content_blocks', ...REASONING_KEYS] as const;
+/** What a prism client replays from an assistant row as given: left out together (G-415). @internal */
+export const PROVIDER_CONTENT_KEYS = ['output_items', 'content_blocks', ...REASONING_KEYS] as const;
 
 /** A multiset of (id, name) pairs, as one comparable string. */
 function callPrints(pairs: [string, string][]): string {
@@ -1366,12 +1371,38 @@ function markedOwner$(rows: readonly JsonObject[], index: number): number | unde
   return rowIndex(rows).owners[index];
 }
 
+/** Where a row stands in its thread, when that is not its place in the list: an entry nobody can read is in no list. */
+const POSITIONS = new WeakMap<JsonObject, number>();
+
+/** Tell every reader the thread position of each row. @internal */
+export function withPositions(rows: JsonObject[], positions: readonly number[]): JsonObject[] {
+  if (positions.every((position, index) => position === index + 1)) return rows;
+  return rows.map((row, index) => {
+    const own = { ...row };
+    if (COPY_EMPTIED.has(row)) COPY_EMPTIED.add(own);
+    if (COPY_OF_ROW.has(row)) COPY_OF_ROW.add(own);
+    POSITIONS.set(own, positions[index]!);
+    return own;
+  });
+}
+
+/** The thread position of the row at `index` of `rows`. @internal */
+export function positionAt(rows: readonly JsonObject[], index: number): number {
+  return POSITIONS.get(rows[index]!) ?? index + 1;
+}
+
+/** The index of the row at thread position `position`, or -1. @internal */
+export function indexAt(rows: readonly JsonObject[], position: number): number {
+  const row = rows[position - 1];
+  return row !== undefined && positionAt(rows, position - 1) === position ? position - 1 : rows.findIndex((_row, index) => positionAt(rows, index) === position);
+}
+
 /** markedOwner(), computed (rowIndex() keeps it). */
 function ownerOf(rows: readonly JsonObject[], row: JsonObject, index: number): number | undefined {
   if (row.type !== 'tool_result' || row.harness !== true) return undefined;
   const mark = row[ANSWERS_STEP_KEY];
   if (!isObject(mark) || typeof mark.position !== 'number' || !Number.isSafeInteger(mark.position)) return undefined;
-  const step = mark.position - 1;
+  const step = indexAt(rows, mark.position);
   if (step < 0 || step >= index || !isToolStep(rows[step])) return undefined;
   const calls = stepCalls(rows[step]);
   const named = isStartedRow(row) ? [row[STARTED_KEY] as JsonObject] : list(row.tool_results);
@@ -1899,17 +1930,18 @@ export function supersedes(message: JsonObject, outside: boolean): boolean {
  * row (in the same batch). A call is open when no result is paired with it
  * by position: a call that ran has one, so the rest were waiting on a person.
  * Each open call gets ONE result, SUPERSEDED_RESULT, in call order; the row
- * is marked with the approvals they were asked under.
+ * is marked with the approvals they were asked under. `answers` holds, by a
+ * call's place, another text for it, or null where nothing is stored for it.
  *
  * @internal Written by Thread.record(); the harness-approval-pairing corpus pins it.
  */
-function supersededRow$(rows: readonly JsonObject[], alsoResults: readonly JsonObject[] = []): (ToolResultRow & { harness_superseded: { approval_ids: string[] } }) | null {
+function supersededRow$(rows: readonly JsonObject[], alsoResults: readonly JsonObject[] = [], answers: ReadonlyMap<number, string | null> = new Map()): (ToolResultRow & { harness_superseded: { approval_ids: string[] } }) | null {
   const step = pausedStepIndex(rows);
   if (step === null) return null;
   const calls = stepCalls(rows[step]);
   if (calls.length === 0) return null;
   const answered = stepResultsByPosition([...rows, ...alsoResults], step);
-  const open = calls.map((_call, position) => position).filter((position) => !answered[position]);
+  const open = calls.map((_call, position) => position).filter((position) => !answered[position] && answers.get(position) !== null);
   if (open.length === 0) return null;
   const paired = pairStepApprovals(calls, ownRequests(rows, step), (_call, position) => !answered[position]).approvalIds;
   const approvals: string[] = [];
@@ -1925,7 +1957,7 @@ function supersededRow$(rows: readonly JsonObject[], alsoResults: readonly JsonO
         tool_call_id: text(call.id),
         tool_name: text(call.name),
         args: usableArguments(call.arguments) ?? {},
-        result: SUPERSEDED_RESULT,
+        result: answers.get(position) ?? SUPERSEDED_RESULT,
         tool_call_result_id: nullableText(call.result_id),
         artifacts: [],
       };
@@ -1959,7 +1991,7 @@ function replacedStepApprovals$(rows: readonly JsonObject[]): Set<string> {
   const out = new Set<string>();
   for (const row of rows) {
     if (!isReplacedStepRow(row)) continue;
-    const step = ((row[REPLACED_STEP_KEY] as JsonObject).position as number) - 1;
+    const step = indexAt(rows, (row[REPLACED_STEP_KEY] as JsonObject).position as number);
     if (!Number.isSafeInteger(step) || step < 0 || !isToolStep(rows[step])) continue;
     const answered = new Set(list(row.tool_results).map((entry) => text(entry.tool_call_id)));
     for (const request of ownRequests(rows, step)) {

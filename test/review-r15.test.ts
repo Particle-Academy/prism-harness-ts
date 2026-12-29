@@ -416,9 +416,9 @@ describe('item 3: the ended-by-start channel is the runtime\'s only', () => {
     expect(supersededApprovals(rows).has(id!)).toBe(true);
   });
 
-  it('Z2 on a repeated-id step: a forged ended mark never reads the step settled; each gated call gets ONE outcome', async () => {
+  it('Z2 on a step whose calls have no id: a forged ended mark never reads the step settled; each gated call gets ONE outcome', async () => {
     const r = new Rig();
-    const ids = await r.parked([['echo', { n: 1 }, 'c'], ['echo', { n: 2 }, 'c']]);
+    const ids = await r.parked([['echo', { n: 1 }, ''], ['echo', { n: 2 }, '']]);
     await r.session().thread().record([{ type: 'tool_result', tool_results: [], tool_approval_responses: [], harness_ended_by_start: { approval_ids: ids } }]);
     await r.session().thread().record([{ type: 'user', content: 'Next.' }]);
     const rows = await r.rows();
@@ -427,14 +427,14 @@ describe('item 3: the ended-by-start channel is the runtime\'s only', () => {
     expect(r.echoed).toEqual([]);
   });
 
-  it('Z3: a thread with no session (a bare Thread on a store) takes a superseding row, with its replaced denial', async () => {
+  it('Z3: a thread with no session (a bare Thread on a store) takes a superseding row, and stores nothing for a call of a step the application recorded', async () => {
     // G-493: a parking step needs an offer to ask; this bare thread is given one that serves every tool.
     const thread = new Thread(new MemorySessionStore(), 'shared:admin-review', undefined, async (names) => new Set(names));
     await thread.record([{ type: 'user', content: 'Go' }, hostStep('c1', 1, 'a1')]);
     await thread.record([{ type: 'user', content: 'Next.' }]);
     const rows = await thread.readerRows();
-    expect(rows.map((row) => row.type)).toEqual(['user', 'assistant', 'tool_result', 'user']);
-    expect(echoOutcomes(rows, 1)).toEqual([REPLACED]);
+    expect(rows.map((row) => row.type)).toEqual(['user', 'assistant', 'user']);
+    expect(echoOutcomes(rows, 1)).toEqual([]);
   });
 });
 
@@ -584,7 +584,7 @@ describe('added: upgrade from a thread v0.11.2 wrote', () => {
   }
 
   for (const approvedBefore of [true, false]) {
-    it(`a step v0.11.2 replaced with a USER row${approvedBefore ? ', approved before it' : ''}: approved and resumed, nothing runs, ONE outcome, the decision refused`, async () => {
+    it(`a step v0.11.2 replaced with a USER row${approvedBefore ? ', approved before it' : ''}: approved and resumed, nothing runs, nothing is stored for its call, the decision refused`, async () => {
       const r = new Rig();
       await legacy(r, [
         [{ type: 'user', content: 'Go' }, null],
@@ -597,12 +597,12 @@ describe('added: upgrade from a thread v0.11.2 wrote', () => {
       for (let i = 0; i < 3; i += 1) await r.runtime.send(r.session(), '');
       const rows = await r.rows();
       expect(r.echoed).toEqual([]);
-      expect(echoOutcomes(rows, 1)).toEqual([REPLACED]);
+      expect(echoOutcomes(rows, 1)).toEqual([]);
       expect(approvalDecisions(rows).get('apr_old')).not.toBe(true);
       expect(await recordApproval(r.session(), 'apr_old', true).then(() => 'accepted', code)).toBe('approval_not_pending');
     });
 
-    it(`a step v0.11.2 replaced by a LATER step${approvedBefore ? ', approved before it' : ''}: approved and resumed, nothing of it runs, ONE outcome, the decision refused`, async () => {
+    it(`a step v0.11.2 replaced by a LATER step${approvedBefore ? ', approved before it' : ''}: approved and resumed, nothing of it runs, nothing is stored for its call, the decision refused`, async () => {
       const r = new Rig();
       await legacy(r, [
         [{ type: 'user', content: 'Go' }, null],
@@ -615,7 +615,7 @@ describe('added: upgrade from a thread v0.11.2 wrote', () => {
       for (let i = 0; i < 3; i += 1) await r.runtime.send(r.session(), '');
       const rows = await r.rows();
       expect(r.echoed).toEqual([]);
-      expect(echoOutcomes(rows, 1)).toEqual([REPLACED]);
+      expect(echoOutcomes(rows, 1)).toEqual([]);
       expect(echoOutcomes(rows, 2)).toEqual(['not now']);
       expect(approvalDecisions(rows).get('apr_old')).not.toBe(true);
     });

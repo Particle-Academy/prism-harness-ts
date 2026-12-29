@@ -484,12 +484,12 @@ describe('item 4: a forged harness_call binding on a host copy', () => {
 });
 
 // ---------------------------------------------------------------------------
-// Item 6: a decision from inside a tool on its own session waits the
-// CONFIGURED lock_wait, and no error text names the session.
+// Item 6: a denial from inside a tool on its own session is taken at once,
+// and the error of a lock the session cannot have names no session.
 // ---------------------------------------------------------------------------
 
 describe('item 6: a decision from inside a running tool on its own session', () => {
-  it('waits the configured lock_wait (not 30 s) and its error names no session key, thread key, participant or session name', async () => {
+  it('a denial of another call of the step is recorded at once, and that call does not run; the error of a lock asked for in there names no session key, thread key, participant or session name', async () => {
     const r = new Rig(8, { lock_wait: 1 });
     const [a1, a2] = await r.parked([['echo', { n: 1 }, 'c1'], ['echo', { n: 2 }, 'c2']]);
     await recordDecisions(r.session(), [{ approvalId: a1!, approved: true }, { approvalId: a2!, approved: true }]);
@@ -502,12 +502,16 @@ describe('item 6: a decision from inside a running tool on its own session', () 
     let message = '';
     r.duringEcho = async () => {
       waits.length = 0;
-      try { await recordApproval(r.session(), a2!, false); r.during.push('accepted'); } catch (error) { r.during.push(code(error as HarnessError)); message = (error as Error).message; }
+      try { await recordApproval(r.session(), a2!, false, 'not that one'); r.during.push('accepted'); } catch (error) { r.during.push(code(error as HarnessError)); }
+      expect(waits).toEqual([]);
+      try { await r.session().lock((async () => undefined) as never, 30, 0); r.during.push('locked'); } catch (error) { r.during.push(code(error as HarnessError)); message = (error as Error).message; }
     };
     await r.runtime.send(r.session(), '');
     vi.restoreAllMocks();
-    expect(r.during).toEqual(['session_locked']);
-    expect(waits).toEqual([1]);
+    expect(r.during).toEqual(['accepted', 'session_locked']);
+    expect(r.echoed).toEqual([1]);
+    expect(outcomes(await r.rows(), 2)).toEqual(['not that one']);
+    expect(message).not.toBe('');
     const session = r.session();
     for (const secret of [session.key(), r.threadKey(), 'User', 'chat']) expect(message).not.toContain(secret);
     expect(message).not.toMatch(/\[/);
