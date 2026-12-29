@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -41,6 +42,8 @@ afterEach(() => { expect(network).not.toHaveBeenCalled(); vi.unstubAllGlobals();
 
 const REPLACED = 'Tool call was not run because a later step replaced it';
 const NEW_MESSAGE = 'A new message.';
+/** Runs what it is given outside every turn, as another request or another worker does. */
+const outside = AsyncLocalStorage.snapshot();
 // Read through the module object, so a name the source does not export yet
 // reads undefined and the test fails on its expectation, not on its import.
 const rows15 = rowsModule as unknown as Record<string, unknown>;
@@ -257,7 +260,7 @@ describe('item 1: a superseding write while an approved call runs', () => {
     const r = new Rig(8, { lock_wait: 1 });
     const [id] = await r.parked();
     await recordApproval(r.session(), id!, true);
-    r.duringEcho = async () => { r.during.push(await r.runtime.send(r.session(), NEW_MESSAGE).then(() => 'ran', code)); };
+    r.duringEcho = async () => { r.during.push(await outside(() => r.runtime.send(r.session(), NEW_MESSAGE)).then(() => 'ran', code)); };
     await r.runtime.send(r.session(), '');
     expect(r.during).toEqual(['ran']);
     const rows = await r.rows();
@@ -301,14 +304,16 @@ describe('item 1: a tool that writes to its OWN session while it runs', () => {
     });
   }
 
-  it('awaits a new message on its own session: it completes (no lock_wait stall, no session_locked)', async () => {
+  it('sends a new message to its own session while its approved call runs: refused at once with session_locked, nothing of the message stored', async () => {
     const r = new Rig(8, { lock_wait: 1 });
     const [id] = await r.parked();
     await recordApproval(r.session(), id!, true);
     r.duringEcho = async () => { r.during.push(await r.runtime.send(r.session(), 'From the tool').then((response) => response.finishReason, code)); };
     await r.runtime.send(r.session(), '');
-    expect(r.during).toEqual(['stop']);
+    expect(r.during).toEqual(['session_locked']);
+    expect(r.echoed).toEqual([1]);
     expect(echoOutcomes(await r.rows(), 1)).toEqual(['ran:1']);
+    expect((await r.rows()).filter((row) => row.type === 'user').map((row) => row.content)).toEqual(['Go']);
   });
 
   it('a lock error thrown inside a tool never reaches the model with its text (no internal key)', async () => {

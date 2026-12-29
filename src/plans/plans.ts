@@ -580,14 +580,22 @@ export class Plans {
   /** Replace a finished turn's hold with what it spent: a REFUND, fenced by that run's own lease. */
   async #settleTurn(session: Session): Promise<void> {
     const run = await session.run();
-    const turn = run === null ? undefined : this.#budgetTurns.get(run.id);
-    if (run === null || turn === undefined || turn.session !== session.key()) return;
-    this.#budgetTurns.delete(run.id);
+    if (run !== null) await this.settleRun(session, run.id, session.runFence(run.id));
+  }
+
+  /**
+   * The same for the hold taken under `runId`, fenced by the lease of the run it was taken in.
+   * @internal Called by the runtime for an approved call that spends from the run that asked for it.
+   */
+  async settleRun(session: Session, runId: string, fence: RunWriteFence | null): Promise<void> {
+    const turn = this.#budgetTurns.get(runId);
+    if (turn === undefined || turn.session !== session.key()) return;
+    this.#budgetTurns.delete(runId);
     const ledger = turn.context.ledger;
     const steps = ledger.steps - turn.steps;
     const cost = ledger.unmeteredRuns > turn.unmetered ? null : PlanBudget.micros(Math.max(0, ledger.costUsd - turn.cost));
     try {
-      await this.#budgetWriteAt(session.planStore(), turn.ledger, turn.plan, this.budgetSettings(), (state) => [PlanBudget.settle(state, run.id, steps, cost), null], session.runFence(run.id));
+      await this.#budgetWriteAt(session.planStore(), turn.ledger, turn.plan, this.budgetSettings(), (state) => [PlanBudget.settle(state, runId, steps, cost), null], fence);
     } catch (error) {
       // The hold stays and is charged in full once it expires.
       reportQuietly(error);

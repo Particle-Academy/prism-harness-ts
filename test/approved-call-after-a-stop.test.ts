@@ -100,10 +100,15 @@ describe('one approved call, and the run is stopped before it begins', () => {
         const r = rig([asks(['c', 'pay', 1])]);
         const { pendingApprovals } = await r.agent.send(r.session, 'go');
         await recordApproval(r.session, pendingApprovals[0]!.id, true);
-        const stoppedRun = await r.turn(way, prompt, context);
+        if (prompt === '') {
+          const stoppedRun = await r.turn(way, prompt, context);
+          expect(stoppedRun.finishReason).toBe('budget_exhausted');
+          expect(stoppedRun.stoppedBecause).toContain(reason === 'cancelled' ? 'enough' : 'time budget exhausted');
+        } else {
+          // Refused before it begins: such a run cannot take the message.
+          await expect(r.turn(way, prompt, context)).rejects.toMatchObject({ code: 'run_not_permitted' });
+        }
         expect(r.ran).toEqual([]);
-        expect(stoppedRun.finishReason).toBe('budget_exhausted');
-        expect(stoppedRun.stoppedBecause).toContain(reason === 'cancelled' ? 'enough' : 'time budget exhausted');
         expect(r.requests).toHaveLength(1);
         expect(results(await messages(r), 'c')).toEqual([]);
         expect(await said(r)).toEqual(['go']);

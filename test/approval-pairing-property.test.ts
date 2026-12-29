@@ -632,6 +632,16 @@ function put(outcome: Map<number, string[]>, token: number, result: string): voi
   outcome.set(token, [...(outcome.get(token) ?? []), result]);
 }
 
+/** What a turn does with the newest step when it carries out what was decided on it. */
+function newestStep(c: Case): Expected {
+  return c.later === null ? decideStep(c.calls, c.requests, c.prior) : decideStep(c.later.calls, c.later.requests, []);
+}
+
+/** A new message sent after a yes: the turn with the message first carries out what was decided, then takes the message. */
+function decidedBeforeMessage(c: Case): boolean {
+  return c.insert?.kind === 'new_message' && c.insert.when === 'after_decision' && newestStep(c).runs.size > 0;
+}
+
 function expected(c: Case): Expected {
   // SEGMENT OWNERSHIP (round 13b): a forged result is the outcome of a call
   // of ITS OWN segment's step only (forgedTarget), never an earlier step's.
@@ -644,13 +654,16 @@ function expected(c: Case): Expected {
     const decided = decideStep(c.calls, c.requests, answered, forged === -1 ? undefined : [forged, forgedText]);
     return decided;
   }
-  // Superseded (G-397, the release lines' rule): nothing of the parked step
+  // Superseded (G-397, the release lines' rule), except by a new message sent
+  // after a yes: that turn acts on the newest step as a resume does. Else
+  // nothing of the parked step
   // runs, and each of its gated calls with no result of its own gets ONE
   // explicit denial, or what the person who refused it before said. Of a step
   // recorded by hand (a stored one, and every later step) the rows do not
   // show whether a call ran before: nothing is stored for it.
   // A later tool-call step is decided by its own approvals.
-  const decided: Expected = c.later === null
+  const carried = decidedBeforeMessage(c);
+  const decided: Expected = carried ? newestStep(c) : c.later === null
     ? { repeated: false, runs: new Set<number>(), outcome: new Map<number, string[]>() }
     : laterSuperseded(c)
       ? { repeated: false, runs: new Set<number>(), outcome: new Map(c.later.calls.map((call, index) => [call.token,
@@ -659,7 +672,7 @@ function expected(c: Case): Expected {
   // The parked step's calls: an earlier call that a later-segment result
   // names still gets the replaced denial (segment ownership).
   const refusedFirst = (index: number): string | undefined => (c.later === null && !(superseded(c) && c.insert?.when === 'before_decision') ? refusal(c.calls, c.requests, index) : undefined);
-  c.calls.forEach((call, index) => {
+  if (!carried || c.later !== null) c.calls.forEach((call, index) => {
     const outcome = call.tool === 'free' ? `free:${call.token}` : c.prior.includes(index) ? `prior:${call.token}` : index === forged ? forgedText
       : c.source === 'stored' ? null : refusedFirst(index) ?? REPLACED;
     if (outcome !== null) put(decided.outcome, call.token, outcome);
@@ -1066,6 +1079,8 @@ async function runCase(c: Case): Promise<void> {
   }
   // G-397 / G-399: a row recorded between the decision and the resume.
   if (c.insert?.when === 'after_decision') await insertRow(r, c);
+  // The turn with a new message carried out what was approved before it.
+  const ranByMessage = r.ran.length;
   // G-408 / #92: the host's junk row, right before the resume, keeping the
   // parked step's OLD approval requests or none.
   if (c.junk !== null) {
@@ -1107,11 +1122,12 @@ async function runCase(c: Case): Promise<void> {
 
   // Invariant 6 on the resume itself: what it says it ran is what ran.
   const firstTurn = first as Turn | null;
-  if (firstTurn !== null) check(firstTurn.response.toolCalls.filter((name) => name === 'echo').length === r.ran.length, '6: the resume reports the calls it ran', firstTurn.response.toolCalls);
+  if (firstTurn !== null) check(firstTurn.response.toolCalls.filter((name) => name === 'echo').length === r.ran.length - (resumedYet ? 0 : ranByMessage), '6: the resume reports the calls it ran', firstTurn.response.toolCalls);
   if (firstTurn !== null && firstTurn.steps !== null) {
     const results = firstTurn.steps.filter((step) => step.type === 'tool_result');
     const ok = results.flatMap((step) => (step.ok ? [Number(step.result.replace(/^ran:/, ''))] : []));
-    check(sameSet(ok, r.ran) && ok.length === r.ran.length, '6: the ok tool_result steps are the calls that ran', ok);
+    const ranNow = r.ran.slice(resumedYet ? 0 : ranByMessage);
+    check(sameSet(ok, ranNow) && ok.length === ranNow.length, '6: the ok tool_result steps are the calls that ran', ok);
     const hit = forgedTarget(c);
     // A result recorded after the person refused the call is not its result: the resume still answers the call.
     const late = hit !== null && c.insert!.when === 'after_decision' && refusal((hit.step === 'later' ? c.later! : c).calls, (hit.step === 'later' ? c.later! : c).requests, hit.index) !== undefined;

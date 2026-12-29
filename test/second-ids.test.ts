@@ -360,16 +360,17 @@ describe('a stored question about no call of its step', () => {
       expect(ran).toEqual(['ALICE']);
     });
 
-    it('stored with a step the application records while a call runs, and answered after the model has gone on: an approval given then starts nothing', async () => {
+    it('stored with a step the application records while a call runs: the run stops there, and the call of that step runs on its own approval', async () => {
       const { session, agent, on, ran } = app();
       await session.thread().record([{ type: 'user', content: 'go' }, ...before, step([call('c1', 'ALICE')], [['q1', 'c1']])], 'run_1', HARNESS_RECORDING);
       await recordApproval(session, 'q1', true);
       on.running = async () => await session.thread().record([step([call('c2', 'BOB')], [['q2', 'c2']]), asks('c0')]);
-      await agent.send(session, '');
+      await expect(agent.send(session, '')).rejects.toMatchObject({ code: 'parked_elsewhere' });
       await session.thread().record([yes('c0')]);
-      await told(recordApproval(session, 'q2', true));
-      await agent.send(session, '');
-      expect(ran).toEqual(['ALICE']);
+      const late = await told(recordApproval(session, 'q2', true));
+      const ranBefore = [...ran];
+      for (let request = 0; request < 2; request += 1) await agent.send(session, '');
+      expect({ late, ranBefore, ran }).toEqual({ late: 'accepted', ranBefore: ['ALICE'], ran: ['ALICE', 'BOB'] });
     });
   });
 
@@ -404,16 +405,31 @@ describe('a step the application recorded', () => {
     expect({ late, ran, read: read('c1', 'c2') }).toEqual({ late: 'approval_not_pending', ran: [], read: texts });
   });
 
-  it.each([['', 'an answer of the model'], ['and then tell me', 'a message']])('while an approved call runs, then approved after %j, %s: the approval is accepted, and the later call does not run', async (prompt) => {
-    const { session, agent, on, ran, read } = app();
-    await session.thread().record([{ type: 'user', content: 'go' }, step([call('c1', 'ALICE')], [['q1', 'c1']])], 'run_1', HARNESS_RECORDING);
-    await recordApproval(session, 'q1', true);
-    on.running = async () => await session.thread().record([step([call('c2', 'BOB')], [['q2', 'c2']])]);
-    await agent.send(session, prompt);
-    const late = await told(recordApproval(session, 'q2', true));
+  /** An approved call runs in a turn with `prompt`, and the application records a step with a question while it does. */
+  async function recordedMeanwhile(prompt: string) {
+    const r = app();
+    await r.session.thread().record([{ type: 'user', content: 'go' }, step([call('c1', 'ALICE')], [['q1', 'c1']])], 'run_1', HARNESS_RECORDING);
+    await recordApproval(r.session, 'q1', true);
+    r.on.running = async () => await r.session.thread().record([step([call('c2', 'BOB')], [['q2', 'c2']])]);
+    const turn = await told(r.agent.send(r.session, prompt).then(() => undefined));
+    return { ...r, turn, ranBefore: [...r.ran], late: await told(recordApproval(r.session, 'q2', true)) };
+  }
+
+  it('while an approved call runs, in a turn without a message: the turn stops there, and the later call runs on its own approval', async () => {
+    const { session, agent, turn, ran, ranBefore, late, read } = await recordedMeanwhile('');
+    expect({ turn, ranBefore, late }).toEqual({ turn: 'parked_elsewhere', ranBefore: ['ALICE'], late: 'accepted' });
     for (let request = 0; request < 2; request += 1) {
       await agent.send(session, '');
-      expect({ late, ran, read: read('c2') }).toEqual({ late: 'accepted', ran: ['ALICE'], read: ['Not run: pay is not available to this run.'] });
+      expect({ ran, read: read('c2') }).toEqual({ ran: ['ALICE', 'BOB'], read: ['paid BOB'] });
+    }
+  });
+
+  it('while an approved call runs, in a turn with a message: the message replaces it, and a later approval is refused', async () => {
+    const { session, agent, turn, ran, late, read } = await recordedMeanwhile('and then tell me');
+    expect({ turn, late }).toEqual({ turn: 'accepted', late: 'approval_not_pending' });
+    for (let request = 0; request < 2; request += 1) {
+      await agent.send(session, '');
+      expect({ ran, read: read('c2') }).toEqual({ ran: ['ALICE'], read: [NOT_ASKED] });
     }
   });
 

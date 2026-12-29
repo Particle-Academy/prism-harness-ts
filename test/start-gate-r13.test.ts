@@ -839,7 +839,8 @@ describe('DECISION B: a superseded parked step denies its open calls once', () =
   }
 
   for (const kind of KINDS) {
-    for (const decided of [false, true]) {
+    // A new message after the approvals carries the calls out first: the test below.
+    for (const decided of kind === 'new_message' ? [false] : [false, true]) {
       it(`${kind}${decided ? ', after both calls were approved' : ''}: one denial per open call, before the superseding row, marked; nothing runs; a later decision is refused`, async () => {
         const r = new Rig();
         const { root, approvals, runId } = await parkedOn(r, `b-${kind}-${String(decided)}`);
@@ -870,6 +871,30 @@ describe('DECISION B: a superseded parked step denies its open calls once', () =
       });
     }
   }
+
+  it('new_message, after both calls were approved: both run before the message is taken, no denial is stored, and nothing runs on a resume', async () => {
+    const r = new Rig();
+    const { root, approvals, runId } = await parkedOn(r, 'b-new_message-true');
+    for (const id of approvals) await recordApproval(root, id, true);
+
+    await supersede(r, root, 'new_message', runId);
+
+    expect(r.echoed).toEqual([1, 2]);
+    const rows = (await root.thread().messages()).map((entry) => entry.message);
+    expect(rows.some((row) => Object.hasOwn(row, 'harness_superseded'))).toBe(false);
+    // The message is stored behind the outcomes of both calls.
+    const message = rows.findIndex((row) => row.type === 'user' && row.content === 'Something else.');
+    const answered = rows.flatMap((row, index) => (row.type === 'tool_result' && (row.tool_results as JsonObject[]).length > 0 ? [index] : []));
+    expect(answered.length).toBeGreaterThan(0);
+    expect(message).toBeGreaterThan(Math.max(...answered));
+    r.text('Resumed.');
+    await r.runtime.send(root, '');
+    expect(r.echoed).toEqual([1, 2]);
+    const results = (await root.thread().messages()).map((entry) => entry.message).filter((row) => row.type === 'tool_result')
+      .flatMap((row) => row.tool_results as JsonObject[]).filter((entry) => entry.tool_name === 'echo').map((entry) => `${String(entry.tool_call_id)}: ${String(entry.result)}`);
+    expect([...new Set(results)]).toEqual(['c1: ok', 'c2: ok']);
+    for (const id of approvals) expect(approvalDecisions(rows).get(id)).toBe(true);
+  });
 
   it('a repeated-id step superseded by a host row: one denial for each call, in call order', async () => {
     const r = new Rig();

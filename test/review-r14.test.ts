@@ -62,6 +62,9 @@ class Store extends MemorySessionStore {
 /** Who is acting, for the hook signals below. */
 const actor = new AsyncLocalStorage<string>();
 
+/** Runs what it is given outside every turn, as another request or another worker does. */
+const outside = AsyncLocalStorage.snapshot();
+
 /**
  * Signals from inside the harness, keyed by actor: `queued` when that actor
  * asks for a session lock someone else holds (it will wait), `read` when it
@@ -293,7 +296,7 @@ describe('item 1: a supersede while an approved call is running (PR1, PR2)', () 
     await recordApproval(r.session(), id!, true);
     let other: Promise<string> | null = null;
     r.duringEcho = async () => {
-      other = actor.run('B', () => r.runtime.send(r.session(), NEW_MESSAGE).then(() => 'ran', code));
+      other = outside(() => actor.run('B', () => r.runtime.send(r.session(), NEW_MESSAGE).then(() => 'ran', code)));
       void other.then(() => signals.fire('B', 'done'));
       await signals.first('B', ['queued', 'done']);
     };
@@ -480,7 +483,8 @@ describe('item 5: a result is replayed once', () => {
     await recordApproval(r.session(), id!, true);
     await r.runtime.send(r.session(), NEW_MESSAGE);
     for (const count of emitted(r.requests.at(-1)!).values()) expect(count).toBe(1);
-    expect(r.echoed).toEqual([]);
+    // The approved call is carried out before the message is taken.
+    expect(r.echoed).toEqual([2]);
   });
 
   it('a row of another kind between the decision and the resume (G-399): the resolution row\'s carried copy is not replayed a second time', async () => {

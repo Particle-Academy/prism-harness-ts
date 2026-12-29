@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### Changed: a new message after an approval
+
+- Behaviour change: when a call a person approved is still waiting and a new
+  message is sent, the turn first carries out the approved calls, then stores
+  the message behind their results. If the turn is stopped before an approved
+  call starts, the approval stays, and the message is not stored: send it again.
+- A subagent that an approved call starts beside a new message spends from the
+  run that asked for the approval: from the steps that run had left, and from
+  the shared budget of its plan. The turn with the new message keeps its own
+  budget. A cancel through the run context an approved call reads also stops
+  the turn before the next approved call and before the next model step.
+- Behaviour change: a tool that sends a new message to the session its own run
+  is on is refused at once with `session_locked`, and nothing of the message is
+  stored, while an approved call of that run is running or another call on the
+  session has an approval that was not carried out yet.
+
 ### Changed: a run's own durable writes are fenced by its lease
 
 - Every durable write a run makes for itself lands only while it still holds
@@ -353,12 +369,11 @@
 ### Fixed: a running approved call is never denied, and a write during it is never refused (G-387 round 15)
 
 - Before a resume runs an approved call it records a `started` row for that
-  call. A new message, a host `thread().record()` or a tool writing to its
-  own session while the call runs is accepted at once, with no lock and no
-  wait, and gives the running call no replaced denial: the call keeps its
-  one real result. The in-flight claim and the session lock around a new
-  message are removed, so nothing about a running call expires or throws
-  `session_locked` into a tool.
+  call. A new message from another request, a host `thread().record()` or a
+  row a tool records on its own session while the call runs is accepted, and
+  gives the running call no replaced denial: the call keeps its one real
+  result. The in-flight claim is removed, so nothing about a running call
+  expires.
 - Every result row the harness writes names the step it answers
   (`harness_answers_step`), and its results count for that step wherever
   the row lands.
@@ -385,10 +400,9 @@
 ### Fixed: one outcome per call when a new message or a host row lands during a resume, and a replay that shows each result once (G-387 round 14)
 
 - A new message on a session parked on approvals denies each of the paused
-  step's calls that has not run yet, including calls a person approved that
-  no resume has acted on, even if that new turn then fails: the denial is
-  written in the same write as the message, so neither is ever stored
-  without the other.
+  step's calls that is still open when the message is stored, even if that
+  new turn then fails: the denial is written in the same write as the
+  message, so neither is ever stored without the other.
 - A call that ran is never also recorded as not run (round 15 replaced the
   lock this round used for it with a started row: see above).
 - A decision's pending check is made again inside the thread write, so a
@@ -456,9 +470,8 @@
   for a step an application recorded. The runs that
   own a step are the run that recorded it and every run that recorded one of
   its results; a step whose requests repeat an APPROVAL id fails closed like
-  one that repeats a call id. **Behaviour change:** a new message no longer acts on approvals
-  recorded for the paused step first; resume with an empty prompt to act on
-  them. The same in every language (harness-approval-pairing apr-0016..0019).
+  one that repeats a call id. A new message acts on approvals recorded for the
+  paused step before it is stored (see "A new message after an approval").
 - A thread written by the 0.11.x line resumes correctly: its answer to a
   replaced step (`harness_replaced_step: {position}`, stored after the later
   step) is read as that earlier step's, never as the later step's results

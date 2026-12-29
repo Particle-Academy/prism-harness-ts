@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   AgentRuntime,
@@ -19,6 +20,9 @@ import {
 // own record(), never from timing. Offline; every store is in memory.
 
 const REPLACED = 'Tool call was not run because a later step replaced it';
+
+/** Runs what it is given outside every turn, as another request or another worker does. */
+const outside = AsyncLocalStorage.snapshot();
 
 const network = vi.fn(() => { throw new Error('A test tried to use the network.'); });
 beforeEach(() => { vi.stubGlobal('fetch', network); });
@@ -103,7 +107,7 @@ describe('G-404: a superseding write while the approved call runs', () => {
     let other: Promise<unknown> | null = null;
     r.during = async () => {
       // Started, not awaited: it has to wait for the resolution under way.
-      other = r.agent.send(r.session, 'A new message.');
+      other = outside(() => r.agent.send(r.session, 'A new message.'));
       await Promise.resolve();
     };
     await r.agent.send(r.session, '');

@@ -475,9 +475,9 @@ describe('the steps a parked run used, as its row records them', () => {
 });
 
 describe('a new prompt with no step allowance', () => {
-  // A NEW prompt resumes no recorded decisions, so an allowance of 0 is
-  // refused before anything is recorded (run_not_permitted), as before
-  // G-387. Only a resume with an allowance of 0 acts without a model step.
+  // A NEW prompt with no approved call to carry out first is refused with an
+  // allowance of 0, before anything is recorded (run_not_permitted), as before
+  // G-387. A turn that acts on recorded decisions acts without a model step.
   async function refusedQuietly(r: Rig, session: Session): Promise<void> {
     const rows = (await session.thread().messages()).length;
     const before = r.requests.length;

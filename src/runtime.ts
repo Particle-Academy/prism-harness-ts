@@ -544,6 +544,12 @@ export class AgentRuntime {
    */
   readonly #resumeGates = new Map<string, { person: ReadonlySet<string>; ordinary: ReadonlySet<string> }>();
 
+  /** The turns of this runtime that the code running now is inside of, innermost first. */
+  readonly #inside = new AsyncLocalStorage<EnclosingTurn>();
+
+  /** The same, by the id of each live run. */
+  readonly #enclosing = new Map<string, EnclosingTurn>();
+
   constructor(options: AgentRuntimeOptions) {
     if (options.stepEvents !== undefined && typeof options.stepEvents !== 'boolean') throw new TypeError('stepEvents must be a boolean');
     this.#stepEvents = options.stepEvents === true;
@@ -1112,8 +1118,12 @@ export class AgentRuntime {
     const channel = new StepChannel();
     const tagger = this.#tagger(context, channel, 0);
 
-    return yield* channel.drain(() => this.#holdingTurnLock(session, (live) =>
-      this.#turn(live, prompt, toolNames, context, additionalContent, undefined, { tagger, locked: true, watchPlan: true })));
+    return yield* channel.drain(async () => {
+      await this.#refuseOwnMessage(session, prompt, context);
+
+      return await this.#holdingTurnLock(session, (live) =>
+        this.#turn(live, prompt, toolNames, context, additionalContent, undefined, { tagger, locked: true, watchPlan: true }));
+    });
   }
 
   /**
@@ -1346,6 +1356,79 @@ export class AgentRuntime {
     return shaped;
   }
 
+  /**
+   * Refuse, before anything is stored, a new message that a tool sends to the
+   * session its own run is on while an approved call of that run is running,
+   * or while a call of it still has a stored yes to be carried out: the
+   * message would have to wait for the very run it is sent from.
+   */
+  async #refuseOwnMessage(session: Session, prompt: string, context: RunContext | undefined): Promise<void> {
+    if (prompt === '' || RunTrees.contextKind(context) === 'runner') return;
+    let within = false;
+    for (let turn = this.#inside.getStore(); turn !== undefined; turn = turn.outer) {
+      if (!turn.live || turn.sessionKey !== session.key()) continue;
+      if (turn.approved > 0) throw HarnessError.sessionLocked(session.key(), 0);
+      within = true;
+    }
+    if (within && await this.#approvedCallWaits(session, await this.modeOf(session))) throw HarnessError.sessionLocked(session.key(), 0);
+  }
+
+  /** Whether the paused step has a call a person said yes to that may still start: not started, not answered, not ended by a Stop. */
+  async #approvedCallWaits(session: Session, mode: AgentMode): Promise<boolean> {
+    const work = await this.#unresolved(session, mode);
+    if (work === null || work.repeated) return false;
+    for (const [offset, at] of work.indices.entries()) {
+      const approvalId = work.approvalIds[offset];
+      if (approvalId === undefined || work.decisions.get(approvalId)?.approved !== true) continue;
+      if (work.refusedAlso.has(at) || work.unclear.has(at) || work.unsupplied.has(at) || work.unbound.has(at)) continue;
+      if (!(await session.approvalCancelled(approvalId))) return true;
+    }
+
+    return false;
+  }
+
+  /**
+   * Carry out approved calls beside a new message on what the run that asked
+   * for them had left: a subagent such a call starts spends from the steps of
+   * that run, from its run tree and from its plan's shared budget, held and
+   * settled as a turn without a message does. The turn with the message keeps
+   * its own budget. A cancel of either is one of both: what a call reads as
+   * the running turn is this one, and a cancel through it stops the turn
+   * before the next approved call and before the next model step. What the
+   * asking run has spent stops nothing of the turn.
+   */
+  async #asTheRunThatAsked<T>(session: Session, mode: AgentMode, turn: { runId: string; run: RunContext; fence: RunWriteFence | null; renew: (() => Promise<void>) | null }, paused: ReturnType<typeof pausedRunState>, stored: readonly JsonObject[], ttl: number, work: () => Promise<T>): Promise<T> {
+    const asker = randomUUID();
+    const plans = session.planService();
+    const membership = RunTrees.membershipOf(session, asker, undefined, null, await session.childDepth(), await session.resumedRunTree());
+    let asking = this.#boundedRun(session, new RunContext(RunLedger.start(turn.runId), new RunBudget(mode.maxSteps), null, 0, {}, turn.run.binding));
+    if (asking.depth !== membership.depth) asking = asking.atDepth(membership.depth);
+    asking.ledger.cancelledWith(turn.run.ledger);
+    if (session.agent !== null && paused?.agentSpend != null) {
+      asking.ledger.carryAgentSpend(session.agent, paused.agentSpend.cost_usd, paused.agentSpend.unmetered_runs);
+    }
+    RunTrees.enter(session, asker, membership, asking);
+    try {
+      const { facts } = await this.#allowanceFacts(session, asker, mode, 'none', undefined, paused, stored, false, ttl, true);
+      asking.ledger.recordSteps(facts.used);
+      const startSteps = asking.ledger.steps;
+      const own = RunBudgets.allowance(facts);
+      const held = await RunTrees.holdTree(session, asker, asking, membership, ttl, own.own_left);
+      const planned = plans === null ? { run: held.run, planLeft: null }
+        : await plans.planTurn(session, asker, held.run, undefined, '', Math.min(own.own_left, held.treeLeft ?? Number.POSITIVE_INFINITY));
+      const granted: AllowanceFacts = { ...facts, treeLeft: held.treeLeft, planLeft: planned.planLeft };
+      const { budget } = planned.run;
+      asking = planned.run.withBudget(new RunBudget(startSteps + RunBudgets.allowance(granted).allowance, budget.maxCostUsd, budget.maxSeconds, budget.maxOutputTokensPerCall));
+      RunTrees.allowed(asker, granted, startSteps, asking);
+
+      return await activeTurns.run({ sessionKey: session.key(), ...turn, run: asking, member: asker }, work);
+    } finally {
+      // Neither throws: each reports its own failure.
+      if (plans !== null) await plans.settleRun(session, asker, turn.fence);
+      await RunTrees.finished(session, asker, turn.fence);
+    }
+  }
+
   async #turn(
     session: Session,
     prompt: string,
@@ -1376,6 +1459,7 @@ export class AgentRuntime {
     // Refused before a run exists: a bad attachment is a mistake in the call,
     // and it should not cost a run, events or budget.
     const attachments = admitAttachments(prompt, additionalContent);
+    await this.#refuseOwnMessage(session, prompt, context);
     // A cancelled run never resumes (G-285): refused before it begins, with
     // nothing written and no provider called.
     if (await session.resumesCancelledRun(prompt)) throw HarnessError.runCancelled();
@@ -1703,23 +1787,34 @@ export class AgentRuntime {
       // lower what it offered, never raise it.
       run = run.withBudget(new RunBudget(narrowBase + allowance.allowance, run.budget.maxCostUsd, run.budget.maxSeconds, run.budget.maxOutputTokensPerCall));
       RunTrees.allowed(runId, { ...facts, treeLeft: held.treeLeft, planLeft: planned.planLeft }, startSteps, run);
-      // A NEW prompt resumes no recorded decisions: with no step to take it
-      // is refused before anything is recorded. Only a resume (an empty
-      // prompt) left no step acts on its decisions without a model step.
+      // A call a person said yes to is carried out before the message is taken.
+      const carries = started === null && prompt !== '' && await this.#approvedCallWaits(session, mode);
+      // A NEW prompt that carries no decision out: with no step to take it is
+      // refused before anything is recorded. A turn left no step still acts on
+      // its decisions, without a model step.
       // A runner start that committed is never refused here: its loop's
       // step gate stops it, with its task recorded.
-      if (started === null && prompt !== '' && allowance.acts_without_step) {
+      if (started === null && prompt !== '' && !carries && allowance.acts_without_step) {
         const planIsZero = allowance.plan_left === 0 && allowance.own_left > 0 && allowance.tree_left !== 0;
         throw planIsZero
           ? new HarnessError(PLAN_BUDGET_EXHAUSTED, 'This plan step may not proceed (plan_budget_exhausted): the shared plan budget has nothing left for it.')
           : HarnessError.runNotPermitted('This run may not start: its step budget has nothing left (its own ceiling, its run tree or a cost budget is spent).');
       }
       // A new message supersedes the paused step (below): its approved scope
-      // does not narrow the new turn's tools.
+      // does not narrow the new turn's tools. What is carried out beside the
+      // message is held to that scope, as a resume is.
       const scoped = scope !== null && !(started === null && prompt !== '');
       // The reader this run's own pipeline put in the offer (G-391.4): a
       // session with no agent gets it from its mode's skills, not its tools.
       const ownReader = session.agent === null && this.#reader(null, mode, []) !== null;
+      const inScope = (tools: readonly HarnessTool[]): HarnessTool[] => (scope === null ? [...tools] : tools.filter(tool => scope.names.includes(tool.name)
+        && (mode.tools.includes('*') || mode.tools.includes(tool.name) || planApprovalGate(tool) !== null
+          || (ownReader && tool.name === 'skill_read'))));
+      const gates = scope === null ? null : scope.legacy
+        ? { person: new Set(scope.requested), ordinary: new Set<string>() }
+        : { person: new Set<string>(), ordinary: new Set(scope.requested) };
+      const carryOffer = new ToolOffer();
+      const carried = carries ? carryOffer.settle(inScope(offered), this.#declared(mode), true) : [];
       if (scoped) {
         // A2 (round 18): every tool the resumed step's requests name (approved,
         // denied or unanswered) is gated for this whole run, the resolution
@@ -1729,15 +1824,9 @@ export class AgentRuntime {
         // as the mode gates under a trusted offer, so a person-gated call it
         // parked (in a step whose offer may leave the tool ungated) is
         // resolved and continued under a gate.
-        if (started === null && prompt === '') {
-          this.#resumeGates.set(runId, scope.legacy
-            ? { person: new Set(scope.requested), ordinary: new Set() }
-            : { person: new Set(), ordinary: new Set(scope.requested) });
-        }
+        if (started === null && prompt === '' && gates !== null) this.#resumeGates.set(runId, gates);
         if (scope.legacy) console.warn('Pending approval has no valid stored tool scope; offering the requested tools only.');
-        offered = offered.filter(tool => scope.names.includes(tool.name)
-          && (mode.tools.includes('*') || mode.tools.includes(tool.name) || planApprovalGate(tool) !== null
-            || (ownReader && tool.name === 'skill_read')));
+        offered = inScope(offered);
       }
       // G-391.4: the tools the mode's skills declare are held back from the
       // resolved offer until a skill_read of the skill succeeds in this run.
@@ -1751,11 +1840,14 @@ export class AgentRuntime {
       // outside this scope an approved subagent would run in no tree, at the
       // depth and on the budget of the context the host wired its tool with.
       const turn = run;
-      return await activeTurns.run({ sessionKey: session.key(), runId, run: turn, fence: runFence, renew: renewLease }, async () => {
+      const enclosing: EnclosingTurn = { sessionKey: session.key(), live: true, approved: 0, outer: this.#inside.getStore() };
+      this.#enclosing.set(runId, enclosing);
+      return await this.#inside.run(enclosing, () => activeTurns.run({ sessionKey: session.key(), runId, run: turn, fence: runFence, renew: renewLease, member: runId }, async () => {
         // A RESUME (an empty prompt) acts on the decisions recorded since the
         // run stopped, before any model call, so the results land after the
-        // calls they answer. A new prompt supersedes the step instead
-        // (DECISION B, below). Never in a run tree that was
+        // calls they answer. A new message does the same first where a call a
+        // person said yes to can still start; it then supersedes what is left
+        // of the step (DECISION B, below). Never in a run tree that was
         // cancelled, nor under a context whose time is spent: an approved
         // call does not run after its tree was stopped or its time ran out
         // (the loop then stops the run before any model step), and the
@@ -1771,11 +1863,9 @@ export class AgentRuntime {
         await this.#endCancelledCalls(session, mode, runId);
         const ended = started !== null ? await this.#endApprovals(session, mode, runId, steps) : null;
         // A NEW message supersedes the paused step (DECISION B, G-387 round
-        // 13, as the PHP reference does): each of its open calls is denied,
-        // whatever was decided on it, so nothing from it runs and no later
+        // 13): each of its calls that is still open is denied, and no later
         // decision is accepted for it. The denial is written in the SAME
         // write as the user row (below; G-404), never before it on its own.
-        // Only a resume (an empty prompt) acts on recorded decisions.
         // A thread an older harness wrote may hold an earlier step it left
         // superseded and unanswered: answered once, first (0.11.x shape).
         if (started === null) await this.#answerReplacedSteps(session, mode, runId);
@@ -1784,8 +1874,28 @@ export class AgentRuntime {
         if (started === null && steps !== undefined) await this.#tellUnstored(session, steps, stepping?.locked === true || prompt !== '');
         // Set where an approved call was left waiting because the run was stopped.
         const left = { open: false };
+        // The rows this turn goes on from: what is written behind them, a newer step waiting on a person included, stops it.
+        let history = stored.length;
         const cancelRequested = (): Promise<boolean> => turn.ledger.cancelRequested();
         if (started === null && prompt === '' && !(await cancelRequested()) && !turn.ledger.cancelled && !outOfTime) offered = await this.#resolveApprovals(session, mode, offered, runId, turn, called, startedTools, scope?.legacy === true, left, steps, stepping?.locked === true, toolNames, toolOffer);
+        // Beside a new message: the calls a person said yes to run first, each
+        // once, and the message is stored behind their results. Where the turn
+        // is stopped before one of them starts, its yes stays stored and the
+        // message is not taken: stored behind the call, it would close it.
+        if (carries) {
+          if (await cancelRequested() || turn.ledger.cancelled || outOfTime) left.open = true;
+          else {
+            if (gates !== null) this.#resumeGates.set(runId, gates);
+            const carry = (): Promise<HarnessTool[]> => this.#resolveApprovals(session, mode, carried, runId, turn, called, startedTools, false, left, steps, stepping?.locked === true, toolNames, carryOffer);
+            // A turn that serves the plan's step itself already holds that plan's budget.
+            const borrows = !linked && (contextKind === 'none' || contextKind === 'metadata') && planned.planLeft === null;
+            try {
+              await (borrows ? this.#asTheRunThatAsked(session, mode, { runId, run: turn, fence: runFence, renew: renewLease }, tail, stored, holdTtl, carry) : carry());
+            } finally {
+              this.#resumeGates.delete(runId);
+            }
+          }
+        }
 
         if (prompt !== '' && !left.open) {
           // With attachments, the shape prism-ts's UserMessage.toObject() writes:
@@ -1803,7 +1913,9 @@ export class AgentRuntime {
           // is running has its started row, so the denial leaves it out, and
           // a new message from inside a running tool never stalls on its own
           // run's lock.
-          await recordingInRun(runId, () => thread.record([...(ended?.rows ?? []), message], runId, started === null ? { supersede: true } : {}));
+          const written = await recordingInRun(runId, () => thread.record([...(ended?.rows ?? []), message], runId, started === null ? { supersede: true } : {}));
+          // A step recorded while the approved calls ran is behind this turn now: the message closed what was open of it.
+          if (carries) history = indexAt(await thread.readerRows(), written.at(-1)!.position);
           // Recorded the moment its row is (round 11), before any event: a
           // listener that throws or re-enters never sees a recorded task as
           // unrecorded, and a start whose task row exists is never undone.
@@ -1824,8 +1936,8 @@ export class AgentRuntime {
           }
         }
 
-        return this.#loop(session, mode, turn, runId, provider, model, offered, called, startedTools, systemPrompt, schema, steps, stored.length, toolOffer);
-      });
+        return this.#loop(session, mode, turn, runId, provider, model, offered, called, startedTools, systemPrompt, schema, steps, history, toolOffer);
+      }));
     } catch (error) {
       // THE MODEL'S OWN WORDS DO NOT BELONG IN A RUN ROW OR AN EVENT. A schema
       // violation names the values that missed, so its message carries pieces
@@ -1941,6 +2053,10 @@ export class AgentRuntime {
     } finally {
       unwatchCancel();
       this.#resumeGates.delete(runId);
+      // A message sent later by something this turn started is no longer its own.
+      const enclosing = this.#enclosing.get(runId);
+      if (enclosing !== undefined) enclosing.live = false;
+      this.#enclosing.delete(runId);
       // While the lease is still held (G-472 W2b F2): the sequence is the
       // run's own state, written only while the run still holds its lease.
       if (steps !== undefined) await rememberSeq(session, runId, steps);
@@ -2938,7 +3054,14 @@ export class AgentRuntime {
             this.#toolDecision('tool_approved', live, runId, input, declared, 'person');
             called.push(call.name);
             run.ledger.recordCall();
-            const invoked = await this.#runApproved(go, input, child, toolOffer);
+            const enclosing = this.#enclosing.get(runId);
+            if (enclosing !== undefined) enclosing.approved += 1;
+            let invoked: Invoked;
+            try {
+              invoked = await this.#runApproved(go, input, child, toolOffer);
+            } finally {
+              if (enclosing !== undefined) enclosing.approved -= 1;
+            }
             answer(invoked.entry, invoked.outcome);
             if (invoked.revoked !== undefined) revoked = invoked.revoked;
           } else {
@@ -3829,20 +3952,25 @@ function assertDecisions(decisions: unknown): ApprovalDecision[] {
 }
 
 /** The turn whose tools are running, for the code those tools call. */
-const activeTurns = new AsyncLocalStorage<{ sessionKey: string; runId: string; run: RunContext; fence: RunWriteFence | null; renew: (() => Promise<void>) | null }>();
+const activeTurns = new AsyncLocalStorage<{ sessionKey: string; runId: string; run: RunContext; fence: RunWriteFence | null; renew: (() => Promise<void>) | null; member: string }>();
+
+/** A turn whose tools are running, and the turn it was started from. `approved`: how many approved calls it runs now. */
+interface EnclosingTurn { readonly sessionKey: string; live: boolean; approved: number; readonly outer: EnclosingTurn | undefined }
 
 /**
  * The run id and run context of the turn running on this session whose tool
  * is executing now, or null outside one. A subagent the turn delegates to
  * spends from this context's ledger, so from whatever the turn spends from:
- * the run tree and, for a plan step, the plan's shared budget.
+ * the run tree and, for a plan step, the plan's shared budget. `member` is the
+ * run whose place in the run tree a child takes: this run, or the run that
+ * asked for an approved call carried out beside a new message.
  *
  * @internal Read by SubagentRunner.
  */
-export function activeTurn(sessionKey: string): { runId: string; run: RunContext; fence: RunWriteFence | null; renew: (() => Promise<void>) | null } | null {
+export function activeTurn(sessionKey: string): { runId: string; run: RunContext; fence: RunWriteFence | null; renew: (() => Promise<void>) | null; member: string } | null {
   const turn = activeTurns.getStore();
 
-  return turn === undefined || turn.sessionKey !== sessionKey ? null : { runId: turn.runId, run: turn.run, fence: turn.fence, renew: turn.renew };
+  return turn === undefined || turn.sessionKey !== sessionKey ? null : { runId: turn.runId, run: turn.run, fence: turn.fence, renew: turn.renew, member: turn.member };
 }
 
 /**

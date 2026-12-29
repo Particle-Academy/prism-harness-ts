@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   AgentRuntime,
@@ -28,6 +29,9 @@ afterEach(() => { expect(network).not.toHaveBeenCalled(); vi.unstubAllGlobals();
 
 const REPLACED = 'Tool call was not run because a later step replaced it';
 const INTERRUPTED = 'Tool call was interrupted, it may have run';
+
+/** Runs what it is given outside every turn, as another request or another worker does. */
+const outside = AsyncLocalStorage.snapshot();
 
 /** A memory store whose writes can be made to fail, by the last message they carry. */
 class Store extends MemorySessionStore {
@@ -186,8 +190,8 @@ function outcomes(rows: JsonObject[], n: number, tool: string): string[] {
 type Action = 'user' | 'text' | 'user_text' | 'nested_text' | 'nested_park';
 const ACTIONS: Action[] = ['user', 'text', 'user_text', 'nested_text', 'nested_park'];
 
-/** What the tool does while it runs. */
-function act(r: Rig, action: Action): () => Promise<void> {
+/** What happens while the tool runs. A message is sent by the tool itself, or, where its call is an approved one, from `outside`. */
+function act(r: Rig, action: Action, from: typeof outside = (send, ...args) => send(...args)): () => Promise<void> {
   return async () => {
     const thread = r.session().thread();
     if (action === 'user') r.seen.push(await thread.record([{ type: 'user', content: 'Host row.' }]).then(() => 'recorded', code));
@@ -195,11 +199,11 @@ function act(r: Rig, action: Action): () => Promise<void> {
     if (action === 'user_text') r.seen.push(await thread.record([{ type: 'user', content: 'Host row.' }, { type: 'assistant', content: 'Host answer.', tool_calls: [], tool_approval_requests: [] }]).then(() => 'recorded', code));
     if (action === 'nested_text') {
       r.queue.unshift({ text: 'Inner answer.', finishReason: 'stop' });
-      r.seen.push(await r.runtime.send(r.session(), 'Inner.').then((response) => response.finishReason, code));
+      r.seen.push(await from(() => r.runtime.send(r.session(), 'Inner.')).then((response) => response.finishReason, code));
     }
     if (action === 'nested_park') {
       r.queue.unshift(r.calls([['echo', { n: 9 }, 'c9']]));
-      r.seen.push(await r.runtime.send(r.session(), 'Inner.').then((response) => response.finishReason, code));
+      r.seen.push(await from(() => r.runtime.send(r.session(), 'Inner.')).then((response) => response.finishReason, code));
     }
   };
 }
@@ -211,7 +215,7 @@ describe('item 1: each result is placed directly after its own step', () => {
       r.queue.push(r.calls([['echo', { n: 1 }, 'c1']]));
       const parked = await r.runtime.send(r.session(), 'Go');
       await recordApproval(r.session(), parked.pendingApprovals[0]!.id, true);
-      r.during.echo = act(r, action);
+      r.during.echo = act(r, action, outside);
       r.queue.push({ text: 'Resumed.', finishReason: 'stop' });
       const resumed = await r.runtime.send(r.session(), '').then((response) => response.finishReason, code);
       expect(resumed).toBe(action === 'nested_park' ? 'parked_elsewhere' : 'stop');

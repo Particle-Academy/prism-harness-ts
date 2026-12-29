@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   AgentRuntime,
@@ -40,6 +41,9 @@ const REPLACED = 'Tool call was not run because a later step replaced it';
 const INTERRUPTED = 'Tool call was interrupted, it may have run';
 const NO_RESPONSE = 'No approval response provided';
 const DENIED = 'User denied tool execution';
+
+/** Runs what it is given outside every turn, as another request or another worker does. */
+const outside = AsyncLocalStorage.snapshot();
 
 /** A memory store whose writes of a thread payload can be made to fail, by the last message they carry; it counts whole-thread reads. */
 class Store extends MemorySessionStore {
@@ -378,14 +382,14 @@ describe('item 3: ungated calls and the interrupted replay', () => {
     expect(everyCallAnswered(r.requests.at(-1)!)).toEqual([]);
   });
 
-  it('N1: a tool\'s own nested send parks a NEW gated step mid-run: every provider request stays valid, the inner step stays pending and is never replaced by the outer turn, and approving it runs it once', async () => {
+  it('N1: a message sent from outside while an approved call runs parks a NEW gated step mid-run: every provider request stays valid, the inner step stays pending and is never replaced by the outer turn, and approving it runs it once', async () => {
     const r = new Rig();
     const [a1] = await r.parked();
     await recordApproval(r.session(), a1!, true);
     let inner: string[] = [];
     r.duringEcho = async () => {
       r.calls([['echo', { n: 9 }, 'c9']]);
-      const response = await r.runtime.send(r.session(), 'Inner.');
+      const response = await outside(() => r.runtime.send(r.session(), 'Inner.'));
       r.during.push(response.finishReason);
       inner = response.pendingApprovals.map((pending) => pending.id);
     };

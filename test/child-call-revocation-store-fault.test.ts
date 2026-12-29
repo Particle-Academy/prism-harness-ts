@@ -108,8 +108,8 @@ describe('G-500: the calls behind a revoked one never run, even when the answers
       await w.runtime.send(w.child(), '').catch(() => undefined);
 
       expect(w.state.handlers).toEqual({lookup: 0, other: 0, extra: 0});
-      // An empty resume answers C and D as not run, naming why; a new message
-      // supersedes the paused step (DECISION B) and denies them as replaced.
+      // Either turn asks the policy again first. An empty resume answers C and
+      // D as not run, naming why.
       if (prompt === '') {
         const rows = JSON.stringify((await w.child().thread().messages()).map(entry => entry.message));
         expect(rows).toContain('Not run: an earlier call in this step was refused by the tool authorization policy, and the subagent run ended.');

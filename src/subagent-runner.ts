@@ -170,7 +170,7 @@ export class SubagentRunner {
     // the child only once the start commits.
     const turn = activeTurn(parent.key());
     const childContext = RunStarts.starting(
-      RunTrees.startingChild(context.forChild(subagent, parentRunId, binding), turn?.runId ?? null, parent.key()),
+      RunTrees.startingChild(context.forChild(subagent, parentRunId, binding), turn?.member ?? null, parent.key()),
       subagent.mode,
       host,
       // The calling turn's own lease: the start's writes are that run's.

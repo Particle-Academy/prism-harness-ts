@@ -137,9 +137,11 @@ export class RunLedger {
 
   readonly #agentUnmetered = new Map<string, number>();
 
-  #cancelled = false;
+  /** Whether the tree was cancelled, and what for: one for each ledger, or one for two of them (cancelledWith()). */
+  #cancel: { on: boolean; reason: string | null } = { on: false, reason: null };
 
-  #cancelReason: string | null = null;
+  /** The ledger whose cancel is this one's too, and whose watched flags are read with this one's. */
+  #joined: RunLedger | null = null;
 
   /**
    * The reason a ledger stopped by a person's cancel carries (G-285), so a
@@ -277,16 +279,27 @@ export class RunLedger {
    * in-flight call is allowed to finish and the NEXT step is refused.
    */
   cancel(reason = 'cancelled'): void {
-    this.#cancelled = true;
-    this.#cancelReason = reason;
+    this.#cancel.on = true;
+    this.#cancel.reason = reason;
   }
 
   get cancelled(): boolean {
-    return this.#cancelled;
+    return this.#cancel.on;
   }
 
   get cancelReason(): string | null {
-    return this.#cancelReason;
+    return this.#cancel.reason;
+  }
+
+  /**
+   * From here a cancel of either ledger is one of both, and this one reads
+   * the flags `other` watches too. What each has spent stays its own.
+   *
+   * @internal Called by the runtime.
+   */
+  cancelledWith(other: RunLedger): void {
+    this.#cancel = other.#cancel;
+    this.#joined = other;
   }
 
   /**
@@ -315,17 +328,17 @@ export class RunLedger {
    * every boundary that reads `exhaustion()` or `cancelled` polls this first.
    */
   async cancelRequested(): Promise<boolean> {
-    if (this.#cancelled) return this.#cancelReason === RunLedger.CANCELLED;
+    if (this.#cancel.on) return this.#cancel.reason === RunLedger.CANCELLED;
     for (const probe of [...this.#cancelProbes.values()]) {
       if (await probe()) {
         // Sticky: set by whichever check saw it first, for the whole tree.
-        if (!this.#cancelled) this.cancel(RunLedger.CANCELLED);
+        if (!this.#cancel.on) this.cancel(RunLedger.CANCELLED);
 
-        return this.#cancelReason === RunLedger.CANCELLED;
+        return this.#cancel.reason === RunLedger.CANCELLED;
       }
     }
 
-    return false;
+    return this.#joined === null ? false : await this.#joined.cancelRequested();
   }
 
   /** How many tool calls were started in this tree, approved ones too. @internal */
@@ -350,7 +363,7 @@ export class RunLedger {
 
   /** Whether the tree was cancelled or its time is over: no approved call starts from then on. @internal */
   stopped(budget: RunBudget): boolean {
-    return this.#cancelled || (budget.maxSeconds !== null && this.elapsedSeconds() >= budget.maxSeconds);
+    return this.#cancel.on || (budget.maxSeconds !== null && this.elapsedSeconds() >= budget.maxSeconds);
   }
 
   /**
@@ -362,8 +375,8 @@ export class RunLedger {
    * collapse this ecosystem keeps finding. See prism-parity decision 0020.
    */
   exhaustion(budget: RunBudget): string | null {
-    if (this.#cancelled) {
-      return this.#cancelReason ?? 'cancelled';
+    if (this.#cancel.on) {
+      return this.#cancel.reason ?? 'cancelled';
     }
 
     if (this.#steps >= budget.maxSteps) {
@@ -398,7 +411,7 @@ export class RunLedger {
    * so a cancel reason never reaches a model or a provider.
    */
   stopCode(budget: RunBudget): RunStop | null {
-    if (this.#cancelled) return 'cancelled';
+    if (this.#cancel.on) return 'cancelled';
     if (this.#steps >= budget.maxSteps) return 'steps';
     if (budget.maxCostUsd !== null && this.#unmeteredRuns > 0) return 'cost_unenforceable';
     if (budget.maxCostUsd !== null && this.#costUsd >= budget.maxCostUsd) return 'cost';

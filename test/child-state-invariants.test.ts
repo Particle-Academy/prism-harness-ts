@@ -923,7 +923,7 @@ describe('G-387 round 14: the matrix, extended with a concurrent supersede (G-40
       let decisionDone = false;
       r.duringEcho = async () => {
         got.host_record = await r.child().thread().record([row]).then(() => 'recorded', code);
-        message = acting.run('message', () => turn(r, r.child(), 'More work.'));
+        message = outside(() => acting.run('message', () => turn(r, r.child(), 'More work.')));
         void message.then(() => { messageDone = true; for (const wake of wakers.splice(0)) wake(); });
         await until(() => queued.has('message') || messageDone);
         got.new_message = queued.has('message') ? 'waited+' : '';
@@ -956,6 +956,9 @@ describe('G-387 round 14: the matrix, extended with a concurrent supersede (G-40
 /** Who is acting, for the lock signals of the round-14 matrix rows. */
 const acting = new AsyncLocalStorage<string>();
 
+/** Runs what it is given outside every turn, as another request or another worker does. */
+const outside = AsyncLocalStorage.snapshot();
+
 /*
  * Round 15 (BRIEF-R15): the same concurrent action, with every superseding
  * write the brief names, each written WHILE the approved child call runs:
@@ -972,9 +975,9 @@ const acting = new AsyncLocalStorage<string>();
  *   no_session         a user row through a bare Thread on the child's
  *                      store and key: a thread with no session (PHP #2, Z3)
  *   own_session_send   the tool awaits a new message on its own session: refused
- *                      run_not_permitted by the run TREE (the resumed turn
- *                      holds it), never by a lock; the root case is
- *                      review-r15's own-session test
+ *                      at once with session_locked, because its approved call
+ *                      is running; the root case is review-r15's own-session
+ *                      test
  * Measured after, COUNTED: the parked call's outcomes (exactly one, its real
  * result), how often it ran, the host write's answer, and every reader.
  */
@@ -994,7 +997,7 @@ export const EXPECTED_R15: Record<string, Record<string, string>> = {
   forged_ended: { write: 'recorded', outcomes: 'ok', echoed: '1', superseded: 'no', ended: 'no', decided: 'approved', pending: '' },
   junk_copy: { write: 'recorded', outcomes: 'ok', echoed: '1', superseded: 'no', ended: 'no', decided: 'approved', pending: '' },
   no_session: { write: 'recorded', outcomes: 'ok', echoed: '1', superseded: 'no', ended: 'no', decided: 'approved', pending: '' },
-  own_session_send: { write: 'run_not_permitted', outcomes: 'ok', echoed: '1', superseded: 'no', ended: 'no', decided: 'approved', pending: '' },
+  own_session_send: { write: 'session_locked', outcomes: 'ok', echoed: '1', superseded: 'no', ended: 'no', decided: 'approved', pending: '' },
 };
 
 describe('G-387 round 15: the matrix, every superseding write while an approved call runs (the started row)', () => {
@@ -1152,8 +1155,9 @@ describe('G-387 round 16: the matrix, raw denials, forged run ids, forged bindin
  *   user             a host user row
  *   text             a host assistant text row
  *   user_text        a user row and an assistant text row
- *   nested_text      the tool's own send on its session, answered with text
- *   nested_park      the tool's own send, which parks a NEW gated step
+ *   nested_text      a message on the session, answered with text: the tool's
+ *                    own, or, while an approved call runs, one from outside
+ *   nested_park      the same, and the model's answer parks a NEW gated step
  *   forged_run_park  a gated step the tool records under the OUTER run's own
  *                    id: the nested-park stop never trusts a run id
  * Measured: the call ran once with ONE outcome, its real result; EVERY
@@ -1193,6 +1197,7 @@ describe('G-387 round 17: the matrix, every concurrent action while a call runs,
       await session.usingMode('r17');
       const tool = mode === 'approved' ? 'echo' : 'slow';
       const got: Record<string, string> = {};
+      const send = async () => await r.runtime.send(r.session('r17'), 'Inner.');
       r.whileRunning = async () => {
         const thread = r.session('r17').thread();
         const step = { type: 'assistant', content: '', tool_calls: [{ id: 'inner', name: 'echo', arguments: { n: 9 } }], additional_content: {}, tool_approval_requests: [{ approval_id: 'apr_inner', tool_call_id: 'inner', arguments_format: 1 }] };
@@ -1201,11 +1206,11 @@ describe('G-387 round 17: the matrix, every concurrent action while a call runs,
         if (action === 'user_text') got.write = await thread.record([{ type: 'user', content: 'Host row.' }, { type: 'assistant', content: 'Host answer.', tool_calls: [], tool_approval_requests: [] }]).then(() => 'recorded', code);
         if (action === 'nested_text') {
           r.queue.unshift({ text: 'Inner answer.', finishReason: 'stop' });
-          got.write = await r.runtime.send(r.session('r17'), 'Inner.').then(() => 'recorded', code);
+          got.write = await (mode === 'approved' ? outside(send) : send()).then(() => 'recorded', code);
         }
         if (action === 'nested_park') {
           r.queue.unshift({ text: '', finishReason: 'tool_calls', toolCalls: [{ id: 'inner', name: 'echo', arguments: { n: 9 } }] });
-          got.write = await r.runtime.send(r.session('r17'), 'Inner.').then((response) => (response.finishReason === 'awaiting_approval' ? 'recorded' : response.finishReason), code);
+          got.write = await (mode === 'approved' ? outside(send) : send()).then((response) => (response.finishReason === 'awaiting_approval' ? 'recorded' : response.finishReason), code);
         }
         if (action === 'forged_run_park') {
           const outer = (await thread.messages()).filter((entry) => entry.message.type === 'assistant').at(-1)!.runId;

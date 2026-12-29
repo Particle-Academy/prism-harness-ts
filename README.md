@@ -389,14 +389,20 @@ calls, or an assistant or user row recorded outside its run, a new message
 included) gives each call still waiting ONE result, "Tool call was not run because a
 later step replaced it", and nothing from it runs. A call a person denied keeps
 the person's reason as that result. For a step your application recorded nothing
-is stored. To act on recorded decisions, resume
-with an empty prompt before sending a new message. A new message denies even an
-approved call that has not run yet, and does so even if its own turn then fails;
-its denial and its message are one write. Before a resume runs an approved
+is stored. An empty prompt acts on the recorded decisions. So does a new message
+when a call a person approved is still waiting: the approved calls are carried
+out first, then the message is stored behind their results, and a call that is
+still open is closed in the same write as the message. If the turn is stopped
+before an approved call starts, the approval stays, and the message is not
+stored: send it again. Before a turn runs an approved
 call, it records a `started` row for that call (`harness_started`), so a call
-that is running is never denied: a new message, a host `thread().record()` of
-any row, or a tool writing to its own session while the call runs is accepted
-at once (no lock, no wait), and the call keeps its one real result. Every
+that is running is never denied: a new message from another request, a host
+`thread().record()` of any row, or a row a tool records on its own session while
+the call runs is accepted, and the call keeps its one real result. A new message
+that a tool sends to the session its own run is on is refused at once with
+`session_locked`, and nothing of it is stored, while an approved call of that
+run is running or another call on the session has an approval that was not
+carried out yet. Every
 result row the harness writes names the step it answers
 (`harness_answers_step: {position}`), and pairs to that step wherever it lands.
 A started call whose result never lands (the process died, the write failed)
@@ -989,7 +995,8 @@ included, is refused with a `HarnessError` coded `run_live` ("This run may not
 resume (run_live): another run on its session is still live."), and nothing is
 written: `streamDecision()` records no decision first. This is the TypeScript
 port's name for the refusal of a concurrent resume. Resume again once
-that run has ended. A new message during a live run is not refused. Writes you
+that run has ended. A new message during a live run is not refused, except one
+that a tool sends to its own session around an approved call (see above). Writes you
 make yourself through `thread().record()` are never refused. The lease is
 timed by the runtime's `clock` option (whole Unix seconds; the system clock by
 default). Renewing the lease writes only the lease record, and the run's own
@@ -1591,7 +1598,10 @@ new prompt, such as the one `advance()` runs, fails with
 The plan's own turns are the turn `advance()` runs for the step it claimed and
 the resume of an approval that step asked for. Any other turn on the session,
 such as the person chatting while a step waits on their approval, spends
-nothing from the plan's budget and is never refused for it. A decision on an
+nothing from the plan's budget and is never refused for it. What a subagent uses
+that an approved call starts is taken from the run that asked for the approval,
+also when the call is carried out beside a new message; the turn with the message
+keeps its own budget. A decision on an
 approval the step asked for (`recordApproval()`, `recordDecisions()`,
 `runtime.decide()` or `streamDecision()`) is accepted even when the shared
 budget's steps are spent: the resume runs the approved call and takes no model
