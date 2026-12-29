@@ -148,7 +148,19 @@ async function record(row: PairingCase): Promise<unknown> {
   if (inWindow) {
     durable.decide = async (ids) => { await recordDecisions(session, ids.map((approvalId) => ({ approvalId, approved: row.supersede === 'approved_in_window' }))); };
   }
-  const parked = await runtime.send(session, 'go');
+  let refused: string | null = null;
+  const parked = await runtime.send(session, 'go').catch((error: unknown) => {
+    if (!(error instanceof HarnessError && error.code === 'duplicate_tool_call_id')) throw error;
+    refused = error.code;
+    return null;
+  });
+  // A reply that gives two calls one id: nothing of it is stored, and the next message is answered.
+  if (parked === null) {
+    const steps = (await session.thread().messages()).filter(({ message }) => message.type === 'assistant' && Array.isArray(message.tool_calls) && message.tool_calls.length > 0);
+    const asked = steps.flatMap(({ message }) => (message.tool_approval_requests ?? []) as JsonObject[]);
+    const next = await runtime.send(session, 'next');
+    return { refused, approvals: asked.length, free, ran: [...ran].sort((a, b) => a - b), decided: asked.map(() => null), stored_steps: steps.length, next_send: next.text };
+  }
   // In the window the approvals are decided before the turn returns: the
   // decided ones are read from the stored step, in issue order.
   // 0.9.0 (G-493): a host records the step through the session's thread,

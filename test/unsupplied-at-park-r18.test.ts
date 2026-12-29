@@ -146,14 +146,15 @@ describe('G-493: a call whose tool no source supplied when its step parked never
     expect(await outcomes(r.session(), 'l1')).toEqual([NOT_OFFERED]);
   });
 
-  for (const [then, stored] of [['(i) a resume', 'is answered once as not offered'], ['(ii) a new message', 'has nothing stored, as the application recorded its step']] as const) {
+  for (const [then, stored] of [['(i) a resume', 'is answered once as not offered'], ['(ii) a new message', 'is answered once as not offered']] as const) {
     it(`case B, ${then}: an approved call whose tool was registered only after its step parked ${stored}, and never runs`, async () => {
       const r = rig();
       await unsuppliedPark(r, (step) => r.session().thread().record([step]));
       const outcome = await r.runtime.send(r.session(), then === '(i) a resume' ? '' : 'Something else.').then((response) => response.finishReason, (error: { code?: string }) => String(error.code));
 
       expect(outcome).toBe('stop');
-      expect(await outcomes(r.session(), 'h1')).toEqual(then === '(i) a resume' ? [NOT_OFFERED] : []);
+      expect(await outcomes(r.session(), 'h1')).toEqual([NOT_OFFERED]);
+      expect(JSON.stringify(r.requests.at(-1)!.messages)).toContain(NOT_OFFERED);
       expect(r.ran).toEqual([]);
       everyCallAnswered(r.requests);
     });

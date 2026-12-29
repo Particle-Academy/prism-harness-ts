@@ -844,16 +844,6 @@ async function rows(session: Session): Promise<JsonObject[]> {
 }
 
 /**
- * Every stored result entry after the first step, as [token, result], each
- * attributed BY SEGMENT OWNERSHIP (round 13b), independently of the code
- * under test: a result belongs to a call of the step whose segment it sits
- * in (after that step's assistant row, before the next assistant row with
- * tool calls), matched by exact arguments, then id and tool, then id, among
- * the calls with no result yet (an exact copy of one already read is the
- * same result). A result that matches no call is nobody's
- * outcome; so is one for the inserted row's own call (token 900).
- */
-/**
  * A yes for a call that has its outcome: refused with `label`, except where the
  * thread already holds that very yes and no no to it. Either way it stores
  * nothing and runs nothing.
@@ -869,6 +859,16 @@ async function closedDecision(r: Rig, id: string, label: string): Promise<void> 
   check(JSON.stringify(r.ran) === JSON.stringify(ran), 'A: a decision on a closed call runs nothing', { id });
 }
 
+/**
+ * Every stored result entry after the first step, as [token, result], each
+ * attributed BY SEGMENT OWNERSHIP (round 13b), independently of the code
+ * under test: a result belongs to a call of the step whose segment it sits
+ * in (after that step's assistant row, before the next assistant row with
+ * tool calls), matched by exact arguments, then id and tool, then id, among
+ * the calls with no result yet (an exact copy of one already read is the
+ * same result). A result that matches no call is nobody's
+ * outcome; so is one for the inserted row's own call (token 900).
+ */
 async function outcomes(session: Session): Promise<[number, string][]> {
   const out: [number, string][] = [];
   let calls: JsonObject[] = [];

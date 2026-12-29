@@ -5,12 +5,14 @@ import {
   ANSWERS_STEP_KEY,
   ARGUMENTS_AS_SENT,
   INTERRUPTED_RESULT,
+  NOT_OFFERED_RESULT,
   REPEATED_CALL_ID_RESULT,
   REPLACED_STEP_KEY,
   STARTED_KEY,
   SUPERSEDED_RESULT,
   UNBOUND_APPROVAL_RESULT,
   UNSUPPLIED_AT_PARK_KEY,
+  unsuppliedAtPark,
   ambiguousCalls,
   answeringStep,
   assistantRow,
@@ -1775,7 +1777,10 @@ export function answersWhenReplaced(messages: readonly StoredRow[], position: nu
   const step = stepAt(messages, index);
   if (step === undefined) return undefined;
   // Of a step the application or an older version recorded, nothing shows whether a call ran already (`withheldCalls`).
-  if (messages[index]!.harness !== true) return new Map(list(step.tool_calls).map((_call, at) => [at, null]));
+  if (messages[index]!.harness !== true) {
+    const never = approvedNotSupplied(messages, index, step);
+    return new Map(list(step.tool_calls).map((_call, at) => [at, never.has(at) ? NOT_OFFERED_RESULT : null]));
+  }
   const answers = new Map<number, string | null>([...refusedCalls(messages, index)].map(([at, { read }]) => [at, read]));
   // A version without the stamp stored no start for a call that needed nobody: whether it ran is not known.
   if (!Object.hasOwn(messages[index]!.message, UNSUPPLIED_AT_PARK_KEY)) {
@@ -1785,6 +1790,24 @@ export function answersWhenReplaced(messages: readonly StoredRow[], position: nu
   }
   for (const at of [...startedCalls(messages, index), ...unstoredTexts(messages, index, step).keys()]) answers.set(at, null);
   return answers;
+}
+
+/**
+ * The calls of the step at `index` a person approved whose tool no source
+ * supplied when the step was stored, by their place: such a call never starts,
+ * as a resume says of it. None that a person refused, or that has a start.
+ */
+function approvedNotSupplied(messages: readonly StoredRow[], index: number, step: JsonObject): Set<number> {
+  const unsupplied = unsuppliedAtPark(messages[index]!.message);
+  const calls = list(step.tool_calls);
+  const refused = refusedCalls(messages, index);
+  const started = startedCalls(messages, index);
+  const yeses = new Set(answersAfter(withOwnYeses(messages), index).flatMap(({ answer }) => (answer.approved ? [answer.approval_id] : [])));
+  return new Set(list(step.tool_approval_requests).flatMap((request) => {
+    const approvalId = text(request.approval_id);
+    if (!yeses.has(approvalId)) return [];
+    return callsMeant(calls, text(request.tool_call_id)).filter((at) => !refused.has(at) && !started.has(at) && unsupplied(text(calls[at]!.id), approvalId));
+  }));
 }
 
 /** Every approval id a stored row asks under, with the index of the first such row, in whatever step and whether or not the model is still sent that step. @internal */
