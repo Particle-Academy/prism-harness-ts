@@ -68,7 +68,7 @@ async function decisions(session: Session): Promise<JsonObject[]> {
 }
 
 describe('one answer per approval', () => {
-  it('records only one of two decisions racing for the same id, and refuses the other', async () => {
+  it('of a denial and an approval racing for the same id the denial stands, in either order, and nothing runs', async () => {
     const { session, agent, ran } = await rig();
     const id = (await agent.send(session, 'go')).pendingApprovals[0]!.id;
 
@@ -77,16 +77,14 @@ describe('one answer per approval', () => {
       recordApproval(session, id, true),
     ]);
 
-    expect(settled.filter((outcome) => outcome.status === 'fulfilled')).toHaveLength(1);
-    const refused = settled.find((outcome) => outcome.status === 'rejected') as PromiseRejectedResult;
-    expect((refused.reason as HarnessError).code).toBe('approval_not_pending');
-
-    const recorded = await decisions(session);
-    expect(recorded).toHaveLength(1);
+    const [denied, approved] = settled;
+    expect(denied!.status).toBe('fulfilled');
+    // The denial first: the approval is refused. The approval first: the denial revokes it, and both are stored.
+    if (approved!.status === 'rejected') expect((approved!.reason as HarnessError).code).toBe('approval_not_pending');
+    expect((await decisions(session)).map((entry) => entry.approved)).toEqual(approved!.status === 'rejected' ? [false] : [true, false]);
 
     await agent.send(session, '');
-    // Whichever answer was recorded is the one that acted.
-    expect(ran()).toBe(recorded[0]!.approved === true ? 1 : 0);
+    expect(ran()).toBe(0);
   });
 
   it('acts on the FIRST of two stored decisions: a denial followed by an approval never runs the call', async () => {
