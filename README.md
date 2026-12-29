@@ -999,7 +999,9 @@ resume (run_live): another run on its session is still live."), and nothing is
 written: `streamDecision()` records no decision first. This is the TypeScript
 port's name for the refusal of a concurrent resume. Resume again once
 that run has ended. A new message during a live run is not refused, except one
-that a tool sends to its own session around an approved call (see above). Writes you
+that a tool sends to its own session around an approved call (see above), and
+except while a call a person approved is running: then it is refused with
+`run_live` and nothing is stored. Send it again once that call has ended. Writes you
 make yourself through `thread().record()` are never refused. The lease is
 timed by the runtime's `clock` option (whole Unix seconds; the system clock by
 default). Renewing the lease writes only the lease record, and the run's own

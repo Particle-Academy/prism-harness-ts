@@ -1613,7 +1613,9 @@ export class AgentRuntime {
       // A runner start's child lease is nested under the lease of the run
       // that started it (and so on to the root).
       const parentFence = start?.fence ?? null;
-      const taken = await session.takeRunLease(runId, holdTtl, clock(), prompt === '' && started === null, clock, parentFence);
+      const taken = await session.takeRunLease(runId, holdTtl, clock(), prompt === '' && started === null, clock, parentFence,
+        // A subagent's session is refused by its run tree first.
+        prompt !== '' && started === null && !session.scope.includes('::sub::'));
       lease = taken;
       const ownFence: RunWriteFence = { session, token: taken, runId, clock, parent: parentFence };
       runFence = ownFence;
@@ -1951,8 +1953,10 @@ export class AgentRuntime {
           // never waits on the session lock (round 15): a call a resolution
           // is running has its started row, so the denial leaves it out, and
           // a new message from inside a running tool never stalls on its own
-          // run's lock.
-          const written = await recordingInRun(runId, () => thread.record([...(ended?.rows ?? []), message], runId, started === null ? { supersede: true } : {}));
+          // run's lock. While another live run is running a call a person
+          // approved, the message is refused and nothing of it is stored.
+          const written = await recordingInRun(runId, () => thread.record([...(ended?.rows ?? []), message], runId, started === null
+            ? { supersede: true, guard: async (_rows, messages) => await session.refuseBesideApprovedCall(messages(), runId, this.#clock()) } : {}));
           // A step recorded while the approved calls ran is behind this turn now: the message closed what was open of it.
           if (carries) history = indexAt(await thread.readerRows(), written.at(-1)!.position);
           // Recorded the moment its row is (round 11), before any event: a

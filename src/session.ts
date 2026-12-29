@@ -11,7 +11,7 @@ import type { StoreTaskSourceOptions } from './store-task-source.js';
 import { HarnessError } from './errors.js';
 import { Thread, forgetThreadSnapshot, takeParkedIn } from './thread.js';
 import { endedByStart, isStartedRow, pausedApprovalIds, pausedStepIndex, pendingApprovalIds, revocableApprovalIds, standingDecisions, stepRequests, storedBinding, supersededApprovals, unresolvedApprovalIds } from './thread-rows.js';
-import { CANCELLED_RESULT, endedUnstarted, lateNo, storedRows } from './stored-outcomes.js';
+import { CANCELLED_RESULT, approvedCallRunning, endedUnstarted, lateNo, storedRows } from './stored-outcomes.js';
 import type { ThreadMessage } from './thread.js';
 import type { HarnessEvent } from './events.js';
 import { RunTrees } from './run-trees.js';
@@ -2050,11 +2050,12 @@ export class Session {
    *
    * While any other run's entry is unexpired the lease is LIVE: a new message
    * joins it (the same token, its own entry), and a resume (`resume`) is
-   * refused with run_live, writing nothing. Once every entry has lapsed (or
+   * refused with run_live, writing nothing. So is a new message (`message`)
+   * while the live run is running a call a person approved. Once every entry has lapsed (or
    * after a reaper's bump) the next run takes a NEW token, so every run still
    * holding the old one finds its writes refused.
    */
-  async takeRunLease(runId: string, seconds: number, now: number, resume: boolean, clock: () => number = systemSeconds, parent: RunWriteFence | null = null): Promise<string> {
+  async takeRunLease(runId: string, seconds: number, now: number, resume: boolean, clock: () => number = systemSeconds, parent: RunWriteFence | null = null, message = false): Promise<string> {
     // Under the THREAD lock too: a run's own write checks its fence inside
     // that lock, so a takeover (a new token) waits for a write already past
     // its fence, and the lease never changes hands in the middle of one.
@@ -2063,6 +2064,10 @@ export class Session {
       // it is another worker resuming the same parked run right now.
       const live = record === null ? {} : liveRuns(record.runs, now, resume ? null : runId);
       if (resume && Object.keys(live).length > 0) throw HarnessError.runLive();
+      if (message && Object.keys(live).length > 0) {
+        forgetThreadSnapshot(`${this.key()}:thread`);
+        if (approvedCallRunning(await this.#threadOf().read(), new Set(Object.keys(live)))) throw HarnessError.approvedCallLive();
+      }
       const token = record !== null && Object.keys(live).length > 0 ? record.token : randomBytes(16).toString('hex');
       await this.#mirrorLease(token);
       return { record: leaseRecord(token, { ...live, [runId]: now + seconds }), value: token };
@@ -2243,6 +2248,18 @@ export class Session {
   async refuseWhileRunLive(now: number): Promise<void> {
     const record = parseLease(await this.#lockStore.get(this.#leaseKey()));
     if (record !== null && Object.keys(liveRuns(record.runs, now, null)).length > 0) throw HarnessError.runLive();
+  }
+
+  /**
+   * Refuse `runId`'s new message with run_live while another live run on this
+   * session is running a call a person approved. Asked with the thread as it
+   * is in the write of the message, under the lock a start is stored under, so
+   * the message is never stored behind a call that is running. @internal
+   */
+  async refuseBesideApprovedCall(messages: readonly ThreadMessage[], runId: string, now: number): Promise<void> {
+    const record = parseLease(await this.#lockStore.get(this.#leaseKey()));
+    const live = record === null ? [] : Object.keys(liveRuns(record.runs, now, runId));
+    if (live.length > 0 && approvedCallRunning(messages, new Set(live))) throw HarnessError.approvedCallLive();
   }
 
   /**

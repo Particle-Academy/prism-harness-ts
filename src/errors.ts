@@ -370,6 +370,11 @@ export class HarnessError extends Error {
     return new HarnessError('run_live', 'This run may not resume (run_live): another run on its session is still live.');
   }
 
+  /** A new message beside a live run that is running a call a person approved. */
+  static approvedCallLive(): HarnessError {
+    return new HarnessError('run_live', 'This message is not taken (run_live): another run on its session is running a call a person approved. Send it again once that call has ended.');
+  }
+
   /** A newer step on the run's session waits on approval: the run takes no further model step (G-387 round 16). */
   static parkedElsewhere(): HarnessError {
     return new HarnessError('parked_elsewhere', 'This run may not take another model step (parked_elsewhere): a newer step on its session is waiting on approval.');

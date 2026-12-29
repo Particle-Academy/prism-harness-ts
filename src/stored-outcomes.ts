@@ -26,6 +26,7 @@ import {
   withoutCopiedCalls,
   withoutHostContent,
 } from './thread-rows.js';
+import type { ThreadMessage } from './thread.js';
 import { usableArguments } from './tool-arguments.js';
 import { callsMeant, losesDigits, questionsApart, secondQuestions, showsNothing, text, unclearQuestions } from './unclear-questions.js';
 
@@ -653,6 +654,23 @@ function startsOf(messages: readonly StoredRow[], index: number): Set<number> {
     calls.forEach((call, place) => { if ((id === '' && approval === '') || (id !== '' && text(call.id) === id) || asked.includes(text(call.id))) started.add(place); });
   }
   return started;
+}
+
+/**
+ * Whether a call a person approved, started by a run `live` names, has no
+ * stored outcome yet: it may be running now. In whatever step it stands, so
+ * also behind a row of the application.
+ *
+ * @internal
+ */
+export function approvedCallRunning(messages: readonly ThreadMessage[], live: ReadonlySet<string>): boolean {
+  return messages.some(({ message, harness, runId }) => {
+    const { [STARTED_KEY]: mark, [ANSWERS_STEP_KEY]: answers } = message;
+    if (harness !== true || runId === null || !live.has(runId) || !isStartedRow(message) || !isObject(mark) || text(mark.approval_id) === '' || !isObject(answers)) return false;
+    const step = messages.findIndex(({ position }) => position === answers.position);
+    const at = list(messages[step]?.message.tool_calls).findIndex((call) => text(call.id) === text(mark.tool_call_id) && text(call.name) === text(mark.tool_name));
+    return at !== -1 && resultOwners(messages).get(step)?.has(at) !== true;
+  });
 }
 
 /** The stored starts, by the position of the step each names. */
