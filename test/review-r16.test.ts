@@ -382,23 +382,23 @@ describe('item 3: ungated calls and the interrupted replay', () => {
     expect(everyCallAnswered(r.requests.at(-1)!)).toEqual([]);
   });
 
-  it('N1: a message sent from outside while an approved call runs parks a NEW gated step mid-run: every provider request stays valid, the inner step stays pending and is never replaced by the outer turn, and approving it runs it once', async () => {
+  it('N1: a message sent from outside while an approved call runs is refused; sent again once the call is done it parks a NEW gated step: every provider request stays valid, the new step stays pending, and approving it runs it once', async () => {
     const r = new Rig();
     const [a1] = await r.parked();
     await recordApproval(r.session(), a1!, true);
-    let inner: string[] = [];
-    r.duringEcho = async () => {
-      r.calls([['echo', { n: 9 }, 'c9']]);
-      const response = await outside(() => r.runtime.send(r.session(), 'Inner.'));
-      r.during.push(response.finishReason);
-      inner = response.pendingApprovals.map((pending) => pending.id);
+    const message = async (): Promise<string[]> => {
+      const response = await r.runtime.send(r.session(), 'Inner.');
+      expect(response.finishReason).toBe('awaiting_approval');
+      return response.pendingApprovals.map((pending) => pending.id);
     };
+    r.duringEcho = async () => { r.during.push(await outside(message).then(() => 'sent', code)); };
     const requests = r.requests.length;
-    // The outer resume takes no further model step (the reference's rule:
-    // `parked_elsewhere`); what it ran is recorded.
-    expect(await r.runtime.send(r.session(), '').then(() => 'ran', code)).toBe('parked_elsewhere');
-    expect(r.during).toEqual(['awaiting_approval']);
+    expect(await r.runtime.send(r.session(), '').then(() => 'ran', code)).toBe('ran');
+    expect(r.during).toEqual(['run_live']);
     expect(r.requests.length).toBe(requests + 1);
+    expect((await r.rows()).filter((row) => row.type === 'user' && row.content === 'Inner.')).toEqual([]);
+    r.calls([['echo', { n: 9 }, 'c9']]);
+    const inner = await message();
     for (const request of r.requests) expect(everyCallAnswered(request)).toEqual([]);
     let rows = await r.rows();
     expect(outcomes(rows, 1)).toEqual(['ran:1']);

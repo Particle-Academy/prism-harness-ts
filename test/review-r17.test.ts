@@ -218,9 +218,13 @@ describe('item 1: each result is placed directly after its own step', () => {
       r.during.echo = act(r, action, outside);
       r.queue.push({ text: 'Resumed.', finishReason: 'stop' });
       const resumed = await r.runtime.send(r.session(), '').then((response) => response.finishReason, code);
-      expect(resumed).toBe(action === 'nested_park' ? 'parked_elsewhere' : 'stop');
+      // A message from outside is refused while the call runs: the answer it would have had goes to this turn.
+      const nested = action === 'nested_text' || action === 'nested_park';
+      expect(r.seen).toEqual([nested ? 'run_live' : 'recorded']);
+      expect(resumed).toBe(action === 'nested_park' ? 'awaiting_approval' : 'stop');
       r.queue.push({ text: 'Later answer.', finishReason: 'stop' });
       await r.runtime.send(r.session(), 'Later.');
+      expect((await r.rows()).flatMap((row) => (row.type === 'user' && (row.content === 'Later.' || row.content === 'Inner.') ? [row.content] : []))).toEqual(['Later.']);
       expect(r.echoed).toEqual([1]);
       expect(outcomes(await r.rows(), 1, 'echo')).toEqual(['ran:1']);
       await everyRequestValid(r);

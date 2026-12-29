@@ -222,12 +222,14 @@ function storedDecisions(rows: JsonObject[]): Map<string, JsonObject> {
   return out;
 }
 
-/** The approval reads ended: the plan's reading never has it as approved work, no decision is accepted, nothing runs. */
+/** The approval reads ended: the plan's reading never has it as approved work, the same yes again stores nothing, nothing runs. */
 async function expectEnded(r: Rig, id: string): Promise<void> {
   const rows = await r.rows();
   expect([...endedByStart(rows)]).toContain(id);
   expect(approvalDecisions(rows).has(id)).toBe(false);
-  await expect(recordApproval(r.child(), id, true)).rejects.toMatchObject({ code: 'approval_not_pending' });
+  // It holds the person's yes: that very yes again is no error and stores nothing.
+  await recordApproval(r.child(), id, true);
+  expect(await r.rows()).toEqual(rows);
   // A host resume on the child acts on nothing of it.
   r.text('Resumed.');
   await r.runtime.send(r.child(), '');
@@ -312,10 +314,10 @@ describe('item 1: an approval a start ended reads ended however its step repeats
     }
   });
 
-  it('read rule: an approval no mark names keeps its reading (approved stays approved)', () => {
+  it('read rule: an approval no mark names is not read as ended, and a yes in a step whose calls share an id is no approved work', () => {
     const rows = [asked, freeRan, decided];
     expect([...endedByStart(rows)]).toEqual([]);
-    expect(approvalDecisions(rows).get('apr_1')).toBe(true);
+    expect(approvalDecisions(rows).get('apr_1')).toBe(false);
   });
 });
 
@@ -710,9 +712,9 @@ describe('G-397: rows between the park and the decision', () => {
           r.text('Again.');
           await r.runtime.send(root, '').catch(() => undefined);
           expect(r.echoed, `${path}: no same-id gated call runs`).toEqual([]);
-          // What the thread recorded for the parked step: nothing, or denials only.
+          // What the thread recorded for the parked step: each yes as it was given, or nothing where it was refused.
           const decided = storedDecisions(await r.rows.call({ child: () => root } as unknown as Rig));
-          expect([...decided.values()].every((answer) => answer.approved === false), path).toBe(true);
+          expect([...decided].map(([id, given]) => [id, given.approved]), path).toEqual(answer === 'accepted' ? ids.map((id) => [id, true]) : []);
           outcomes.push(answer);
         }
         expect(new Set(outcomes).size, JSON.stringify(outcomes)).toBe(1);

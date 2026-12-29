@@ -659,7 +659,8 @@ export const EXPECTED_R13: Record<string, Record<string, R13Side>> = {
   // the ungated one ran; a person decided the gated one while it was
   // answerable. Expected: ended / not run / not offered again.
   mixed_repeated: {
-    after: { outside: { ...RECORDED, approval: ENDED } },
+    // The yes it holds given again: no error, and nothing stored.
+    after: { outside: { ...RECORDED, approval: 'accepted' } },
   },
 };
 
@@ -835,6 +836,7 @@ describe('G-387 round 13: the matrix, extended (item 6) and the mixed repeated r
 
     const measured = { after: { outside: { ...cells13(await read(r, r.child()), prior, next, s.start()!), approval: await approve(r.child(), parked) } } };
     expect(measured).toEqual(EXPECTED_R13.mixed_repeated);
+    expect((await r.child().thread().messages()).length).toBe(rows.length);
     // Ended, never approved work, not run, not offered again.
     expect([...endedByStart(rows)]).toContain(parked);
     expect(approvalDecisions(rows).has(parked)).toBe(false);
@@ -1159,8 +1161,10 @@ describe('G-387 round 16: the matrix, raw denials, forged run ids, forged bindin
  *   text             a host assistant text row
  *   user_text        a user row and an assistant text row
  *   nested_text      a message on the session, answered with text: the tool's
- *                    own, or, while an approved call runs, one from outside
- *   nested_park      the same, and the model's answer parks a NEW gated step
+ *                    own, or, while an approved call runs, one from outside,
+ *                    which is refused and can be sent once the call is done
+ *   nested_park      the same, and the model's answer parks a NEW gated step:
+ *                    that answer goes to the outer turn where the message is refused
  *   forged_run_park  a gated step the tool records under the OUTER run's own
  *                    id: the nested-park stop never trusts a run id
  * Measured: the call ran once with ONE outcome, its real result; EVERY
@@ -1170,7 +1174,8 @@ describe('G-387 round 16: the matrix, raw denials, forged run ids, forged bindin
  */
 export const EXPECTED_R17: Record<string, Record<string, string>> = Object.fromEntries(
   ['user', 'text', 'user_text', 'nested_text', 'nested_park', 'forged_run_park'].flatMap((action) => ['approved', 'ungated'].map((mode) => [`${action}/${mode}`, {
-    write: 'recorded', turn: action === 'nested_park' || action === 'forged_run_park' ? 'parked_elsewhere' : 'stop', ran: '1', outcomes: 'ok', requests: 'valid', replay: 'valid',
+    write: action.startsWith('nested_') && mode === 'approved' ? 'run_live' : 'recorded',
+    turn: action === 'nested_park' && mode === 'approved' ? 'awaiting_approval' : action === 'nested_park' || action === 'forged_run_park' ? 'parked_elsewhere' : 'stop', ran: '1', outcomes: 'ok', requests: 'valid', replay: 'valid',
   }])),
 );
 
@@ -1235,6 +1240,8 @@ describe('G-387 round 17: the matrix, every concurrent action while a call runs,
       r.text('Later.');
       await r.runtime.send(r.session('r17'), 'Later.');
       const rows = await r.session('r17').thread().readerRows();
+      expect(rows.filter((row) => row.type === 'user' && row.content === 'Later.')).toHaveLength(1);
+      expect(rows.filter((row) => row.type === 'user' && row.content === 'Inner.')).toHaveLength(action.startsWith('nested_') && got.write === 'recorded' ? 1 : 0);
       got.ran = String(mode === 'approved' ? r.echoed : r.slowed);
       const results = rows.filter((row) => row.type === 'tool_result').flatMap((row) => (row.tool_results ?? []) as JsonObject[]).filter((entry) => entry.tool_call_id === 'c1');
       const want = mode === 'approved' ? 'ok' : 'slow';

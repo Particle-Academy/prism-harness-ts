@@ -256,13 +256,17 @@ describe('item 1: a superseding write while an approved call runs', () => {
     expect(echoOutcomes(await r.rows(), 3)).toEqual(['ran:3']);
   });
 
-  it('a new message from another run while the call runs: it does not wait on the session lock, writes no replaced denial for the running call, and the call keeps its one result', async () => {
+  it('a new message from another run while the call runs: it is refused and stored nowhere, the call keeps its one result, and the message can be sent once the call is done', async () => {
     const r = new Rig(8, { lock_wait: 1 });
     const [id] = await r.parked();
     await recordApproval(r.session(), id!, true);
     r.duringEcho = async () => { r.during.push(await outside(() => r.runtime.send(r.session(), NEW_MESSAGE)).then(() => 'ran', code)); };
     await r.runtime.send(r.session(), '');
-    expect(r.during).toEqual(['ran']);
+    expect(r.during).toEqual(['run_live']);
+    const sent = async (): Promise<number> => (await r.rows()).filter((row) => row.type === 'user' && row.content === NEW_MESSAGE).length;
+    expect(await sent()).toBe(0);
+    await r.runtime.send(r.session(), NEW_MESSAGE);
+    expect(await sent()).toBe(1);
     const rows = await r.rows();
     expect(r.echoed).toEqual([1]);
     expect(echoOutcomes(rows, 1)).toEqual(['ran:1']);

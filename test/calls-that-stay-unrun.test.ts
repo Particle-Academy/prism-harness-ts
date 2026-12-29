@@ -52,15 +52,16 @@ const twoSteps = (name: string, approval: string | null): JsonObject[] => [{ typ
 }))];
 
 describe('calls that do not run', () => {
-  it('a yes to each of two calls with one id is stored as a no that says why, also beside the outcome, and neither call runs', async () => {
-    const { session, agent, ran, answers } = app();
+  it('a yes to each of two calls with one id is stored as it was given, also beside the outcome, and neither call runs: the model reads why', async () => {
+    const { session, agent, ran, told, answers } = app();
     const { pendingApprovals } = await storedStep(session, [pay('same', 'ALICE'), pay('same', 'BOB')], ['pay']);
     for (const { id } of pendingApprovals) await recordApproval(session, id, true);
-    const both = pendingApprovals.map(({ id }) => [id, false, REPEATED]);
+    const both = pendingApprovals.map(({ id }) => [id, true, null]);
     expect(await answers()).toEqual(both);
     await agent.send(session, '');
     expect(ran).toEqual([]);
     expect(await answers()).toEqual([...both, ...both]);
+    expect(told()).toEqual([REPEATED, REPEATED]);
   });
 
   it('a call whose stored result says it may have run: a no and a yes after it are both refused, nothing is stored for them, and the call does not run', async () => {
