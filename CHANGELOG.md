@@ -311,8 +311,8 @@
   and every approval it asked for was decided before it returned; send an
   empty prompt to act on them.
 - A step's tool calls keyed from 1 (a sparse array, or an object) are stored,
-  run and sent as a list; any other shape that is not a list is refused
-  before anything is stored.
+  run and sent as a list. A reply whose tool calls have any other shape that is
+  not a list holds no calls: its text is stored and returned, and nothing runs.
 - An unlocked resume reads the stored thread once fewer.
 ### Added: a reaper for runs whose worker died (G-391.5)
 

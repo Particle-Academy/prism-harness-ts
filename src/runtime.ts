@@ -320,9 +320,8 @@ export interface AgentRuntimeOptions {
  * A response's tool calls as a LIST, in order (round 18, N1). A client may
  * key them from 1, as a core does when a reasoning item comes first: a sparse
  * array, or a JSON object {"1": call, "2": call}. Either is read as the list
- * of its calls in key order, and an entry that is no object is no call;
- * anything else that is not a list is refused
- * before anything is stored, never stored as a map.
+ * of its calls in key order, and an entry that is no object is no call.
+ * Anything else that is not a list holds no calls: the reply itself is kept.
  */
 function responseToolCalls(value: unknown): LlmToolCall[] {
   if (value === undefined || value === null) return [];
@@ -333,7 +332,7 @@ function responseToolCalls(value: unknown): LlmToolCall[] {
       return keys.map(Number).sort((a, b) => a - b).map((key) => (value as Record<string, LlmToolCall>)[String(key)]!).filter((call) => typeof call === 'object' && call !== null);
     }
   }
-  throw new TypeError('The model client returned tool calls that are not a list.');
+  return [];
 }
 
 /** The system clock in whole Unix seconds (the run lease's default clock). */
