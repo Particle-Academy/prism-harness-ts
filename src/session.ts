@@ -1798,8 +1798,10 @@ export class Session {
    * has no mark, and that version kept no run record: nothing is missing.
    *
    * A run that took the approvals up and ended, failed or stopped, changes
-   * nothing here: every start is stored before its call, so a call without one
-   * never ran, and its approval still counts.
+   * nothing here: in a step the harness marked as its own, every start is
+   * stored before its call, so a call without one never ran, and its approval
+   * still counts. A step without that flag (0.11.2 and older, applications)
+   * says nothing of the kind, and is read by the outcomes stored for it.
    *
    * @internal Read by the runtime before an approved call runs.
    */
