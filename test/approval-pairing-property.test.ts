@@ -1031,25 +1031,25 @@ async function runCase(c: Case): Promise<void> {
   // outcome (a stored prior result) is refused on its own (round 16, TS
   // run19 F2: its approval is not pending), so it is checked alone and kept
   // out of every batch (a refused batch records none of its decisions).
-  // (A step whose call ids repeat cannot say whose result is whose: every
-  // request stays open until the step is settled, G-392.)
-  const distinctStep = !decideStep(c.calls, c.requests, c.prior).repeated;
+  // Where call ids repeat, a question is about every call with the id it names:
+  // it stays open while one of them has no result.
+  const answeredAll = (calls: Call[], asked: { call: number; approval: number }[], index: number, answered: (at: number) => boolean): boolean => {
+    const ids = asked.filter(({ approval }) => approval === asked[index]!.approval).map(({ call }) => calls[call]!.id);
+    return calls.every((call, at) => !ids.includes(call.id) || call.tool === 'free' || answered(at));
+  };
   // So is one whose call a forged result (its own segment's) answered before
   // the decisions are recorded.
   const target = c.insert?.when === 'before_decision' || c.insert?.segment === 'earlier' ? forgedTarget(c) : null;
-  // (A repeated-id step whose every call already has a result is settled.)
-  const settled = !distinctStep && c.calls.every((call, index) => call.tool === 'free' || c.prior.includes(index) || (target?.step === 'earlier' && target.index === index));
-  const closedCall = (index: number): boolean => settled || (distinctStep && ((c.source === 'stored' && c.prior.includes(c.requests[index]!.call))
-    || (target?.step === 'earlier' && target.index === c.requests[index]!.call)));
+  const asked = c.requests.map((request, index) => ({ call: request.call, approval: request.approval ?? index }));
+  const closedCall = (index: number): boolean => answeredAll(c.calls, asked, index, (at) => c.prior.includes(at) || (target?.step === 'earlier' && target.index === at));
   const closed = c.order.filter((index) => c.requests[index]!.verdict !== 'none' && closedCall(index)).map((index) => approvalIds[index]!);
   const decisions = c.order.filter((index) => c.requests[index]!.verdict !== 'none' && !closedCall(index)).map((index) => ({
     approvalId: approvalIds[index]!,
     approved: c.requests[index]!.verdict === 'approve',
     reason: c.requests[index]!.reason,
   }));
-  const laterRepeated = c.later !== null && decideStep(c.later.calls, c.later.requests, []).repeated;
-  const laterSettled = laterRepeated && c.later!.calls.every((call, index) => call.tool === 'free' || (target?.step === 'later' && target.index === index));
-  const laterClosed = (index: number): boolean => laterSettled || (!laterRepeated && target?.step === 'later' && target.index === c.later!.requests[index]!.call);
+  const laterAsked = (c.later?.requests ?? []).map((request, index) => ({ call: request.call, approval: index }));
+  const laterClosed = (index: number): boolean => answeredAll(c.later!.calls, laterAsked, index, (at) => target?.step === 'later' && target.index === at);
   // A later step's decisions follow; the replaced step's decisions are still recorded.
   c.later?.requests.forEach((request, index) => {
     const id = `apr_later_${c.seed}_${index}`;

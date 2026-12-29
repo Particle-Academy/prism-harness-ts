@@ -255,7 +255,9 @@ describe('G-418 fourth edition: a host repeat is a copy only when its row shows 
 
     await r.session.thread().record([{ type: 'user', content: 'again' }, hostStep([['echo', 'echo', { n: 1 }, 'apr_2']])]);
     expect(pendingApprovalIds(await r.session.thread().readerRows())).toEqual([]);
-    expect(await recordApproval(r.session, 'apr_2', true).then(() => 'recorded', (error: unknown) => String((error as { code?: string }).code))).toBe('approval_not_pending');
+    for (const answer of [false, true]) {
+      expect(await recordApproval(r.session, 'apr_2', answer).then(() => 'recorded', (error: unknown) => String((error as { code?: string }).code))).toBe('approval_not_pending');
+    }
 
     const sent = r.requests.length;
     r.queue.push({ text: 'Still once.', finishReason: 'stop' });

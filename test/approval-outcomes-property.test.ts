@@ -448,6 +448,10 @@ function received(c: Case): Case {
  */
 function sharing(c: Case): Case {
   const rng = new Rng((c.seed ^ 0x5e6) >>> 0);
+  // A call with an id that the application stores with the tool, id and arguments
+  // of an earlier call copies that one: it is no call, and no answer runs it.
+  // No case holds one, review-r18 has rows for it.
+  const copies = (among: Call[], tool: string, id: string, token: number): boolean => id !== '' && among.some((call) => call.tool === tool && call.id === id && call.token === token);
   const gated = c.calls.filter((call) => call.tool === 'echo');
   const calls = c.calls.map((call) => (call.tool === 'free' && gated.length > 0 && rng.chance(0.3) ? { ...call, token: rng.pick(gated).token } : call));
   const later = c.later === null ? null : {
@@ -458,12 +462,14 @@ function sharing(c: Case): Case {
       const used = new Set<number>();
       return c.later!.calls.map((call) => {
         const from = rng.pick(gated);
-        if (!rng.chance(0.3) || used.has(from.token)) return call;
+        if (!rng.chance(0.3) || used.has(from.token) || copies(calls, call.tool, from.id, from.token)) return call;
         used.add(from.token);
         return { ...call, id: from.id, token: from.token };
       });
     })(),
   };
+  const history = c.history === null || c.source !== 'stored' ? c.history
+    : c.history.map((h) => (copies(calls, 'echo', c.calls[h.call]!.id, c.calls[h.call]!.token) ? { ...h, same: false } : h));
   const lossy = c.prior.filter((index) => c.calls[index]!.tool === 'echo' && rng.chance(0.5));
   const junk = rng.chance(0.15) ? { kind: rng.pick(['string', 'number', 'null', 'strings', 'scalar', 'mixed'] as const), requests: rng.chance(0.5) } : null;
   const copyDraw = rng.next(), copyKind = rng.pick(COPY_KINDS);
@@ -475,9 +481,9 @@ function sharing(c: Case): Case {
     const index = calls.length;
     calls.push({ ...calls[c.calls.indexOf(source)]!, token: source.token });
     const requests = [...c.requests, { call: index, verdict: rng.pick<Verdict>(['approve', 'deny', 'none']), reason: null }];
-    return { ...c, calls, later, lossy, junk, copy, requests, order: [...c.order, requests.length - 1], stringArgs: { ...c.stringArgs, parked: [...c.stringArgs.parked, false] } };
+    return { ...c, calls, later, history, lossy, junk, copy, requests, order: [...c.order, requests.length - 1], stringArgs: { ...c.stringArgs, parked: [...c.stringArgs.parked, false] } };
   }
-  return { ...c, calls, later, lossy, junk, copy };
+  return { ...c, calls, later, history, lossy, junk, copy };
 }
 
 /**
