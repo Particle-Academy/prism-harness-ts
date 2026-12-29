@@ -5,7 +5,7 @@ import type { JsonObject, JsonValue } from './json.js';
 import { clone, isJsonObject } from './json.js';
 import { HARNESS_RECORDING, fenceRun, recordingInRun, withThreadSnapshots } from './thread.js';
 import type { Clock } from './store-task-source.js';
-import type { ThreadMessage } from './thread.js';
+import type { Thread, ThreadMessage } from './thread.js';
 import {
   assistantRow,
   approvalToolScope, approvalRunSteps, pausedRunState, turnDecisions,
@@ -378,6 +378,24 @@ function notStartedText(messages: readonly { harness?: true }[], step: number, g
 /** What the model reads of a call that has not started when its step is replaced: a step without the harness's mark may have run before. */
 function replacedText(messages: readonly { harness?: true }[], step: number): string {
   return messages[step]?.harness === true ? REPLACED_STEP_RESULT : INTERRUPTED_RESULT;
+}
+
+/**
+ * What a call of a running step was answered with since the step was stored, or null while it is still to run. `told` is
+ * what the reader of the steps hears of it, or null for nothing. The rows are read once and are gone when this returns:
+ * they hold the arguments of every stored call, and the call that runs next needs that room.
+ */
+async function answeredMeanwhile(thread: Thread, position: number, runId: string, at: number): Promise<{ told: string | null; outcome: ToolCallOutcome } | null> {
+  const { rows, messages } = await thread.settledRead();
+  const index = messages.findIndex((entry) => entry.position === position && entry.runId === runId && isToolStep(entry.message));
+  // The thread was cleared while an earlier call ran: the step is gone, and nothing more of it runs.
+  if (index === -1) return { told: NOT_OPEN_RESULT, outcome: REFUSED_CALL };
+  // A result the application stored for the call while an earlier one ran is its outcome: it does not run.
+  const stored = applicationResult(messages, index, at);
+  if (stored !== undefined) return { told: stored, outcome: { ok: true } };
+  if (stepAnswers(rows, indexAt(rows, position))[at] === 'result') return { told: null, outcome: REFUSED_CALL };
+  // One stored in a form nobody can read: the call may have run, and nothing is stored for it.
+  return startedCalls(withoutOwnStarts(messages, position), index).has(at) ? { told: INTERRUPTED_RESULT, outcome: REFUSED_CALL } : null;
 }
 
 /** A copy of a call's arguments, as JSON holds them, or null where it cannot be made: the call then does not run. */
@@ -2543,17 +2561,11 @@ export class AgentRuntime {
           // ran may have answered this one, and the first outcome stands. Its
           // started row is then answered by that row: the call never runs.
           if (recordedStep !== undefined) {
-            const rows = await thread.settledReaderRows();
-            const messages = await thread.read();
-            const index = messages.findIndex((entry) => entry.position === recordedStep.position && entry.runId === runId && isToolStep(entry.message));
-            // The thread was cleared while an earlier call ran: the step is gone, and nothing more of it runs.
-            if (index === -1) { steps?.toolResult(call.id, NOT_OPEN_RESULT, REFUSED_CALL); continue; }
-            // A result the application stored for the call while an earlier one ran is its outcome: it does not run.
-            const stored = applicationResult(messages, index, at);
-            if (stored !== undefined) { steps?.toolResult(call.id, stored, { ok: true }); continue; }
-            if (stepAnswers(rows, indexAt(rows, recordedStep.position))[at] === 'result') continue;
-            // One stored in a form nobody can read: the call may have run, and nothing is stored for it.
-            if (startedCalls(withoutOwnStarts(messages, recordedStep.position), index).has(at)) { steps?.toolResult(call.id, INTERRUPTED_RESULT, REFUSED_CALL); continue; }
+            const answered = await answeredMeanwhile(thread, recordedStep.position, runId, at);
+            if (answered !== null) {
+              if (answered.told !== null) steps?.toolResult(call.id, answered.told, answered.outcome);
+              continue;
+            }
           }
           // An earlier call of the step, or another worker, can have stopped the run, switched the mode or withdrawn the
           // permission since the model was asked. G-285: the person's cancel is read immediately before each call, and once

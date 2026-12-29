@@ -419,13 +419,20 @@ export class Thread {
    * read this way. @internal
    */
   async settledReaderRows(): Promise<JsonObject[]> {
+    return this.#view(await this.#settled());
+  }
+
+  /** Both readings, of ONE such read: `rows` as settledReaderRows() gives them, `messages` as read() does. @internal */
+  async settledRead(): Promise<{ rows: JsonObject[]; messages: ThreadMessage[] }> {
+    const entries = await this.#settled();
+    return { rows: this.#view(entries), messages: storedRows(entries.map((entry) => this.#toMessage(entry))) };
+  }
+
+  async #settled(): Promise<JsonValue[]> {
     const store = this.store;
     forgetThreadSnapshot(this.key);
     try {
-      return await store.withLock(this.key, async () => {
-        const entries = supportsAppendLog(store) ? ((await store.readLog(this.key)) ?? (await this.#stored())) : await this.#stored();
-        return this.#view(entries);
-      });
+      return await store.withLock(this.key, async () => (supportsAppendLog(store) ? ((await store.readLog(this.key)) ?? (await this.#stored())) : await this.#stored()));
     } finally {
       forgetThreadSnapshot(this.key);
     }
