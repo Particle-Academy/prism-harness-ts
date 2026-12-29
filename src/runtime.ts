@@ -2530,7 +2530,9 @@ export class AgentRuntime {
           if (recordedStep !== undefined) {
             const rows = await thread.settledReaderRows();
             const messages = await thread.read();
-            const index = messages.findIndex((entry) => entry.position === recordedStep.position);
+            const index = messages.findIndex((entry) => entry.position === recordedStep.position && entry.runId === runId && isToolStep(entry.message));
+            // The thread was cleared while an earlier call ran: the step is gone, and nothing more of it runs.
+            if (index === -1) { steps?.toolResult(call.id, NOT_OPEN_RESULT, REFUSED_CALL); continue; }
             // A result the application stored for the call while an earlier one ran is its outcome: it does not run.
             const stored = applicationResult(messages, index, at);
             if (stored !== undefined) { steps?.toolResult(call.id, stored, { ok: true }); continue; }
@@ -3341,8 +3343,9 @@ export class AgentRuntime {
     // A superseded step is never resolved here: it is answered as replaced
     // (G-397), and nothing of it runs.
     if (supersededAt(messages, stored) !== -1) return null;
-    const assistant = stepAt(messages, stored) as AssistantRow;
-    const view = assistant as unknown as JsonObject;
+    const view = stepAt(messages, stored);
+    if (view === undefined) return null;
+    const assistant = view as unknown as AssistantRow;
     const { position } = messages[stored]!;
     // EVERY result and decision recorded after the step, not only the first
     // run of result rows: a row of another kind between them (a note, a
@@ -3457,7 +3460,8 @@ export class AgentRuntime {
   #stillOpen(messages: readonly ThreadMessage[], stepIndex: number, at: number, approvalId: string): boolean {
     if (supersededAt(messages, stepIndex) !== -1) return false;
     if (resultOwners(messages).get(stepIndex)?.has(at) === true || startedCalls(messages, stepIndex).has(at)) return false;
-    if (unclearTexts(messages, stepIndex, stepAt(messages, stepIndex)).has(at)) return false;
+    const step = stepAt(messages, stepIndex);
+    if (step === undefined || unclearTexts(messages, stepIndex, step).has(at)) return false;
     let approved = false;
     let seen = false;
     for (const row of withOwnYeses(messages).slice(stepIndex + 1).flatMap((entry) => threadView([entry.message]))) {

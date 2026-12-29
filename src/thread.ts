@@ -702,7 +702,8 @@ function planned(rows: readonly JsonObject[], runIds: readonly (string | null)[]
  */
 function whenReplaced(messages: readonly ThreadMessage[], position: number, calls: readonly JsonObject[]): ReadonlyMap<number, string | null> {
   const step = messages.find((entry) => entry.position === position)?.message;
-  return stepCalls(step).length === calls.length ? answersWhenReplaced(messages, position) : new Map(calls.map((_call, at) => [at, null]));
+  const answers = stepCalls(step).length === calls.length ? answersWhenReplaced(messages, position) : undefined;
+  return answers ?? new Map(calls.map((_call, at) => [at, null]));
 }
 
 /** The stored entries that hold a row: not one that is no object, nor what a log keeps of one. */

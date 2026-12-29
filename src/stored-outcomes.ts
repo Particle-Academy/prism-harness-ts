@@ -858,7 +858,10 @@ export function replayRows(messages: readonly StoredRow[], late = new Map<number
       // The refusal is read instead of any text that says the call did not run. A tool nobody is asked about can have given such a text itself.
       if (!pick.app && NOT_RUN.test(shown.result) && no !== undefined && !neededNobody(messages, step.index, step.row, place)) shown.result = no.read;
       // 0.11.3 stored this text also where nothing shows whether the call had started.
-      else if (!pick.app && shown.result === REPLACED_STEP_RESULT && messages[step.index]!.harness !== true && !neverApproved(messages, step.index, place)) shown.result = unstoredTexts(messages, step.index, stepAt(messages, step.index)).get(place) ?? shown.result;
+      else if (!pick.app && shown.result === REPLACED_STEP_RESULT && messages[step.index]!.harness !== true && !neverApproved(messages, step.index, place)) {
+        const viewed = stepAt(messages, step.index);
+        shown.result = viewed === undefined ? INTERRUPTED_RESULT : unstoredTexts(messages, step.index, viewed).get(place) ?? shown.result;
+      }
       const same = holding.get(keyOf(call))!;
       for (const one of pick.app ? [] : found.filter((each) => each.app && print(entryOf(each).args) !== print(call.arguments))) {
         const [meant, ...others] = fitting(same.slice(0, same.indexOf(step)), keyOf(call), entryOf(one).args);
@@ -1133,9 +1136,9 @@ function firstAsked(messages: readonly StoredRow[]): Map<string, number> {
   return new Map([...once(messages, questionsAsked)].reverse().map(({ step, approvalId }) => [approvalId, step]));
 }
 
-/** The tool-call step at `index` as its calls are run from it: the view keeps every such step, in order (G-408). @internal */
-export function stepAt(messages: readonly StoredRow[], index: number): JsonObject {
-  return once(messages, viewedSteps).get(index)!;
+/** The tool-call step at `index` as its calls are run from it: the view keeps every such step, in order (G-408). Undefined where the row there is none. @internal */
+export function stepAt(messages: readonly StoredRow[], index: number): JsonObject | undefined {
+  return once(messages, viewedSteps).get(index);
 }
 
 /** Every tool-call step of the replay view, by the index of its stored row. */
@@ -1380,6 +1383,7 @@ export function refusedCalls(messages: readonly StoredRow[], index: number): Map
   if (!once(messages, answersByRow).slice(index).some((answers) => answers.some(({ answer }) => !answer.approved))) return refused;
   const noes = answersAfter(messages, index).filter(({ answer }) => !answer.approved);
   const step = stepAt(messages, index);
+  if (step === undefined) return refused;
   const { stray } = strayNoes(messages, index, step);
   if (noes.length === 0 && stray.size === 0) return refused;
   const calls = list(step.tool_calls);
@@ -1402,7 +1406,9 @@ export function refusedCalls(messages: readonly StoredRow[], index: number): Map
 
 /** Whether a question asks about the call at `place` of the step at `index`, and no row of the step holds a yes to it, or a question or an answer nobody can read. */
 function neverApproved(messages: readonly StoredRow[], index: number, place: number): boolean {
-  const { tool_calls: calls, tool_approval_requests: questions } = stepAt(messages, index);
+  const step = stepAt(messages, index);
+  if (step === undefined) return false;
+  const { tool_calls: calls, tool_approval_requests: questions } = step;
   const asked = list(questions).filter((question) => callsMeant(list(calls), text(question.tool_call_id)).includes(place)).map((question) => text(question.approval_id));
   return asked.length > 0 && ![messages[index]!, ...ownRows(messages, index)].some(({ message }) => holdsUnreadableQuestion(message)
     || answersIn(message).some(({ answer, unclear }) => unclear || (answer.approved && asked.includes(answer.approval_id))));
@@ -1458,6 +1464,7 @@ export function unstoredCalls(messages: readonly StoredRow[]): { position: numbe
   while (index >= 0 && !isToolCallStep(messages[index]!.message)) index -= 1;
   if (index === -1 || supersededAt(messages, index) !== -1) return none;
   const step = stepAt(messages, index);
+  if (step === undefined) return none;
   const texts = unstoredTexts(messages, index, step);
   if (texts.size === 0) return none;
   const done = resultOwners(messages).get(index);
@@ -1738,13 +1745,14 @@ export function replacedStepCalls(
  * when a row replaces the step now, by its place: the reason of a person who
  * refused it, or null where the call may have run and nothing is stored for it
  * (`replacedStepCalls`). A call that is not in the map gets the replaced denial.
+ * Undefined where no tool-call step stands there: nothing is known of its calls.
  *
  * @internal Asked by Thread.record() in the write of the row that replaces the step.
  */
-export function answersWhenReplaced(messages: readonly StoredRow[], position: number): Map<number, string | null> {
+export function answersWhenReplaced(messages: readonly StoredRow[], position: number): Map<number, string | null> | undefined {
   const index = messages.findIndex((entry) => entry.position === position);
-  if (index === -1) return new Map();
   const step = stepAt(messages, index);
+  if (step === undefined) return undefined;
   // Of a step the application or an older version recorded, nothing shows whether a call ran already (`withheldCalls`).
   if (messages[index]!.harness !== true) return new Map(list(step.tool_calls).map((_call, at) => [at, null]));
   const answers = new Map<number, string | null>([...refusedCalls(messages, index)].map(([at, { read }]) => [at, read]));
@@ -1780,7 +1788,8 @@ export function approvalSuperseded(messages: readonly StoredRow[], approvalId: s
 function meantBy(messages: readonly StoredRow[], approvalId: string): { step: number; view: JsonObject; places: number[] }[] {
   const steps = [...new Set(questionsAsked(messages).flatMap((question) => (question.approvalId === approvalId && isToolCallStep(messages[question.step]!.message) ? [question.step] : [])))];
   return steps.map((step) => {
-    const view = stepAt(messages, step);
+    // Without its step a question could mean no call: a yes to it is refused.
+    const view = stepAt(messages, step) ?? {};
     const calls = list(view.tool_calls);
     const requests = list(view.tool_approval_requests);
     const bySecondId = secondQuestions(calls, requests);
