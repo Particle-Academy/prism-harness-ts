@@ -32,6 +32,15 @@
   stored, while an approved call of that run is running or another call on the
   session has an approval that was not carried out yet.
 
+### Changed: when an event about a call is emitted
+
+- `tool_denied` and `tool_approval_expired` are emitted once the outcome of the
+  call is stored, and only for an outcome that this turn stored. When it cannot be
+  stored, or another result of the call stands, there is no event. Such an event
+  can therefore come after the `tool_approved` of a later call of the same step.
+- `tool_approved` is emitted once the start of the call is stored, before the
+  tool runs.
+
 ### Changed: a run's own durable writes are fenced by its lease
 
 - Every durable write a run makes for itself lands only while it still holds

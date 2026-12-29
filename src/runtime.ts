@@ -2516,6 +2516,12 @@ export class AgentRuntime {
       }
 
       const calledHere = toolCalls.filter((candidate) => !gated.includes(candidate));
+      // The events of the calls that do not run, by their place. A listener hears of one once its outcome is stored.
+      const untold = new Map<number, () => void>();
+      const recordAndTell = async (): Promise<void> => {
+        const stored = await this.#recordOutcomes(session, runId, recordedStep?.position, results);
+        for (const [at, tell] of untold) if (stored.has(at)) tell();
+      };
       try {
         for (const call of calledHere) {
           const at = positionOf(call);
@@ -2562,7 +2568,7 @@ export class AgentRuntime {
           // Checked again at the moment it would run: a revoke since the step
           // began refuses it rather than letting the old answer stand.
           if (autoAllowed.has(call) && (tool === undefined || !this.#toolPolicy.allows(tool))) {
-            this.#toolDecision('tool_denied', session, runId, call, tool, 'policy');
+            untold.set(at, () => this.#toolDecision('tool_denied', session, runId, call, tool, 'policy'));
             answer('Not run: this call needs approval, and the tool policy no longer allows it.', REFUSED_CALL, true);
             continue;
           }
@@ -2578,12 +2584,12 @@ export class AgentRuntime {
         }
       } catch (error) {
         // The calls before this one are done: their results are kept. This error ends the run, also when they cannot be stored.
-        await this.#recordOutcomes(session, runId, recordedStep?.position, results).catch(() => {});
+        await recordAndTell().catch(() => {});
         throw error;
       }
 
       // Built in the thread lock: every call keeps exactly one outcome.
-      await this.#recordOutcomes(session, runId, recordedStep?.position, results);
+      await recordAndTell();
 
       // After the results, as core yields them: the calls that ran, then the
       // ones waiting on a person.
@@ -2795,18 +2801,21 @@ export class AgentRuntime {
    * recorded otherwise; any other only while the call still has none (a
    * superseding write may have denied it since).
    */
-  async #recordOutcomes(session: Session, runId: string, position: number | undefined, outcomes: readonly { at: number; entry: ToolResultEntry; started: boolean }[]): Promise<void> {
-    if (outcomes.length === 0 || position === undefined) return;
+  async #recordOutcomes(session: Session, runId: string, position: number | undefined, outcomes: readonly { at: number; entry: ToolResultEntry; started: boolean }[]): Promise<ReadonlySet<number>> {
+    let recorded = new Set<number>();
+    if (outcomes.length === 0 || position === undefined) return recorded;
     await recordingInRun(runId, () => session.thread().record([toolResultRow([])], runId, {
       build: (rows, stored) => {
         const messages = stored();
         const index = messages.findIndex((entry) => entry.position === position);
         const [standing, stands] = [standingResults(messages, index, true), standingResults(messages, index, false)];
         const answered = answeredCalls(rows, indexAt(rows, position));
-        const entries = outcomes.filter(({ at, entry, started }) => !(isOutcome(entry.result) ? standing : stands).has(at) && (started || answered[at] !== true)).map(({ entry }) => entry);
-        return entries.length === 0 ? [] : [answeringStep(toolResultRow(entries), position)];
+        const entries = outcomes.filter(({ at, entry, started }) => !(isOutcome(entry.result) ? standing : stands).has(at) && (started || answered[at] !== true));
+        recorded = new Set(entries.map(({ at }) => at));
+        return entries.length === 0 ? [] : [answeringStep(toolResultRow(entries.map(({ entry }) => entry)), position)];
       },
     }));
+    return recorded;
   }
 
   /**
@@ -2959,6 +2968,9 @@ export class AgentRuntime {
       const replacedSince = new Set<number>();
       // The calls nobody had answered when this run looked, by their place, with what the model reads of them.
       const unanswered = new Map<number, ToolResultEntry>();
+      // The events of the calls that do not run, by their place. A listener hears of one once its outcome is stored.
+      const untold = new Map<number, () => void>();
+      let storedHere = new Set<number>();
       // An answer to one of them was stored since: the step is resolved again.
       let answeredSince = false;
       // What ended the run at one of the calls: thrown once the outcomes of the calls before it are recorded.
@@ -3019,19 +3031,22 @@ export class AgentRuntime {
             steps?.toolResult(call.id, entry.result, outcome);
             resolved.push({ entry, at });
           };
+          const tellOnceStored = (type: 'tool_denied' | 'tool_approval_expired', about: LlmToolCall, decidedBy: 'policy' | 'person'): void => {
+            untold.set(at, () => this.#toolDecision(type, live, runId, about, declared, decidedBy));
+          };
           const denied: ToolCallOutcome = { ok: false, code: 'approval_denied', refused: true };
           const unavailable: ToolCallOutcome = { ok: false, code: 'tool_not_available', refused: true };
 
           if (work.unclear.has(at)) {
             // Which answer is for the call cannot be told: it does not run, and a reason the person gave is what the model reads.
-            this.#toolDecision('tool_denied', live, runId, input, declared, 'policy');
+            tellOnceStored('tool_denied', input, 'policy');
             answer(toolResultEntry(input, work.unclear.get(at)!), denied);
           } else if (work.repeated) {
             // The step repeats a call id, so no decision can be told apart from
             // another (G-392): none of its gated calls runs, whatever was
             // decided. Marked, so the step reads settled and no later decision
             // or resume revives it, and the plan never reads it as approved.
-            this.#toolDecision('tool_denied', live, runId, input, declared, 'policy');
+            tellOnceStored('tool_denied', input, 'policy');
             const entry = { ...toolResultEntry(input, REPEATED_CALL_ID_RESULT), [NOT_RUN_KEY]: REPEATED_CALL_ID, ...(approvalId === undefined ? {} : { approval_id: approvalId }) };
             answer(entry, denied);
           } else if (work.unsupplied.has(at) || ((listed(mode, call.name) || !this.#tools.names().includes(call.name)) && !offered.some((tool) => tool.name === call.name) && (requested === undefined || requested.includes(call.name)))) {
@@ -3044,16 +3059,16 @@ export class AgentRuntime {
             // the caller left out of THIS turn's names is supplied, only not
             // requested, and one the mode does not list is not of this run: an
             // approved call to either is answered below.)
-            this.#toolDecision('tool_denied', live, runId, input, declared, 'policy');
+            tellOnceStored('tool_denied', input, 'policy');
             answer(toolResultEntry(input, NOT_OFFERED_RESULT), unavailable);
           } else if (approved && work.step.tool_approval_requests.filter((request) => request.tool_call_id === call.id).length > 1) {
             // The last guard, on the very step the calls are run from: a call two questions name never runs, whatever was found unclear.
-            this.#toolDecision('tool_denied', live, runId, input, declared, 'policy');
+            tellOnceStored('tool_denied', input, 'policy');
             answer(toolResultEntry(input, ASKED_MORE_THAN_ONCE), denied);
           } else if (approved && work.unbound.has(at)) {
             // Approved for ANOTHER call (round 15): its request is bound to a
             // tool and arguments this call does not have. Denied, fail-closed.
-            this.#toolDecision('tool_denied', live, runId, input, declared, 'policy');
+            tellOnceStored('tool_denied', input, 'policy');
             answer(toolResultEntry(input, UNBOUND_APPROVAL_RESULT), denied);
           } else if (approved && (work.unusable.has(call.id) || copiedArguments(call.arguments) === null)) {
             // Recorded without arguments, as the thread view gives such a call.
@@ -3066,12 +3081,12 @@ export class AgentRuntime {
             // a new call is a new approval for the person.
             const shown = work.ambiguous.has(call.id) ? { ...input, arguments: {} } : input;
             const entry = toolResultEntry(shown, await otherwise(expiredApproval(call.name)));
-            this.#toolDecision('tool_approval_expired', live, runId, shown, declared, 'policy');
+            tellOnceStored('tool_approval_expired', shown, 'policy');
             answer(entry, denied);
           } else if (approved && work.refusedAlso.has(at)) {
             // The other reading of the rows has no yes for this call: it does not run.
             const no = work.refusedAlso.get(at)!;
-            this.#toolDecision('tool_denied', live, runId, input, declared, no === null ? 'policy' : 'person');
+            tellOnceStored('tool_denied', input, no === null ? 'policy' : 'person');
             answer(toolResultEntry(input, no === null ? NOT_OPEN_RESULT : no.reason || DENIED_RESULT), denied);
           } else if (approved && revoked !== null) {
             // The child's run ends at the refused call: no later
@@ -3079,7 +3094,7 @@ export class AgentRuntime {
             // is answered so none stays open to be resumed. A call the person
             // denied keeps that denial, and its one event, as the person's:
             // only a call that would otherwise run is answered here.
-            this.#toolDecision('tool_denied', live, runId, input, declared, 'policy');
+            tellOnceStored('tool_denied', input, 'policy');
             answer(toolResultEntry(input, CHILD_RUN_REVOKED_RESULT), REFUSED_CALL);
           } else if (approved && await this.#stoppedByPerson(live, runId, approvalId)) {
             // G-285: an approved call is still a call, and a cancel that landed
@@ -3106,7 +3121,7 @@ export class AgentRuntime {
             }
             // The yes was given for another declaration of the subagent, or for another tool of this name.
             if (open && !askedAbout(call.name, mode)) {
-              this.#toolDecision('tool_denied', live, runId, input, declared, 'policy');
+              tellOnceStored('tool_denied', input, 'policy');
               answer(toolResultEntry(input, NOT_OFFERED_RESULT), unavailable);
               continue;
             }
@@ -3115,7 +3130,7 @@ export class AgentRuntime {
             // tool has to be one of it.
             const ready = !open ? null : await this.#allowedNow(live, runId, mode, bounded, call.name) === 'gone' ? 'gone' : await this.#admitted(live, runId, mode, bounded, input, true);
             if (ready === 'not authorized') {
-              this.#toolDecision('tool_denied', live, runId, input, declared, 'policy');
+              tellOnceStored('tool_denied', input, 'policy');
               answer(toolResultEntry(input, notAuthorized(call.name)), REFUSED_CALL);
               // In a linked child the refusal withdraws the parent's grant: the run ends with it.
               if (child) revoked = HarnessError.callNotAuthorized(call.name);
@@ -3144,7 +3159,7 @@ export class AgentRuntime {
               const no = this.#deniedSince(messages, work.stepIndex, at, approvalId);
               if (no !== undefined) {
                 work.decisions.set(approvalId, no.entry);
-                this.#toolDecision('tool_denied', live, runId, input, declared, 'person');
+                tellOnceStored('tool_denied', input, 'person');
               }
               // A result the application stored since is the call's outcome. A call another worker has started since may
               // have run, and one it answered without a start did not: that worker records the outcome, nothing is
@@ -3177,7 +3192,7 @@ export class AgentRuntime {
             if (invoked.revoked !== undefined) revoked = invoked.revoked;
           } else {
             // Denied, or never answered: either way not approved, and refused.
-            this.#toolDecision('tool_denied', live, runId, input, declared, 'person');
+            tellOnceStored('tool_denied', input, 'person');
             const entry = toolResultEntry(input, decision === undefined ? await otherwise('No approval response provided') : (decision.reason || DENIED_RESULT));
             // Told once it is recorded: an answer can still arrive until then.
             if (decision !== undefined) answer(entry, denied);
@@ -3213,9 +3228,10 @@ export class AgentRuntime {
           const answered = resultOwners(messages).get(work.stepIndex);
           const started = startedCalls(messages, work.stepIndex);
           const open = resolved.filter(({ at }) => !reopened.has(at) && (mine.has(at) ? !application.has(at) : answered?.has(at) !== true && !started.has(at)));
-          const fresh = open.filter(({ at }) => !replacedSince.has(at)).map(({ entry }) => entry);
+          const fresh = open.filter(({ at }) => !replacedSince.has(at));
           // Stored as every other answer to a replaced step is; nothing where the call may have run before.
-          const late = replacedText(messages, work.stepIndex) === INTERRUPTED_RESULT ? [] : open.filter(({ at }) => replacedSince.has(at)).map(({ entry }) => entry);
+          const late = replacedText(messages, work.stepIndex) === INTERRUPTED_RESULT ? [] : open.filter(({ at }) => replacedSince.has(at));
+          storedHere = new Set([...fresh, ...late].map(({ at }) => at));
           // The paused step's UNGATED calls with no outcome (round 17, the
           // reference's rule): nothing here ran them, and a host may run its
           // own: each is answered interrupted, so the next request answers
@@ -3231,12 +3247,13 @@ export class AgentRuntime {
           const standing = turnDecisions(rows);
           const decisions = [...work.decisions].map(([id, entry]) => standing.get(id) ?? entry);
           return [
-            ...(late.length === 0 ? [] : [{ ...toolResultRow(late), [REPLACED_STEP_KEY]: { position } } as JsonObject]),
-            ...(fresh.length + ungated.length === 0 ? [] : [answeringStep(toolResultRow([...earlier, ...fresh, ...ungated], decisions), position)]),
+            ...(late.length === 0 ? [] : [{ ...toolResultRow(late.map(({ entry }) => entry)), [REPLACED_STEP_KEY]: { position } } as JsonObject]),
+            ...(fresh.length + ungated.length === 0 ? [] : [answeringStep(toolResultRow([...earlier, ...fresh.map(({ entry }) => entry), ...ungated], decisions), position)]),
           ];
         },
         // What ended the run at a call is the error to report, also when the outcomes before it cannot be stored.
       })).catch((error: unknown) => { throw failure === undefined ? error : failure.error; });
+      for (const [at, tell] of untold) if (storedHere.has(at)) tell();
       for (const { tool_call_id, result } of unanswered.values()) steps?.toolResult(tool_call_id, result, { ok: false, code: 'approval_denied', refused: true });
       if (failure !== undefined) throw failure.error;
       // Thrown only once the step's outcomes are recorded: the calls
