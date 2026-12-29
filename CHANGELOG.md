@@ -25,6 +25,8 @@
   budget; a turn of `plan.advance()` pays for the subagent itself, so the plan
   is charged once. A cancel through the run context an approved call reads also stops
   the turn before the next approved call and before the next model step.
+- `cancel()` of a turn that carried answers out beside a new message also stops
+  the other waiting subagents of the run that asked.
 - Behaviour change: a tool that sends a new message to the session its own run
   is on is refused at once with `session_locked`, and nothing of the message is
   stored, while an approved call of that run is running or another call on the
