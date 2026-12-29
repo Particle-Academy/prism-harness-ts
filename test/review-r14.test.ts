@@ -62,6 +62,9 @@ class Store extends MemorySessionStore {
 /** Who is acting, for the hook signals below. */
 const actor = new AsyncLocalStorage<string>();
 
+/** Runs what it is given outside every turn, as another request or another worker does. */
+const outside = AsyncLocalStorage.snapshot();
+
 /**
  * Signals from inside the harness, keyed by actor: `queued` when that actor
  * asks for a session lock someone else holds (it will wait), `read` when it
@@ -285,7 +288,7 @@ describe('item 1: a new message and a decision (W1, W2)', () => {
 });
 
 describe('item 1: a supersede while an approved call is running (PR1, PR2)', () => {
-  it('PR2 (round 15): a new message sent while the resolver runs an approved call does NOT wait for it: the call has exactly ONE outcome, its real result, and is never read as replaced', async () => {
+  it.each([['', false], [', behind a row of the application', true]])('PR2 (round 15): a new message sent while the resolver runs an approved call%s is refused run_live and not stored: the call has exactly ONE outcome, its real result, and is never read as replaced', async (_where, row) => {
     const r = new Rig();
     const signals = new Signals();
     signals.install();
@@ -293,27 +296,20 @@ describe('item 1: a supersede while an approved call is running (PR1, PR2)', () 
     await recordApproval(r.session(), id!, true);
     let other: Promise<string> | null = null;
     r.duringEcho = async () => {
-      other = actor.run('B', () => r.runtime.send(r.session(), NEW_MESSAGE).then(() => 'ran', code));
+      if (row) await r.session().thread().record([{ type: 'user', content: 'Host row.' }]);
+      other = outside(() => actor.run('B', () => r.runtime.send(r.session(), NEW_MESSAGE).then(() => 'ran', code)));
       void other.then(() => signals.fire('B', 'done'));
       await signals.first('B', ['queued', 'done']);
     };
     await r.runtime.send(r.session(), '');
-    expect(await other!).toBe('ran');
+    expect(await other!).toBe('run_live');
 
     const rows = await r.rows();
     expect(r.echoed).toEqual([1]);
     expect(echoOutcomes(rows, 1)).toEqual(['ran:1']);
     expect(supersededApprovals(rows).has(id!)).toBe(false);
     expect(approvalDecisions(rows).get(id!)).toBe(true);
-    // The new message landed while the call ran (after its started row), and
-    // the real result after it, naming its step.
-    const result = rows.findIndex((row) => row.type === 'tool_result' && ((row.tool_results ?? []) as JsonObject[]).some((entry) => entry.result === 'ran:1'));
-    const message = rows.findIndex((row) => row.type === 'user' && row.content === NEW_MESSAGE);
-    const started = rows.findIndex((row) => Object.hasOwn(row, 'harness_started'));
-    expect(started).toBeGreaterThan(-1);
-    expect(started).toBeLessThan(message);
-    expect(result).toBeGreaterThan(message);
-    expect(rows[result]!.harness_answers_step).toEqual({ position: rows.findIndex((row) => row.type === 'assistant') + 1 });
+    expect(rows.some((entry) => entry.type === 'user' && entry.content === NEW_MESSAGE)).toBe(false);
   });
 
   for (const kind of ['user', 'assistant_text', 'assistant_tool_step'] as const) {
@@ -416,9 +412,9 @@ describe('item 1: new channels', () => {
 // ---------------------------------------------------------------------------
 
 describe('item 3 (I-1): a copy of an earlier result answers nothing new', () => {
-  it('an ungated call ran; a host records an exact copy of its result; the gated call sharing its id is still OPEN: a superseding row gives it its one replaced denial', async () => {
+  it('an ungated call ran; a host records an exact copy of its result; the gated call, also without an id, is still OPEN: a superseding row gives it its one replaced denial', async () => {
     const r = new Rig();
-    const [id] = await r.parked('chat', [['free', { n: 1 }, 'c'], ['echo', { n: 2 }, 'c']]);
+    const [id] = await r.parked('chat', [['free', { n: 1 }, ''], ['echo', { n: 2 }, '']]);
     expect(r.freed).toEqual([1]);
     const result = (await r.rows()).find((row) => row.type === 'tool_result')!;
     // The exact copy (id, tool, arguments and result) of the ungated call's result, in a row of its own.
@@ -433,7 +429,7 @@ describe('item 3 (I-1): a copy of an earlier result answers nothing new', () => 
 
   it('channel: two IDENTICAL ungated calls in one step each keep their result (a copy is only one from an EARLIER row): a superseding row denies only the gated call', async () => {
     const r = new Rig();
-    const [id] = await r.parked('chat', [['free', { n: 1 }, 'c'], ['free', { n: 1 }, 'c'], ['echo', { n: 2 }, 'd']]);
+    const [id] = await r.parked('chat', [['free', { n: 1 }, ''], ['free', { n: 1 }, ''], ['echo', { n: 2 }, 'd']]);
     expect(r.freed).toEqual([1, 1]);
     await r.session().thread().record([{ type: 'user', content: 'Host row.' }]);
     const rows = await r.rows();
@@ -480,7 +476,8 @@ describe('item 5: a result is replayed once', () => {
     await recordApproval(r.session(), id!, true);
     await r.runtime.send(r.session(), NEW_MESSAGE);
     for (const count of emitted(r.requests.at(-1)!).values()) expect(count).toBe(1);
-    expect(r.echoed).toEqual([]);
+    // The approved call is carried out before the message is taken.
+    expect(r.echoed).toEqual([2]);
   });
 
   it('a row of another kind between the decision and the resume (G-399): the resolution row\'s carried copy is not replayed a second time', async () => {

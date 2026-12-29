@@ -8,6 +8,7 @@ import type { AgentResponse, AgentRuntime } from '../runtime.js';
 import type { ChildRefs, Session } from '../session.js';
 import { writeAsRun, type RunWriteFence } from '../lease-write.js';
 import { StepChannel, type RunStep } from '../steps.js';
+import { advancing, planKey as key } from '../plan-steps.js';
 import type { SessionStore } from '../stores/session-store.js';
 import { RunTrees } from '../run-trees.js';
 import { RunBudget, type RunContext } from '../subagents.js';
@@ -17,7 +18,7 @@ import { PlanIds } from './ids.js';
 import { PlanLimits, type PlansConfig } from './limits.js';
 import { PlanMachine, phpTrim, type Plan, type PlanStep } from './machine.js';
 import { PlanRefused, PlansDisabled } from './refusal.js';
-import { endedByStart, pausedApprovalIds, pausedRunState, repeatedIdDenials, supersededApprovals } from '../thread-rows.js';
+import { endedByStart, pausedApprovalIds, pausedRunState, repeatedIdDenials, replacedOpenApprovals, supersededApprovals } from '../thread-rows.js';
 import { approvalDecisions, pendingApprovalCalls } from './thread.js';
 import { planTools } from './tools.js';
 import { PlanView, type PlanCounts } from './view.js';
@@ -197,7 +198,7 @@ export class Plans {
 
     // Ended by a start, or denied because their step repeats a call id
     // (G-392): never acted on, so never approved work.
-    const ended = [...new Set([...endedByStart(rows), ...repeatedIdDenials(rows), ...supersededApprovals(rows)])];
+    const ended = [...new Set([...endedByStart(rows), ...repeatedIdDenials(rows), ...supersededApprovals(rows), ...replacedOpenApprovals(rows)])];
 
     return this.mutate(session, (current) => PlanMachine.reconcile(current, pending, decided, this.now(), runId, superseding, ended));
   }
@@ -391,6 +392,20 @@ export class Plans {
   }
 
   /**
+   * The run `asker` asked for an approved call that the turn `runId` carries
+   * out and pays for: until the returned undo is called, a subagent it starts
+   * is saved with the plan budget that turn holds. It takes no hold.
+   * @internal Called by the runtime.
+   */
+  spendsFrom(asker: string, runId: string): () => void {
+    const turn = this.#budgetTurns.get(runId);
+    if (turn === undefined) return () => {};
+    this.#budgetTurns.set(asker, turn);
+
+    return () => { this.#budgetTurns.delete(asker); };
+  }
+
+  /**
    * Mark the turn advance() runs for the step it claimed as the plan's own
    * until the returned release is called.
    * @internal
@@ -580,14 +595,22 @@ export class Plans {
   /** Replace a finished turn's hold with what it spent: a REFUND, fenced by that run's own lease. */
   async #settleTurn(session: Session): Promise<void> {
     const run = await session.run();
-    const turn = run === null ? undefined : this.#budgetTurns.get(run.id);
-    if (run === null || turn === undefined || turn.session !== session.key()) return;
-    this.#budgetTurns.delete(run.id);
+    if (run !== null) await this.settleRun(session, run.id, session.runFence(run.id));
+  }
+
+  /**
+   * The same for the hold taken under `runId`, fenced by the lease of the run it was taken in.
+   * @internal Called by the runtime for an approved call that spends from the run that asked for it.
+   */
+  async settleRun(session: Session, runId: string, fence: RunWriteFence | null): Promise<void> {
+    const turn = this.#budgetTurns.get(runId);
+    if (turn === undefined || turn.session !== session.key()) return;
+    this.#budgetTurns.delete(runId);
     const ledger = turn.context.ledger;
     const steps = ledger.steps - turn.steps;
     const cost = ledger.unmeteredRuns > turn.unmetered ? null : PlanBudget.micros(Math.max(0, ledger.costUsd - turn.cost));
     try {
-      await this.#budgetWriteAt(session.planStore(), turn.ledger, turn.plan, this.budgetSettings(), (state) => [PlanBudget.settle(state, run.id, steps, cost), null], session.runFence(run.id));
+      await this.#budgetWriteAt(session.planStore(), turn.ledger, turn.plan, this.budgetSettings(), (state) => [PlanBudget.settle(state, runId, steps, cost), null], fence);
     } catch (error) {
       // The hold stays and is charged in full once it expires.
       reportQuietly(error);
@@ -698,10 +721,6 @@ export class Plans {
 
     return { check: 'plans', ok: true, detail: 'enabled; the plan reaper is running' };
   }
-}
-
-function key(sessionKey: string): string {
-  return `${sessionKey}:plan`;
 }
 
 /**
@@ -817,13 +836,14 @@ export class PlanHandle {
     const runtime = this.#runtime();
 
     return this.session.holdPlanLock(async () => {
-      const [outcome, step] = await this.#prepare();
-      if (step === null) return outcome;
+      const [outcome, claimed] = await this.#prepare();
+      if (claimed === null) return outcome;
+      const { step, claim } = claimed;
       let response: AgentResponse;
       // This turn, and only this one, is the step's own (G-366).
       const serving = this.plans.servingStep(this.session);
       try {
-        response = await runtime.send(this.session, prompt(step), undefined, context);
+        response = await advancing(claim, () => runtime.send(this.session, prompt(step), undefined, context));
       } catch (error) {
         const stopped = await this.#stoppedOnCancel(error) ?? (error instanceof HarnessError && error.code === 'run_not_permitted' || error instanceof HarnessError && error.code === PLAN_BUDGET_EXHAUSTED
           ? await this.#stoppedOnBudget() : null);
@@ -849,8 +869,9 @@ export class PlanHandle {
 
     return channel.drain(() => this.session.holdPlanLock(async () => {
       const runtime = this.#runtime();
-      const [outcome, step] = await this.#prepare();
-      if (step === null) return outcome;
+      const [outcome, claimed] = await this.#prepare();
+      if (claimed === null) return outcome;
+      const { step, claim } = claimed;
       const stream = runtime.streamSteps(this.session, prompt(step), undefined, context);
       let runId: string | null = null;
       let response: AgentResponse | null = null;
@@ -859,7 +880,7 @@ export class PlanHandle {
         for (;;) {
           let next: IteratorResult<RunStep, AgentResponse>;
           try {
-            next = await stream.next();
+            next = await advancing(claim, () => stream.next());
           } catch (error) {
             const stopped = await this.#stoppedOnCancel(error) ?? (error instanceof HarnessError && (error.code === 'run_not_permitted' || error.code === PLAN_BUDGET_EXHAUSTED)
               ? await this.#stoppedOnBudget() : null);
@@ -933,11 +954,23 @@ export class PlanHandle {
     return new PlanSnapshot(plan);
   }
 
-  /** The host stops the plan: every open step is skipped. */
+  /**
+   * The host stops the plan: every open step is skipped, and a call one of its
+   * steps asked for that has not started never runs, also when a person approved
+   * it. A turn that is running goes on, calls that need nobody included. To stop
+   * that turn too, cancel its run with `session.cancel(runId)`.
+   */
   async cancel(context: RunContext): Promise<PlanSnapshot> {
     actor(context);
     const plan = await this.plans.mutate(this.session, (current) => PlanMachine.cancel(current, this.plans.now()));
     if (plan === null) throw PlanRefused.because('plan.not_live');
+    // The plan is stored as cancelled, so none of those calls can start from here
+    // on. What the model reads of them is stored now, or by the next turn.
+    try {
+      await this.session.planRuntime()?.endCallsOfStoppedPlan(this.session);
+    } catch (error) {
+      reportQuietly(error);
+    }
 
     return new PlanSnapshot(plan);
   }
@@ -985,8 +1018,8 @@ export class PlanHandle {
     return (await this.#prepare())[0];
   }
 
-  /** Settle, check limits, choose, and claim, under the plan lock. */
-  async #prepare(): Promise<[AdvanceOutcome, PlanStep | null]> {
+  /** Settle, check limits, choose, and claim, under the plan lock: what it comes to, and the step a turn is to run for. */
+  async #prepare(): Promise<[AdvanceOutcome, { step: PlanStep; claim: Parameters<typeof advancing>[0] } | null]> {
     const plan = await this.plans.reconciled(this.session);
     if (plan === null) return [new AdvanceOutcome('not_active', null), null];
     const run = await this.session.run();
@@ -1011,7 +1044,7 @@ export class PlanHandle {
     const step = claimed.steps.find((candidate) => candidate.id === value);
     if (step === undefined) throw PlanRefused.because('plan.conflict');
 
-    return [new AdvanceOutcome('ran', 'active', step.id), step];
+    return [new AdvanceOutcome('ran', 'active', step.id), { step, claim: { step: { session: this.session.key(), plan: claimed.id, step: step.id }, taken: false } }];
   }
 }
 

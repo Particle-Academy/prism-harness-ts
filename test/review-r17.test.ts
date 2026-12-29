@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   AgentRuntime,
@@ -28,6 +29,9 @@ afterEach(() => { expect(network).not.toHaveBeenCalled(); vi.unstubAllGlobals();
 
 const REPLACED = 'Tool call was not run because a later step replaced it';
 const INTERRUPTED = 'Tool call was interrupted, it may have run';
+
+/** Runs what it is given outside every turn, as another request or another worker does. */
+const outside = AsyncLocalStorage.snapshot();
 
 /** A memory store whose writes can be made to fail, by the last message they carry. */
 class Store extends MemorySessionStore {
@@ -186,8 +190,8 @@ function outcomes(rows: JsonObject[], n: number, tool: string): string[] {
 type Action = 'user' | 'text' | 'user_text' | 'nested_text' | 'nested_park';
 const ACTIONS: Action[] = ['user', 'text', 'user_text', 'nested_text', 'nested_park'];
 
-/** What the tool does while it runs. */
-function act(r: Rig, action: Action): () => Promise<void> {
+/** What happens while the tool runs. A message is sent by the tool itself, or, where its call is an approved one, from `outside`. */
+function act(r: Rig, action: Action, from: typeof outside = (send, ...args) => send(...args)): () => Promise<void> {
   return async () => {
     const thread = r.session().thread();
     if (action === 'user') r.seen.push(await thread.record([{ type: 'user', content: 'Host row.' }]).then(() => 'recorded', code));
@@ -195,11 +199,11 @@ function act(r: Rig, action: Action): () => Promise<void> {
     if (action === 'user_text') r.seen.push(await thread.record([{ type: 'user', content: 'Host row.' }, { type: 'assistant', content: 'Host answer.', tool_calls: [], tool_approval_requests: [] }]).then(() => 'recorded', code));
     if (action === 'nested_text') {
       r.queue.unshift({ text: 'Inner answer.', finishReason: 'stop' });
-      r.seen.push(await r.runtime.send(r.session(), 'Inner.').then((response) => response.finishReason, code));
+      r.seen.push(await from(() => r.runtime.send(r.session(), 'Inner.')).then((response) => response.finishReason, code));
     }
     if (action === 'nested_park') {
       r.queue.unshift(r.calls([['echo', { n: 9 }, 'c9']]));
-      r.seen.push(await r.runtime.send(r.session(), 'Inner.').then((response) => response.finishReason, code));
+      r.seen.push(await from(() => r.runtime.send(r.session(), 'Inner.')).then((response) => response.finishReason, code));
     }
   };
 }
@@ -211,12 +215,16 @@ describe('item 1: each result is placed directly after its own step', () => {
       r.queue.push(r.calls([['echo', { n: 1 }, 'c1']]));
       const parked = await r.runtime.send(r.session(), 'Go');
       await recordApproval(r.session(), parked.pendingApprovals[0]!.id, true);
-      r.during.echo = act(r, action);
+      r.during.echo = act(r, action, outside);
       r.queue.push({ text: 'Resumed.', finishReason: 'stop' });
       const resumed = await r.runtime.send(r.session(), '').then((response) => response.finishReason, code);
-      expect(resumed).toBe(action === 'nested_park' ? 'parked_elsewhere' : 'stop');
+      // A message from outside is refused while the call runs: the answer it would have had goes to this turn.
+      const nested = action === 'nested_text' || action === 'nested_park';
+      expect(r.seen).toEqual([nested ? 'run_live' : 'recorded']);
+      expect(resumed).toBe(action === 'nested_park' ? 'awaiting_approval' : 'stop');
       r.queue.push({ text: 'Later answer.', finishReason: 'stop' });
       await r.runtime.send(r.session(), 'Later.');
+      expect((await r.rows()).flatMap((row) => (row.type === 'user' && (row.content === 'Later.' || row.content === 'Inner.') ? [row.content] : []))).toEqual(['Later.']);
       expect(r.echoed).toEqual([1]);
       expect(outcomes(await r.rows(), 1, 'echo')).toEqual(['ran:1']);
       await everyRequestValid(r);
@@ -392,10 +400,9 @@ describe('item 3: nested parks and ungated outcomes', () => {
     await recordApproval(r.session(), pending[0]!, true);
     r.queue.push({ text: 'Resumed.', finishReason: 'stop' });
     await r.runtime.send(r.session(), '');
-    // The run that ASKED the approval ended failed, so the approval ends with
-    // it and the gated call never runs (G-500, the reference's rule: fail
-    // closed for a top-level run too). Before G-500 it ran here.
-    expect(r.echoed).toEqual([]);
+    // The run that asked ended failed before the approved call started: the
+    // approval stands, and the call runs once.
+    expect(r.echoed).toEqual([1]);
     expect(r.freed).toEqual([]);
     const rows = await r.rows();
     const f1 = outcomes(rows, 7, 'free');
@@ -465,14 +472,13 @@ describe('item 5: the row index is never stale', () => {
 });
 
 // ---------------------------------------------------------------------------
-// DECISION 7 (coordinator, from Py #94): the replay and the outcome readers
-// AGREE. A later result with the SAME key (id + tool + canonical arguments)
-// written after a host row is never what the model is sent: the FIRST one,
-// the one the outcome readers count, is.
+// Two results with the SAME key (id + tool + canonical arguments), the second
+// written after a host row: the model is sent the LATER one, once. The folded
+// view of raw rows, which no request is built from, keeps the first.
 // ---------------------------------------------------------------------------
 
-describe('decision 7: the first result per call is the one replayed', () => {
-  it('raw rows: a same-key result written after a host row is not sent; the first one is', () => {
+describe('two results stored for one call', () => {
+  it('raw rows: the folded view keeps the first of them', () => {
     const rows: JsonObject[] = [
       { type: 'user', content: 'Go' },
       { type: 'assistant', content: '', tool_calls: [{ id: 'f1', name: 'free', arguments: { n: 1 } }], additional_content: {}, tool_approval_requests: [] },
@@ -485,7 +491,7 @@ describe('decision 7: the first result per call is the one replayed', () => {
     expect(unansweredInOwnRun(replayView(rows))).toEqual([]);
   });
 
-  it('the request SENT after such a stored thread carries the first result, the one the readers count', async () => {
+  it('the request sent after such a stored thread carries the later result, once', async () => {
     const r = new Rig();
     await r.runtime.send(r.session(), 'Hello');
     await r.durable.raw(r.threadKey(), [
@@ -498,7 +504,7 @@ describe('decision 7: the first result per call is the one replayed', () => {
     r.queue.push({ text: 'Next.', finishReason: 'stop' });
     await r.runtime.send(r.session(), 'Next.');
     const sent = r.requests.at(-1)!.messages.filter((row) => row.type === 'tool_result').flatMap((row) => (row.tool_results ?? []) as JsonObject[]).filter((entry) => entry.tool_call_id === 'f1').map((entry) => entry.result);
-    expect(sent).toEqual(['first']);
+    expect(sent).toEqual(['later']);
     await everyRequestValid(r);
   });
 });

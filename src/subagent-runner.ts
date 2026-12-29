@@ -1,9 +1,9 @@
 import type { JsonObject } from './json.js';
 import type { PrismHarness } from './harness.js';
-import { activeTurn, stopCodeOf, turnLostItsLease, type AgentRuntime } from './runtime.js';
+import { activeTurn, stopCodeOf, turnLostItsLease, type AgentResponse, type AgentRuntime } from './runtime.js';
 import type { Session } from './session.js';
 import { MAX_DEPTH, RunBudget, RunContext, runStopText, type ModelBinding, type Subagent } from './subagents.js';
-import type { HarnessTool } from './tools.js';
+import { runsSubagent, type HarnessTool } from './tools.js';
 import { HarnessError } from './errors.js';
 import { errorCode, failureName } from './failures.js';
 import { markRefused } from './refusals.js';
@@ -60,7 +60,7 @@ export class SubagentRunner {
    * `context` is the run tree, as before.
    */
   tool(subagent: Subagent, parent: Session, context: RunContext, parentRunId: string): HarnessTool {
-    return {
+    return runsSubagent({
       name: subagent.name,
       description: subagent.description,
       handle: async (args: JsonObject): Promise<string> => {
@@ -91,7 +91,7 @@ export class SubagentRunner {
 
         return result.toToolResult();
       },
-    };
+    }, subagent);
   }
 
   async run(
@@ -120,9 +120,10 @@ export class SubagentRunner {
    */
   async #run(subagent: Subagent, parent: Session, context: RunContext, parentRunId: string, task: unknown, host: RunContext | null): Promise<SubagentResult> {
     const runId = `run_${Math.random().toString(16).slice(2, 14)}`;
+    const calls = context.ledger.calls;
 
     try {
-      return await this.#delegate(subagent, parent, context, parentRunId, task, host);
+      return await this.#delegate(subagent, parent, context, runId, parentRunId, task, host);
     } catch (error) {
       // The calling run lost its lease (a write the start made as that run
       // was refused): that is the caller's failure, not the child's, and it
@@ -134,6 +135,10 @@ export class SubagentRunner {
       // outcome a thrown object states.
       if (isStartRefused(error)) {
         const refusal = startRefusal(error);
+        // Stopped while it carried out the answers to its earlier questions.
+        if (refusal !== null && context.ledger.calls > calls) {
+          return ended(subagent.name, runId, parentRunId, refusal.outcome, `The [${subagent.name}] subagent did not start its task: ${startRefusalText(refusal.code, MAX_DEPTH)}. Calls it made may have run.`);
+        }
         return refusal === null
           ? refused(subagent.name, runId, parentRunId, 'failed', `it failed (${failureName(error)})`)
           : refused(subagent.name, runId, parentRunId, refusal.outcome, startRefusalText(refusal.code, MAX_DEPTH));
@@ -142,18 +147,22 @@ export class SubagentRunner {
       // to let it spend, not the child breaking: reported as such, so the
       // parent does not retry it. The code is read ONCE, guarded.
       const code = errorCode(error);
-      if (code === 'agent_spend_ceiling_exceeded') return refused(subagent.name, runId, parentRunId, 'exhausted', "its agent's spend ceiling is reached");
-      if (code === 'budget_unpriced') return refused(subagent.name, runId, parentRunId, 'exhausted', "its agent's spend cannot be metered (a cost was not reported)");
+      // A call the child made is said, whatever ended it: it may have run.
+      const over = (outcome: SubagentOutcome, reason: string): SubagentResult => context.ledger.calls > calls
+        ? ended(subagent.name, runId, parentRunId, outcome, `The [${subagent.name}] subagent did not finish: ${reason}. Calls it made may have run.`)
+        : refused(subagent.name, runId, parentRunId, outcome, reason);
+      if (code === 'agent_spend_ceiling_exceeded') return over('exhausted', "its agent's spend ceiling is reached");
+      if (code === 'budget_unpriced') return over('exhausted', "its agent's spend cannot be metered (a cost was not reported)");
       // A child a person's cancel stopped (G-285), its own or its tree's,
       // was stopped, not broken: reported as cancelled, so the parent does
       // not retry it.
-      if (code === 'run_cancelled') return refused(subagent.name, runId, parentRunId, 'cancelled', startRefusalText('cancelled', MAX_DEPTH));
+      if (code === 'run_cancelled') return over('cancelled', startRefusalText('cancelled', MAX_DEPTH));
 
-      return refused(subagent.name, runId, parentRunId, 'failed', `it failed (${failureName(error, code)})`);
+      return over('failed', `it failed (${failureName(error, code)})`);
     }
   }
 
-  async #delegate(subagent: Subagent, parent: Session, context: RunContext, parentRunId: string, task: unknown, host: RunContext | null): Promise<SubagentResult> {
+  async #delegate(subagent: Subagent, parent: Session, context: RunContext, runId: string, parentRunId: string, task: unknown, host: RunContext | null): Promise<SubagentResult> {
     // The child runs as the agent its declaration names (which the parent mode
     // had to list), else as the parent's.
     const agent = subagent.agent ?? parent.agent;
@@ -165,13 +174,14 @@ export class SubagentRunner {
     // the child only once the start commits.
     const turn = activeTurn(parent.key());
     const childContext = RunStarts.starting(
-      RunTrees.startingChild(context.forChild(subagent, parentRunId, binding), turn?.runId ?? null, parent.key()),
+      RunTrees.startingChild(context.forChild(subagent, parentRunId, binding), turn?.member ?? null, parent.key()),
       subagent.mode,
       host,
       // The calling turn's own lease: the start's writes are that run's.
       turn?.fence ?? null,
       // And its renewal, which the child's own renewal chains up through.
       turn?.renew ?? null,
+      turn?.planSteps ?? [],
     );
 
     // Built, never written: a refused start reads the child and leaves it as it was.
@@ -179,7 +189,15 @@ export class SubagentRunner {
       .pending(parent.participant, agent, parent.actor)
       .session(subagent.scopeUnder(parent.scope));
 
-    const response = await this.runtime.send(child, task as string, undefined, childContext);
+    let response: AgentResponse;
+    try {
+      response = await this.runtime.send(child, task as string, undefined, childContext);
+    } catch (error) {
+      // The error's own words are the parent model's never; the app reads that the child failed on a run.failed event,
+      // also when its run did not begin. A refused start, a cancel and a lost lease are no failure of the child.
+      if (!isStartRefused(error) && errorCode(error) !== 'run_cancelled' && !HarnessError.isLeaseLost(error)) this.runtime.reportFailure(childContext, child, runId, error);
+      throw error;
+    }
     // Why it stopped, as the harness's fixed words for the stop's code:
     // `stoppedBecause` carries a host's own cancel words, for the host.
     const stop = response.stoppedBecause === null ? null : stopCodeOf(response);
@@ -232,8 +250,10 @@ function refused(
   outcome: SubagentOutcome,
   reason: string,
 ): SubagentResult {
-  const text = `The [${subagent}] subagent did not run: ${reason}.`;
+  return ended(subagent, runId, parentRunId, outcome, `The [${subagent}] subagent did not run: ${reason}.`);
+}
 
+function ended(subagent: string, runId: string, parentRunId: string, outcome: SubagentOutcome, text: string): SubagentResult {
   return {
     subagent,
     runId,

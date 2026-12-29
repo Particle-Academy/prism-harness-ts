@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   AgentRuntime,
@@ -40,6 +41,9 @@ const REPLACED = 'Tool call was not run because a later step replaced it';
 const INTERRUPTED = 'Tool call was interrupted, it may have run';
 const NO_RESPONSE = 'No approval response provided';
 const DENIED = 'User denied tool execution';
+
+/** Runs what it is given outside every turn, as another request or another worker does. */
+const outside = AsyncLocalStorage.snapshot();
 
 /** A memory store whose writes of a thread payload can be made to fail, by the last message they carry; it counts whole-thread reads. */
 class Store extends MemorySessionStore {
@@ -353,10 +357,9 @@ describe('item 3: ungated calls and the interrupted replay', () => {
     expect(pending).toHaveLength(1);
     await recordApproval(r.session(), pending[0]!, true);
     await r.runtime.send(r.session(), '');
-    // The run that ASKED the approval ended failed, so the approval ends with
-    // it and the gated call never runs (G-500, the reference's rule: fail
-    // closed for a top-level run too). Before G-500 it ran here.
-    expect(r.echoed).toEqual([]);
+    // The run that asked ended failed before the approved call started: the
+    // approval stands, and the call runs once.
+    expect(r.echoed).toEqual([1]);
     expect(r.freed).toEqual([7]);
     for (const request of r.requests.slice(1)) expect(everyCallAnswered(request)).toEqual([]);
     await r.runtime.send(r.session(), 'Next.');
@@ -379,23 +382,23 @@ describe('item 3: ungated calls and the interrupted replay', () => {
     expect(everyCallAnswered(r.requests.at(-1)!)).toEqual([]);
   });
 
-  it('N1: a tool\'s own nested send parks a NEW gated step mid-run: every provider request stays valid, the inner step stays pending and is never replaced by the outer turn, and approving it runs it once', async () => {
+  it('N1: a message sent from outside while an approved call runs is refused; sent again once the call is done it parks a NEW gated step: every provider request stays valid, the new step stays pending, and approving it runs it once', async () => {
     const r = new Rig();
     const [a1] = await r.parked();
     await recordApproval(r.session(), a1!, true);
-    let inner: string[] = [];
-    r.duringEcho = async () => {
-      r.calls([['echo', { n: 9 }, 'c9']]);
+    const message = async (): Promise<string[]> => {
       const response = await r.runtime.send(r.session(), 'Inner.');
-      r.during.push(response.finishReason);
-      inner = response.pendingApprovals.map((pending) => pending.id);
+      expect(response.finishReason).toBe('awaiting_approval');
+      return response.pendingApprovals.map((pending) => pending.id);
     };
+    r.duringEcho = async () => { r.during.push(await outside(message).then(() => 'sent', code)); };
     const requests = r.requests.length;
-    // The outer resume takes no further model step (the reference's rule:
-    // `parked_elsewhere`); what it ran is recorded.
-    expect(await r.runtime.send(r.session(), '').then(() => 'ran', code)).toBe('parked_elsewhere');
-    expect(r.during).toEqual(['awaiting_approval']);
+    expect(await r.runtime.send(r.session(), '').then(() => 'ran', code)).toBe('ran');
+    expect(r.during).toEqual(['run_live']);
     expect(r.requests.length).toBe(requests + 1);
+    expect((await r.rows()).filter((row) => row.type === 'user' && row.content === 'Inner.')).toEqual([]);
+    r.calls([['echo', { n: 9 }, 'c9']]);
+    const inner = await message();
     for (const request of r.requests) expect(everyCallAnswered(request)).toEqual([]);
     let rows = await r.rows();
     expect(outcomes(rows, 1)).toEqual(['ran:1']);
@@ -484,12 +487,12 @@ describe('item 4: a forged harness_call binding on a host copy', () => {
 });
 
 // ---------------------------------------------------------------------------
-// Item 6: a decision from inside a tool on its own session waits the
-// CONFIGURED lock_wait, and no error text names the session.
+// Item 6: a denial from inside a tool on its own session is taken at once,
+// and the error of a lock the session cannot have names no session.
 // ---------------------------------------------------------------------------
 
 describe('item 6: a decision from inside a running tool on its own session', () => {
-  it('waits the configured lock_wait (not 30 s) and its error names no session key, thread key, participant or session name', async () => {
+  it('a denial of another call of the step is recorded at once, and that call does not run; the error of a lock asked for in there names no session key, thread key, participant or session name', async () => {
     const r = new Rig(8, { lock_wait: 1 });
     const [a1, a2] = await r.parked([['echo', { n: 1 }, 'c1'], ['echo', { n: 2 }, 'c2']]);
     await recordDecisions(r.session(), [{ approvalId: a1!, approved: true }, { approvalId: a2!, approved: true }]);
@@ -502,12 +505,44 @@ describe('item 6: a decision from inside a running tool on its own session', () 
     let message = '';
     r.duringEcho = async () => {
       waits.length = 0;
-      try { await recordApproval(r.session(), a2!, false); r.during.push('accepted'); } catch (error) { r.during.push(code(error as HarnessError)); message = (error as Error).message; }
+      try { await recordApproval(r.session(), a2!, false, 'not that one'); r.during.push('accepted'); } catch (error) { r.during.push(code(error as HarnessError)); }
+      expect(waits).toEqual([]);
+      try { await r.session().lock((async () => undefined) as never, 30, 0); r.during.push('locked'); } catch (error) { r.during.push(code(error as HarnessError)); message = (error as Error).message; }
+    };
+    await r.runtime.send(r.session(), '');
+    vi.restoreAllMocks();
+    expect(r.during).toEqual(['accepted', 'session_locked']);
+    expect(r.echoed).toEqual([1]);
+    expect(outcomes(await r.rows(), 2)).toEqual(['not that one']);
+    expect(message).not.toBe('');
+    const session = r.session();
+    for (const secret of [session.key(), r.threadKey(), 'User', 'chat']) expect(message).not.toContain(secret);
+    expect(message).not.toMatch(/\[/);
+  });
+
+  it('waits the configured lock_wait (not 30 s) and its error names no session key, thread key, participant or session name', async () => {
+    const r = new Rig(8, { lock_wait: 1 });
+    const [a1, a2] = await r.parked([['echo', { n: 1 }, 'c1'], ['echo', { n: 2 }, 'c2']]);
+    await recordDecisions(r.session(), [{ approvalId: a1!, approved: true }, { approvalId: a2!, approved: true }]);
+    const waits: number[] = [];
+    const lock = Session.prototype.lock;
+    vi.spyOn(Session.prototype, 'lock').mockImplementation(async function (this: Session, callback: never, ttl?: number, wait?: number) {
+      waits.push(wait ?? -1);
+      return lock.call(this, callback, ttl, wait);
+    } as never);
+    let message = '';
+    r.duringEcho = async () => {
+      r.duringEcho = null;
+      waits.length = 0;
+      // A decision that also goes on with the turn waits for the session, for as long as the settings say.
+      try { await r.runtime.streamDecision(r.session(), [{ approvalId: a2!, approved: true }]).next(); r.during.push('accepted'); } catch (error) { r.during.push(code(error as HarnessError)); message = (error as Error).message; }
     };
     await r.runtime.send(r.session(), '');
     vi.restoreAllMocks();
     expect(r.during).toEqual(['session_locked']);
     expect(waits).toEqual([1]);
+    expect(r.echoed).toEqual([1, 2]);
+    expect(message).not.toBe('');
     const session = r.session();
     for (const secret of [session.key(), r.threadKey(), 'User', 'chat']) expect(message).not.toContain(secret);
     expect(message).not.toMatch(/\[/);

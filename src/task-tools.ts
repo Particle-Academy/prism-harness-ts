@@ -1,13 +1,13 @@
 import type { JsonObject } from './json.js';
 import { HarnessError, type HarnessErrorCode } from './errors.js';
-import { markRefused } from './refusals.js';
+import { markFailed, markRefused } from './refusals.js';
 import { authorizedTool } from './tools.js';
 import type { HarnessTool, ToolAuthorizer, ToolFactory } from './tools.js';
 import { isTerminalState } from './tasks.js';
 import { activeRunFence } from './runtime.js';
 import { StoreTaskSource } from './store-task-source.js';
 import { underAncestors } from './lease-write.js';
-import type { AgentTask, AgentTaskSource, LeasedAgentTask, TaskOutcome } from './tasks.js';
+import type { AgentTask, AgentTaskSource, LeasedAgentTask, TaskOutcome, TaskState } from './tasks.js';
 
 export interface CompletionToolOptions {
   /** Where the task lives. */
@@ -31,7 +31,20 @@ export interface CompletionToolOptions {
 
   /** Defaults to `complete_task`. */
   name?: string;
+
+  /**
+   * Called with the error the source threw while the task was read or its
+   * outcome stored. The model reads a fixed text instead, so without this the
+   * error is kept nowhere. It is not waited for, and an error of its own is
+   * ignored.
+   */
+  onSourceError?: (error: unknown) => unknown;
 }
+
+/** What the model reads when the source could not be read: never the source's own error. */
+const NOT_READ = 'The task could not be read. No outcome was recorded.';
+/** The same when storing the outcome failed: the source may have stored it before it threw. */
+const NOT_CERTAIN = 'The outcome could not be stored for certain. Check the task before you report it again.';
 
 /**
  * A tool that lets the AGENT close its own task. OFF UNLESS A CONSUMER BUILDS IT.
@@ -81,7 +94,17 @@ export function agentCompletionTool(options: CompletionToolOptions): ToolFactory
     throw HarnessError.completionToolWithoutAuthorizer(name);
   }
 
-  const { source, task, worker, authorizer } = options;
+  const { source, task, worker, authorizer, onSourceError } = options;
+
+  /** The source threw: the app gets its error, the model reads `text`. */
+  function failedAtSource(error: unknown, text: string): string {
+    markFailed();
+    try {
+      // An async callback that fails is caught too.
+      Promise.resolve(onSourceError?.(error)).catch(() => {});
+    } catch { /* The callback's own error is not the run's. */ }
+    return text;
+  }
 
   const tool: HarnessTool = {
     name,
@@ -95,7 +118,7 @@ export function agentCompletionTool(options: CompletionToolOptions): ToolFactory
         // The four codes below are GATES — the task is not this worker's to
         // close, or the outcome is malformed — not the work failing: said
         // here, so a run step reports them as refused. Anything else a source
-        // throws stays an ordinary failure.
+        // throws is told by `failedAtSource`.
         if (error instanceof HarnessError && GATE_CODES.has(error.code)) markRefused();
         throw error;
       }
@@ -134,17 +157,23 @@ export function agentCompletionTool(options: CompletionToolOptions): ToolFactory
     // thing a MODEL can call, so it does not get to assume the source behind
     // it is the careful one. A fixture source with no guard at all is in the
     // suite for exactly this, because nothing else would notice.
-    const current = await source.find(task.id());
+    let current: { state: TaskState; holder: ReturnType<typeof holderOf> } | null;
+    try {
+      const found = await source.find(task.id());
+      current = found === null ? null : { state: found.state(), holder: holderOf(found) };
+    } catch (error) {
+      return failedAtSource(error, NOT_READ);
+    }
 
     if (current === null) {
       throw HarnessError.taskNotFound(task.id());
     }
 
-    if (isTerminalState(current.state())) {
-      throw HarnessError.taskAlreadyTerminal(task.id(), current.state());
+    if (isTerminalState(current.state)) {
+      throw HarnessError.taskAlreadyTerminal(task.id(), current.state);
     }
 
-    if (current.state() !== 'claimed') {
+    if (current.state !== 'claimed') {
       throw HarnessError.taskLeaseNotHeld(task.id(), worker, 'nothing is holding it');
     }
 
@@ -161,7 +190,7 @@ export function agentCompletionTool(options: CompletionToolOptions): ToolFactory
     // inferring `done` from an absent outcome, asked about a different field
     // and one level down. An unknowable holder resolves to a sentinel that
     // matches no worker, so it refuses.
-    if (holderOf(current) !== worker) {
+    if (current.holder !== worker) {
       throw HarnessError.taskLeaseNotHeld(task.id(), worker, 'it is not held by this worker');
     }
 
@@ -172,12 +201,25 @@ export function agentCompletionTool(options: CompletionToolOptions): ToolFactory
     // apply), cannot: its release() runs while the run's lease, and every
     // ancestor's, is held and found unexpired under its lock.
     const fence = activeRunFence();
-    if (source instanceof StoreTaskSource && source.release === StoreTaskSource.prototype.release) {
-      await source.releaseAsRun(task, worker, outcome, fence);
-    } else if (fence === null) {
-      await source.release(task, worker, outcome);
-    } else {
-      await underAncestors(fence, () => fence.session.holdingRunLease(fence.token, fence.runId, fence.clock, () => source.release(task, worker, outcome)));
+    try {
+      if (source instanceof StoreTaskSource && source.release === StoreTaskSource.prototype.release) {
+        await source.releaseAsRun(task, worker, outcome, fence);
+      } else if (fence === null) {
+        await source.release(task, worker, outcome);
+      } else {
+        await underAncestors(fence, () => fence.session.holdingRunLease(fence.token, fence.runId, fence.clock, () => source.release(task, worker, outcome)));
+      }
+    } catch (error) {
+      // A run that lost its lease is refused, as for any of its own writes.
+      if (HarnessError.isLeaseLost(error)) throw error;
+      // The source's refusals, in our own words: its text may be the app's.
+      if (error instanceof HarnessError) {
+        if (error.code === 'task_lease_not_held') throw HarnessError.taskLeaseNotHeld(task.id(), worker, 'this agent is not holding it');
+        if (error.code === 'task_not_found') throw HarnessError.taskNotFound(task.id());
+        const ended = (['done', 'failed'] as const).map((state) => HarnessError.taskAlreadyTerminal(task.id(), state)).find(({ message }) => message === error.message);
+        if (error.code === 'task_already_terminal' && ended !== undefined) throw ended;
+      }
+      return failedAtSource(error, NOT_CERTAIN);
     }
 
     return { id: task.id(), state: outcome };

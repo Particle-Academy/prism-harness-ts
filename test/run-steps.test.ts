@@ -567,20 +567,21 @@ describe('streamDecision', () => {
     expect((await decisionRow(viaStream))?.tool_approval_responses).toEqual([{ approval_id: idOf(viaStream), approved: false, reason: 'no' }]);
   });
 
-  it('refuses the same decision streamed again, and runs nothing twice', async () => {
+  it('runs nothing twice when the same decision is streamed again', async () => {
     const { session, parked, ran, rt } = await parkOnApproval(2);
     const approvalId = ofType(parked, 'approval_request')[0]!.approvalId;
 
     await collect(rt.streamDecision(session, [{ approvalId, approved: true }]));
-    const rows = (await session.thread().messages()).length;
-
-    // Already answered, so no longer pending: refused before anything is
-    // recorded or sent (G-354).
-    await expect(collect(rt.streamDecision(session, [{ approvalId, approved: true }])))
-      .rejects.toMatchObject({ code: 'approval_not_pending' });
+    const { steps: again } = await collect(rt.streamDecision(session, [{ approvalId, approved: true }]));
 
     expect(ran.tick).toBe(1);
-    expect((await session.thread().messages()).length).toBe(rows);
+    // No second answer is stored: the approval's yes is in one row that holds an answer and no result.
+    const answers = (await session.thread().messages()).map((entry) => entry.message)
+      .filter((row) => row.type === 'tool_result' && (row.tool_results as JsonObject[]).length === 0)
+      .flatMap((row) => row.tool_approval_responses as JsonObject[]).filter((entry) => entry.approval_id === approvalId);
+    expect(answers.map((entry) => entry.approved)).toEqual([true]);
+    expect(again[0]!.type).toBe('decision_recorded');
+    expect(ofType(again, 'tool_result')).toEqual([]);
   });
 
   it('reports a denied decision, and the call it denied as refused', async () => {
@@ -614,7 +615,7 @@ describe('streamDecision', () => {
 
     expect(() => rt.streamDecision(session, [])).toThrow(TypeError);
     expect(() => rt.streamDecision(session, [{ approvalId: '', approved: true }])).toThrow(TypeError);
-    expect(() => rt.streamDecision(session, [{ approvalId: 'a', approved: 'yes' as unknown as boolean }])).toThrow(TypeError);
+    expect(() => rt.streamDecision(session, [{ approvalId: 7 as unknown as string, approved: true }])).toThrow(TypeError);
     expect(await session.thread().count()).toBe(before);
   });
 

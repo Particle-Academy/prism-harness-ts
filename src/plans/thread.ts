@@ -1,5 +1,5 @@
 import type { JsonObject, JsonValue } from '../json.js';
-import { endedByStart, pairStepApprovals, pausedStepIndex, pendingApprovalIds, repeatedIdDenials, ownRequests, replacedStepApprovals, standingDecisions, stepCalls, stepResultsByPosition, supersededApprovals, turnDecisions, isReplacedStepRow } from '../thread-rows.js';
+import { endedByStart, pairStepApprovals, pausedStepIndex, pendingApprovalIds, repeatedIdDenials, repeatedStepApprovals, ownRequests, replacedOpenApprovals, replacedStepApprovals, standingDecisions, stepCalls, stepResultsByPosition, supersededApprovals, turnDecisions, isReplacedStepRow } from '../thread-rows.js';
 import { argsDigest } from '../tool-policy.js';
 import type { PendingCall } from './machine.js';
 
@@ -57,9 +57,12 @@ export function approvalDecisions(rows: readonly JsonObject[]): Map<string, bool
   // Calls denied because their step repeats a call id (G-392) were never
   // acted on either: never approved work.
   // Superseded by a later step with the call open (DECISION B): never acted on.
-  // So were a 0.11.x replaced-step answer's calls (an older thread, round 15).
-  const ended = new Set([...endedByStart(rows), ...repeatedIdDenials(rows), ...supersededApprovals(rows), ...replacedStepApprovals(rows)]);
-  for (const [id, entry] of standingDecisions(rows)) if (!ended.has(id)) decided.set(id, entry.approved);
+  // So were a 0.11.x replaced-step answer's calls (an older thread, round 15),
+  // and those of a replaced step for which nothing is stored.
+  const ended = new Set([...endedByStart(rows), ...repeatedIdDenials(rows), ...supersededApprovals(rows), ...replacedStepApprovals(rows), ...replacedOpenApprovals(rows)]);
+  // A yes on a step that repeats an id starts nothing, so it is not approved work from the moment it is stored.
+  const never = repeatedStepApprovals(rows);
+  for (const [id, entry] of standingDecisions(rows)) if (!ended.has(id)) decided.set(id, entry.approved && !never.has(id));
 
   return decided;
 }
@@ -87,8 +90,11 @@ export function approvedCallsAwaitingResult(rows: readonly JsonObject[], name: s
     }
   }
 
+  // A call that several questions ask about runs on none of them.
+  const asked = list(row.tool_approval_requests);
   const approvedCalls = new Set(ownRequests(rows, step)
-    .filter((request) => typeof request.approval_id === 'string' && decided.get(request.approval_id) === true && typeof request.tool_call_id === 'string')
+    .filter((request) => typeof request.approval_id === 'string' && decided.get(request.approval_id) === true && typeof request.tool_call_id === 'string'
+      && asked.filter((other) => other.tool_call_id === request.tool_call_id).length === 1)
     .map((request) => request.tool_call_id as string));
 
   return stepCalls(row).filter((call) => typeof call.id === 'string' && approvedCalls.has(call.id)

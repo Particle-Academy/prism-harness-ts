@@ -65,4 +65,4 @@ jobs:
           PRISM_PROPERTY_BASE_SEED: ${{ github.run_id }}
         run: |
           echo "PRISM_PROPERTY_BASE_SEED=$PRISM_PROPERTY_BASE_SEED PRISM_PROPERTY_EXAMPLES=$PRISM_PROPERTY_EXAMPLES"
-          npx vitest run test/approval-pairing-property.test.ts --reporter=verbose
+          npx vitest run test/approval-pairing-property.test.ts test/approval-outcomes-property.test.ts --reporter=verbose

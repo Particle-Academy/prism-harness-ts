@@ -71,7 +71,7 @@ export interface ToolApprovalAsked extends ToolDecisionEvent {
   type: 'tool_approval_asked';
 }
 
-/** A person approved the call; it runs now. */
+/** A person approved the call; its start is stored, and it runs now. */
 export interface ToolApproved extends ToolDecisionEvent {
   type: 'tool_approved';
 }
@@ -79,17 +79,16 @@ export interface ToolApproved extends ToolDecisionEvent {
 /**
  * The call does not run: a person denied it or never answered
  * (`decidedBy: person`), or the host revoked the policy that had let it run
- * before it started (`decidedBy: policy`).
+ * before it started (`decidedBy: policy`). Emitted once the call's outcome is stored.
  */
 export interface ToolDenied extends ToolDecisionEvent {
   type: 'tool_denied';
 }
 
 /**
- * A person approved the call, but the approval was stored by 0.11.0 or earlier
- * without a marker, on a call stored as no arguments, which cannot be told
- * apart from a garbled call. The call does not run and the model is told to
- * call again. `argsDigest` is the digest of no arguments.
+ * A person approved the call, but the approval has expired. The approval no
+ * longer runs the call. `argsDigest` is the digest of the call's arguments as
+ * they are read.
  */
 export interface ToolApprovalExpired extends ToolDecisionEvent {
   type: 'tool_approval_expired';
@@ -220,6 +219,8 @@ export interface RunFailed extends HarnessAgentTag {
    * error code.
    */
   failure: string;
+  /** Which tool calls of the turn were started before the error, as one sentence. Left out when none was. */
+  startedToolCalls?: string;
   steps: number;
   at: string;
 }

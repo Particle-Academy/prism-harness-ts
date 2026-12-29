@@ -441,7 +441,10 @@ async function prepared(step: [string, JsonObject, string?][] = [['echo', { n: 1
   expect(prior.run).not.toBeNull();
   expect(prior.resumed_tree).not.toBeNull();
   expect(prior.paused).toBe(true);
-  expect(await approve(r.child(), parked)).toBe(decide ? ENDED : TOO_DEEP);
+  // The same yes again is no error and stores nothing; a first one is refused.
+  const rows = (await r.child().thread().messages()).length;
+  expect(await approve(r.child(), parked)).toBe(decide ? 'accepted' : TOO_DEEP);
+  expect((await r.child().thread().messages()).length).toBe(rows);
 
   return { r, parked, prior };
 }
@@ -656,7 +659,8 @@ export const EXPECTED_R13: Record<string, Record<string, R13Side>> = {
   // the ungated one ran; a person decided the gated one while it was
   // answerable. Expected: ended / not run / not offered again.
   mixed_repeated: {
-    after: { outside: { ...RECORDED, approval: ENDED } },
+    // The yes it holds given again: no error, and nothing stored.
+    after: { outside: { ...RECORDED, approval: 'accepted' } },
   },
 };
 
@@ -808,8 +812,8 @@ describe('G-387 round 13: the matrix, extended (item 6) and the mixed repeated r
     expect(measured).toEqual(EXPECTED_R13.cancelled);
   });
 
-  it('repeated ids: two gated calls under one id; the start ends both, in call order, in one mark', async () => {
-    const { r, prior } = await prepared([['echo', { n: 1 }, 'dup'], ['echo', { n: 2 }, 'dup']]);
+  it('repeated ids: two gated calls without an id; the start ends both, in call order, in one mark', async () => {
+    const { r, prior } = await prepared([['echo', { n: 1 }, ''], ['echo', { n: 2 }, '']]);
     const [a0, a1] = await r.approvals();
     const s = captureStart();
     await second(r, () => r.text('Child done.'));
@@ -822,8 +826,8 @@ describe('G-387 round 13: the matrix, extended (item 6) and the mixed repeated r
     expect(r.echoed).toBe(0);
   });
 
-  it('mixed repeated: a gated and an ungated call share an id; the person decided while answerable; then a start: ended / not run / not offered again', async () => {
-    const { r, parked, prior } = await prepared([['echo', { n: 1 }, 'w'], ['probe', {}, 'w']], true);
+  it('mixed repeated: a gated and an ungated call, both without an id; the person decided while answerable; then a start: ended / not run / not offered again', async () => {
+    const { r, parked, prior } = await prepared([['echo', { n: 1 }, ''], ['probe', {}, '']], true);
     const s = captureStart();
     await second(r, () => r.text('Child done.'));
     vi.restoreAllMocks();
@@ -832,6 +836,7 @@ describe('G-387 round 13: the matrix, extended (item 6) and the mixed repeated r
 
     const measured = { after: { outside: { ...cells13(await read(r, r.child()), prior, next, s.start()!), approval: await approve(r.child(), parked) } } };
     expect(measured).toEqual(EXPECTED_R13.mixed_repeated);
+    expect((await r.child().thread().messages()).length).toBe(rows.length);
     // Ended, never approved work, not run, not offered again.
     expect([...endedByStart(rows)]).toContain(parked);
     expect(approvalDecisions(rows).has(parked)).toBe(false);
@@ -923,7 +928,7 @@ describe('G-387 round 14: the matrix, extended with a concurrent supersede (G-40
       let decisionDone = false;
       r.duringEcho = async () => {
         got.host_record = await r.child().thread().record([row]).then(() => 'recorded', code);
-        message = acting.run('message', () => turn(r, r.child(), 'More work.'));
+        message = outside(() => acting.run('message', () => turn(r, r.child(), 'More work.')));
         void message.then(() => { messageDone = true; for (const wake of wakers.splice(0)) wake(); });
         await until(() => queued.has('message') || messageDone);
         got.new_message = queued.has('message') ? 'waited+' : '';
@@ -956,6 +961,9 @@ describe('G-387 round 14: the matrix, extended with a concurrent supersede (G-40
 /** Who is acting, for the lock signals of the round-14 matrix rows. */
 const acting = new AsyncLocalStorage<string>();
 
+/** Runs what it is given outside every turn, as another request or another worker does. */
+const outside = AsyncLocalStorage.snapshot();
+
 /*
  * Round 15 (BRIEF-R15): the same concurrent action, with every superseding
  * write the brief names, each written WHILE the approved child call runs:
@@ -972,9 +980,9 @@ const acting = new AsyncLocalStorage<string>();
  *   no_session         a user row through a bare Thread on the child's
  *                      store and key: a thread with no session (PHP #2, Z3)
  *   own_session_send   the tool awaits a new message on its own session: refused
- *                      run_not_permitted by the run TREE (the resumed turn
- *                      holds it), never by a lock; the root case is
- *                      review-r15's own-session test
+ *                      at once with session_locked, because its approved call
+ *                      is running; the root case is review-r15's own-session
+ *                      test
  * Measured after, COUNTED: the parked call's outcomes (exactly one, its real
  * result), how often it ran, the host write's answer, and every reader.
  */
@@ -994,7 +1002,7 @@ export const EXPECTED_R15: Record<string, Record<string, string>> = {
   forged_ended: { write: 'recorded', outcomes: 'ok', echoed: '1', superseded: 'no', ended: 'no', decided: 'approved', pending: '' },
   junk_copy: { write: 'recorded', outcomes: 'ok', echoed: '1', superseded: 'no', ended: 'no', decided: 'approved', pending: '' },
   no_session: { write: 'recorded', outcomes: 'ok', echoed: '1', superseded: 'no', ended: 'no', decided: 'approved', pending: '' },
-  own_session_send: { write: 'run_not_permitted', outcomes: 'ok', echoed: '1', superseded: 'no', ended: 'no', decided: 'approved', pending: '' },
+  own_session_send: { write: 'session_locked', outcomes: 'ok', echoed: '1', superseded: 'no', ended: 'no', decided: 'approved', pending: '' },
 };
 
 describe('G-387 round 15: the matrix, every superseding write while an approved call runs (the started row)', () => {
@@ -1152,8 +1160,11 @@ describe('G-387 round 16: the matrix, raw denials, forged run ids, forged bindin
  *   user             a host user row
  *   text             a host assistant text row
  *   user_text        a user row and an assistant text row
- *   nested_text      the tool's own send on its session, answered with text
- *   nested_park      the tool's own send, which parks a NEW gated step
+ *   nested_text      a message on the session, answered with text: the tool's
+ *                    own, or, while an approved call runs, one from outside,
+ *                    which is refused and can be sent once the call is done
+ *   nested_park      the same, and the model's answer parks a NEW gated step:
+ *                    that answer goes to the outer turn where the message is refused
  *   forged_run_park  a gated step the tool records under the OUTER run's own
  *                    id: the nested-park stop never trusts a run id
  * Measured: the call ran once with ONE outcome, its real result; EVERY
@@ -1163,7 +1174,8 @@ describe('G-387 round 16: the matrix, raw denials, forged run ids, forged bindin
  */
 export const EXPECTED_R17: Record<string, Record<string, string>> = Object.fromEntries(
   ['user', 'text', 'user_text', 'nested_text', 'nested_park', 'forged_run_park'].flatMap((action) => ['approved', 'ungated'].map((mode) => [`${action}/${mode}`, {
-    write: 'recorded', turn: action === 'nested_park' || action === 'forged_run_park' ? 'parked_elsewhere' : 'stop', ran: '1', outcomes: 'ok', requests: 'valid', replay: 'valid',
+    write: action.startsWith('nested_') && mode === 'approved' ? 'run_live' : 'recorded',
+    turn: action === 'nested_park' && mode === 'approved' ? 'awaiting_approval' : action === 'nested_park' || action === 'forged_run_park' ? 'parked_elsewhere' : 'stop', ran: '1', outcomes: 'ok', requests: 'valid', replay: 'valid',
   }])),
 );
 
@@ -1193,6 +1205,7 @@ describe('G-387 round 17: the matrix, every concurrent action while a call runs,
       await session.usingMode('r17');
       const tool = mode === 'approved' ? 'echo' : 'slow';
       const got: Record<string, string> = {};
+      const send = async () => await r.runtime.send(r.session('r17'), 'Inner.');
       r.whileRunning = async () => {
         const thread = r.session('r17').thread();
         const step = { type: 'assistant', content: '', tool_calls: [{ id: 'inner', name: 'echo', arguments: { n: 9 } }], additional_content: {}, tool_approval_requests: [{ approval_id: 'apr_inner', tool_call_id: 'inner', arguments_format: 1 }] };
@@ -1201,11 +1214,11 @@ describe('G-387 round 17: the matrix, every concurrent action while a call runs,
         if (action === 'user_text') got.write = await thread.record([{ type: 'user', content: 'Host row.' }, { type: 'assistant', content: 'Host answer.', tool_calls: [], tool_approval_requests: [] }]).then(() => 'recorded', code);
         if (action === 'nested_text') {
           r.queue.unshift({ text: 'Inner answer.', finishReason: 'stop' });
-          got.write = await r.runtime.send(r.session('r17'), 'Inner.').then(() => 'recorded', code);
+          got.write = await (mode === 'approved' ? outside(send) : send()).then(() => 'recorded', code);
         }
         if (action === 'nested_park') {
           r.queue.unshift({ text: '', finishReason: 'tool_calls', toolCalls: [{ id: 'inner', name: 'echo', arguments: { n: 9 } }] });
-          got.write = await r.runtime.send(r.session('r17'), 'Inner.').then((response) => (response.finishReason === 'awaiting_approval' ? 'recorded' : response.finishReason), code);
+          got.write = await (mode === 'approved' ? outside(send) : send()).then((response) => (response.finishReason === 'awaiting_approval' ? 'recorded' : response.finishReason), code);
         }
         if (action === 'forged_run_park') {
           const outer = (await thread.messages()).filter((entry) => entry.message.type === 'assistant').at(-1)!.runId;
@@ -1227,6 +1240,8 @@ describe('G-387 round 17: the matrix, every concurrent action while a call runs,
       r.text('Later.');
       await r.runtime.send(r.session('r17'), 'Later.');
       const rows = await r.session('r17').thread().readerRows();
+      expect(rows.filter((row) => row.type === 'user' && row.content === 'Later.')).toHaveLength(1);
+      expect(rows.filter((row) => row.type === 'user' && row.content === 'Inner.')).toHaveLength(action.startsWith('nested_') && got.write === 'recorded' ? 1 : 0);
       got.ran = String(mode === 'approved' ? r.echoed : r.slowed);
       const results = rows.filter((row) => row.type === 'tool_result').flatMap((row) => (row.tool_results ?? []) as JsonObject[]).filter((entry) => entry.tool_call_id === 'c1');
       const want = mode === 'approved' ? 'ok' : 'slow';

@@ -1,7 +1,9 @@
 import type { ToolDeclaration, ToolTier } from './tool-policy.js';
 import type { JsonObject } from './json.js';
 import { HarnessError } from './errors.js';
+import { markStarted } from './refusals.js';
 import type { Session } from './session.js';
+import type { Subagent } from './subagents.js';
 import { validateAgent } from './address.js';
 import { RegistrationCollision, registrationOwner } from './registration.js';
 import { carryPlanApprovalGate } from './plans/gates.js';
@@ -246,7 +248,7 @@ export class ToolRegistry {
 export function scopedTool(tool: HarnessTool, server: string): HarnessTool {
   if (tool.server === server) return tool;
 
-  return new Proxy(Object.create(Object.getPrototypeOf(tool) as object | null) as HarnessTool, {
+  const scoped = new Proxy(Object.create(Object.getPrototypeOf(tool) as object | null) as HarnessTool, {
     get(_target, key) {
       if (key === 'server') return server;
       const value: unknown = Reflect.get(tool, key, tool);
@@ -263,6 +265,31 @@ export function scopedTool(tool: HarnessTool, server: string): HarnessTool {
     defineProperty: () => false,
     deleteProperty: () => false,
   });
+  scopedFrom.set(scoped, tool);
+
+  return scoped;
+}
+
+/** Each tool scoped to its provider, and the tool the provider gave. */
+const scopedFrom = new WeakMap<HarnessTool, HarnessTool>();
+/** The declaration each subagent tool runs, by its `handle`. */
+const declarations = new WeakMap<HarnessTool['handle'], Subagent>();
+
+/** Notes which declaration a subagent tool runs. @internal */
+export function runsSubagent(tool: HarnessTool, subagent: Subagent): HarnessTool {
+  declarations.set(tool.handle, subagent);
+
+  return tool;
+}
+
+/** The declaration a subagent tool runs, also behind a policy or under its provider's name; null for any other tool. @internal */
+export function subagentOf(tool: HarnessTool): Subagent | null {
+  for (let at: HarnessTool | undefined = tool; at !== undefined; at = wrapped.get(at) ?? guards.get(at.handle)?.tool ?? scopedFrom.get(at)) {
+    const declared = declarations.get(at.handle);
+    if (declared !== undefined) return declared;
+  }
+
+  return null;
 }
 
 /** Whether a tool may be OFFERED to a run. */
@@ -361,6 +388,20 @@ export class ToolAuthorizer {
     return allowed;
   }
 
+  /** Whether a tool this authorizer offered may still be offered: the policy that decided the offer, asked again. @internal */
+  async stillOffers(session: Session, tool: HarnessTool): Promise<boolean> {
+    if (session.agent !== this.namespace) {
+      if (this.namespace !== null) throw new Error('Harness authorizer/session agent mismatch.');
+      return this.forAgent(session.agent).stillOffers(session, tool);
+    }
+    return !this.enabled || this.#offer === undefined || await this.#offer(session, wrapped.get(tool) ?? tool);
+  }
+
+  /** Whether both are one authorizer, whichever agent each was scoped to. @internal */
+  isOneWith(other: ToolAuthorizer | undefined): boolean {
+    return (this.root ?? this) === (other?.root ?? other);
+  }
+
   /**
    * Whether this call may proceed.
    *
@@ -377,8 +418,57 @@ export class ToolAuthorizer {
       return true;
     }
 
-    return this.#call(session, tool, args);
+    // Its own copy: what the policy does to it changes neither what the tool receives nor what another policy sees.
+    let own: JsonObject;
+    try {
+      own = structuredClone(args);
+    } catch {
+      throw new TypeError(`The arguments for [${tool.name}] could not be copied, so the call did not run.`);
+    }
+    return this.#call(session, tool, own);
   }
+}
+
+/** Each authorized tool, and the tool it asks its policy for. */
+const wrapped = new WeakMap<HarnessTool, HarnessTool>();
+/** Each refusal the call-time policy raised: the authorized tool that raised it. */
+const refusals = new WeakMap<object, HarnessTool>();
+/** What each authorized tool asks, by its `handle`: a copy of the tool asks the same, and one given another `handle` asks when it runs. */
+const guards = new WeakMap<HarnessTool['handle'], { tool: HarnessTool; session: Session; authorizer: ToolAuthorizer }>();
+
+/**
+ * Asks the policies of every authorized tool around `tool`, the outer one
+ * first and each once, whether this call may run, before it counts as started.
+ * What a policy throws is thrown here. Returns the tool behind them, which
+ * asks nothing again, or which policy said no. The offer policy of `asked` is
+ * left out: the runtime has asked it for this call.
+ *
+ * @internal
+ */
+export async function behindPolicies(tool: HarnessTool, args: JsonObject, asked: ToolAuthorizer | undefined): Promise<HarnessTool | 'not offered' | 'not authorized'> {
+  let at = tool;
+  for (let guard = guards.get(at.handle); guard !== undefined; guard = guards.get(at.handle)) {
+    const { authorizer, session } = guard;
+    if (!authorizer.isOneWith(asked) && !(await authorizer.stillOffers(session, guard.tool))) return 'not offered';
+    if (!(await authorizer.allowsCall(session, guard.tool, args))) return 'not authorized';
+    at = guard.tool;
+  }
+  return at;
+}
+
+/**
+ * Whether `error` is the call-time policy refusing this very call of `tool`,
+ * before its handler started. The same refusal raised from inside a handler,
+ * by a tool it called or by the handler itself, is not: the handler may have
+ * done work by then.
+ *
+ * @internal
+ */
+export function refusedBeforeStart(error: unknown, tool: HarnessTool, started: boolean): boolean {
+  const by = typeof error === 'object' && error !== null ? refusals.get(error) : undefined;
+  if (by === undefined || started) return false;
+  for (let at: HarnessTool | undefined = tool; at !== undefined; at = wrapped.get(at)) if (at === by) return true;
+  return false;
 }
 
 /**
@@ -394,7 +484,7 @@ export function authorizedTool(
   session: Session,
   authorizer: ToolAuthorizer,
 ): HarnessTool {
-  const wrapped: HarnessTool = {
+  const authorized: HarnessTool = {
     name: tool.name,
     description: tool.description,
     // Carried through, because the host tool policy decides on them: a wrapper
@@ -404,14 +494,20 @@ export function authorizedTool(
     ...(tool.tier === undefined ? {} : { tier: tool.tier }),
     async handle(args: JsonObject): Promise<unknown> {
       if (!(await authorizer.allowsCall(session, tool, args))) {
-        throw HarnessError.callNotAuthorized(tool.name);
+        const refusal = HarnessError.callNotAuthorized(tool.name);
+        refusals.set(refusal, authorized);
+        throw refusal;
       }
 
+      // Another authorized tool asks its own policy before the handler starts.
+      if (!wrapped.has(tool)) markStarted();
       return tool.handle(args);
     },
   };
   // A plan tool keeps its own approval gate through this wrapper (G-360).
-  carryPlanApprovalGate(tool, wrapped);
+  carryPlanApprovalGate(tool, authorized);
+  wrapped.set(authorized, tool);
+  guards.set(authorized.handle, { tool, session, authorizer });
 
-  return wrapped;
+  return authorized;
 }

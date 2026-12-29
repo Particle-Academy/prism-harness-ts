@@ -22,8 +22,9 @@ import {
 // match the row's own tool_calls exactly (ids and names, as a multiset) AND
 // its text matches the row's content. Otherwise it is dropped, and the client
 // maps the row from content and tool_calls. Rows the harness writes from
-// provider responses are sent byte for byte as recorded. The stored row never
-// changes. Checked at the request the client receives. Offline.
+// provider responses are sent byte for byte as recorded, except one whose
+// content has a fallback block and does not show its calls after it. The stored
+// row never changes. Checked at the request the client receives. Offline.
 
 class Durable extends MemorySessionStore {
   override durability(): 'durable' { return 'durable'; }
@@ -219,18 +220,31 @@ describe('G-415: a host row\'s provider content is sent only when it is that row
     expect(additional(sent)).toEqual({});
   });
 
-  it('rows the harness writes from a provider response are sent byte for byte, even when their content would not match', async () => {
-    const returned = {
-      output_items: [{ type: 'reasoning', id: 'rs_9', summary: [] }, openaiCall('fc_9'), message('different text')],
-      content_blocks: [{ type: 'fallback' }, toolUse('toolu_9'), { type: 'text', text: 'other' }],
-      thinking: 'kept',
-    };
+  /** One step of the harness's own, from a reply with call_1 and `returned`: the row the next request holds, and the stored one. */
+  async function ownStep(returned: JsonObject): Promise<{ sent: JsonObject; stored: JsonObject }> {
     const r = rig([
-      { text: '', finishReason: 'tool_calls', toolCalls: [{ id: 'call_1', name: 'lookup', arguments: { q: 'x' } }], additionalContent: returned },
+      { text: 'Looking.', finishReason: 'tool_calls', toolCalls: [{ id: 'call_1', name: 'lookup', arguments: { q: 'x' } }], additionalContent: returned },
       { text: 'done', finishReason: 'stop' },
     ]);
     await r.agent.send(r.session, 'go');
-    const step = (r.requests.at(-1)!.messages as JsonObject[]).find((row) => row.type === 'assistant' && Array.isArray(row.tool_calls) && row.tool_calls.length > 0)!;
-    expect(JSON.stringify(step.additional_content)).toBe(JSON.stringify(returned));
+    const step = (rows: JsonObject[]): JsonObject => rows.find((row) => row.type === 'assistant' && Array.isArray(row.tool_calls) && row.tool_calls.length > 0)!;
+    return { sent: step(r.requests.at(-1)!.messages as JsonObject[]), stored: step((await r.session.thread().messages()).map((entry) => entry.message)) };
+  }
+  const reasoned = { output_items: [{ type: 'reasoning', id: 'rs_9', summary: [] }, openaiCall('fc_9'), message('different text')], thinking: 'kept' };
+
+  it('rows the harness writes from a provider response are sent byte for byte, even when their content would not match, without a fallback block', async () => {
+    const returned = { ...reasoned, content_blocks: [toolUse('toolu_9'), { type: 'text', text: 'other' }] };
+    const { sent, stored } = await ownStep(returned);
+    expect(JSON.stringify(sent.additional_content)).toBe(JSON.stringify(returned));
+    expect(JSON.stringify(stored.additional_content)).toBe(JSON.stringify(returned));
+  });
+
+  it('a row the harness writes whose content has a fallback block and does not show its call after it is sent from its text and calls, and the stored row is unchanged', async () => {
+    const returned = { ...reasoned, content_blocks: [{ type: 'fallback' }, toolUse('toolu_9'), { type: 'text', text: 'other' }] };
+    const { sent, stored } = await ownStep(returned);
+    expect(sent.additional_content).toEqual({});
+    expect(sent.content).toBe('Looking.');
+    expect((sent.tool_calls as JsonObject[]).map((entry) => [entry.id, entry.name, entry.arguments])).toEqual([['call_1', 'lookup', { q: 'x' }]]);
+    expect(JSON.stringify(stored.additional_content)).toBe(JSON.stringify(returned));
   });
 });

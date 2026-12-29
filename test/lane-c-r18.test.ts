@@ -378,7 +378,7 @@ describe('A2 (PHP shape, F3): a denied or unanswered tool of a step with no trus
       expect(r.freed).toEqual([]);
       expect(r.requests[0]!.tools.map((tool) => tool.name).sort()).toEqual(['echo', 'free']);
       const h1 = (await r.rows()).flatMap((row) => (row.type === 'tool_result' ? row.tool_results as JsonObject[] : [])).filter((entry) => entry.tool_call_id === 'h1');
-      expect(h1.map((entry) => String(entry.result))).toEqual([echo === 'denied' ? 'User denied tool execution' : 'No approval response provided']);
+      expect(h1.map((entry) => String(entry.result))).toEqual([echo === 'denied' ? 'User denied tool execution' : 'Tool call was interrupted, it may have run']);
       expect(resumed.finishReason).toBe('awaiting_approval');
       expect(resumed.pendingApprovals.map((approval) => approval.toolCallId)).toEqual(['f3']);
       everyCallAnswered(r);
@@ -405,7 +405,7 @@ describe('A9 (decided): the first stored result of a host step\'s ungated call s
     everyCallAnswered(r);
   });
 
-  it('a host result recorded AFTER the resume answered the call interrupted is not sent: the first stored result stands', async () => {
+  it('a host result recorded AFTER the model read that the call may have run is sent from then on: nothing was stored for the call, so it is its one result', async () => {
     const r = new Rig();
     await r.session().thread().record([{ type: 'user', content: 'Go' },
       { type: 'assistant', content: '', additional_content: {}, tool_calls: [{ id: 'u1', name: 'free', arguments: { n: 1 } }, { id: 'c2', name: 'echo', arguments: { n: 2 } }],
@@ -417,7 +417,7 @@ describe('A9 (decided): the first stored result of a host step\'s ungated call s
     await r.session().thread().record([{ type: 'tool_result', tool_results: [{ tool_call_id: 'u1', tool_name: 'free', args: { n: 1 }, result: 'free:1 (host)' }] }]);
     await r.runtime.send(r.session(), 'Again.');
     expect(r.freed).toEqual([]);
-    expect(sentFor(r.requests.at(-1)!, 'u1')).toBe('Tool call was interrupted, it may have run');
+    expect(sentFor(r.requests.at(-1)!, 'u1')).toBe('free:1 (host)');
     everyCallAnswered(r);
   });
 });
@@ -433,7 +433,7 @@ describe('thr-0055 tail: the open call of a host step at the tail of the thread'
 
   for (const [label, prompt, answer] of [
     ['a resume', '', 'Tool call was interrupted, it may have run'],
-    ['a new message', 'Next.', 'Tool call was not run because a later step replaced it'],
+    ['a new message', 'Next.', 'Tool call was interrupted, it may have run'],
   ] as const) {
     it(`${label} answers it in every request it sends ("${answer}"), and never runs it`, async () => {
       const r = new Rig();

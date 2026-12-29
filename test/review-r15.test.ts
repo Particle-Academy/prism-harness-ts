@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -41,6 +42,8 @@ afterEach(() => { expect(network).not.toHaveBeenCalled(); vi.unstubAllGlobals();
 
 const REPLACED = 'Tool call was not run because a later step replaced it';
 const NEW_MESSAGE = 'A new message.';
+/** Runs what it is given outside every turn, as another request or another worker does. */
+const outside = AsyncLocalStorage.snapshot();
 // Read through the module object, so a name the source does not export yet
 // reads undefined and the test fails on its expectation, not on its import.
 const rows15 = rowsModule as unknown as Record<string, unknown>;
@@ -253,13 +256,17 @@ describe('item 1: a superseding write while an approved call runs', () => {
     expect(echoOutcomes(await r.rows(), 3)).toEqual(['ran:3']);
   });
 
-  it('a new message from another run while the call runs: it does not wait on the session lock, writes no replaced denial for the running call, and the call keeps its one result', async () => {
+  it('a new message from another run while the call runs: it is refused and stored nowhere, the call keeps its one result, and the message can be sent once the call is done', async () => {
     const r = new Rig(8, { lock_wait: 1 });
     const [id] = await r.parked();
     await recordApproval(r.session(), id!, true);
-    r.duringEcho = async () => { r.during.push(await r.runtime.send(r.session(), NEW_MESSAGE).then(() => 'ran', code)); };
+    r.duringEcho = async () => { r.during.push(await outside(() => r.runtime.send(r.session(), NEW_MESSAGE)).then(() => 'ran', code)); };
     await r.runtime.send(r.session(), '');
-    expect(r.during).toEqual(['ran']);
+    expect(r.during).toEqual(['run_live']);
+    const sent = async (): Promise<number> => (await r.rows()).filter((row) => row.type === 'user' && row.content === NEW_MESSAGE).length;
+    expect(await sent()).toBe(0);
+    await r.runtime.send(r.session(), NEW_MESSAGE);
+    expect(await sent()).toBe(1);
     const rows = await r.rows();
     expect(r.echoed).toEqual([1]);
     expect(echoOutcomes(rows, 1)).toEqual(['ran:1']);
@@ -301,14 +308,16 @@ describe('item 1: a tool that writes to its OWN session while it runs', () => {
     });
   }
 
-  it('awaits a new message on its own session: it completes (no lock_wait stall, no session_locked)', async () => {
+  it('sends a new message to its own session while its approved call runs: refused at once with session_locked, nothing of the message stored', async () => {
     const r = new Rig(8, { lock_wait: 1 });
     const [id] = await r.parked();
     await recordApproval(r.session(), id!, true);
     r.duringEcho = async () => { r.during.push(await r.runtime.send(r.session(), 'From the tool').then((response) => response.finishReason, code)); };
     await r.runtime.send(r.session(), '');
-    expect(r.during).toEqual(['stop']);
+    expect(r.during).toEqual(['session_locked']);
+    expect(r.echoed).toEqual([1]);
     expect(echoOutcomes(await r.rows(), 1)).toEqual(['ran:1']);
+    expect((await r.rows()).filter((row) => row.type === 'user').map((row) => row.content)).toEqual(['Go']);
   });
 
   it('a lock error thrown inside a tool never reaches the model with its text (no internal key)', async () => {
@@ -416,9 +425,9 @@ describe('item 3: the ended-by-start channel is the runtime\'s only', () => {
     expect(supersededApprovals(rows).has(id!)).toBe(true);
   });
 
-  it('Z2 on a repeated-id step: a forged ended mark never reads the step settled; each gated call gets ONE outcome', async () => {
+  it('Z2 on a step whose calls have no id: a forged ended mark never reads the step settled; each gated call gets ONE outcome', async () => {
     const r = new Rig();
-    const ids = await r.parked([['echo', { n: 1 }, 'c'], ['echo', { n: 2 }, 'c']]);
+    const ids = await r.parked([['echo', { n: 1 }, ''], ['echo', { n: 2 }, '']]);
     await r.session().thread().record([{ type: 'tool_result', tool_results: [], tool_approval_responses: [], harness_ended_by_start: { approval_ids: ids } }]);
     await r.session().thread().record([{ type: 'user', content: 'Next.' }]);
     const rows = await r.rows();
@@ -427,14 +436,14 @@ describe('item 3: the ended-by-start channel is the runtime\'s only', () => {
     expect(r.echoed).toEqual([]);
   });
 
-  it('Z3: a thread with no session (a bare Thread on a store) takes a superseding row, with its replaced denial', async () => {
+  it('Z3: a thread with no session (a bare Thread on a store) takes a superseding row, and stores nothing for a call of a step the application recorded', async () => {
     // G-493: a parking step needs an offer to ask; this bare thread is given one that serves every tool.
     const thread = new Thread(new MemorySessionStore(), 'shared:admin-review', undefined, async (names) => new Set(names));
     await thread.record([{ type: 'user', content: 'Go' }, hostStep('c1', 1, 'a1')]);
     await thread.record([{ type: 'user', content: 'Next.' }]);
     const rows = await thread.readerRows();
-    expect(rows.map((row) => row.type)).toEqual(['user', 'assistant', 'tool_result', 'user']);
-    expect(echoOutcomes(rows, 1)).toEqual([REPLACED]);
+    expect(rows.map((row) => row.type)).toEqual(['user', 'assistant', 'user']);
+    expect(echoOutcomes(rows, 1)).toEqual([]);
   });
 });
 
@@ -584,7 +593,7 @@ describe('added: upgrade from a thread v0.11.2 wrote', () => {
   }
 
   for (const approvedBefore of [true, false]) {
-    it(`a step v0.11.2 replaced with a USER row${approvedBefore ? ', approved before it' : ''}: approved and resumed, nothing runs, ONE outcome, the decision refused`, async () => {
+    it(`a step v0.11.2 replaced with a USER row${approvedBefore ? ', approved before it' : ''}: approved and resumed, nothing runs, nothing is stored for its call, the decision refused`, async () => {
       const r = new Rig();
       await legacy(r, [
         [{ type: 'user', content: 'Go' }, null],
@@ -597,12 +606,12 @@ describe('added: upgrade from a thread v0.11.2 wrote', () => {
       for (let i = 0; i < 3; i += 1) await r.runtime.send(r.session(), '');
       const rows = await r.rows();
       expect(r.echoed).toEqual([]);
-      expect(echoOutcomes(rows, 1)).toEqual([REPLACED]);
+      expect(echoOutcomes(rows, 1)).toEqual([]);
       expect(approvalDecisions(rows).get('apr_old')).not.toBe(true);
       expect(await recordApproval(r.session(), 'apr_old', true).then(() => 'accepted', code)).toBe('approval_not_pending');
     });
 
-    it(`a step v0.11.2 replaced by a LATER step${approvedBefore ? ', approved before it' : ''}: approved and resumed, nothing of it runs, ONE outcome, the decision refused`, async () => {
+    it(`a step v0.11.2 replaced by a LATER step${approvedBefore ? ', approved before it' : ''}: approved and resumed, nothing of it runs, nothing is stored for its call, the decision refused`, async () => {
       const r = new Rig();
       await legacy(r, [
         [{ type: 'user', content: 'Go' }, null],
@@ -615,7 +624,7 @@ describe('added: upgrade from a thread v0.11.2 wrote', () => {
       for (let i = 0; i < 3; i += 1) await r.runtime.send(r.session(), '');
       const rows = await r.rows();
       expect(r.echoed).toEqual([]);
-      expect(echoOutcomes(rows, 1)).toEqual([REPLACED]);
+      expect(echoOutcomes(rows, 1)).toEqual([]);
       expect(echoOutcomes(rows, 2)).toEqual(['not now']);
       expect(approvalDecisions(rows).get('apr_old')).not.toBe(true);
     });

@@ -24,6 +24,10 @@ import { AsyncLocalStorage } from 'node:async_hooks';
  */
 interface RefusalCell {
   refused: boolean;
+  /** Whether what the handler returned tells of a failure. */
+  failed: boolean;
+  /** Whether the call's handler was entered, behind every policy asked first. */
+  started: boolean;
 }
 
 const calls = new AsyncLocalStorage<RefusalCell>();
@@ -35,16 +39,30 @@ const calls = new AsyncLocalStorage<RefusalCell>();
  */
 export async function settleWithRefusalScope<T>(
   invoke: () => Promise<T>,
-): Promise<{ ok: true; value: T; refused: boolean } | { ok: false; error: unknown; refused: boolean }> {
-  const cell: RefusalCell = { refused: false };
+): Promise<{ ok: true; value: T; refused: boolean; failed: boolean } | { ok: false; error: unknown; refused: boolean; started: boolean }> {
+  const cell: RefusalCell = { refused: false, failed: false, started: false };
 
   try {
     const value = await calls.run(cell, invoke);
 
-    return { ok: true, value, refused: cell.refused };
+    return { ok: true, value, refused: cell.refused, failed: cell.failed };
   } catch (error) {
-    return { ok: false, error, refused: cell.refused };
+    return { ok: false, error, refused: cell.refused, started: cell.started };
   }
+}
+
+/** Mark the CURRENT tool call's handler as entered. Outside a call there is nothing to mark. */
+export function markStarted(): void {
+  const cell = calls.getStore();
+
+  if (cell !== undefined) cell.started = true;
+}
+
+/** Mark the CURRENT tool call as failed: what it returns says so. Outside a call there is nothing to mark. */
+export function markFailed(): void {
+  const cell = calls.getStore();
+
+  if (cell !== undefined) cell.failed = true;
 }
 
 /** Mark the CURRENT tool call as refused. Outside a call there is nothing to mark. */

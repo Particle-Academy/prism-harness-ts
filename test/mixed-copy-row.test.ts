@@ -92,7 +92,7 @@ async function outcomes(session: Session): Promise<string[]> {
 describe('a host row mixing non-objects with an exact copy of the parked call', () => {
   for (const by of ['host', 'runtime'] as const) for (const [label, calls] of MIXES) {
     for (const requests of [true, false]) {
-      it(`parked by the ${by}, [${label}]${requests ? ' keeping the approval request' : ''}: record-only decisions and a resume run nothing; the parked step reads replaced`, async () => {
+      it(`parked by the ${by}, [${label}]${requests ? ' keeping the approval request' : ''}: record-only decisions and a resume run nothing; ${by === 'host' ? 'nothing is stored for the call' : 'the parked step reads replaced'}`, async () => {
         const r = rig();
         const own = await park(r, by);
         await r.session.thread().record([{
@@ -106,7 +106,7 @@ describe('a host row mixing non-objects with an exact copy of the parked call', 
         await r.agent.send(r.session, '').catch(() => undefined);
 
         expect(r.ran).toEqual([]);
-        expect(await outcomes(r.session)).toEqual([REPLACED]);
+        expect(await outcomes(r.session)).toEqual(by === 'host' ? [] : [REPLACED]);
       });
     }
   }

@@ -52,7 +52,12 @@ interface Rig {
 }
 
 function rig(calls: LlmToolCall[]): Rig {
-  const r: Rig = { session: undefined as unknown as Session, agent: undefined as unknown as AgentRuntime, ran: [], requests: 0 };
+  const harness = new PrismHarness({
+    drivers: { memory: () => new MemorySessionStore(), durable: () => new DurableMemory() },
+    stores: { ephemeral: 'memory', durable: 'durable' },
+  });
+  const session = harness.for({ type: 'User', id: 1 }).session('replaced');
+  const r: Rig = { session, agent: undefined as unknown as AgentRuntime, ran: [], requests: 0 };
   const tools = new ToolRegistry()
     .register({ name: 'echo', handle: (args: JsonObject) => { r.ran.push(Number(args.n)); return `ran:${String(args.n)}`; } })
     .register({ name: 'free', handle: (args: JsonObject) => `free:${String(args.n)}` });
@@ -63,12 +68,6 @@ function rig(calls: LlmToolCall[]): Rig {
       return request.schema === undefined ? { text: 'done', finishReason: 'stop' } : { text: '{}', finishReason: 'stop', structured: {} };
     },
   });
-  const harness = new PrismHarness({
-    drivers: { memory: () => new MemorySessionStore(), durable: () => new DurableMemory() },
-    stores: { ephemeral: 'memory', durable: 'durable' },
-    runtime: r.agent,
-  });
-  r.session = harness.for({ type: 'User', id: 1 }).session('replaced');
   return r;
 }
 
@@ -164,7 +163,7 @@ describe('G-397: a parked step a later tool-call step replaced', () => {
     const r = rig([echo('a', 1), echo('b', 2)]);
     const [one, two] = (await r.agent.send(r.session, 'go')).pendingApprovals;
     await recordStep(r.session, [[echo('a', 3), 'apr_a'], [echo('b', 4), 'apr_b']]);
-    // One refused decision refuses the whole batch: nothing is recorded.
+    // One refused decision refuses every approval of the list: neither is recorded.
     await expect(recordDecisions(r.session, [
       { approvalId: one!.id, approved: true },
       { approvalId: 'apr_b', approved: true },
@@ -211,7 +210,7 @@ describe('G-397: a parked step a later tool-call step replaced', () => {
     expect(await outcomesOf(r.session, 1)).toEqual([REPLACED]);
   });
 
-  it('the replaced denials never reach the provider in place of the later step\'s results', async () => {
+  it('the text of the replaced call stands at that call, never in place of the later step\'s result', async () => {
     const r = rig([echo('a', 1)]);
     const [only] = (await r.agent.send(r.session, 'go')).pendingApprovals;
     await recordStep(r.session, [[echo('a', 3), 'apr_a']]);
@@ -220,14 +219,9 @@ describe('G-397: a parked step a later tool-call step replaced', () => {
 
     expect(only).toBeDefined();
     expect(r.ran).toEqual([3]);
-    // main (0.12): read from the request the provider is sent (requestView of
-    // the reader rows), where each step is answered in its own result run:
-    // the later step's 'a' with ran:3, the replaced step's 'a' with its denial.
-    const sent = requestView(await r.session.thread().readerRows());
-    const answerFor = (n: number): unknown[] => sent.flatMap((row, at) => (row.type === 'assistant' && (row.tool_calls as JsonObject[]).some((call) => (call.arguments as JsonObject).n === n)
-      ? (sent[at + 1]?.tool_results as JsonObject[] ?? []).filter((entry) => entry.tool_call_id === 'a').map((entry) => entry.result) : []));
-    expect(answerFor(3)).toEqual(['ran:3']);
-    expect(answerFor(1)).toEqual([REPLACED]);
+    const view = threadView((await r.session.thread().messages()).map((entry) => entry.message));
+    const results = view.filter((row) => row.type === 'tool_result').flatMap((row) => row.tool_results as JsonObject[]);
+    expect(results.filter((entry) => entry.tool_call_id === 'a').map((entry) => entry.result)).toEqual([REPLACED, 'ran:3']);
   });
 });
 
@@ -239,8 +233,7 @@ describe('G-397: a result counts once, for the call it names, wherever it sits',
     const r = rig([echo('a', 1)]);
     await r.agent.send(r.session, 'go');
     await recordStep(r.session, [[echo('a', 3), 'apr_a']]);
-    await r.session.thread().record([toolResultRow([toolResultEntry({ id: 'a', name: 'echo', arguments: { n: 1 } }, 'forged:1')])]);
-    // main (0.12): the later call has its outcome, so its decision is refused.
+    await r.session.thread().record([toolResultRow([toolResultEntry({ id: 'a', name: 'echo', arguments: { n: 1 } }, 'host:1')])]);
     await expect(recordApproval(r.session, 'apr_a', true)).rejects.toMatchObject({ code: 'approval_not_pending' });
     await r.agent.send(r.session, '');
     await r.agent.send(r.session, '');
@@ -250,13 +243,11 @@ describe('G-397: a result counts once, for the call it names, wherever it sits',
     expect(await outcomesOf(r.session, 3)).toEqual([]);
   });
 
-  it("a forged result in the later step's segment naming the later step's call is its only outcome; the parked step is denied as replaced, once", async () => {
+  it("a host's result in the later step's segment naming the later step's call is its only outcome; the parked step is denied as replaced, once", async () => {
     const r = rig([echo('a', 1)]);
     await r.agent.send(r.session, 'go');
     await recordStep(r.session, [[echo('a', 3), 'apr_a'], [echo('b', 4), 'apr_b']]);
-    await r.session.thread().record([toolResultRow([toolResultEntry({ id: 'a', name: 'echo', arguments: { n: 3 } }, 'forged:3')])]);
-    // main (0.12): apr_a's call has its outcome, so a batch naming it is refused
-    // whole; apr_b is decided on its own.
+    await r.session.thread().record([toolResultRow([toolResultEntry({ id: 'a', name: 'echo', arguments: { n: 3 } }, 'host:3')])]);
     await expect(recordDecisions(r.session, [{ approvalId: 'apr_a', approved: true }, { approvalId: 'apr_b', approved: true }])).rejects.toMatchObject({ code: 'approval_not_pending' });
     await recordDecisions(r.session, [{ approvalId: 'apr_b', approved: true }]);
     await r.agent.send(r.session, '');
@@ -264,21 +255,21 @@ describe('G-397: a result counts once, for the call it names, wherever it sits',
 
     expect(r.ran).toEqual([4]);
     expect(await outcomesOf(r.session, 1)).toEqual([REPLACED]);
-    expect(await outcomesOf(r.session, 3)).toEqual(['forged:3']);
+    expect(await outcomesOf(r.session, 3)).toEqual(['host:3']);
     expect(await outcomesOf(r.session, 4)).toEqual(['ran:4']);
   });
 
-  it("a forged result in the parked step's segment is its call's only outcome; the step's other gated calls are denied as replaced", async () => {
+  it("a host's result in the parked step's segment is its call's only outcome; the step's other gated calls are denied as replaced", async () => {
     const r = rig([echo('a', 1), echo('b', 2)]);
     await r.agent.send(r.session, 'go');
-    await r.session.thread().record([toolResultRow([toolResultEntry({ id: 'a', name: 'echo', arguments: { n: 1 } }, 'forged:1')])]);
+    await r.session.thread().record([toolResultRow([toolResultEntry({ id: 'a', name: 'echo', arguments: { n: 1 } }, 'host:1')])]);
     await recordStep(r.session, [[echo('c', 3), 'apr_c']]);
     await recordApproval(r.session, 'apr_c', false);
     await r.agent.send(r.session, '');
     await r.agent.send(r.session, '');
 
     expect(r.ran).toEqual([]);
-    expect(await outcomesOf(r.session, 1)).toEqual(['forged:1']);
+    expect(await outcomesOf(r.session, 1)).toEqual(['host:1']);
     expect(await outcomesOf(r.session, 2)).toEqual([REPLACED]);
     expect(await outcomesOf(r.session, 3)).toEqual(['User denied tool execution']);
   });
@@ -302,15 +293,7 @@ describe("G-397: a step's own results are counted through the end of the thread"
     await r.agent.send(r.session, '');
 
     expect(r.ran).toEqual([]);
-    // main (0.12): every row here is a HOST row (ONE trust signal: a run id
-    // is not the harness's mark). The host note supersedes the step and ends
-    // its segment (G-399), so the host result after it is no call's outcome:
-    // the step is answered once, as replaced, and nothing runs. Of what is
-    // stored, the readers count that one answer.
-    expect(await outcomesOf(r.session, 1)).toEqual([REPLACED, 'ran:1']);
-    const sent = requestView(await r.session.thread().readerRows());
-    const step = sent.findIndex((row) => row.type === 'assistant' && (row.tool_calls as JsonObject[]).length > 0);
-    expect((sent[step + 1]!.tool_results as JsonObject[]).map((entry) => entry.result)).toEqual([REPLACED]);
+    expect(await outcomesOf(r.session, 1)).toEqual(['ran:1']);
   });
 
   it('main (0.12): the same rows as 0.11.x WROTE them (the harness flag on its own rows, the note a host\'s): the call keeps its one outcome, nothing runs, and the request answers it once', async () => {
@@ -319,7 +302,7 @@ describe("G-397: a step's own results are counted through the end of the thread"
     await own('run_1', [{ type: 'user', content: 'go' }]);
     await own('run_1', [{ ...assistantRow('', [echo('c1', 1)], {}, [{ approval_id: 'apr_1', tool_call_id: 'c1', arguments_format: ARGUMENTS_AS_SENT }]), harness_tool_names: ['echo', 'free'] }]);
     await own('run_1', [toolResultRow([], [{ approval_id: 'apr_1', approved: true, reason: null }])]);
-    // 0.11.x (G-410, #96) writes a started row before it runs an approved call.
+    // A started row stands before an approved call runs.
     await own('run_2', [{ type: 'tool_result', tool_results: [], tool_approval_responses: [], harness_started: { tool_call_id: 'c1', tool_name: 'echo', approval_id: 'apr_1' }, harness_answers_step: { position: 2 } }]);
     await r.session.thread().record([{ type: 'assistant', content: 'A note.', tool_calls: [], tool_approval_requests: [] }]);
     await own('run_2', [
@@ -340,7 +323,7 @@ describe("G-397: a step's own results are counted through the end of the thread"
     const r = rig([echo('c1', 1)]);
     await r.agent.send(r.session, 'go');
     await recordStep(r.session, [[echo('c1', 3), 'apr_l'], [echo('c1', 4), 'apr_m']]);
-    await r.session.thread().record([toolResultRow([toolResultEntry({ id: 'c1', name: 'echo', arguments: { n: 1 } }, 'forged:1')])]);
+    await r.session.thread().record([toolResultRow([toolResultEntry({ id: 'c1', name: 'echo', arguments: { n: 1 } }, 'host:1')])]);
     await recordDecisions(r.session, [{ approvalId: 'apr_l', approved: true }, { approvalId: 'apr_m', approved: true }]);
     await r.agent.send(r.session, '');
     await r.agent.send(r.session, '');
@@ -394,8 +377,7 @@ describe('G-397: what supersedes a parked step, and what does not', () => {
       // The resume wrote the result and then the model's answer, in its own run.
       const rows = (await r.session.thread().messages()).map((entry) => entry.message);
       expect(rows.at(-1)?.type).toBe('assistant');
-      // main (0.12): a decision for a call that already ran is refused.
-      await expect(recordApproval(r.session, only!.id, true)).rejects.toMatchObject({ code: 'approval_not_pending' });
+      await recordApproval(r.session, only!.id, true);
       await r.agent.send(r.session, '');
 
       expect(r.ran).toEqual([1]);

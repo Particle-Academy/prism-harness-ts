@@ -16,15 +16,28 @@ import { PLAN_REFUSALS } from './plans/refusal.js';
 export function errorCode(error: unknown): string | null {
   try {
     if (!(error instanceof HarnessError)) return null;
+  } catch {
+    return null;
+  }
+  // Kept for the error: whoever asks after it was read gets the same answer.
+  const known = READ_CODES.get(error);
+  if (known !== undefined) return known;
+  let read: string | null = null;
+  try {
     const code: unknown = error.code;
 
     // Only a code the harness itself defines (round 9): a code a host chose
     // is not reported, whatever it looks like.
-    return typeof code === 'string' && HARNESS_CODES.has(code) ? code : null;
+    if (typeof code === 'string' && HARNESS_CODES.has(code)) read = code;
   } catch {
-    return null;
+    // No code.
   }
+  READ_CODES.set(error, read);
+  return read;
 }
+
+/** The code of each error as it was first read. */
+const READ_CODES = new WeakMap<HarnessError, string | null>();
 
 /**
  * The class name and harness code of `error`, as `HarnessError <code>`, or

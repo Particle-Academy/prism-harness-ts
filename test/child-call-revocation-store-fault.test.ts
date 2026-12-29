@@ -10,8 +10,8 @@ import {AgentRuntime, FileSessionStore, HarnessEvents, MemorySessionStore, ModeR
  * revoked, every call is approved, and resume 1 fails the run at B. The
  * durable write of the step's answers then FAILS (a store fault), so C and D
  * are left with approvals and no answer. A later send must still not run C or
- * D on approvals that failed run consumed: whether they may run is decided
- * by the run they were decided into, never by whether the answers landed.
+ * D: the policy is asked again and refuses B, and the calls behind it end
+ * with the subagent's run, whether or not the first answers landed.
  */
 
 type Name = 'lookup' | 'other' | 'extra';
@@ -92,7 +92,7 @@ async function world(later: LlmResponse[], options: {fault?: boolean; deny?: Nam
   return {state, store, runtime, child, ids, first, seen, resumed: seen.slice(mark), directory};
 }
 
-describe('G-500: approvals a failed run consumed never run, even when its answers were never written', () => {
+describe('G-500: the calls behind a revoked one never run, even when the answers were never written', () => {
   for (const prompt of ['', 'again']) {
     it(`a later send (${prompt === '' ? 'empty resume' : 'new message'}) runs neither C nor D`, async () => {
       const w = await world([]);
@@ -108,11 +108,11 @@ describe('G-500: approvals a failed run consumed never run, even when its answer
       await w.runtime.send(w.child(), '').catch(() => undefined);
 
       expect(w.state.handlers).toEqual({lookup: 0, other: 0, extra: 0});
-      // An empty resume answers C and D as not run, naming why; a new message
-      // supersedes the paused step (DECISION B) and denies them as replaced.
+      // Either turn asks the policy again first. An empty resume answers C and
+      // D as not run, naming why.
       if (prompt === '') {
         const rows = JSON.stringify((await w.child().thread().messages()).map(entry => entry.message));
-        expect(rows).toContain('Not run: the run this call was approved in ended failed.');
+        expect(rows).toContain('Not run: an earlier call in this step was refused by the tool authorization policy, and the subagent run ended.');
       }
     });
   }
@@ -134,7 +134,7 @@ describe('G-500: a person denial in the failed step stays a person denial', () =
 
     expect((w.first as {code?: string}).code).toBe('call_not_authorized');
     expect(w.state.handlers).toEqual({lookup: 0, other: 0, extra: 0});
-    expect(decisions).toEqual(['tool_approved:lookup:person', 'tool_denied:other:person', 'tool_denied:extra:policy']);
+    expect(decisions).toEqual(['tool_denied:lookup:policy', 'tool_denied:other:person', 'tool_denied:extra:policy']);
     const results = (await w.child().thread().messages()).map(entry => entry.message)
       .flatMap(row => (Array.isArray(row.tool_results) ? row.tool_results : []) as {tool_name?: string; result?: string}[]);
     expect(results.find(result => result.tool_name === 'other')?.result).toBe('not this one');
@@ -155,18 +155,17 @@ describe('G-500: a missing run record fails closed', () => {
     await w.runtime.send(w.child(), '').catch(() => undefined);
 
     expect(w.state.handlers).toEqual({lookup: 0, other: 0, extra: 0});
-    // The failed run is still in the slot (it failed), or no run accounts
-    // for the approvals: either refusal, as the reference allows.
+    // No run accounts for the approvals.
     const rows = JSON.stringify((await w.child().thread().messages()).map(entry => entry.message));
-    expect(rows).toMatch(/Not run: the run this call was approved in (ended failed|cannot be accounted for)[.]/);
+    expect(rows).toContain('Not run: the run this call was approved in cannot be accounted for.');
   });
 });
 
 /*
  * Finding 2, the scenario of the reference: alpha approved, bravo approved
  * then revoked, charlie denied by the host, delta approved. The resume is a
- * NEW run that fails: only delta gets a policy tool_denied; bravo gets no
- * tool_denied, and charlie keeps the person denial.
+ * NEW run that fails: bravo and delta get one policy tool_denied each, and
+ * charlie keeps the person denial.
  */
 describe('G-500 finding 2: alpha / bravo / charlie / delta', () => {
   it('results, the events of the resume run, and the policy payload', async () => {
@@ -187,8 +186,8 @@ describe('G-500 finding 2: alpha / bravo / charlie / delta', () => {
       delta: 'Not run: an earlier call in this step was refused by the tool authorization policy, and the subagent run ended.',
     });
     const denied = w.resumed.filter(event => event.type === 'tool_denied') as unknown as {tool: string; decidedBy: string}[];
-    expect(denied.filter(event => event.tool === 'bravo')).toEqual([]);
-    expect(denied.filter(event => event.decidedBy === 'policy').map(event => event.tool)).toEqual(['delta']);
+    expect(denied.filter(event => event.tool === 'bravo').map(event => event.decidedBy)).toEqual(['policy']);
+    expect(denied.filter(event => event.decidedBy === 'policy').map(event => event.tool)).toEqual(['bravo', 'delta']);
     const policy = w.resumed.find(event => event.type === 'tool_denied' && (event as {tool: string}).tool === 'delta');
     expect(policy).toEqual({
       type: 'tool_denied', runId: failed!.runId, sessionKey: w.child().key(), policyRevision: '', server: null, tool: 'delta',

@@ -14,7 +14,7 @@ import {
   type RunStep,
   type Session,
 } from '../src/index.js';
-import { recordingInRunLeased } from './support/run-own-rows.js';
+import { HARNESS_RECORDING } from '../src/thread.js';
 import { threadView } from '../src/thread-rows.js';
 
 // G-410: a call whose tool ran but whose result could not be written is never
@@ -62,6 +62,10 @@ interface Rig {
 
 function rig(marker: string, calls: { id: string; name: string; n: number }[]): Rig {
   const store = new FailingOnce(marker);
+  const harness = new PrismHarness({
+    drivers: { memory: () => new MemorySessionStore(), durable: () => store },
+    stores: { ephemeral: 'memory', durable: 'durable' },
+  });
   const ran: number[] = [];
   const free: number[] = [];
   const requests: LlmRequest[] = [];
@@ -77,11 +81,6 @@ function rig(marker: string, calls: { id: string; name: string; n: number }[]): 
         ? { text: '', finishReason: 'tool_calls', toolCalls: calls.map((call) => ({ id: call.id, name: call.name, arguments: { n: call.n } })) }
         : { text: 'done', finishReason: 'stop' };
     },
-  });
-  const harness = new PrismHarness({
-    drivers: { memory: () => new MemorySessionStore(), durable: () => store },
-    stores: { ephemeral: 'memory', durable: 'durable' },
-    runtime: agent,
   });
   return { session: harness.for({ type: 'User', id: 1 }).session('write-fails'), agent, ran, free, requests };
 }
@@ -149,6 +148,11 @@ const THR_0022 = '[{"type":"tool_result","tool_results":[],"tool_approval_respon
 
 describe('G-410: the started row', () => {
   function weatherRig(during: (session: Session) => Promise<void> = async () => {}): { session: Session; agent: AgentRuntime; ran: string[]; requests: LlmRequest[] } {
+    const harness = new PrismHarness({
+      drivers: { memory: () => new MemorySessionStore(), durable: () => new FailingOnce('never') },
+      stores: { ephemeral: 'memory', durable: 'durable' },
+    });
+    const session = harness.for({ type: 'User', id: 1 }).session('started');
     const ran: string[] = [];
     const requests: LlmRequest[] = [];
     const agent = new AgentRuntime({
@@ -159,12 +163,6 @@ describe('G-410: the started row', () => {
         return { text: 'done', finishReason: 'stop' };
       },
     });
-    const harness = new PrismHarness({
-      drivers: { memory: () => new MemorySessionStore(), durable: () => new FailingOnce('never') },
-      stores: { ephemeral: 'memory', durable: 'durable' },
-      runtime: agent,
-    });
-    const session = harness.for({ type: 'User', id: 1 }).session('started');
     return { session, agent, ran, requests };
   }
   const parked = (calls: [string, string, string][]): JsonObject[] => [
@@ -179,9 +177,7 @@ describe('G-410: the started row', () => {
   it('is written before the approved call runs, in the shared bytes (thr-0022)', async () => {
     let started: unknown = null;
     const r = weatherRig(async (session) => {
-      // main (0.12): the trust flag is read from readerRows(), not messages().
-      const readers = await session.thread().readerRows();
-      started = (await session.thread().messages()).filter((entry) => readers[entry.position - 1]?.harness === true && Object.hasOwn(entry.message, 'harness_started')).map((entry) => entry.message);
+      started = (await session.thread().messages()).filter((entry) => entry.harness === true && Object.hasOwn(entry.message, 'harness_started')).map((entry) => entry.message);
     });
     await r.session.thread().record(parked([['call_paris', 'Paris', 'apr_1']]));
     await recordApproval(r.session, 'apr_1', true);
@@ -198,7 +194,7 @@ describe('G-410: the started row', () => {
     const r = weatherRig();
     await r.session.thread().record(parked([['call_paris', 'Paris', 'apr_1']]));
     await recordApproval(r.session, 'apr_1', true);
-    await recordingInRunLeased(r.session, 'run_x', () => r.session.thread().record([{ type: 'tool_result', tool_results: [], tool_approval_responses: [], harness_started: { tool_call_id: 'call_paris', tool_name: 'weather', approval_id: 'apr_1' }, harness_answers_step: { position: 2 } }], 'run_x'));
+    await r.session.thread().record([{ type: 'tool_result', tool_results: [], tool_approval_responses: [], harness_started: { tool_call_id: 'call_paris', tool_name: 'weather', approval_id: 'apr_1' }, harness_answers_step: { position: 2 } }], null, HARNESS_RECORDING);
     for (let i = 0; i < 3; i += 1) await r.agent.send(r.session, '');
 
     expect(r.ran).toEqual([]);
@@ -222,32 +218,44 @@ describe('G-410: the started row', () => {
     const r = weatherRig();
     await r.session.thread().record(parked([['call_paris', 'Paris', 'apr_1']]));
     await recordApproval(r.session, 'apr_1', true);
-    await recordingInRunLeased(r.session, 'run_x', () => r.session.thread().record([{ type: 'tool_result', tool_results: [], tool_approval_responses: [], harness_started: { tool_call_id: 'call_rome', tool_name: 'weather', approval_id: 'apr_9' }, harness_answers_step: { position: 2 } }], 'run_x'));
+    await r.session.thread().record([{ type: 'tool_result', tool_results: [], tool_approval_responses: [], harness_started: { tool_call_id: 'call_rome', tool_name: 'weather', approval_id: 'apr_9' }, harness_answers_step: { position: 2 } }], null, HARNESS_RECORDING);
     for (let i = 0; i < 2; i += 1) await r.agent.send(r.session, '');
 
     expect(r.ran).toEqual(['Paris']);
   });
 
   it('a denial recorded while an earlier call of the same step runs: the later call is not started and does not run', async () => {
-    // main (0.12): a decision takes the session lock, which the resolution
-    // holds, so a denial sent while an earlier call runs WAITS for the
-    // resolution (awaited from inside the tool it would never return). Sent
-    // without waiting, as a person's separate request is: by the time it is
-    // checked the resolution has acted on apr_2, so it is refused, never
-    // accepted and then ignored. Each call runs once, with one outcome.
-    let denial: Promise<string> | null = null;
+    let denied = false;
     const r = weatherRig(async (session) => {
-      if (denial !== null) return;
-      denial = recordApproval(session, 'apr_2', false, 'changed my mind').then(() => 'accepted', (error: unknown) => String((error as { code?: string }).code));
+      if (denied) return;
+      denied = true;
+      await recordApproval(session, 'apr_2', false, 'changed my mind');
     });
     await r.session.thread().record(parked([['call_paris', 'Paris', 'apr_1'], ['call_rome', 'Rome', 'apr_2']]));
     await recordApproval(r.session, 'apr_1', true);
     await recordApproval(r.session, 'apr_2', true);
     for (let i = 0; i < 2; i += 1) await r.agent.send(r.session, '');
 
-    expect(await denial).toBe('approval_not_pending');
-    expect(r.ran).toEqual(['Paris', 'Rome']);
-    expect(await outcomes2(r.session, 'Rome')).toEqual(['Sunny in Rome']);
+    expect(r.ran).toEqual(['Paris']);
+    expect(await outcomes2(r.session, 'Rome')).toEqual(['changed my mind']);
+  });
+
+  it('an approval written with Thread.record while an earlier call of the same step runs: the later call is not started and does not run', async () => {
+    let written = false;
+    const r = weatherRig(async (session) => {
+      if (written) return;
+      written = true;
+      await session.thread().record([{ type: 'tool_result', tool_results: [], tool_approval_responses: [{ approval_id: 'apr_2', approved: true, reason: null }] }]);
+    });
+    await r.session.thread().record(parked([['call_paris', 'Paris', 'apr_1'], ['call_rome', 'Rome', 'apr_2']]));
+    await recordApproval(r.session, 'apr_1', true);
+    await recordApproval(r.session, 'apr_2', true);
+    for (let i = 0; i < 2; i += 1) await r.agent.send(r.session, '');
+
+    expect({ ran: r.ran, rome: await outcomes2(r.session, 'Rome') }).toEqual({
+      ran: ['Paris'],
+      rome: ['Not run: this call is not the one that was approved, or it is no longer open.'],
+    });
   });
 });
 

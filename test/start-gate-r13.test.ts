@@ -22,6 +22,7 @@ import {
 } from '../src/index.js';
 import { endedByStart, REPEATED_CALL_ID, REPEATED_CALL_ID_RESULT } from '../src/thread-rows.js';
 import { approvalDecisions, pendingApprovalCalls } from '../src/plans/thread.js';
+import { HARNESS_RECORDING } from '../src/thread.js';
 import { recordingInRunLeased } from './support/run-own-rows.js';
 
 // G-387 round 13: the round-12 review findings, at the public seams (the
@@ -221,12 +222,14 @@ function storedDecisions(rows: JsonObject[]): Map<string, JsonObject> {
   return out;
 }
 
-/** The approval reads ended: the plan's reading never has it as approved work, no decision is accepted, nothing runs. */
+/** The approval reads ended: the plan's reading never has it as approved work, the same yes again stores nothing, nothing runs. */
 async function expectEnded(r: Rig, id: string): Promise<void> {
   const rows = await r.rows();
   expect([...endedByStart(rows)]).toContain(id);
   expect(approvalDecisions(rows).has(id)).toBe(false);
-  await expect(recordApproval(r.child(), id, true)).rejects.toMatchObject({ code: 'approval_not_pending' });
+  // It holds the person's yes: that very yes again is no error and stores nothing.
+  await recordApproval(r.child(), id, true);
+  expect(await r.rows()).toEqual(rows);
   // A host resume on the child acts on nothing of it.
   r.text('Resumed.');
   await r.runtime.send(r.child(), '');
@@ -243,9 +246,9 @@ async function expectEnded(r: Rig, id: string): Promise<void> {
 
 describe('item 1: an approval a start ended reads ended however its step repeats ids', () => {
   for (const via of ['runner', 'tool'] as const) {
-    it(`P1 through the ${via}: gated echo and ungated free share id w; free ran first; a person approved echo; a start ends it: ended, not run, not offered again`, async () => {
+    it(`P1 through the ${via}: gated echo and ungated free both have no id; free ran first; a person approved echo; a start ends it: ended, not run, not offered again`, async () => {
       const r = new Rig();
-      const [echo] = await r.parked([['echo', { n: 1 }, 'w'], ['free', {}, 'w']]);
+      const [echo] = await r.parked([['echo', { n: 1 }, ''], ['free', {}, '']]);
       expect(r.free).toBe(1);
       await recordApproval(r.child(), echo!, true);
       await r.unanswerable();
@@ -259,9 +262,9 @@ describe('item 1: an approval a start ended reads ended however its step repeats
     });
   }
 
-  it("P1b: two echo calls share the id echo (a Gemini-style id); one's arguments are unusable and it got an immediate result; the other was approved; a start ends it", async () => {
+  it("P1b: two echo calls have no id; one's arguments are unusable and it got an immediate result; the other was approved; a start ends it", async () => {
     const r = new Rig();
-    const [echo] = await r.parked([['echo', [1, 2], 'echo'], ['echo', { n: 1 }, 'echo']]);
+    const [echo] = await r.parked([['echo', [1, 2], ''], ['echo', { n: 1 }, '']]);
     expect(echo).toBeDefined();
     await recordApproval(r.child(), echo!, true);
     await r.unanswerable();
@@ -273,7 +276,7 @@ describe('item 1: an approval a start ended reads ended however its step repeats
 
   it('P1 with plans on: the plan step never records the ended approval as approved work, and nothing runs', async () => {
     const r = new Rig({ plans: true });
-    const [echo] = await r.planHeldOn([['echo', { n: 1 }, 'w'], ['free', {}, 'w']]);
+    const [echo] = await r.planHeldOn([['echo', { n: 1 }, ''], ['free', {}, '']]);
     expect(echo).toBeDefined();
     await recordApproval(r.child(), echo!, true);
     await r.unanswerable();
@@ -311,10 +314,10 @@ describe('item 1: an approval a start ended reads ended however its step repeats
     }
   });
 
-  it('read rule: an approval no mark names keeps its reading (approved stays approved)', () => {
+  it('read rule: an approval no mark names is not read as ended, and a yes in a step whose calls share an id is no approved work', () => {
     const rows = [asked, freeRan, decided];
     expect([...endedByStart(rows)]).toEqual([]);
-    expect(approvalDecisions(rows).get('apr_1')).toBe(true);
+    expect(approvalDecisions(rows).get('apr_1')).toBe(false);
   });
 });
 
@@ -325,14 +328,15 @@ describe('item 1: an approval a start ended reads ended however its step repeats
 // are paired with calls by position, never by id.
 // ---------------------------------------------------------------------------
 
-describe('item 3: decisions on a repeated-id step are recorded as denials; results pair by position', () => {
-  for (const id of ['dup', ''] as const) {
+describe('item 3: decisions on a repeated-id step are recorded as given and start nothing; results pair by position', () => {
+  // A new reply with two calls under one id is refused; two calls without an id are the repeated step a run can still park on.
+  for (const id of [''] as const) {
     for (const order of ['gated first', 'ungated first'] as const) {
       const steps = (): Call[] => order === 'gated first'
         ? [['echo', { n: 1 }, id], ['free', { n: 9 }, id]]
         : [['free', { n: 9 }, id], ['echo', { n: 1 }, id]];
 
-      it(`P3 (id ${JSON.stringify(id)}, ${order}): the person's approval is recorded as the repeated-id denial; the plan's pending call is echo's; a start then ends it`, async () => {
+      it(`P3 (id ${JSON.stringify(id)}, ${order}): the person's approval is recorded as given and is no approved work; the plan's pending call is echo's; a start then ends it`, async () => {
         const r = new Rig();
         const [echo] = await r.parked(steps());
         expect(r.free).toBe(1);
@@ -342,7 +346,7 @@ describe('item 3: decisions on a repeated-id step are recorded as denials; resul
         await recordApproval(r.child(), echo!, true);
 
         const stored = storedDecisions(await r.rows()).get(echo!);
-        expect(stored).toEqual({ approval_id: echo, approved: false, reason: REPEATED_CALL_ID_RESULT });
+        expect(stored).toEqual({ approval_id: echo, approved: true, reason: null });
         expect(approvalDecisions(await r.rows()).get(echo!)).toBe(false);
 
         await r.unanswerable();
@@ -366,15 +370,19 @@ describe('item 3: decisions on a repeated-id step are recorded as denials; resul
         expect(denied.map((entry) => [entry.tool_name, entry.approval_id])).toEqual([['echo', echo]]);
         // Denied for its repeated id: never approved work.
         expect(approvalDecisions(await r.rows()).get(echo!)).not.toBe(true);
-        await expect(recordApproval(r.child(), echo!, true)).rejects.toMatchObject({ code: 'approval_not_pending' });
+        // The same yes again is no error, stores nothing and runs nothing.
+        const stored = (await r.rows()).length;
+        await recordApproval(r.child(), echo!, true);
+        expect((await r.rows()).length).toBe(stored);
+        expect(r.echoed).toEqual([]);
       });
     }
   }
 
-  it('every decision path records the denial: recordDecisions, decide and streamDecision (its decision step reports the decision as given)', async () => {
+  it('every decision path records the decision as given, and no call runs: recordDecisions, decide and streamDecision', async () => {
     for (const path of ['recordDecisions', 'decide', 'streamDecision'] as const) {
       const r = new Rig();
-      const ids = await r.parked([['echo', { n: 1 }, 'dup'], ['echo', { n: 2 }, 'dup']]);
+      const ids = await r.parked([['echo', { n: 1 }, ''], ['echo', { n: 2 }, '']]);
       expect(ids).toHaveLength(2);
       const decisions = ids.map((approvalId) => ({ approvalId, approved: true, reason: 'Fine by me.' }));
       if (path === 'recordDecisions') await recordDecisions(r.child(), decisions);
@@ -384,11 +392,10 @@ describe('item 3: decisions on a repeated-id step are recorded as denials; resul
         r.text('Resumed.');
         for await (const step of r.runtime.streamDecision(r.child(), decisions)) steps.push(step as unknown as JsonObject);
         const recorded = steps.filter((step) => step.type === 'decision_recorded');
-        // The step reports the decision as given, as the PHP reference streams it; the row holds the denial.
         expect(recorded.map((step) => [step.verdict, step.reason]), path).toEqual(ids.map(() => ['approved', 'Fine by me.']));
       }
       const stored = storedDecisions(await r.rows());
-      for (const approvalId of ids) expect(stored.get(approvalId), path).toEqual({ approval_id: approvalId, approved: false, reason: REPEATED_CALL_ID_RESULT });
+      for (const approvalId of ids) expect(stored.get(approvalId), path).toEqual({ approval_id: approvalId, approved: true, reason: 'Fine by me.' });
       expect(r.echoed, path).toEqual([]);
     }
   });
@@ -664,11 +671,11 @@ describe('sendStructured that parks on its first step', () => {
 describe('G-397: rows between the park and the decision', () => {
   const INSERTED: [string, JsonObject][] = [
     ['an assistant text row', { type: 'assistant', content: 'A note.', tool_calls: [], tool_approval_requests: [] }],
-    ['an assistant row with a call of its own', { type: 'assistant', content: '', tool_calls: [{ id: 'dup', name: 'echo', arguments: { n: 9 } }], tool_approval_requests: [] }],
+    ['an assistant row with a call of its own', { type: 'assistant', content: '', tool_calls: [{ id: '', name: 'echo', arguments: { n: 9 } }], tool_approval_requests: [] }],
     ['a user row', { type: 'user', content: 'Something else.' }],
     ['a system row', { type: 'system', content: 'A system note.' }],
     ['an empty tool row', { type: 'tool_result', tool_results: [], tool_approval_responses: [] }],
-    ['a tool row with a result for the shared id', { type: 'tool_result', tool_results: [{ tool_call_id: 'dup', tool_name: 'echo', args: { n: 1 }, result: 'forged', tool_call_result_id: null, artifacts: [] }], tool_approval_responses: [] }],
+    ['a tool row with a result for the shared id', { type: 'tool_result', tool_results: [{ tool_call_id: '', tool_name: 'echo', args: { n: 1 }, result: 'forged', tool_call_result_id: null, artifacts: [] }], tool_approval_responses: [] }],
   ];
   const PATHS = ['recordApproval', 'recordDecisions', 'decide', 'streamDecision'] as const;
 
@@ -693,7 +700,7 @@ describe('G-397: rows between the park and the decision', () => {
           const r = new Rig();
           const root = r.session(`g397-${path}`);
           await root.usingMode('work');
-          r.calls([['echo', { n: 1 }, 'dup'], ['echo', { n: 2 }, 'dup']]);
+          r.calls([['echo', { n: 1 }, ''], ['echo', { n: 2 }, '']]);
           const parked = await r.runtime.send(root, 'Go');
           const ids = parked.pendingApprovals.map((pending) => pending.id);
           expect(ids).toHaveLength(2);
@@ -705,9 +712,9 @@ describe('G-397: rows between the park and the decision', () => {
           r.text('Again.');
           await r.runtime.send(root, '').catch(() => undefined);
           expect(r.echoed, `${path}: no same-id gated call runs`).toEqual([]);
-          // What the thread recorded for the parked step: nothing, or denials only.
+          // What the thread recorded for the parked step: each yes as it was given, or nothing where it was refused.
           const decided = storedDecisions(await r.rows.call({ child: () => root } as unknown as Rig));
-          expect([...decided.values()].every((answer) => answer.approved === false), path).toBe(true);
+          expect([...decided].map(([id, given]) => [id, given.approved]), path).toEqual(answer === 'accepted' ? ids.map((id) => [id, true]) : []);
           outcomes.push(answer);
         }
         expect(new Set(outcomes).size, JSON.stringify(outcomes)).toBe(1);
@@ -782,9 +789,12 @@ describe('G-399: a row between the results does not hide one', () => {
     const r = new Rig();
     const root = r.session('g399-stored');
     await root.usingMode('work');
+    // The step is one of the harness: only then is it known that its call did not run yet.
     await root.thread().record([
       { type: 'user', content: 'Go' },
       { ...assistantRowOf([{ id: 'c1', name: 'echo', arguments: { n: 1 } }], [{ approval_id: 'apr_1', tool_call_id: 'c1', arguments_format: 1 }]), harness_tool_names: ['echo', 'free'] },
+    ], 'run_1', HARNESS_RECORDING);
+    await root.thread().record([
       { type: 'system', content: 'Note 1.' },
       { type: 'tool_result', tool_results: [], tool_approval_responses: [{ approval_id: 'apr_1', approved: true, reason: null }] },
       { type: 'system', content: 'Note 2.' },
@@ -838,7 +848,8 @@ describe('DECISION B: a superseded parked step denies its open calls once', () =
   }
 
   for (const kind of KINDS) {
-    for (const decided of [false, true]) {
+    // A new message after the approvals carries the calls out first: the test below.
+    for (const decided of kind === 'new_message' ? [false] : [false, true]) {
       it(`${kind}${decided ? ', after both calls were approved' : ''}: one denial per open call, before the superseding row, marked; nothing runs; a later decision is refused`, async () => {
         const r = new Rig();
         const { root, approvals, runId } = await parkedOn(r, `b-${kind}-${String(decided)}`);
@@ -870,12 +881,36 @@ describe('DECISION B: a superseded parked step denies its open calls once', () =
     }
   }
 
+  it('new_message, after both calls were approved: both run before the message is taken, no denial is stored, and nothing runs on a resume', async () => {
+    const r = new Rig();
+    const { root, approvals, runId } = await parkedOn(r, 'b-new_message-true');
+    for (const id of approvals) await recordApproval(root, id, true);
+
+    await supersede(r, root, 'new_message', runId);
+
+    expect(r.echoed).toEqual([1, 2]);
+    const rows = (await root.thread().messages()).map((entry) => entry.message);
+    expect(rows.some((row) => Object.hasOwn(row, 'harness_superseded'))).toBe(false);
+    // The message is stored behind the outcomes of both calls.
+    const message = rows.findIndex((row) => row.type === 'user' && row.content === 'Something else.');
+    const answered = rows.flatMap((row, index) => (row.type === 'tool_result' && (row.tool_results as JsonObject[]).length > 0 ? [index] : []));
+    expect(answered.length).toBeGreaterThan(0);
+    expect(message).toBeGreaterThan(Math.max(...answered));
+    r.text('Resumed.');
+    await r.runtime.send(root, '');
+    expect(r.echoed).toEqual([1, 2]);
+    const results = (await root.thread().messages()).map((entry) => entry.message).filter((row) => row.type === 'tool_result')
+      .flatMap((row) => row.tool_results as JsonObject[]).filter((entry) => entry.tool_name === 'echo').map((entry) => `${String(entry.tool_call_id)}: ${String(entry.result)}`);
+    expect([...new Set(results)]).toEqual(['c1: ok', 'c2: ok']);
+    for (const id of approvals) expect(approvalDecisions(rows).get(id)).toBe(true);
+  });
+
   it('a repeated-id step superseded by a host row: one denial for each call, in call order', async () => {
     const r = new Rig();
-    const { root, approvals } = await parkedOn(r, 'b-dup', ['dup', 'dup']);
+    const { root, approvals } = await parkedOn(r, 'b-dup', ['', '']);
     await root.thread().record([{ type: 'user', content: 'Later.' }]);
     const row = (await root.thread().messages()).map((entry) => entry.message).find((candidate) => Object.hasOwn(candidate, 'harness_superseded'))!;
-    expect((row.tool_results as JsonObject[]).map((entry) => [entry.tool_call_id, (entry.args as JsonObject).n, entry.result])).toEqual([['dup', 1, REPLACED], ['dup', 2, REPLACED]]);
+    expect((row.tool_results as JsonObject[]).map((entry) => [entry.tool_call_id, (entry.args as JsonObject).n, entry.result])).toEqual([['', 1, REPLACED], ['', 2, REPLACED]]);
     expect(row.harness_superseded).toEqual({ approval_ids: approvals });
   });
 
@@ -950,7 +985,7 @@ describe('release-line alignment', () => {
     await recordingInRunLeased(root, 'run-r2', () => root.thread().record([{ type: 'assistant', content: 'R2 answers.', tool_calls: [], tool_approval_requests: [] }], 'run-r2'));
     expect((await root.thread().messages()).some((entry) => Object.hasOwn(entry.message, 'harness_superseded'))).toBe(false);
 
-    // The same, but the text row comes from a run that owns nothing of it: c2 is denied once.
+    // The same, but the text row comes from a run that owns nothing of it: the application recorded the step, so nothing is stored for c2.
     const other = r.session('own-results-other');
     await other.usingMode('work');
     await other.thread().record([
@@ -960,10 +995,11 @@ describe('release-line alignment', () => {
     await recordingInRunLeased(other, 'run-r2', () => other.thread().record([{ type: 'tool_result', tool_results: [{ tool_call_id: 'c1', tool_name: 'echo', args: { n: 1 }, result: 'ok', tool_call_result_id: null, artifacts: [] }], tool_approval_responses: [] }], 'run-r2'));
     await recordingInRunLeased(other, 'run-r3', () => other.thread().record([{ type: 'assistant', content: 'R3 answers.', tool_calls: [], tool_approval_requests: [] }], 'run-r3'));
     const marked = (await other.thread().messages()).map((entry) => entry.message).filter((row) => Object.hasOwn(row, 'harness_superseded'));
-    expect(marked.map((row) => [(row.tool_results as JsonObject[]).map((entry) => [entry.tool_call_id, entry.result]), row.harness_superseded])).toEqual([[[['c2', REPLACED]], { approval_ids: ['apr_2'] }]]);
+    expect(marked).toEqual([]);
+    await expect(recordApproval(other, 'apr_2', true)).rejects.toMatchObject({ code: 'approval_not_pending' });
   });
 
-  it('a repeated APPROVAL id across two distinct calls fails closed: the decision is recorded as the repeated-id denial and nothing runs', async () => {
+  it('a repeated APPROVAL id across two distinct calls fails closed: the decision is recorded as given and nothing runs', async () => {
     const r = new Rig();
     const root = r.session('dup-approval');
     await root.usingMode('work');
@@ -972,7 +1008,7 @@ describe('release-line alignment', () => {
       { type: 'assistant', content: '', tool_calls: [{ id: 'c1', name: 'echo', arguments: { n: 1 } }, { id: 'c2', name: 'echo', arguments: { n: 2 } }], additional_content: {}, tool_approval_requests: [{ approval_id: 'apr_same', tool_call_id: 'c1', arguments_format: 1 }, { approval_id: 'apr_same', tool_call_id: 'c2', arguments_format: 1 }], harness_tool_names: ['echo', 'free'] },
     ]);
     await recordApproval(root, 'apr_same', true);
-    expect(storedDecisions((await root.thread().messages()).map((entry) => entry.message)).get('apr_same')).toEqual({ approval_id: 'apr_same', approved: false, reason: REPEATED_CALL_ID_RESULT });
+    expect(storedDecisions((await root.thread().messages()).map((entry) => entry.message)).get('apr_same')).toEqual({ approval_id: 'apr_same', approved: true, reason: null });
     r.text('Resumed.');
     await r.runtime.send(root, '');
     expect(r.echoed).toEqual([]);
@@ -1003,8 +1039,7 @@ describe('release-line alignment', () => {
 });
 
 describe('DECISION B on an append-log thread (the file store)', () => {
-  const REPLACED = 'Tool call was not run because a later step replaced it';
-  it('a host row supersedes the parked step exactly as on a payload thread, and a fresh Thread object reads the same open tail', async () => {
+  it('a host row supersedes the parked step exactly as on a payload thread, and nothing is stored for a call of a step the application recorded', async () => {
     const { mkdtemp } = await import('node:fs/promises');
     const { tmpdir } = await import('node:os');
     const { join } = await import('node:path');
@@ -1018,19 +1053,18 @@ describe('DECISION B on an append-log thread (the file store)', () => {
     await new Thread(store, 'b:thread').record([{ type: 'system', content: 'Note.' }]);
     await new Thread(store, 'b:thread').record([{ type: 'user', content: 'Later.' }]);
     const rows = (await new Thread(store, 'b:thread').messages()).map((entry) => entry.message);
-    expect(rows.map((row) => row.type)).toEqual(['user', 'assistant', 'tool_result', 'system', 'tool_result', 'user']);
-    expect(rows[4]).toEqual({ type: 'tool_result', tool_results: [{ tool_call_id: 'c1', tool_name: 'echo', args: { n: 1 }, result: REPLACED, tool_call_result_id: null, artifacts: [] }], tool_approval_responses: [], harness_superseded: { approval_ids: ['apr_1'] } });
+    expect(rows.map((row) => row.type)).toEqual(['user', 'assistant', 'tool_result', 'system', 'user']);
     // Nothing open any more: a later row adds nothing.
     await new Thread(store, 'b:thread').record([{ type: 'assistant', content: 'Fine.', tool_calls: [], tool_approval_requests: [] }]);
-    expect((await new Thread(store, 'b:thread').messages()).filter((entry) => Object.hasOwn(entry.message, 'harness_superseded'))).toHaveLength(1);
+    expect((await new Thread(store, 'b:thread').messages()).filter((entry) => Object.hasOwn(entry.message, 'harness_superseded'))).toEqual([]);
   });
 });
 
 // ---------------------------------------------------------------------------
 // Upgrade from the 0.11.x line: a thread that line wrote marks the answer to
 // a replaced step `harness_replaced_step: {position}`, stored AFTER the later
-// step. Main reads it: every gated call ends with exactly one outcome, there
-// is no double denial, and nothing runs twice.
+// step. Main reads it: a call that has its answer keeps it, nothing is stored
+// for one that may have run, and nothing runs twice.
 // ---------------------------------------------------------------------------
 
 describe('upgrade: a thread the 0.11.x line wrote', () => {
@@ -1067,7 +1101,7 @@ describe('upgrade: a thread the 0.11.x line wrote', () => {
   }
 
   for (const answered of [true, false]) {
-    it(`${answered ? 'S1 already answered by 0.11.x' : 'S1 superseded but not yet answered'}: main resumes S2; every call ends with exactly one outcome, S2's own approval runs its call once`, async () => {
+    it(`${answered ? 'S1 already answered by 0.11.x' : 'S1 superseded but not yet answered'}: main resumes S2; no call gets a second outcome, S2's own approval runs its call once`, async () => {
       const r = new Rig();
       const root = await legacyThread(r, `upgrade-${String(answered)}`, answered);
       // S1's approval is not pending (S2 is the paused step); S2 is decided by its own.
@@ -1080,18 +1114,23 @@ describe('upgrade: a thread the 0.11.x line wrote', () => {
       expect(r.echoed).toEqual([3]);
       const outcomes = await outcomesOf(root);
       const by = (n: number): string[] => outcomes.filter(([token]) => token === n).map(([, result]) => result);
-      expect([by(1), by(2), by(3)]).toEqual([[REPLACED], [REPLACED], ['ok']]);
+      expect([by(1), by(2), by(3)]).toEqual(answered ? [[REPLACED], [REPLACED], ['ok']] : [[], [], ['ok']]);
       // No main denial was added for S1 on top of the 0.11.x answer.
       const rows = (await root.thread().messages()).map((row) => row.message);
-      expect(rows.filter((row) => Object.hasOwn(row, 'harness_replaced_step'))).toHaveLength(1);
+      expect(rows.filter((row) => Object.hasOwn(row, 'harness_replaced_step'))).toHaveLength(answered ? 1 : 0);
       expect(rows.some((row) => Object.hasOwn(row, 'harness_superseded'))).toBe(false);
       // The replaced-step answer never reaches a provider as S2's result: the
       // replay gives S1's calls their one replaced result in S1's OWN result
       // run (round 15, item 4), and S2's segment holds only S2's.
       const sent = r.requests.at(-1)!.messages as JsonObject[];
       const s2 = sent.findIndex((row) => row.type === 'assistant' && JSON.stringify(row.tool_calls).includes('"n":3'));
-      const replaced = sent.flatMap((row, index) => (row.type === 'tool_result' ? (row.tool_results as JsonObject[]).filter((entry) => entry.result === REPLACED).map((entry) => [index, (entry.args as JsonObject).n]) : []));
-      expect(replaced.map(([, n]) => n).sort()).toEqual([1, 2]);
+      const replaced = sent.flatMap((row, index) => (row.type === 'tool_result' ? (row.tool_results as JsonObject[]).filter((entry) => entry.result === (answered ? REPLACED : 'Tool call was interrupted, it may have run')).map((entry) => [index, (entry.args as JsonObject).n]) : []));
+      // The first call has a yes: beside the stored text the model reads of it that it may have run.
+      expect(replaced.map(([, n]) => n).sort()).toEqual(answered ? [2] : [1, 2]);
+      if (answered) {
+        const read = (n: number): unknown[] => sent.filter((row) => row.type === 'tool_result').flatMap((row) => row.tool_results as JsonObject[]).filter((entry) => (entry.args as JsonObject).n === n).map((entry) => entry.result);
+        expect(read(1)).toEqual(['Tool call was interrupted, it may have run']);
+      }
       for (const [index] of replaced) expect(index as number).toBeLessThan(s2);
     });
   }

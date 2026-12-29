@@ -1,7 +1,7 @@
 import { mkdtemp } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   AgentRuntime,
   FileSessionStore,
@@ -75,6 +75,18 @@ async function inMemory(): Promise<() => Promise<Session>> {
 }
 
 describe('the step limit holds across approval pauses', () => {
+  const network = vi.fn(() => { throw new Error('A test tried to use the network.'); });
+
+  beforeEach(() => {
+    network.mockClear();
+    vi.stubGlobal('fetch', network);
+  });
+
+  afterEach(() => {
+    expect(network).not.toHaveBeenCalled();
+    vi.unstubAllGlobals();
+  });
+
   it(`never takes more than max_steps model steps across ${APPROVALS} approvals in one runtime`, async () => {
     const open = await inMemory();
     const model = counting();

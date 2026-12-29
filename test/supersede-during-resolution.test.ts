@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   AgentRuntime,
@@ -19,6 +20,9 @@ import {
 // own record(), never from timing. Offline; every store is in memory.
 
 const REPLACED = 'Tool call was not run because a later step replaced it';
+
+/** Runs what it is given outside every turn, as another request or another worker does. */
+const outside = AsyncLocalStorage.snapshot();
 
 const network = vi.fn(() => { throw new Error('A test tried to use the network.'); });
 beforeEach(() => { vi.stubGlobal('fetch', network); });
@@ -96,26 +100,24 @@ describe('G-404: a superseding write while the approved call runs', () => {
     expect(user).toBeLessThan(result!);
   });
 
-  it('a new message on another worker while the call runs waits for the session lock: one run, one outcome, no replaced denial', async () => {
+  it('a new message on another worker while the call runs is refused run_live and not stored: one run, one outcome, no replaced denial', async () => {
     const r = rig();
     const [pending] = (await r.agent.send(r.session, 'go')).pendingApprovals;
     await recordApproval(r.session, pending!.id, true);
-    let other: Promise<unknown> | null = null;
+    let other: unknown = null;
     r.during = async () => {
-      // Started, not awaited: it has to wait for the resolution under way.
-      other = r.agent.send(r.session, 'A new message.');
-      await Promise.resolve();
+      // The call goes on only once the message was answered.
+      other = await outside(() => r.agent.send(r.session, 'A new message.')).then(() => 'stored', (error: unknown) => (error as { code?: string }).code);
     };
     await r.agent.send(r.session, '');
-    expect(other).not.toBeNull();
-    await other;
+    expect(other).toBe('run_live');
     await r.agent.send(r.session, '');
 
     expect(r.ran).toEqual([1]);
     expect(await outcomes(r.session)).toEqual({ results: ['ran:1'], replaced: 0 });
-    // The new message waited: its row comes after the call's result.
     const [result, user] = await positions(r.session, isResult, (row) => row.type === 'user' && row.content === 'A new message.');
-    expect(user).toBeGreaterThan(result!);
+    expect(result).toBeGreaterThan(-1);
+    expect(user).toBe(-1);
   });
 });
 

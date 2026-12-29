@@ -170,7 +170,7 @@ describe('segment ownership: a lossy result never moves to an earlier same-id ca
     expect(unresolvedApprovalIds(await r.rows(session))).toEqual([]);
   });
 
-  it('a thread with NO denial for the earlier step (an older writer): the lossy result stays the newest call\'s, the earlier call gets the replaced denial once, nothing runs', async () => {
+  it('a thread with NO denial for the earlier step (an older writer): the lossy result stays the newest call\'s, nothing is stored for the earlier call, nothing runs', async () => {
     const r = new Rig();
     const session = r.session('legacy-no-denial');
     await session.usingMode('work');
@@ -191,10 +191,9 @@ describe('segment ownership: a lossy result never moves to an earlier same-id ca
     for (let resume = 0; resume < 3; resume += 1) await r.runtime.send(session, '');
     expect(r.ran).toEqual([]);
     const all = await r.rows(session);
-    // E's outcome: ONE replaced answer (written after the later step, naming E's position); never the lossy result.
+    // E: nothing shows whether it ran, so nothing is stored for it; never the lossy result.
     const answers = all.filter((row) => Object.hasOwn(row, 'harness_replaced_step') || Object.hasOwn(row, 'harness_superseded'));
-    expect(answers).toHaveLength(1);
-    expect((answers[0]!.tool_results as JsonObject[]).map((result) => [result.args, result.result])).toEqual([[E_ARGS, REPLACED]]);
+    expect(answers).toEqual([]);
     // N's one outcome is its own (lossy) result; nothing else was written for id x as N's.
     const forN = all.slice(3).filter((row) => row.type === 'tool_result' && !Object.hasOwn(row, 'harness_replaced_step'))
       .flatMap((row) => row.tool_results as JsonObject[]);
