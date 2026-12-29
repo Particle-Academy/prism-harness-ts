@@ -1610,7 +1610,7 @@ describe('a stop after a person answered', () => {
   });
 
   it.each([['the run that asked', true], ['the last run', false]] as const)('the last run ended before it carried all answers out: a stop by the id of %s ends what still waits', async (_which, byAsker) => {
-    for (const [reason, status] of [['cancelled', 'cancelled'], ['the person closed the window', null], ['the store is away', 'failed']] as const) {
+    for (const [reason, status] of [['cancelled', null], ['the person closed the window', null], ['the store is away', 'failed']] as const) {
       const r = await Rig.make({ requiresApproval: ['search', 'weather'] });
       const asked = await answered(r, [['search', { query: 'tigers' }], ['weather', { city: 'Detroit' }]], [true, true]);
       const asking = await r.runId();
@@ -1636,8 +1636,8 @@ describe('a stop after a person answered', () => {
       expect(await cancel(r.web(), runId)).toBe('ok');
       expect(await cancel(r.web(), asking)).toBe('not-running');
       expect(await cancel(r.web(), last)).toBe('not-running');
-      // A run that ended cancelled has announced that already.
-      expect(r.names()).toEqual(status === 'cancelled' && !byAsker ? ['run.cancel_requested'] : ['run.cancel_requested', 'run.cancelled']);
+      // A stop of the host's own, whatever its words, is no person's: the run is announced as cancelled only now.
+      expect(r.names()).toEqual(['run.cancel_requested', 'run.cancelled']);
       expect(field(r.events[0], 'runId')).toBe(runId);
       expect(await approvalStatus(r.web(), asked[1]!)).toBe('cancelled');
       expect(code(await r.turn('send', ''))).toBe('run_cancelled');
@@ -1722,13 +1722,14 @@ describe('a stop that reaches a step by another way', () => {
       delete r.during.search;
       r.queue.length = 0;
 
-      // While the step waits, a turn whose context was cancelled begins and is refused before anything of it is read.
+      // A turn on a cancelled context without a message is refused: the step still stands last. With a message,
+      // stored behind the step, nothing waits any more: the turn ends there, asks no model and starts no call.
       for (let n = 0; n < turns; n += 1) {
         const context = RunContext.root(`host_${n}`, new RunBudget(20));
         if (stops) context.ledger.cancel('gone');
         else r.text('Ok.');
         const refused = await r.runtime.send(r.worker(), 'More', undefined, context).then(() => null, code);
-        expect(refused).toBe(stops ? 'run_not_permitted' : null);
+        expect(refused).toBe(stops && prompt === '' ? 'run_not_permitted' : null);
       }
       for (const later of ['Something else', 'And more']) {
         r.text('Fine.');

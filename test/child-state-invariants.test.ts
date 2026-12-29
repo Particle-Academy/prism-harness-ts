@@ -441,7 +441,10 @@ async function prepared(step: [string, JsonObject, string?][] = [['echo', { n: 1
   expect(prior.run).not.toBeNull();
   expect(prior.resumed_tree).not.toBeNull();
   expect(prior.paused).toBe(true);
-  expect(await approve(r.child(), parked)).toBe(decide ? ENDED : TOO_DEEP);
+  // The same yes again is no error and stores nothing; a first one is refused.
+  const rows = (await r.child().thread().messages()).length;
+  expect(await approve(r.child(), parked)).toBe(decide ? 'accepted' : TOO_DEEP);
+  expect((await r.child().thread().messages()).length).toBe(rows);
 
   return { r, parked, prior };
 }

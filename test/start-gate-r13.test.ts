@@ -368,7 +368,11 @@ describe('item 3: decisions on a repeated-id step are recorded as given and star
         expect(denied.map((entry) => [entry.tool_name, entry.approval_id])).toEqual([['echo', echo]]);
         // Denied for its repeated id: never approved work.
         expect(approvalDecisions(await r.rows()).get(echo!)).not.toBe(true);
-        await expect(recordApproval(r.child(), echo!, true)).rejects.toMatchObject({ code: 'approval_not_pending' });
+        // The same yes again is no error, stores nothing and runs nothing.
+        const stored = (await r.rows()).length;
+        await recordApproval(r.child(), echo!, true);
+        expect((await r.rows()).length).toBe(stored);
+        expect(r.echoed).toEqual([]);
       });
     }
   }

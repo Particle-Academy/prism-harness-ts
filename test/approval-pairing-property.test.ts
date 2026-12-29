@@ -853,6 +853,22 @@ async function rows(session: Session): Promise<JsonObject[]> {
  * same result). A result that matches no call is nobody's
  * outcome; so is one for the inserted row's own call (token 900).
  */
+/**
+ * A yes for a call that has its outcome: refused with `label`, except where the
+ * thread already holds that very yes and no no to it. Either way it stores
+ * nothing and runs nothing.
+ */
+async function closedDecision(r: Rig, id: string, label: string): Promise<void> {
+  const before = await rows(r.session);
+  const given = before.flatMap((row) => (row.type === 'tool_result' ? (row.tool_approval_responses ?? []) as JsonObject[] : [])).filter((answer) => answer.approval_id === id);
+  const again = given.length > 0 && given.every((answer) => answer.approved === true);
+  const ran = [...r.ran];
+  const accepted = await recordApproval(r.session, id, true).then(() => true, () => false);
+  check(!accepted || again, label, { id });
+  check(JSON.stringify(await rows(r.session)) === JSON.stringify(before), 'A: a decision on a closed call stores nothing', { id });
+  check(JSON.stringify(r.ran) === JSON.stringify(ran), 'A: a decision on a closed call runs nothing', { id });
+}
+
 async function outcomes(session: Session): Promise<[number, string][]> {
   const out: [number, string][] = [];
   let calls: JsonObject[] = [];
@@ -1043,10 +1059,7 @@ async function runCase(c: Case): Promise<void> {
   });
   // G-397: a row the host records between the park and the decision.
   if (c.insert?.when === 'before_decision' && c.insert.segment !== 'earlier') await insertRow(r, c);
-  for (const id of closed) {
-    const accepted = await recordApproval(r.session, id, true).then(() => true, () => false);
-    check(!accepted, 'A: a decision on a call that already has its outcome is refused', { id });
-  }
+  for (const id of closed) await closedDecision(r, id, 'A: a decision on a call that already has its outcome is refused');
   // A decision for the parked step after a row that superseded it is refused
   // (approval_not_pending), on every path; a later step's decisions are not.
   const oldIds = new Set(approvalIds.slice(0, c.requests.length));
@@ -1207,10 +1220,7 @@ async function runCase(c: Case): Promise<void> {
     if (again.approveAll) {
       // Every call has its outcome: an ACCEPTED decision would be an
       // approval accepted and never run (round 16, TS run19 F2).
-      for (const id of approvalIds) {
-        const accepted = await recordApproval(r.session, id, true).then(() => true, () => false);
-        check(!accepted, 'A: a decision is accepted only for a call with no outcome', { id });
-      }
+      for (const id of approvalIds) await closedDecision(r, id, 'A: a decision is accepted only for a call with no outcome');
     }
     const next = await turn(r, again.path, '');
     check(next.response.toolCalls.filter((name) => name === 'echo').length === 0, '3/6: a repeat resume reports no run', next.response.toolCalls);
