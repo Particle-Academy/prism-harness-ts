@@ -1567,6 +1567,13 @@ with `session_locked` and changes nothing.
 
 `plan.cancel()` ends the plan. A turn that is already running goes on to its end, and its calls that need no approval still run. To stop that turn too, cancel its run with `session.cancel(runId)`.
 
+An approved call that a plan's step asked for does not start once that plan was
+cancelled or replaced. The model reads that, and an approval given later is
+refused with `approval_not_pending`. This holds for a call that a subagent of the
+step asked for too. A plan that is done stops none of its approved calls, and
+calls of ordinary turns are not affected. When the plan cannot be read, the call
+does not start and its approval stays.
+
 ### Plan budgets
 
 How a plan's steps are budgeted is the app's choice, set in the plans config's

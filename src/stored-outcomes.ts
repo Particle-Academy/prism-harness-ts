@@ -1895,6 +1895,19 @@ export function endedUnstarted(messages: readonly StoredRow[], approvalId: strin
   return meantBy(messages, approvalId).some(({ step, places }) => places.some((at) => !startedCalls(messages, step).has(at) && storedResult(messages, step, at) === text));
 }
 
+/**
+ * The steps, by their place among the rows, that ask under `approvalId` about a
+ * call that did not start.
+ *
+ * @internal
+ */
+export function askedAndUnstarted(messages: readonly StoredRow[], approvalId: string): number[] {
+  return meantBy(messages, approvalId).filter(({ step, places }) => {
+    const started = startedCalls(messages, step);
+    return places.some((at) => !started.has(at));
+  }).map(({ step }) => step);
+}
+
 /** The approval ids the started rows of the step at `index` name. */
 function startedUnder(messages: readonly StoredRow[], index: number): Set<string> {
   const position = messages[index]!.position;

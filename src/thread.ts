@@ -3,6 +3,7 @@ import { randomBytes } from 'node:crypto';
 import type { JsonObject, JsonValue } from './json.js';
 import { isJsonObject } from './json.js';
 import { ASKED_SUBAGENTS_KEY } from './asked-subagents.js';
+import { ASKED_FOR_PLAN_KEY } from './plan-steps.js';
 import { ANSWERS_STEP_KEY, CALL_BINDING_KEY, ENDED_BY_START_KEY, NOT_RUN_KEY, REPLACED_STEP_KEY, STARTED_KEY, SUPERSEDED_KEY, isToolStep, markedOwners, onlyACopy, stepCalls, storedAsRun, UNSUPPLIED_AT_PARK_KEY, PARK_MARK_KEY, offerDigest, unsuppliedNames, pausedStepIndex, positionAt, supersededRow, supersedes, withBoundRequests, withPositions, withoutCopiedCalls } from './thread-rows.js';
 import { UNREADABLE_ENTRY, answersWhenReplaced, storedRows } from './stored-outcomes.js';
 import { HarnessError } from './errors.js';
@@ -92,7 +93,7 @@ const ROW_MARKS: readonly string[] = [ANSWERS_STEP_KEY, STARTED_KEY, ENDED_BY_ST
   // run20 F2): read ONLY from a row the runtime wrote. A host step resumes on
   // the session's own binding and tree, with the legacy tool scope, and none
   // of these is carried onto the runtime's next parked row.
-  'harness_binding', 'harness_tool_names', ASKED_SUBAGENTS_KEY, 'harness_tree', 'harness_plan_ledger', 'harness_agent_spend',
+  'harness_binding', 'harness_tool_names', ASKED_SUBAGENTS_KEY, ASKED_FOR_PLAN_KEY, 'harness_tree', 'harness_plan_ledger', 'harness_agent_spend',
   // The reference's own marks (0.26.x replaced, its write-ahead journal):
   // never written here, read as absent on any row the runtime did not write.
   'harness_replaced', 'harness_journal'];

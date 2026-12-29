@@ -2,6 +2,7 @@ import { PLAN_BUDGET_EXHAUSTED } from './budget.js';
 import { PlanIds } from './ids.js';
 import { PlanLimits } from './limits.js';
 import { PlanRefused } from './refusal.js';
+import { LIVE_PLAN } from '../plan-steps.js';
 import { PlanText, acceptablePlanText, planTextLength, wellFormed } from './text.js';
 import { firstEventBytes } from './view.js';
 
@@ -186,7 +187,7 @@ export const PlanMachine = {
   CHANGE: 'plan_propose_change',
   /** Every plan tool name. A pending approval for one of these never holds an agent step. */
   TOOLS: ['plan_draft', 'plan_complete_step', 'plan_pause_for_person', 'plan_propose_change'] as readonly string[],
-  LIVE: ['proposed', 'active', 'waiting', 'blocked'] as readonly string[],
+  LIVE: LIVE_PLAN,
   TERMINAL: ['done', 'failed', 'skipped'] as readonly string[],
   /** The reason a plan blocks when a person cancelled its step's run (G-285). resume() continues it. */
   RUN_CANCELLED: 'run_cancelled',

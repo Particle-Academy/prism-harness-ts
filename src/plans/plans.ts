@@ -8,6 +8,7 @@ import type { AgentResponse, AgentRuntime } from '../runtime.js';
 import type { ChildRefs, Session } from '../session.js';
 import { writeAsRun, type RunWriteFence } from '../lease-write.js';
 import { StepChannel, type RunStep } from '../steps.js';
+import { advancing, planKey as key } from '../plan-steps.js';
 import type { SessionStore } from '../stores/session-store.js';
 import { RunTrees } from '../run-trees.js';
 import { RunBudget, type RunContext } from '../subagents.js';
@@ -722,10 +723,6 @@ export class Plans {
   }
 }
 
-function key(sessionKey: string): string {
-  return `${sessionKey}:plan`;
-}
-
 /**
  * Report a failure by its class only. A store error's message can carry the
  * payload it was writing, which here would be plan text the model wrote, and
@@ -839,13 +836,14 @@ export class PlanHandle {
     const runtime = this.#runtime();
 
     return this.session.holdPlanLock(async () => {
-      const [outcome, step] = await this.#prepare();
-      if (step === null) return outcome;
+      const [outcome, claimed] = await this.#prepare();
+      if (claimed === null) return outcome;
+      const { step, claim } = claimed;
       let response: AgentResponse;
       // This turn, and only this one, is the step's own (G-366).
       const serving = this.plans.servingStep(this.session);
       try {
-        response = await runtime.send(this.session, prompt(step), undefined, context);
+        response = await advancing(claim, () => runtime.send(this.session, prompt(step), undefined, context));
       } catch (error) {
         const stopped = await this.#stoppedOnCancel(error) ?? (error instanceof HarnessError && error.code === 'run_not_permitted' || error instanceof HarnessError && error.code === PLAN_BUDGET_EXHAUSTED
           ? await this.#stoppedOnBudget() : null);
@@ -871,8 +869,9 @@ export class PlanHandle {
 
     return channel.drain(() => this.session.holdPlanLock(async () => {
       const runtime = this.#runtime();
-      const [outcome, step] = await this.#prepare();
-      if (step === null) return outcome;
+      const [outcome, claimed] = await this.#prepare();
+      if (claimed === null) return outcome;
+      const { step, claim } = claimed;
       const stream = runtime.streamSteps(this.session, prompt(step), undefined, context);
       let runId: string | null = null;
       let response: AgentResponse | null = null;
@@ -881,7 +880,7 @@ export class PlanHandle {
         for (;;) {
           let next: IteratorResult<RunStep, AgentResponse>;
           try {
-            next = await stream.next();
+            next = await advancing(claim, () => stream.next());
           } catch (error) {
             const stopped = await this.#stoppedOnCancel(error) ?? (error instanceof HarnessError && (error.code === 'run_not_permitted' || error.code === PLAN_BUDGET_EXHAUSTED)
               ? await this.#stoppedOnBudget() : null);
@@ -955,11 +954,23 @@ export class PlanHandle {
     return new PlanSnapshot(plan);
   }
 
-  /** The host stops the plan: every open step is skipped. */
+  /**
+   * The host stops the plan: every open step is skipped, and a call one of its
+   * steps asked for that has not started never runs, also when a person approved
+   * it. A turn that is running goes on, calls that need nobody included. To stop
+   * that turn too, cancel its run with `session.cancel(runId)`.
+   */
   async cancel(context: RunContext): Promise<PlanSnapshot> {
     actor(context);
     const plan = await this.plans.mutate(this.session, (current) => PlanMachine.cancel(current, this.plans.now()));
     if (plan === null) throw PlanRefused.because('plan.not_live');
+    // The plan is stored as cancelled, so none of those calls can start from here
+    // on. What the model reads of them is stored now, or by the next turn.
+    try {
+      await this.session.planRuntime()?.endCallsOfStoppedPlan(this.session);
+    } catch (error) {
+      reportQuietly(error);
+    }
 
     return new PlanSnapshot(plan);
   }
@@ -1007,8 +1018,8 @@ export class PlanHandle {
     return (await this.#prepare())[0];
   }
 
-  /** Settle, check limits, choose, and claim, under the plan lock. */
-  async #prepare(): Promise<[AdvanceOutcome, PlanStep | null]> {
+  /** Settle, check limits, choose, and claim, under the plan lock: what it comes to, and the step a turn is to run for. */
+  async #prepare(): Promise<[AdvanceOutcome, { step: PlanStep; claim: Parameters<typeof advancing>[0] } | null]> {
     const plan = await this.plans.reconciled(this.session);
     if (plan === null) return [new AdvanceOutcome('not_active', null), null];
     const run = await this.session.run();
@@ -1033,7 +1044,7 @@ export class PlanHandle {
     const step = claimed.steps.find((candidate) => candidate.id === value);
     if (step === undefined) throw PlanRefused.because('plan.conflict');
 
-    return [new AdvanceOutcome('ran', 'active', step.id), step];
+    return [new AdvanceOutcome('ran', 'active', step.id), { step, claim: { step: { session: this.session.key(), plan: claimed.id, step: step.id }, taken: false } }];
   }
 }
 

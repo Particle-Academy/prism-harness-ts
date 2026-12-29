@@ -5,13 +5,14 @@ import { indexedStore, storeLockRank, StoreAddressIndex, underlyingStore } from 
 import { writeAsRun, type RunWriteFence } from './lease-write.js';
 import type { JsonObject, JsonValue } from './json.js';
 import { isJsonObject } from './json.js';
+import { PLAN_CANCELLED, PLAN_GONE, planStepsIn, planStopped, type PlanStepRef } from './plan-steps.js';
 import type { AppendLogStore, SessionStore } from './stores/session-store.js';
 import { StoreTaskSource } from './store-task-source.js';
 import type { StoreTaskSourceOptions } from './store-task-source.js';
 import { HarnessError } from './errors.js';
 import { Thread, forgetThreadSnapshot, takeParkedIn } from './thread.js';
 import { endedByStart, isStartedRow, pausedApprovalIds, pausedStepIndex, pendingApprovalIds, revocableApprovalIds, standingDecisions, stepRequests, storedBinding, supersededApprovals, unresolvedApprovalIds } from './thread-rows.js';
-import { CANCELLED_RESULT, approvedCallRunning, endedUnstarted, lateNo, storedRows } from './stored-outcomes.js';
+import { CANCELLED_RESULT, approvedCallRunning, askedAndUnstarted, endedUnstarted, lateNo, storedRows } from './stored-outcomes.js';
 import type { ThreadMessage } from './thread.js';
 import type { HarnessEvent } from './events.js';
 import { RunTrees } from './run-trees.js';
@@ -582,6 +583,18 @@ export class Session {
   }
 
   /**
+   * The plan steps the turn worked for that last started this child; none when
+   * it worked for none. Read as `childRefs()` reads its refs.
+   *
+   * @internal Read by the runtime for a turn the runner did not start.
+   */
+  async childPlanSteps(): Promise<PlanStepRef[]> {
+    const { refs } = await this.#confirmedRefs((await this.#durable.get(this.#durableKey())) ?? {});
+
+    return isJsonObject(refs) ? planStepsIn(refs.plan_steps) : [];
+  }
+
+  /**
    * The provider and model binding the subagent runner gave this session's
    * child runs, or null for a session the runner never started (or one
    * started before the binding was kept here).
@@ -794,7 +807,7 @@ export class Session {
    *
    * @internal Written by the runtime when a runner start commits.
    */
-  async rememberChildStart(binding: ModelBinding | null, depth: number, ceiling: number, hold: { runId: string; steps: number; at: number }, ttlSeconds: number, refs: ChildRefs, mode: string | null = null, waiting: () => Promise<boolean> = async () => false, fence: RunWriteFence | null = null): Promise<ChildStart | 'busy' | 'waiting'> {
+  async rememberChildStart(binding: ModelBinding | null, depth: number, ceiling: number, hold: { runId: string; steps: number; at: number }, ttlSeconds: number, refs: ChildRefs, mode: string | null = null, waiting: () => Promise<boolean> = async () => false, fence: RunWriteFence | null = null, planSteps: readonly PlanStepRef[] = []): Promise<ChildStart | 'busy' | 'waiting'> {
     let result: ChildStart | 'busy' | 'waiting' = 'busy';
     this.#assertWritable();
     const name = this.#durableKey();
@@ -824,6 +837,7 @@ export class Session {
         child_refs: {
           tree: refs.tree === null ? null : { ...refs.tree },
           plan_ledger: refs.planLedger === null ? null : { ...refs.planLedger },
+          ...(planSteps.length === 0 ? {} : { plan_steps: planSteps.map((step) => ({ ...step })) }),
         },
         // PROVISIONAL (round 9): every reader treats all of the above as
         // absent until this run's task row is in the child's thread. A
@@ -1570,7 +1584,7 @@ export class Session {
       // ran and now never will, so it is not `approved`. Also once the call
       // has the outcome that says so.
       if (decided.approved && (await this.#endedByCancel(approvalId)
-        || (revocableApprovalIds(rows).includes(approvalId) && await this.approvalCancelled(approvalId)))) return 'cancelled';
+        || (revocableApprovalIds(rows).includes(approvalId) && (await this.approvalCancelled(approvalId) || await this.approvalPlanStopped(approvalId))))) return 'cancelled';
 
       if (decided.approved) return 'approved';
       // A no stored after the call had run, or may have, stopped nothing: the
@@ -1581,7 +1595,9 @@ export class Session {
     }
     if (await this.approvalCancelled(approvalId) || await this.#endedByCancel(approvalId)) return 'cancelled';
 
-    return pendingApprovalIds(rows).includes(approvalId) ? 'pending' : 'superseded';
+    if (!pendingApprovalIds(rows).includes(approvalId)) return 'superseded';
+
+    return await this.approvalPlanStopped(approvalId) ? 'cancelled' : 'pending';
   }
 
   /**
@@ -1630,6 +1646,22 @@ export class Session {
   }
 
   /**
+   * Whether this approval asks about a call that did not start and that a plan's
+   * step asked for, when that plan was cancelled or replaced: no yes starts it.
+   *
+   * @internal Read by the runtime.
+   */
+  async approvalPlanStopped(approvalId: string): Promise<boolean> {
+    const messages = storedRows(await this.#threadOf().messages());
+    for (const step of askedAndUnstarted(messages, approvalId)) {
+      const { harness, message } = messages[step]!;
+      if (harness === true && await planStopped(this.planStore(), message) !== null) return true;
+    }
+
+    return false;
+  }
+
+  /**
    * A person's Stop reached run `runId`, a runner start, before it carried out
    * the answers its session holds: they end with it, as with any stopped run.
    *
@@ -1642,7 +1674,9 @@ export class Session {
 
   /** Whether the call of this approval was ended because a person cancelled the run, and never started. */
   async #endedByCancel(approvalId: string): Promise<boolean> {
-    return endedUnstarted(storedRows(await this.#threadOf().messages()), approvalId, CANCELLED_RESULT);
+    const messages = storedRows(await this.#threadOf().messages());
+
+    return [CANCELLED_RESULT, PLAN_CANCELLED, PLAN_GONE].some((text) => endedUnstarted(messages, approvalId, text));
   }
 
   /**

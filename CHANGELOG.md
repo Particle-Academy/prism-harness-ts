@@ -32,6 +32,16 @@
   stored, while an approved call of that run is running or another call on the
   session has an approval that was not carried out yet.
 
+### Changed: the approved calls of a plan that was cancelled
+
+- Behaviour change: an approved call that a plan's step asked for does not start
+  once that plan was cancelled or replaced, also one a subagent of the step asked
+  for. The model reads "Not run: the plan this call was proposed under was
+  cancelled." or "... is no longer active.", and an approval given after that is
+  refused with `approval_not_pending`. A question stored without the plan that
+  asked it is acted on as before. A turn that is running when you cancel the plan
+  goes on; stop it with `session.cancel(runId)`.
+
 ### Changed: when an event about a call is emitted
 
 - `tool_denied` and `tool_approval_expired` are emitted once the outcome of the

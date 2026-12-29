@@ -181,6 +181,7 @@ export class SubagentRunner {
       turn?.fence ?? null,
       // And its renewal, which the child's own renewal chains up through.
       turn?.renew ?? null,
+      turn?.planSteps ?? [],
     );
 
     // Built, never written: a refused start reads the child and leaves it as it was.

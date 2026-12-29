@@ -638,6 +638,13 @@ export class HarnessError extends Error {
     );
   }
 
+  static approvalOfStoppedPlan(approvalId: string): HarnessError {
+    return new HarnessError(
+      'approval_not_pending',
+      `The approval [${approvalId}] is not pending: the plan its call was proposed under is no longer active, so approving it is not recorded and runs nothing.`,
+    );
+  }
+
   static noAgentRuntime(action: string): HarnessError {
     return new HarnessError(
       'no_agent_runtime',

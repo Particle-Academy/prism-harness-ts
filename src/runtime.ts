@@ -115,9 +115,10 @@ import { underAncestors, type RunWriteFence } from './lease-write.js';
 import { schemaName, schemaProblems } from './structured.js';
 import { MAX_DEPTH, RunBudget, RunContext, RunLedger, bindingRoute, type ModelBinding, type RunStop, type Subagent } from './subagents.js';
 import { RunTrees, type RunTreeRef, type TreeMembership } from './run-trees.js';
-import { RunStarts, StartRefused } from './run-starts.js';
+import { RunStarts, StartRefused, type StartMark } from './run-starts.js';
 import { RunBudgets, type AllowanceFacts } from './run-budgets.js';
 import { PLAN_BUDGET_EXHAUSTED, type RunContextKind } from './plans/budget.js';
+import { ASKED_FOR_PLAN_KEY, PLAN_CANCELLED, PLAN_GONE, liveSteps, planKey, planStepsIn, planStopped, resumedSteps, standingSteps, takeClaimedStep, type PlanStepRef, type PlanStop } from './plan-steps.js';
 import { ASKED_SUBAGENTS_KEY, askedSubagents, sameSubagent, subagentIn, wasAskedAbout } from './asked-subagents.js';
 import { behindPolicies, refusedBeforeStart, subagentOf, type HarnessTool, type ResolvedTool, type ToolAuthorizer, type ToolRegistry } from './tools.js';
 import { settleWithRefusalScope } from './refusals.js';
@@ -528,6 +529,8 @@ const RESOLUTION_LOCK_SECONDS = 300;
 const RESOLUTION_WAIT_SECONDS = 30;
 
 export class AgentRuntime {
+  /** The plan steps each running turn works for, by run id; no entry for a turn that works for none. */
+  readonly #planSteps = new Map<string, readonly PlanStepRef[]>();
   /** A subagent child run's tree and plan budget references, by run id, while it runs. */
   readonly #childRefs = new Map<string, { tree: RunTreeRef | null; planLedger: { session: string; plan: string } | null }>();
   /** Each running run's hold release (#turnIn), so #finish releases BEFORE run.finished (round 13). */
@@ -772,7 +775,7 @@ export class AgentRuntime {
    * runs in a parent turn's context instead: its cancel, time, steps and
    * cost stop the start too.
    */
-  async #startRunner(session: Session, runId: string, prompt: string, mode: AgentMode, run: RunContext, membership: TreeMembership, context: RunContext, start: { mode: string | null; host: RunContext | null; fence: RunWriteFence | null }, runnerBinding: ModelBinding | null, savedRefs: ChildRefs, holdTtl: number): Promise<RunnerStart> {
+  async #startRunner(session: Session, runId: string, prompt: string, mode: AgentMode, run: RunContext, membership: TreeMembership, context: RunContext, start: StartMark, runnerBinding: ModelBinding | null, savedRefs: ChildRefs, holdTtl: number): Promise<RunnerStart> {
     const host = start.host;
     // The lease of the run whose turn is starting this child: every write
     // the start makes (the child's records and mode, its undo, and the
@@ -854,7 +857,7 @@ export class AgentRuntime {
           answers = waits === 'none' && unresolvedApprovalIds(now).length > 0 && await decisionsAnswerable(session);
 
           return waits === 'answerable';
-        }, fence);
+        }, fence, start.planSteps);
       if (committed === 'busy') throw new StartRefused('child_busy', 'denied');
       if (committed === 'waiting') throw new StartRefused('child_waiting', 'denied');
       const steps = run.ledger.steps, cost = run.ledger.costUsd, unmetered = run.ledger.unmeteredRuns;
@@ -1460,7 +1463,7 @@ export class AgentRuntime {
       asking = planned.run.withBudget(new RunBudget(startSteps + RunBudgets.allowance(granted).allowance, budget.maxCostUsd, budget.maxSeconds, budget.maxOutputTokensPerCall));
       RunTrees.allowed(asker, granted, startSteps, asking);
 
-      return await activeTurns.run({ sessionKey: session.key(), ...turn, run: asking, member: asker }, work);
+      return await activeTurns.run({ sessionKey: session.key(), ...turn, run: asking, member: asker, planSteps: [] }, work);
     } finally {
       if (pays) {
         const { ledger } = asking;
@@ -1536,7 +1539,8 @@ export class AgentRuntime {
       ? null
       : pausedRunState((await session.thread().readerRows()));
     const paused = prompt === '' && execution == null ? tail : null;
-    const savedRefs: ChildRefs = (await session.childRefs()) ?? { tree: tail?.tree ?? null, planLedger: tail?.planLedger ?? null };
+    const keptRefs = await session.childRefs();
+    const savedRefs: ChildRefs = keptRefs ?? { tree: tail?.tree ?? null, planLedger: tail?.planLedger ?? null };
     // The binding: from the runner's own context when the runner starts the child,
     // even under a run tree the host built (RunTrees.bindingContextKind);
     // otherwise the one SAVED with the child session, which a context
@@ -1554,8 +1558,9 @@ export class AgentRuntime {
     const legacyBinding = tail?.binding == null || await session.childStartUnconfirmed() ? null
       : { session: tail.binding.session, declared: tail.binding.declared, parentMode: tail.binding.parent_mode };
     const savedBinding = (await session.childBinding()) ?? legacyBinding;
-    const route = bindingRoute(RunTrees.bindingContextKind(execution), execution?.binding != null, savedBinding !== null, (await session.childRefs()) !== null);
+    const route = bindingRoute(RunTrees.bindingContextKind(execution), execution?.binding != null, savedBinding !== null, keptRefs !== null);
     if (route.binding === 'refused') throw HarnessError.childBindingMissing();
+    const planSteps = await this.#planStepsFor(session, prompt, start, keptRefs !== null);
     const runnerBinding = route.binding === 'runner' ? execution?.binding ?? null : null;
     const binding = route.binding === 'saved' ? savedBinding
       : (route.binding === 'runner' || route.binding === 'host' ? execution?.binding ?? null : null);
@@ -1808,6 +1813,7 @@ export class AgentRuntime {
       const held = started !== null ? { run, treeLeft: started.treeLeft }
         : await RunTrees.holdTree(session, runId, run, membership, holdTtl, own.own_left);
       run = held.run;
+      if (planSteps.length > 0) this.#planSteps.set(runId, planSteps);
       // What a subagent child carries into every later turn the runner does
       // not start: the run tree it belongs to and the shared plan budget that
       // tree spends from, kept on the session and on the row it pauses on.
@@ -1895,7 +1901,7 @@ export class AgentRuntime {
       const turn = run;
       const enclosing: EnclosingTurn = { runtime: this, sessionKey: session.key(), live: true, approved: 0, outer: enclosingTurns.getStore() };
       this.#enclosing.set(runId, enclosing);
-      return await enclosingTurns.run(enclosing, () => activeTurns.run({ sessionKey: session.key(), runId, run: turn, fence: runFence, renew: renewLease, member: runId }, async () => {
+      return await enclosingTurns.run(enclosing, () => activeTurns.run({ sessionKey: session.key(), runId, run: turn, fence: runFence, renew: renewLease, member: runId, planSteps }, async () => {
         // A RESUME (an empty prompt) acts on the decisions recorded since the
         // run stopped, before any model call, so the results land after the
         // calls they answer. A new message does the same first where a call a
@@ -2135,6 +2141,7 @@ export class AgentRuntime {
       session.endChildStartView(runId);
       unwatchPlan();
       this.#childRefs.delete(runId);
+      this.#planSteps.delete(runId);
       this.#releases.delete(runId);
     }
   }
@@ -2392,6 +2399,10 @@ export class AgentRuntime {
         row.harness_tool_names = offered.map(tool => tool.name);
         // What each question is about: a yes starts nothing else.
         row[ASKED_SUBAGENTS_KEY] = askedSubagents(gated.map(({ name }) => name), (name) => this.#subagentUnder(session, current, offered.find((tool) => tool.name === name) ?? name));
+        // The plan steps these questions are asked for: once their plan is
+        // cancelled or replaced, no answer to them starts a call.
+        const asksFor = this.#planSteps.get(runId) ?? [];
+        if (asksFor.length > 0) row[ASKED_FOR_PLAN_KEY] = asksFor.map((step) => ({ ...step }));
         // The steps this run has used, its children's included, which its
         // resume continues from; and what it has left of its allowance, plan
         // narrowing included, which nothing reads to decide a budget (G-387).
@@ -3042,6 +3053,8 @@ export class AgentRuntime {
           // A call may start only where BOTH readings of the stored rows say so.
           const approved = decision?.approved === true && approvalId !== undefined;
           const declared = bounded.find((tool) => tool.name === call.name);
+          // Read for each call: a plan can be cancelled while one runs. Where that cannot be read, the call neither starts nor gets an outcome.
+          const planEnded = stepEntry === undefined || decision?.approved === false ? null : await planStopped(live.planStore(), stepEntry.message);
           const otherwise = async (text: string): Promise<string> => notStartedText(await thread.messages(), work.stepIndex, mode.needsApproval(call.name), text);
           /** The call does not run: what the model and the reader of the steps are told, and what is stored. */
           const answer = (entry: ToolResultEntry, outcome: ToolCallOutcome): void => {
@@ -3078,6 +3091,10 @@ export class AgentRuntime {
             // approved call to either is answered below.)
             tellOnceStored('tool_denied', input, 'policy');
             answer(toolResultEntry(input, NOT_OFFERED_RESULT), unavailable);
+          } else if (planEnded !== null) {
+            // The plan it was asked for was cancelled or replaced: no answer starts it any more.
+            tellOnceStored('tool_denied', input, 'policy');
+            answer(toolResultEntry(input, planEnded), denied);
           } else if (approved && work.step.tool_approval_requests.filter((request) => request.tool_call_id === call.id).length > 1) {
             // The last guard, on the very step the calls are run from: a call two questions name never runs, whatever was found unclear.
             tellOnceStored('tool_denied', input, 'policy');
@@ -3165,10 +3182,15 @@ export class AgentRuntime {
               await live.rememberResolving(runId, asked);
               resolving = true;
             }
-            const start = ready === null ? 'closed' : await this.#start(live, runId, run, mode, bounded, work, at, input, approvalId, (now) => askedAbout(call.name, now));
+            const start = ready === null ? 'closed' : await this.#start(live, runId, run, mode, bounded, work, at, input, approvalId, stepEntry?.message ?? null, (now) => askedAbout(call.name, now));
             if (start === 'stopped') { left.open = true; break; }
             if (start === 'cancelled') { answer(toolResultEntry(input, CANCELLED_TOOL_RESULT), REFUSED_CALL); continue; }
             if (start === 'gone') { answer(toolResultEntry(input, notAvailable(call.name)), unavailable); continue; }
+            if (start === PLAN_CANCELLED || start === PLAN_GONE) {
+              tellOnceStored('tool_denied', input, 'policy');
+              answer(toolResultEntry(input, start), denied);
+              continue;
+            }
             if (start === 'closed') {
               const messages = await thread.read();
               // A no given since the first look is why: the model reads the person's reason, as for any other no. A no
@@ -3201,7 +3223,10 @@ export class AgentRuntime {
             if (enclosing !== undefined) enclosing.approved += 1;
             let invoked: Invoked;
             try {
-              invoked = await this.#runApproved(go, input, child, toolOffer);
+              // A subagent it starts works for the plan steps this call was asked for.
+              const current = activeTurns.getStore();
+              const runs = (): Promise<Invoked> => this.#runApproved(go, input, child, toolOffer);
+              invoked = await (current === undefined ? runs() : activeTurns.run({ ...current, planSteps: planStepsIn(stepEntry?.message[ASKED_FOR_PLAN_KEY]) }, runs));
             } finally {
               if (enclosing !== undefined) enclosing.approved -= 1;
             }
@@ -3297,12 +3322,13 @@ export class AgentRuntime {
    * channel before this row revoked it, round 16), the session's mode has the
    * tool the question was about, and the run was not stopped. A person's Stop is asked last: on this
    * run, on the run that asked, and on one that began to carry the answers
-   * out. Anything else writes nothing, and the call does not run.
+   * out; then the plan the step that asked (`asking`) worked for. Anything else
+   * writes nothing, and the call does not run.
    */
-  async #start(session: Session, runId: string, run: RunContext, mode: AgentMode, offered: readonly HarnessTool[], work: { position: number; stepIndex: number }, at: number, call: LlmToolCall, approvalId: string, askedAbout: (now: AgentMode) => boolean): Promise<'started' | 'closed' | 'gone' | 'cancelled' | 'stopped'> {
+  async #start(session: Session, runId: string, run: RunContext, mode: AgentMode, offered: readonly HarnessTool[], work: { position: number; stepIndex: number }, at: number, call: LlmToolCall, approvalId: string, asking: JsonObject | null, askedAbout: (now: AgentMode) => boolean): Promise<'started' | 'closed' | 'gone' | 'cancelled' | 'stopped' | PlanStop> {
     const { position, stepIndex } = work;
-    let why: 'started' | 'closed' | 'gone' | 'cancelled' | 'stopped' = 'closed';
-    await recordingInRun(runId, () => session.thread().record([toolResultRow([])], runId, {
+    let why: 'started' | 'closed' | 'gone' | 'cancelled' | 'stopped' | PlanStop = 'closed';
+    const store = () => recordingInRun(runId, () => session.thread().record([toolResultRow([])], runId, {
       build: async (rows, stored) => {
         why = 'closed';
         if (!this.#stillOpen(stored(), stepIndex, at, approvalId)) return [];
@@ -3313,9 +3339,16 @@ export class AgentRuntime {
           : await run.ledger.cancelRequested() || run.ledger.stopped(run.budget) ? 'stopped' : 'started';
         // Asked last: a person's Stop that landed since, on this run or on what the approval was asked for.
         if (why !== 'gone' && await this.#stoppedByPerson(session, runId, approvalId)) why = 'cancelled';
+        // And the plan the approval was asked for, which can have been cancelled or replaced.
+        if (why === 'started' && asking !== null) why = await planStopped(session.planStore(), asking) ?? why;
         return why === 'started' ? [startedRow(call, approvalId, position)] : [];
       },
     }));
+    // Under the lock every write of such a plan takes, so that a plan is not cancelled between the look at it and this row.
+    // The order is always plan, thread, lease: nothing that holds a thread's lock or a lease's takes a plan's. It is held
+    // long enough for the waits on the locks inside it.
+    const plans = [...new Set(planStepsIn(asking?.[ASKED_FOR_PLAN_KEY]).map((step) => planKey(step.session)))].sort();
+    await plans.reduceRight<() => Promise<unknown>>((inner, key) => () => session.planStore().withLock(key, inner, 30, 5), store)();
     return why;
   }
 
@@ -3344,14 +3377,75 @@ export class AgentRuntime {
     }
     if (ended.length === 0) return;
     await recordingInRun(runId, () => session.thread().record([toolResultRow([])], runId, {
-      build: (_rows, stored) => {
-        const messages = stored();
-        if (supersededAt(messages, work.stepIndex) !== -1) return [];
-        const closed = new Set([...resultOwners(messages).get(work.stepIndex) ?? [], ...startedCalls(messages, work.stepIndex)]);
-        const open = ended.filter(({ at, approvalId }) => !closed.has(at) && this.#deniedSince(messages, work.stepIndex, at, approvalId) === undefined);
-        return open.length === 0 ? [] : [answeringStep(toolResultRow(open.map(({ entry }) => entry)), work.position)];
-      },
+      build: (_rows, stored) => this.#endingRows(stored(), work, ended).rows,
     }));
+  }
+
+  /** The row that ends those of `ended` that are still open on the rows as they are, and which those are. */
+  #endingRows<T extends { at: number; approvalId: string; entry: ToolResultEntry }>(messages: readonly ThreadMessage[], work: { position: number; stepIndex: number }, ended: readonly T[]): { rows: JsonObject[]; open: T[] } {
+    if (supersededAt(messages, work.stepIndex) !== -1) return { rows: [], open: [] };
+    const closed = new Set([...resultOwners(messages).get(work.stepIndex) ?? [], ...startedCalls(messages, work.stepIndex)]);
+    const open = ended.filter(({ at, approvalId }) => !closed.has(at) && this.#deniedSince(messages, work.stepIndex, at, approvalId) === undefined);
+    return { rows: open.length === 0 ? [] : [answeringStep(toolResultRow(open.map(({ entry }) => entry)), work.position)], open };
+  }
+
+  /**
+   * Store what the waiting calls of the newest step read, when the plan they
+   * were asked for was cancelled: they never start. A call that started, or that a
+   * person refused, keeps what is true of it. Where this cannot be stored, the
+   * next turn does it before it reads the conversation.
+   *
+   * @internal Called when a host cancels a plan.
+   */
+  async endCallsOfStoppedPlan(session: Session): Promise<void> {
+    await inOwnTurnScope(async () => {
+      const work = await this.#unresolved(session, await this.modeOf(session));
+      if (work === null || work.repeated) return;
+      const thread = session.thread();
+      const asking = (await thread.messages()).find((entry) => entry.position === work.position);
+      const said = asking?.harness === true ? await planStopped(session.planStore(), asking.message) : null;
+      if (said === null) return;
+      const ended: { at: number; approvalId: string; entry: ToolResultEntry; call: LlmToolCall }[] = [];
+      for (const [offset, stored] of work.calls.entries()) {
+        const at = work.indices[offset]!;
+        const approvalId = work.approvalIds[offset];
+        if (approvalId === undefined || work.unclear.has(at) || work.decisions.get(approvalId)?.approved === false || work.refusedAlso.get(at)?.approved === false) continue;
+        const usable = !work.unusable.has(stored.id) && copiedArguments(stored.arguments) !== null;
+        const call = { id: stored.id, name: stored.name, arguments: usable ? stored.arguments : {}, resultId: stored.result_id };
+        ended.push({ at, approvalId, call, entry: toolResultEntry(call, said) });
+      }
+      if (ended.length === 0) return;
+      const run = (await session.run())?.id ?? null;
+      let told: typeof ended = [];
+      await thread.record([toolResultRow([])], run, {
+        origin: HARNESS_RECORDING,
+        build: (_rows, stored) => {
+          const { rows, open } = this.#endingRows(stored(), work, ended);
+          told = open;
+          return rows;
+        },
+      });
+      for (const { call } of told) this.#toolDecision('tool_denied', session, run ?? '', call, undefined, 'policy');
+    });
+  }
+
+  /**
+   * The plan steps the turn that begins works for: the one `advance()` claimed
+   * for it, those its paused questions were asked for when it brings no new
+   * message, and those of the turn that starts this subagent. A turn on a
+   * subagent that the runner did not start works for the steps the subagent was
+   * started for while their plan is live. An ordinary turn works for none, and so
+   * does one that begins after the plan was cancelled: what it asks is asked with
+   * that known.
+   */
+  async #planStepsFor(session: Session, prompt: string, runner: StartMark | null, child: boolean): Promise<readonly PlanStepRef[]> {
+    const steps = takeClaimedStep(session.key());
+    if (runner !== null) return runner.planSteps;
+    const store = session.planStore();
+    if (prompt === '') steps.push(...await standingSteps(store, resumedSteps(await session.thread().readerRows())));
+    if (child) steps.push(...await liveSteps(store, await session.childPlanSteps()));
+    const named = (step: PlanStepRef): string => JSON.stringify([step.session, step.plan, step.step]);
+    return steps.filter((step, at) => steps.findIndex((other) => named(other) === named(step)) === at);
   }
 
   /**
@@ -3890,7 +3984,8 @@ function weigh(messages: readonly ThreadMessage[], decisions: readonly ApprovalD
  * decision of a list is refused, no approval of the list is recorded; its
  * denials that are in time are recorded FIRST, and only then the caller is told.
  *
- * Refused with nothing written: any decision on a cancelled run (G-285), and one
+ * Refused with nothing written: any decision on a cancelled run (G-285), an
+ * approval of a call whose plan was cancelled or replaced, and one
  * the turn that resumes it could not act on (`assertActionable`, the plan's budget).
  *
  * With `only` 'denials' the approvals are checked and left for a second call.
@@ -3917,7 +4012,12 @@ async function writeDecisionsIn(session: Session, decisions: readonly ApprovalDe
   const refuseCancelled = async (): Promise<void> => {
     for (const { approvalId } of taken) if (await session.approvalCancelled(approvalId)) throw HarnessError.approvalCancelled(approvalId);
   };
+  // Nor does a yes start a call whose plan was cancelled or replaced. A no is taken: it says why.
+  const refuseStoppedPlan = async (): Promise<void> => {
+    for (const { approvalId, approved } of taken) if (approved && await session.approvalPlanStopped(approvalId)) throw HarnessError.approvalOfStoppedPlan(approvalId);
+  };
   await refuseCancelled();
+  await refuseStoppedPlan();
   if (first.denials.length + first.approvals.length > 0) {
     // No budget, steps or cost, refuses a decision (G-387): acting on an
     // approved call makes no provider call, so the resume runs it and takes no
@@ -3937,6 +4037,7 @@ async function writeDecisionsIn(session: Session, decisions: readonly ApprovalDe
       weighed = weigh(stored(), decisions, only);
       // Asked again beside the write: a cancel can have landed since.
       await refuseCancelled();
+      await refuseStoppedPlan();
       const fresh = [...weighed.denials, ...(weighed.refused.length > 0 || only !== undefined ? [] : weighed.approvals)];
 
       return fresh.length === 0 ? [] : [toolResultRow([], fresh.map((decision) => ({
@@ -3983,7 +4084,12 @@ export async function decisionsAnswerable(session: Session): Promise<boolean> {
   // ONLY the known reasons nobody could answer make an approval unanswerable
   // (G-387 round 8). Any read that fails throws, so the start that asked is
   // refused (failed) rather than ending an approval a person could answer.
-  return await actionability(session, (await session.thread().readerRows()), undefined) === null;
+  const rows = await session.thread().readerRows();
+  if (await actionability(session, rows, undefined) !== null) return false;
+  // Nor can a question whose plan was cancelled or replaced: no yes starts its call.
+  const paused = pausedStepIndex(rows);
+
+  return paused === null || await planStopped(session.planStore(), rows[paused]!) === null;
 }
 
 /**
@@ -4100,7 +4206,7 @@ function assertDecisions(decisions: unknown): ApprovalDecision[] {
 }
 
 /** The turn whose tools are running, for the code those tools call. */
-const activeTurns = new AsyncLocalStorage<{ sessionKey: string; runId: string; run: RunContext; fence: RunWriteFence | null; renew: (() => Promise<void>) | null; member: string }>();
+const activeTurns = new AsyncLocalStorage<{ sessionKey: string; runId: string; run: RunContext; fence: RunWriteFence | null; renew: (() => Promise<void>) | null; member: string; planSteps: readonly PlanStepRef[] }>();
 
 /**
  * The turns the code running now is inside of, innermost first, of every runtime.
@@ -4118,14 +4224,15 @@ interface EnclosingTurn { readonly runtime: AgentRuntime; readonly sessionKey: s
  * spends from this context's ledger, so from whatever the turn spends from:
  * the run tree and, for a plan step, the plan's shared budget. `member` is the
  * run whose place in the run tree a child takes: this run, or the run that
- * asked for an approved call carried out beside a new message.
+ * asked for an approved call carried out beside a new message. `planSteps` are
+ * the plan steps the child is started for.
  *
  * @internal Read by SubagentRunner.
  */
-export function activeTurn(sessionKey: string): { runId: string; run: RunContext; fence: RunWriteFence | null; renew: (() => Promise<void>) | null; member: string } | null {
+export function activeTurn(sessionKey: string): { runId: string; run: RunContext; fence: RunWriteFence | null; renew: (() => Promise<void>) | null; member: string; planSteps: readonly PlanStepRef[] } | null {
   const turn = activeTurns.getStore();
 
-  return turn === undefined || turn.sessionKey !== sessionKey ? null : { runId: turn.runId, run: turn.run, fence: turn.fence, renew: turn.renew, member: turn.member };
+  return turn === undefined || turn.sessionKey !== sessionKey ? null : { runId: turn.runId, run: turn.run, fence: turn.fence, renew: turn.renew, member: turn.member, planSteps: turn.planSteps };
 }
 
 /**
