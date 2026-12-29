@@ -446,12 +446,6 @@ interface Invoked {
  */
 const CHILD_RUN_REVOKED_RESULT = 'Not run: an earlier call in this step was refused by the tool authorization policy, and the subagent run ended.';
 
-/**
- * The result of an approved call whose approval was decided into a run that
- * has since ended failed: never run on it. One fixed text in every
- * language.
- */
-const FAILED_RUN_APPROVAL_RESULT = 'Not run: the run this call was approved in ended failed.';
 /** What an approved call reads when the run it was approved in cannot be accounted for. */
 const UNACCOUNTED_APPROVAL_RESULT = 'Not run: the run this call was approved in cannot be accounted for.';
 
@@ -2764,15 +2758,10 @@ export class AgentRuntime {
       // from the parent, and a refusal withdraws it.
       const child = await live.isLinkedChild();
       let revoked: HarnessError | null = null;
-      // The run each approval was decided into: the run that asked
-      // it (the run that recorded the step), or a run that took up resolving
-      // it (rememberResolving, written before its first approved call runs).
-      // If either has since ended FAILED, the step's approvals never run,
-      // whether or not the failed run's answers were written: read from the
-      // durable run record. Only a step the runtime wrote names its run
-      // (the reference's Thread::stepRunId): a run id a
-      // host wrote is never a trust signal, so a host's step
-      // or a legacy child's resumes as before.
+      // The run that asked: the run that recorded the step. Only a step the
+      // runtime wrote names its run (the reference's Thread::stepRunId): a run
+      // id a host wrote is never a trust signal, so a host's step or a legacy
+      // child's resumes as before.
       const stepEntry = (await thread.messages()).find((entry) => entry.position === position && entry.harness === true);
       const asked = stepEntry?.runId ?? null;
       // The step's park mark, read only from a row the runtime wrote. A step
@@ -2784,8 +2773,6 @@ export class AgentRuntime {
       const stepMark = stored === undefined ? null : {
         mark: typeof stored[PARK_MARK_KEY] === 'string' && stored[PARK_MARK_KEY] !== '' ? stored[PARK_MARK_KEY] as string : null,
         stamped: Object.hasOwn(stored, UNSUPPLIED_AT_PARK_KEY) || Object.hasOwn(stored, PARK_MARK_KEY),
-        // A run began to carry the step's approvals out before this one.
-        begun: startedCalls(await thread.read(), work.stepIndex).size > 0,
       };
       if (stored !== undefined && Object.hasOwn(stored, PARK_MARK_KEY) && !Object.hasOwn(stored, UNSUPPLIED_AT_PARK_KEY)) {
         throw HarnessError.offerUnverifiable();
@@ -2887,16 +2874,13 @@ export class AgentRuntime {
             // So does a cancel on the ledger of the run's context: it stops this run only.
             left.open = open && (await run.ledger.cancelRequested() || run.ledger.stopped(run.budget));
             if (left.open) break;
-            // An approval decided into a run that has since ended FAILED never
-            // runs; nor one whose run cannot be accounted for: its
-            // record is lost, trimmed or edited and this run does not provably
-            // continue the run that asked it, or another run took it up. Each
-            // is answered and never run, with no tool_denied (the reference's).
-            const unusable = !open || asked === null ? null
-              : await live.approvalsEndedFailed(asked) ? FAILED_RUN_APPROVAL_RESULT
-                : asked !== runId && !resolving && await live.approvalsUnaccounted(asked, runId, stepMark) ? UNACCOUNTED_APPROVAL_RESULT : null;
-            if (unusable !== null) {
-              answer(toolResultEntry(input, unusable), denied);
+            // An approval whose run cannot be accounted for never runs: the
+            // harness marked its step, and the run's record is lost, trimmed or
+            // edited. It is answered, with no tool_denied (the reference's). A
+            // run that took the step up and failed, or was stopped by its host,
+            // before the call started takes nothing from the person's yes.
+            if (open && asked !== null && stepMark !== null && asked !== runId && !resolving && await live.approvalsUnaccounted(asked, stepMark)) {
+              answer(toolResultEntry(input, UNACCOUNTED_APPROVAL_RESULT), denied);
               continue;
             }
             // The policies are asked first, outside the thread's lock, and only about a call that could start: where one
@@ -2918,7 +2902,7 @@ export class AgentRuntime {
             await this.#leases.get(runId)?.();
             if (ready !== null && asked !== null && asked !== runId && !resolving) {
               // This run takes the step's approvals up, durably, before it
-              // runs one of them: if it then ends failed, they end with it.
+              // runs one of them: a run that lost its lease runs none.
               await live.rememberResolving(runId, asked);
               resolving = true;
             }

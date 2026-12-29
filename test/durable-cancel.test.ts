@@ -1610,13 +1610,18 @@ describe('a stop after a person answered', () => {
   });
 
   it.each([['the run that asked', true], ['the last run', false]] as const)('the last run ended before it carried all answers out: a stop by the id of %s ends what still waits', async (_which, byAsker) => {
-    for (const [reason, status] of [['cancelled', 'cancelled'], ['the person closed the window', null]] as const) {
+    for (const [reason, status] of [['cancelled', 'cancelled'], ['the person closed the window', null], ['the store is away', 'failed']] as const) {
       const r = await Rig.make({ requiresApproval: ['search', 'weather'] });
       const asked = await answered(r, [['search', { query: 'tigers' }], ['weather', { city: 'Detroit' }]], [true, true]);
       const asking = await r.runId();
       const context = RunContext.root('host_run', new RunBudget(20));
-      r.during.search = async () => { context.ledger.cancel(reason); };
+      r.during.search = async () => {
+        // The next read of the cancel flag is the one before the second call starts.
+        if (status === 'failed') r.onCancelRead = async () => { throw new Error(reason); };
+        else context.ledger.cancel(reason);
+      };
       await r.runtime.send(r.worker(), '', undefined, context).catch(() => undefined);
+      expect(r.onCancelRead).toBeNull();
       const last = await r.runId();
       expect(last).not.toBe(asking);
       expect(r.ran).toEqual({ search: 1, weather: 0 });
@@ -1643,6 +1648,24 @@ describe('a stop after a person answered', () => {
       expect(r.ran).toEqual({ search: 1, weather: 0 });
       expect((await r.outputs()).call_g285_2).toBe(REFUSAL);
     }
+  });
+
+  it('the last run failed before it carried all answers out, and nobody stopped it: the next turn starts what still waits, once', async () => {
+    const r = await Rig.make({ requiresApproval: ['search', 'weather'] });
+    const asked = await answered(r, [['search', { query: 'tigers' }], ['weather', { city: 'Detroit' }]], [true, true]);
+    r.during.search = async () => { r.onCancelRead = async () => { throw new Error('the store is away'); }; };
+    expect(await r.turn('send', '')).not.toBeNull();
+    expect((await r.web().run())?.status).toBe('failed');
+    expect(r.ran).toEqual({ search: 1, weather: 0 });
+    expect(await approvalStatus(r.web(), asked[1]!)).toBe('approved');
+
+    r.text('Sunny.');
+    expect(await r.turn('send', '')).toBeNull();
+    expect(r.ran).toEqual({ search: 1, weather: 1 });
+    expect(await r.outputs()).toEqual({ call_g285_1: 'Found it', call_g285_2: 'Sunny' });
+    r.text('Fine.');
+    expect(await r.turn('send', 'Something else')).toBeNull();
+    expect(r.ran).toEqual({ search: 1, weather: 1 });
   });
 
   it('a stop of a run that has ended leaves the question of the running one alone', async () => {

@@ -353,10 +353,9 @@ describe('item 3: ungated calls and the interrupted replay', () => {
     expect(pending).toHaveLength(1);
     await recordApproval(r.session(), pending[0]!, true);
     await r.runtime.send(r.session(), '');
-    // The run that ASKED the approval ended failed, so the approval ends with
-    // it and the gated call never runs (G-500, the reference's rule: fail
-    // closed for a top-level run too). Before G-500 it ran here.
-    expect(r.echoed).toEqual([]);
+    // The run that asked ended failed before the approved call started: the
+    // approval stands, and the call runs once.
+    expect(r.echoed).toEqual([1]);
     expect(r.freed).toEqual([7]);
     for (const request of r.requests.slice(1)) expect(everyCallAnswered(request)).toEqual([]);
     await r.runtime.send(r.session(), 'Next.');

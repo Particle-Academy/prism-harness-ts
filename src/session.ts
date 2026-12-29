@@ -1060,9 +1060,8 @@ export class Session {
       let count = 0;
       // One run that ended failed while resolving approvals the thread is
       // still parked on is never dropped either, the NEWEST, ONE per
-      // parked run however many there are: its failed mark is what keeps
-      // those approvals from running on a later resume, and a flood of
-      // failed resolvers (forged or not) keeps the record bounded.
+      // parked run however many there are, so a flood of failed resolvers
+      // (forged or not) keeps the record bounded.
       const pinned = new Set<string>();
       const pinnedFor = new Set<string>();
       for (const { runId } of order) {
@@ -1782,11 +1781,10 @@ export class Session {
     try {
       await this.#finishRun(id, 'failed', { failure });
     } finally {
-      // Kept DURABLY by run id beside its run tree: an approval
-      // decided into this run never runs on a later resume, whatever the
-      // thread kept of the failed run's own answers. Written only while the
-      // run still holds its lease, as its end is: a run another worker took
-      // over ends nothing of what that worker now owns.
+      // Kept DURABLY by run id beside its run tree. It ends no approval: a
+      // call this run did not start still waits for a later one. Written only
+      // while the run still holds its lease, as its end is: a run another
+      // worker took over writes nothing about what that worker now owns.
       await this.#updateRunRecord(id, { ended: 'failed' }, id);
     }
 
@@ -1794,62 +1792,29 @@ export class Session {
   }
 
   /**
-   * Whether the approvals asked in run `askedRunId` were decided into a run
-   * that has since ended failed: the asking run itself, or a run that
-   * took up resolving them (rememberResolving()). Read from the durable run
-   * record, or from the run slot while it still holds that run.
+   * Whether the approvals asked in run `askedRunId` cannot be accounted for:
+   * the harness marked the step they were asked in, and the asking run's
+   * record is gone or carries another mark. A step an earlier version recorded
+   * has no mark, and that version kept no run record: nothing is missing.
+   *
+   * A run that took the approvals up and ended, failed or stopped, changes
+   * nothing here: every start is stored before its call, so a call without one
+   * never ran, and its approval still counts.
    *
    * @internal Read by the runtime before an approved call runs.
    */
-  async approvalsEndedFailed(askedRunId: string): Promise<boolean> {
-    const slot = (await this.state()).run;
-    if (isJsonObject(slot) && slot.id === askedRunId && slot.status === 'failed') return true;
-    for (const [runId, entry] of Object.entries(await this.#runRecords())) {
-      if (!isJsonObject(entry) || entry.ended !== 'failed') continue;
-      if (runId === askedRunId || entry.resolves === askedRunId) return true;
-    }
+  async approvalsUnaccounted(askedRunId: string, step: { mark: string | null; stamped: boolean }): Promise<boolean> {
+    if (!step.stamped) return false;
+    const parked = await this.parkRecord(askedRunId);
 
-    return false;
-  }
-
-  /**
-   * Whether the approvals asked in run `askedRunId` cannot be accounted for
-   * by run `runId`, about to run one, so it must not: the asking run
-   * has no record left and is not the run `runId` continues (but for a step of
-   * an earlier version, which kept no such record), or another run
-   * already took them up (and, the step still being open, did not finish
-   * them).
-   *
-   * @internal Read by the runtime before an approved call runs.
-   */
-  async approvalsUnaccounted(askedRunId: string, runId: string, step: { mark: string | null; stamped: boolean; begun: boolean } | null = null): Promise<boolean> {
-    const runs = await this.#runRecords();
-    const asked = Object.hasOwn(runs, askedRunId) ? runs[askedRunId] : undefined;
-    // A step this build parked carries a mark the asking run's record must
-    // carry too; one it stamped but left unmarked is never legacy.
-    if (step !== null && step.stamped) {
-      if (step.mark === null || !isJsonObject(asked) || asked.park_mark !== step.mark) return true;
-    }
-    if (!isJsonObject(asked)) {
-      const current = Object.hasOwn(runs, runId) ? runs[runId] : undefined;
-      if (isJsonObject(current) && current.continues === askedRunId) return false;
-      // A step an earlier version recorded carries no stamp, and that version
-      // kept no run record: nothing was lost, so its approval counts, unless
-      // a run took the step up since (its record says so, or a start stored
-      // for one of the step's calls does).
-      return step === null || step.stamped || step.begun
-        || Object.entries(runs).some(([id, entry]) => id !== runId && isJsonObject(entry) && entry.resolves === askedRunId);
-    }
-    const by = asked.resolved_by;
-
-    return typeof by === 'string' && by !== runId;
+    return step.mark === null || parked === null || parked.mark !== step.mark;
   }
 
   /**
    * Record DURABLY, before it runs any of them, that run `runId` is
    * resolving the approvals asked in run `askedRunId`, and on the asking run
-   * that `runId` took them up: if it then ends failed, those
-   * approvals end with it, and no other run takes them up.
+   * that `runId` took them up. It says who began to carry them out; it keeps
+   * no later run from starting a call that never started.
    *
    * @internal Written by the runtime before an approved call runs.
    */

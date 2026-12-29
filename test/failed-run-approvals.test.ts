@@ -7,21 +7,17 @@ import {AgentRuntime, FileSessionStore, HarnessEvents, MemorySessionStore, ModeR
 import {assistantRow, offerDigest, pendingApprovalIds} from '../src/thread-rows.js';
 
 /*
- * G-500, the reference's final design (PHP #181): an approval decided into a
- * run that ended failed never runs. Its run is the run that ASKED it (the
- * runtime-written step's run id) or a run that took up resolving it
- * (`resolves` on the resolver, `resolved_by` on the asking run, recorded
- * durably before its first approved call runs); `ended: 'failed'` is recorded
- * on the run's durable record. Backstop: an asking run with no record is
- * refused unless the resuming run provably continues it (`continues`, the run
- * the slot held when that run had stopped), and a run another run already
- * took up is refused. The record merges into a known run id and keeps ONE
- * pinned failed resolver per parked asking run, the newest. Top-level and
- * child sessions alike; no tool_denied for either refusal. Test names mirror
- * the reference's ChildCallRevocationTest.
+ * What a run that failed leaves of the approvals it took up. A call whose
+ * start is stored never runs again. A call that never started keeps its
+ * approval, and a later run starts it once, after the policies are asked
+ * again: in a subagent a refused call still ends the calls behind it. A step
+ * the harness marked runs nothing once the record of the run that asked is
+ * lost, trimmed or edited, and no tool_denied is emitted for that. The record
+ * merges into a known run id and keeps ONE pinned failed resolver per parked
+ * asking run, the newest.
  */
 
-const FAILED = 'Not run: the run this call was approved in ended failed.';
+const REVOKED = 'Not run: an earlier call in this step was refused by the tool authorization policy, and the subagent run ended.';
 const UNACCOUNTED = 'Not run: the run this call was approved in cannot be accounted for.';
 const names = ['alpha', 'bravo', 'charlie'] as const;
 type Name = typeof names[number];
@@ -175,9 +171,9 @@ async function continued(r: Rig): Promise<HarnessEvent[]> {
   return r.seen.slice(mark).filter(event => event.type === 'tool_denied');
 }
 
-describe('G-500: approvals decided into a failed run (PHP #181 ChildCallRevocationTest)', () => {
+describe('approvals a failed run took up', () => {
   for (const prompt of ['', 'next']) {
-    it(`never runs an approval decided into a run that ended failed, even when its answers were not recorded (${prompt === '' ? 'continue' : 'new message'})`, async () => {
+    it(`runs no call behind a revoked one, even when the answers of the run that failed there were not recorded (${prompt === '' ? 'continue' : 'new message'})`, async () => {
       const r = await rig();
       await failed(r);
       await r.resume(prompt);
@@ -186,7 +182,7 @@ describe('G-500: approvals decided into a failed run (PHP #181 ChildCallRevocati
     });
   }
 
-  it('never runs an approval decided into a failed run, after more runs than the run record keeps', async () => {
+  it('runs no call behind a revoked one, after more runs than the run record keeps', async () => {
     const r = await rig();
     await failed(r, 21);
     expect(r.handlers).toEqual({alpha: 1, bravo: 0, charlie: 0});
@@ -216,7 +212,7 @@ describe('G-500: approvals decided into a failed run (PHP #181 ChildCallRevocati
       await continued(r);
 
       expect(r.handlers).toEqual({alpha: 1, bravo: 0, charlie: 0});
-      expect([FAILED, UNACCOUNTED]).toContain((await lastResults(r)).charlie);
+      expect([REVOKED, UNACCOUNTED]).toContain((await lastResults(r)).charlie);
     });
   }
 
@@ -246,7 +242,7 @@ describe('G-500: approvals decided into a failed run (PHP #181 ChildCallRevocati
     });
   }
 
-  it('refuses a parked run that never had a run record once the run resuming it does not continue it', async () => {
+  it('runs no call behind a revoked one in a step with no mark whose run has no record', async () => {
     const r = await rig();
     const ids = await failed(r, 0, async asked => {
       // A legacy step: written before the park mark existed.
@@ -257,18 +253,17 @@ describe('G-500: approvals decided into a failed run (PHP #181 ChildCallRevocati
     await continued(r);
 
     expect(r.handlers).toEqual({alpha: 1, bravo: 0, charlie: 0});
-    expect((await lastResults(r)).charlie).toBe(UNACCOUNTED);
+    expect((await lastResults(r)).charlie).toBe(REVOKED);
   });
 
-  it('emits no tool_denied for a call it ends as approved into a failed run', async () => {
+  it('names the revoked call and the one behind it as denied by policy, also in the run after the one that failed', async () => {
     const r = await rig();
     await failed(r);
     const denied = await continued(r);
 
-    // Pinned, as the reference: the call reads FAILED_RUN_APPROVAL, and no
-    // tool_denied is emitted for it.
-    expect((await lastResults(r)).charlie).toBe(FAILED);
-    expect(denied).toEqual([]);
+    // The policy is asked again, and answers as it did in the run that failed.
+    expect((await lastResults(r)).charlie).toBe(REVOKED);
+    expect(denied.map(event => event.type === 'tool_denied' ? `${event.tool}:${event.decidedBy}` : event.type)).toEqual(['bravo:policy', 'charlie:policy']);
   });
 
   it('keeps the pinned runs bounded however many failed resumes follow', async () => {
@@ -304,19 +299,33 @@ describe('G-500: approvals decided into a failed run (PHP #181 ChildCallRevocati
     expect(old).toEqual([ids.asked]);
   }, 120_000);
 
-  it('ends a top-level approval with a run that failed resolving it (Q7)', async () => {
+  it('a run that failed before it started two approved calls takes nothing from their approvals: the next run starts each once (Q7)', async () => {
     const r = await rig({child: false, revoked: null});
     await r.approveAll();
     // bravo's started row fails to record: alpha ran, and the resuming run
-    // ends failed with bravo and charlie approved and open.
+    // ends failed with bravo and charlie approved and not started.
     r.store.fault = text => text.includes('harness_started') && text.includes('"tool_name":"bravo"');
     expect(await r.resume()).not.toBeNull();
     r.store.fault = null;
-    await r.resume();
-
-    // A behaviour change: before G-500 the continue ran bravo and charlie.
     expect(r.handlers).toEqual({alpha: 1, bravo: 0, charlie: 0});
-    expect((await lastResults(r)).charlie).toBe(FAILED);
+
+    for (let i = 0; i < 2; i++) await r.resume();
+    expect(r.handlers).toEqual({alpha: 1, bravo: 1, charlie: 1});
+    expect(await lastResults(r)).toEqual({alpha: 'ran:alpha', bravo: 'ran:bravo', charlie: 'ran:charlie'});
+  });
+
+  it('a run that failed after it started an approved call: that call never runs again, and the one behind it runs once', async () => {
+    const r = await rig({child: false, revoked: null});
+    await r.approveAll();
+    // alpha and bravo ran, and no answer of that run could be stored.
+    r.store.fault = text => text.includes('ran:') || (text.includes('harness_started') && text.includes('"tool_name":"charlie"'));
+    expect(await r.resume()).not.toBeNull();
+    r.store.fault = null;
+    expect(r.handlers).toEqual({alpha: 1, bravo: 1, charlie: 0});
+
+    for (let i = 0; i < 2; i++) await r.resume();
+    expect(r.handlers).toEqual({alpha: 1, bravo: 1, charlie: 1});
+    expect((await lastResults(r)).charlie).toBe('ran:charlie');
   });
   // The park mark. The run's own park carries a fresh mark in its step row
   // and in the parking run's durable record. A step this build parked resumes
