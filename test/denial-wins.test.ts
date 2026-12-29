@@ -85,7 +85,7 @@ async function outcome(session: Session): Promise<string[]> {
 }
 
 describe('G-401: a denial for an approval is final', () => {
-  it('recordApproval twice, deny then approve: the denial stands, nothing runs', async () => {
+  it('recordApproval twice, deny then approve: the approval is refused, the denial stands, nothing runs', async () => {
     const r = await parked();
     await recordApproval(r.session, r.approvalId, false, 'no');
     await expect(recordApproval(r.session, r.approvalId, true)).rejects.toMatchObject({ code: 'approval_not_pending' });
@@ -105,7 +105,7 @@ describe('G-401: a denial for an approval is final', () => {
     expect(await outcome(r.session)).toEqual(['no']);
   });
 
-  it('recordDecisions twice, deny then approve: the denial stands', async () => {
+  it('recordDecisions twice, deny then approve: the approval is refused, and the denial stands', async () => {
     const r = await parked();
     await recordDecisions(r.session, [{ approvalId: r.approvalId, approved: false, reason: 'no' }]);
     await expect(recordDecisions(r.session, [{ approvalId: r.approvalId, approved: true }])).rejects.toMatchObject({ code: 'approval_not_pending' });
@@ -115,7 +115,7 @@ describe('G-401: a denial for an approval is final', () => {
     expect(await outcome(r.session)).toEqual(['no']);
   });
 
-  it('recordApproval(deny) then streamDecision([approve]): the denial stands, and the stream reports it', async () => {
+  it('recordApproval(deny) then streamDecision([approve]): the approval is refused, and the denial stands', async () => {
     const r = await parked();
     await recordApproval(r.session, r.approvalId, false, 'no');
     await expect(drain(r.agent.streamDecision(r.session, [{ approvalId: r.approvalId, approved: true }]))).rejects.toMatchObject({ code: 'approval_not_pending' });

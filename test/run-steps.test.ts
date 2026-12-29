@@ -575,6 +575,11 @@ describe('streamDecision', () => {
     const { steps: again } = await collect(rt.streamDecision(session, [{ approvalId, approved: true }]));
 
     expect(ran.tick).toBe(1);
+    // No second answer is stored: the approval's yes is in one row that holds an answer and no result.
+    const answers = (await session.thread().messages()).map((entry) => entry.message)
+      .filter((row) => row.type === 'tool_result' && (row.tool_results as JsonObject[]).length === 0)
+      .flatMap((row) => row.tool_approval_responses as JsonObject[]).filter((entry) => entry.approval_id === approvalId);
+    expect(answers.map((entry) => entry.approved)).toEqual([true]);
     expect(again[0]!.type).toBe('decision_recorded');
     expect(ofType(again, 'tool_result')).toEqual([]);
   });
