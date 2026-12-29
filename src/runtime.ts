@@ -2546,7 +2546,8 @@ export class AgentRuntime {
           const stopped = async (): Promise<'cancelled' | 'stopped' | null> => (await run.ledger.cancelRequested() ? 'cancelled' : run.ledger.stopped(run.budget) ? 'stopped' : null);
           const now = await stopped() ?? (offered.some((tool) => tool.name === call.name) ? await this.#allowedNow(session, runId, mode, offered, call.name) : 'run');
           const admitted = now === 'run' ? await this.#admitted(session, runId, mode, offered, call) : now;
-          const ready = await stopped() ?? admitted;
+          // A call that is not authorized ends the run with its own error, also where a cancel cannot be read.
+          const ready = await stopped().catch((error: unknown) => { if (admitted === 'not authorized') return null; throw error; }) ?? admitted;
           if (ready === 'cancelled') { answer(CANCELLED_TOOL_RESULT, REFUSED_CALL, true); continue; }
           if (ready === 'stopped') { answer(RUN_STOPPED, REFUSED_CALL, true); continue; }
           if (ready === 'gone') { answer(notAvailable(call.name), { ok: false, code: 'tool_not_available', refused: true }, true); continue; }

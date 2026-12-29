@@ -684,9 +684,14 @@ export function withoutCopiedCalls(rows: readonly JsonObject[]): JsonObject[] {
  * as "]", they are one).
  */
 function argumentsKey(value: JsonValue | undefined): string {
-  const usable = usableArguments(value);
-  if (usable !== null) return sortedJson(usable);
-  return `\u0000raw:${JSON.stringify(value)}`;
+  try {
+    const usable = usableArguments(value);
+    if (usable !== null) return sortedJson(usable);
+    return `\u0000raw:${JSON.stringify(value)}`;
+  } catch {
+    // A store that hands back its own objects can hold some that JSON cannot write any more. Such a call never starts.
+    return '\u0000unwritable';
+  }
 }
 
 /** A call's identity as a copy is judged (the reference's callKey()): null for no non-empty string id. */
