@@ -3,6 +3,7 @@ import type { JsonObject } from './json.js';
 import { HarnessError } from './errors.js';
 import { markStarted } from './refusals.js';
 import type { Session } from './session.js';
+import type { Subagent } from './subagents.js';
 import { validateAgent } from './address.js';
 import { RegistrationCollision, registrationOwner } from './registration.js';
 import { carryPlanApprovalGate } from './plans/gates.js';
@@ -247,7 +248,7 @@ export class ToolRegistry {
 export function scopedTool(tool: HarnessTool, server: string): HarnessTool {
   if (tool.server === server) return tool;
 
-  return new Proxy(Object.create(Object.getPrototypeOf(tool) as object | null) as HarnessTool, {
+  const scoped = new Proxy(Object.create(Object.getPrototypeOf(tool) as object | null) as HarnessTool, {
     get(_target, key) {
       if (key === 'server') return server;
       const value: unknown = Reflect.get(tool, key, tool);
@@ -264,6 +265,31 @@ export function scopedTool(tool: HarnessTool, server: string): HarnessTool {
     defineProperty: () => false,
     deleteProperty: () => false,
   });
+  scopedFrom.set(scoped, tool);
+
+  return scoped;
+}
+
+/** Each tool scoped to its provider, and the tool the provider gave. */
+const scopedFrom = new WeakMap<HarnessTool, HarnessTool>();
+/** The declaration each subagent tool runs, by its `handle`. */
+const declarations = new WeakMap<HarnessTool['handle'], Subagent>();
+
+/** Notes which declaration a subagent tool runs. @internal */
+export function runsSubagent(tool: HarnessTool, subagent: Subagent): HarnessTool {
+  declarations.set(tool.handle, subagent);
+
+  return tool;
+}
+
+/** The declaration a subagent tool runs, also behind a policy or under its provider's name; null for any other tool. @internal */
+export function subagentOf(tool: HarnessTool): Subagent | null {
+  for (let at: HarnessTool | undefined = tool; at !== undefined; at = wrapped.get(at) ?? guards.get(at.handle)?.tool ?? scopedFrom.get(at)) {
+    const declared = declarations.get(at.handle);
+    if (declared !== undefined) return declared;
+  }
+
+  return null;
 }
 
 /** Whether a tool may be OFFERED to a run. */

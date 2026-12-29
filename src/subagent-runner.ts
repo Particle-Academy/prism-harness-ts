@@ -3,7 +3,7 @@ import type { PrismHarness } from './harness.js';
 import { activeTurn, stopCodeOf, turnLostItsLease, type AgentResponse, type AgentRuntime } from './runtime.js';
 import type { Session } from './session.js';
 import { MAX_DEPTH, RunBudget, RunContext, runStopText, type ModelBinding, type Subagent } from './subagents.js';
-import type { HarnessTool } from './tools.js';
+import { runsSubagent, type HarnessTool } from './tools.js';
 import { HarnessError } from './errors.js';
 import { errorCode, failureName } from './failures.js';
 import { markRefused } from './refusals.js';
@@ -60,7 +60,7 @@ export class SubagentRunner {
    * `context` is the run tree, as before.
    */
   tool(subagent: Subagent, parent: Session, context: RunContext, parentRunId: string): HarnessTool {
-    return {
+    return runsSubagent({
       name: subagent.name,
       description: subagent.description,
       handle: async (args: JsonObject): Promise<string> => {
@@ -91,7 +91,7 @@ export class SubagentRunner {
 
         return result.toToolResult();
       },
-    };
+    }, subagent);
   }
 
   async run(

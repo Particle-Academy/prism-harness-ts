@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { validateAgent } from './address.js';
 import type { JsonObject, JsonValue } from './json.js';
 import { clone, isJsonObject } from './json.js';
@@ -112,12 +113,12 @@ import type { AgentMode, ModeRegistry } from './modes.js';
 import { inOwnTurnScope, type ChildRefs, type Session } from './session.js';
 import { underAncestors, type RunWriteFence } from './lease-write.js';
 import { schemaName, schemaProblems } from './structured.js';
-import { MAX_DEPTH, RunBudget, RunContext, RunLedger, bindingRoute, type ModelBinding, type RunStop } from './subagents.js';
+import { MAX_DEPTH, RunBudget, RunContext, RunLedger, bindingRoute, type ModelBinding, type RunStop, type Subagent } from './subagents.js';
 import { RunTrees, type RunTreeRef, type TreeMembership } from './run-trees.js';
 import { RunStarts, StartRefused } from './run-starts.js';
 import { RunBudgets, type AllowanceFacts } from './run-budgets.js';
 import { PLAN_BUDGET_EXHAUSTED, type RunContextKind } from './plans/budget.js';
-import { behindPolicies, refusedBeforeStart, type HarnessTool, type ResolvedTool, type ToolAuthorizer, type ToolRegistry } from './tools.js';
+import { behindPolicies, refusedBeforeStart, subagentOf, type HarnessTool, type ResolvedTool, type ToolAuthorizer, type ToolRegistry } from './tools.js';
 import { settleWithRefusalScope } from './refusals.js';
 import { RunStepTagger, StepChannel, type RunStep, type ToolCallOutcome } from './steps.js';
 import { planApprovalGate } from './plans/tools.js';
@@ -926,7 +927,7 @@ export class AgentRuntime {
     return session.resolveReadOnly(mode.name, async view => {
       const names = session.agent !== null || this.#narrowRequestedTools ? narrowedTools(mode.tools, requested) : (requested ?? mode.tools);
       // G-391.4: the mode's skill reader, offered like any other tool.
-      const reader = this.#reader(view.agent, mode, names);
+      const reader = this.#reader(session, mode, names);
       const detailed = await this.#resolveForTurn(reader === null ? names : names.filter((name) => name !== 'skill_read'), view, resume, mode.tools);
       const tools = new Map([...detailed].map(([name, entry]) => [name, entry.tool]));
       const owners = new Map<string, { owner: string; source: string }>([...detailed.values()].map(entry => [entry.tool.name, { owner: entry.owner, source: entry.source }]));
@@ -1044,14 +1045,14 @@ export class AgentRuntime {
    * The `skill_read` tool this offer carries, or null (G-391.4), as the
    * reference wires it: a session with no agent gets it whenever its mode
    * names skills; a named agent's mode must list `skill_read` among its tools,
-   * and the caller's narrowing applies. Either way it reads only the mode's
-   * own skills.
+   * and the caller's narrowing applies. Either way it reads only the skills of
+   * the mode the session has when it is called.
    */
-  #reader(agent: string | null, mode: AgentMode, names: readonly string[]): HarnessTool | null {
+  #reader(session: Session, mode: AgentMode, names: readonly string[]): HarnessTool | null {
     if (this.#skills === undefined) return null;
-    if (agent === null ? mode.skills.length === 0 : !(mode.tools.includes('skill_read') && names.includes('skill_read'))) return null;
+    if (session.agent === null ? mode.skills.length === 0 : !(mode.tools.includes('skill_read') && names.includes('skill_read'))) return null;
 
-    return this.#skills.readerTool(mode.skills);
+    return this.#skills.readerTool(async () => (await this.#currentMode(session, mode)).skills);
   }
 
   /**
@@ -1738,7 +1739,7 @@ export class AgentRuntime {
       const resuming = prompt === '' && started === null;
       if (session.agent === null && !this.#narrowRequestedTools) {
         const names = toolNames ?? mode.tools;
-        const reader = this.#reader(session.agent, mode, names);
+        const reader = this.#reader(session, mode, names);
         const resolved = new Map([...(await this.#resolveForTurn(reader === null ? names : names.filter((name) => name !== 'skill_read'), session, resuming, mode.tools))].map(([name, entry]) => [name, entry.tool]));
         if (reader !== null) resolved.set(reader.name, reader);
         for (const tool of planTools) resolved.set(tool.name, tool);
@@ -1837,7 +1838,7 @@ export class AgentRuntime {
       const scoped = scope !== null && !(started === null && prompt !== '');
       // The reader this run's own pipeline put in the offer (G-391.4): a
       // session with no agent gets it from its mode's skills, not its tools.
-      const ownReader = session.agent === null && this.#reader(null, mode, []) !== null;
+      const ownReader = session.agent === null && this.#reader(session, mode, []) !== null;
       const inScope = (tools: readonly HarnessTool[]): HarnessTool[] => (scope === null ? [...tools] : tools.filter(tool => scope.names.includes(tool.name)
         && (mode.tools.includes('*') || mode.tools.includes(tool.name) || planApprovalGate(tool) !== null
           || (ownReader && tool.name === 'skill_read'))));
@@ -2311,6 +2312,7 @@ export class AgentRuntime {
       // The mode can have been switched while the model was answering: the one the session has now says whether a person is
       // asked. Where it cannot be read, no call that needs nobody runs, below.
       const current = await this.#currentMode(session, mode).catch(() => mode);
+      const has = await this.#modeNowHas(session, mode, current).catch(() => () => false);
       // The host policy is read per call, never cached for the run, so a
       // replacement applies from the next call (G-326).
       const autoAllowed = new Set<LlmToolCall>();
@@ -2330,7 +2332,7 @@ export class AgentRuntime {
           continue;
         }
         // A tool the mode has no longer: nobody is asked, and it does not run, below.
-        if (!inMode(current, mode, call.name)) continue;
+        if (tool === undefined ? !inMode(current, mode, call.name) : !has(tool)) continue;
         const resumeGate = this.#resumeGates.get(runId);
         const personGated = resumeGate?.person.has(call.name) === true;
         if (!personGated && resumeGate?.ordinary.has(call.name) !== true && !current.needsApproval(call.name)) continue;
@@ -2650,16 +2652,36 @@ export class AgentRuntime {
 
   /**
    * Of the tools offered, those that the session's mode now (`current`) and the newest pause of the thread have. Never
-   * one more. A plan tool and the skill reader are no tools of a mode's list: each stays while the mode now would offer it.
+   * one more.
    */
   async #stillOffered(session: Session, offered: readonly HarnessTool[], mode: AgentMode, current: AgentMode, rows: readonly JsonObject[]): Promise<HarnessTool[]> {
     const scope = approvalToolScope(rows);
-    const besides = new Set<string>();
-    if (current !== mode) {
-      for (const tool of (await session.planService()?.tools(session, current.name)) ?? []) besides.add(tool.name);
-      if (session.agent === null && this.#reader(null, current, current.tools) !== null) besides.add('skill_read');
+    const has = await this.#modeNowHas(session, mode, current);
+    return offered.filter((tool) => has(tool) && (scope === null || scope.names.includes(tool.name)));
+  }
+
+  /**
+   * Which tools of the run the session's mode now has. A plan tool, the skill reader and a declared subagent come with a
+   * mode, and a `*` in its list names none of them: each counts only while the mode now has it itself, a subagent with
+   * the very declaration its tool runs. A subagent tool that neither mode declares is a tool like any other.
+   */
+  async #modeNowHas(session: Session, mode: AgentMode, current: AgentMode): Promise<(tool: HarnessTool) => boolean> {
+    if (current === mode) return () => true;
+    const comes = new Map<string, boolean>();
+    const plans = session.planService();
+    if (plans !== null) {
+      const now = (await plans.tools(session, current.name)).map(({ name }) => name);
+      for (const { name } of await plans.tools(session, mode.name)) comes.set(name, now.includes(name));
     }
-    return offered.filter((tool) => (inMode(current, mode, tool.name) || besides.has(tool.name)) && (scope === null || scope.names.includes(tool.name)));
+    if (this.#reader(session, mode, mode.tools) !== null) comes.set('skill_read', this.#reader(session, current, current.tools) !== null);
+    const declared = ({ subagents }: AgentMode, name: string): Subagent | undefined => (Object.hasOwn(subagents, name) ? subagents[name] : undefined);
+    return (tool) => {
+      const come = comes.get(tool.name);
+      if (come !== undefined) return come;
+      if (!listed(current, tool.name)) return false;
+      const [before, now] = [declared(mode, tool.name), declared(current, tool.name)];
+      return (before === undefined && now === undefined) || isDeepStrictEqual(subagentOf(tool) ?? before, now);
+    };
   }
 
   /**

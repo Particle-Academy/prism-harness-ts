@@ -187,15 +187,27 @@ export class SkillRegistry {
   }
 
   /**
-   * The `skill_read` tool: a referenced file from one of `allowedSkills`.
+   * The `skill_read` tool: a referenced file from one of `allowedSkills`. A
+   * function is asked for them at each call.
    *
    * A successful read tells the run whose offered tool is executing (G-391.4):
    * the tools that skill declares may enter that run's offer at its next step,
    * if the run was authorised for them when it started. A refused or failed
    * read tells nobody anything.
    */
-  readerTool(allowedSkills: readonly string[] | null = null): HarnessTool & { parameters: JsonObject } {
-    const allowed = allowedSkills === null ? null : [...allowedSkills];
+  readerTool(allowedSkills: readonly string[] | (() => Promise<readonly string[]>) | null = null): HarnessTool & { parameters: JsonObject } {
+    const allowed = typeof allowedSkills === 'function' || allowedSkills === null ? allowedSkills : [...allowedSkills];
+    const read = (names: readonly string[] | null, skill: string, path: string): string => {
+      if (names !== null && !names.includes(skill)) {
+        throw HarnessError.skillPathRefused(`the skill [${skill}] is not available in the active agent mode`);
+      }
+      const contents = this.read(skill, path);
+      // Read: the tools this skill declares may enter the run's offer at
+      // its next step, if the run was authorised for them (G-391.4).
+      executing.getStore()?.(skill);
+
+      return contents;
+    };
 
     return {
       name: 'skill_read',
@@ -208,20 +220,12 @@ export class SkillRegistry {
         },
         required: ['skill', 'path'],
       },
-      handle: (args: JsonObject): string => {
+      handle: (args: JsonObject): string | Promise<string> => {
         const { skill, path } = args;
         if (typeof skill !== 'string' || typeof path !== 'string') {
           throw HarnessError.skillPathRefused('skill and path must both be strings');
         }
-        if (allowed !== null && !allowed.includes(skill)) {
-          throw HarnessError.skillPathRefused(`the skill [${skill}] is not available in the active agent mode`);
-        }
-        const contents = this.read(skill, path);
-        // Read: the tools this skill declares may enter the run's offer at
-        // its next step, if the run was authorised for them (G-391.4).
-        executing.getStore()?.(skill);
-
-        return contents;
+        return typeof allowed === 'function' ? allowed().then((names) => read(names, skill, path)) : read(allowed, skill, path);
       },
     };
   }
