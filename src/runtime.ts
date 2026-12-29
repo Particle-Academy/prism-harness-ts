@@ -2327,6 +2327,8 @@ export class AgentRuntime {
         // the host policy: neither can ask about it or let it through.
         const own = planApprovalGate(tool);
         if (own !== null) {
+          // The mode has no plans now: nobody is asked, nothing is recorded, and it does not run, below.
+          if (!has(tool!)) continue;
           // The host's call policy first: a call it forbids records nothing,
           // asks no one, and is refused by the authorizer when it runs.
           const authorized = this.#authorizer === undefined || tool === undefined

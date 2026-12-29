@@ -46,6 +46,8 @@ interface Options {
   wrapped?: boolean;
   /** The declaration the subagent's tool runs, where it is not the first mode's. */
   runs?: Subagent;
+  /** A person is asked about each plan. */
+  asksAboutPlans?: boolean;
 }
 
 /** The first mode has the subagent `worker`, the skill `research` and plans. `flip` switches the session to `second`. */
@@ -64,7 +66,7 @@ function rig(agent: Agent, second: ModeConfig, options: Options = {}) {
   const own = all.forAgent(agent === 'general' ? null : 'scout');
   const tools = new ToolRegistry();
   const registry = tools.forAgent(agent === 'general' ? null : 'scout');
-  const plans = new Plans({ modes: all, config: { enabled: true, require_approval: false } });
+  const plans = new Plans({ modes: all, config: { enabled: true, require_approval: options.asksAboutPlans === true } });
   const runtime = new AgentRuntime({
     modes: all, tools, skills: SKILLS,
     ...(options.wrapped === true ? { authorizer: new ToolAuthorizer({ enabled: true, offer: () => true }) } : {}),
@@ -108,6 +110,8 @@ function rig(agent: Agent, second: ModeConfig, options: Options = {}) {
         travel: texts.filter((text) => text === NOTES.travel).length,
       };
     },
+    /** The state of the plan, and null for none. */
+    plan: async (): Promise<string | null> => (await plans.load(open()))?.status ?? null,
     /** The outcome of the call at `at`, as it is stored last. */
     outcome: async (at: number): Promise<unknown> => (await results()).filter((entry) => entry.tool_call_id === `c${at}`).at(-1)?.result,
     offers: (): string[][] => requests.map((request) => request.tools.map((tool) => tool.name)),
@@ -208,5 +212,56 @@ describe('the declaration the tool runs is what is compared', () => {
     await expect(r.turn(['flip'], TASK)).rejects.toMatchObject({ code: 'tool_not_available' });
     expect(r.offers()[0]).not.toContain('worker');
     expect((await r.ran()).worker).toBe(0);
+  });
+});
+
+describe.each(['general', 'named'] as const)('a question about what comes with a mode: %s agent', (agent) => {
+  const NOT_OFFERED = 'Tool call was not run because its tool is not offered';
+  const MODES: [string, ModeConfig, boolean][] = [
+    ['has plans, and its tools do not name the plan tools', { tools: ['flip'], plans: true }, true],
+    ['has every tool by a star and no plans', { tools: ['*'] }, false],
+  ];
+  const approveAll = async (r: ReturnType<typeof rig>, { pendingApprovals }: AgentResponse, count: number): Promise<void> => {
+    expect(pendingApprovals).toHaveLength(count);
+    for (const { id } of pendingApprovals) await recordApproval(r.open(), id, true);
+  };
+
+  it.each(MODES)('switched while the model is answering, and the new mode %s: a person is asked about a plan only where there are plans', async (_what, second, has) => {
+    const r = rig(agent, second, { asksAboutPlans: true });
+    r.during.answer = () => r.open().usingMode('second');
+    const { pendingApprovals } = await r.turn(DRAFT);
+    expect(pendingApprovals).toHaveLength(has ? 1 : 0);
+    expect((await r.plan()) === null).toBe(!has);
+    if (!has) expect(await r.outcome(0)).toBe(gone('plan_draft'));
+  });
+
+  it.each(MODES)('a plan was approved, an earlier call of the step switches the mode, and the new mode %s: it starts only where there are plans', async (_what, second, has) => {
+    const r = rig(agent, second, { asks: ['flip'], asksAboutPlans: true });
+    await approveAll(r, await r.turn(['flip'], DRAFT), 2);
+    await r.resume();
+    expect(await r.outcome(0)).toBe('switched');
+    expect((await r.plan()) === 'active').toBe(has);
+    if (!has) expect(await r.outcome(1)).toBe(gone('plan_draft'));
+  });
+
+  it.each(MODES)('a plan was approved, the mode is switched before the next turn, and the new mode %s: it starts only where there are plans', async (_what, second, has) => {
+    const r = rig(agent, second, { asksAboutPlans: true });
+    await approveAll(r, await r.turn(DRAFT), 1);
+    await r.open().usingMode('second');
+    await r.resume();
+    expect((await r.plan()) === 'active').toBe(has);
+    if (!has) expect(await r.outcome(0)).toBe(NOT_OFFERED);
+  });
+
+  it.each<[string, ModeConfig, number]>([
+    ['has the skill', { tools: ['skill_read'], skills: ['research'] }, 1],
+    ['has every tool by a star and no skill', { tools: ['*'] }, 0],
+  ])('a read was approved, the mode is switched before the next turn, and the new mode %s', async (_what, second, times) => {
+    const r = rig(agent, second, { asks: ['skill_read'] });
+    await approveAll(r, await r.turn(read('research')), 1);
+    await r.open().usingMode('second');
+    await r.resume();
+    expect((await r.ran()).research).toBe(times);
+    if (times === 0) expect(await r.outcome(0)).toBe(NOT_OFFERED);
   });
 });
