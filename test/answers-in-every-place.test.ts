@@ -81,6 +81,10 @@ function wanted(place: string, id: string, value: string): string {
   return id === 'the id of the question' || id === 'the id of the call' ? 'NOT THIS ONE' : UNREADABLE;
 }
 
+/** Whether the row holds a no to the question itself, where an answer is read: a yes after it is refused. */
+const refuses = (place: string, id: string, value: string, when: string): boolean => when === 'before' && value !== 'true' && id === 'the id of the question'
+  && (place === 'the list of a result row' || place === 'an answer row itself');
+
 describe('one stored answer more, with any value, before or after the approval', () => {
   it.each(Object.keys(PLACES).flatMap((place) => Object.keys(IDS).map((id) => [place, id] as const)))('in %s, under %s: only true stops nothing', async (place, id) => {
     const seen: string[] = [];
@@ -95,12 +99,12 @@ describe('one stored answer more, with any value, before or after the approval',
         ? r.edit((rows) => rows.map((kept) => ((kept.message.tool_calls as JsonObject[] | undefined)?.some((call) => call.id === 'c1') ? { ...kept, message: { ...kept.message, ...row } } : kept)))
         : r.record(row);
       if (when === 'before') await store();
-      await recordApproval(r.session, question!, true);
+      const answer = await recordApproval(r.session, question!, true).then(() => 'accepted', (error: { code?: unknown }) => String(error.code));
       if (when === 'after') await store();
       const { ran, told } = await r.carryOn();
       const times = ran.filter((one) => one === 'ALICE').length;
-      seen.push(`${value}, ${when}: ran ${times}, reads ${told.join()}`);
-      right.push(`${value}, ${when}: ran ${wanted(place, id, value) === 'paid ALICE' ? 1 : 0}, reads ${wanted(place, id, value)}`);
+      seen.push(`${value}, ${when}: ${answer}, ran ${times}, reads ${told.join()}`);
+      right.push(`${value}, ${when}: ${refuses(place, id, value, when) ? 'approval_not_pending' : 'accepted'}, ran ${wanted(place, id, value) === 'paid ALICE' ? 1 : 0}, reads ${wanted(place, id, value)}`);
     }
     expect(seen).toEqual(right);
   });

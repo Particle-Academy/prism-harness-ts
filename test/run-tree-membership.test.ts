@@ -504,7 +504,11 @@ describe('a root that resumes its parked run and delegates again', () => {
     expect(r.weatherRan).toBe(ran + 1);
     expect(r.requests.length).toBe(requests);
     expect(await r.pending(root)).toEqual([]);
-    await expect(recordApproval(root, rootId!, true)).rejects.toMatchObject({ code: 'approval_not_pending' });
+    // The same answer again: no error, nothing more is stored, and nothing runs.
+    const rows = (await root.thread().messages()).length;
+    await recordApproval(root, rootId!, true);
+    expect((await root.thread().messages()).length).toBe(rows);
+    expect(r.weatherRan).toBe(ran + 1);
     const after = (await treeRecord(root, first.runId))!;
     expect(after.steps).toBe(after.max_steps);
   });

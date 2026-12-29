@@ -44,7 +44,10 @@ describe('questions about one call, in different forms', () => {
         const { session, agent, ran, told } = app();
         await session.thread().record(chat(id, [first, second]));
         await recordApproval(session, approval(first, 0), answers[0]!);
-        await recordApproval(session, approval(second, 1), answers[1]!);
+        // Two questions under one approval id are one: a yes after its no is refused.
+        const late = approval(first, 0) === approval(second, 1) && !answers[0]! && answers[1]!;
+        const answer = await recordApproval(session, approval(second, 1), answers[1]!).then(() => 'accepted', (error: { code?: unknown }) => error.code);
+        expect(answer).toBe(late ? 'approval_not_pending' : 'accepted');
         await recordApproval(session, 'oc2', true);
         await agent.send(session, '');
         expect(ran).not.toContain('ALICE');

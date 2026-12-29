@@ -149,7 +149,7 @@ describe('a denial stored before its question still stops the call', () => {
   it('stored while the first call runs, before the step that asks: a later approval does not start the call', async () => {
     const r = app();
     await bobRuns(r, async () => { await r.records(outcome([], [['apr_r', false, 'not Carol']]), second); }, false);
-    await recordApproval(r.session, 'apr_r', true);
+    await expect(recordApproval(r.session, 'apr_r', true)).rejects.toMatchObject({ code: 'approval_not_pending' });
     await r.resume();
     await r.next();
     expect({ ran: r.ran, stored: await r.answers('apr_r') }).toEqual({ ran: ['BOB'], stored: ['no'] });
@@ -158,7 +158,7 @@ describe('a denial stored before its question still stops the call', () => {
   it('repeated in the row of another step: a later approval does not start the call, and the model reads the reason', async () => {
     const r = app();
     await r.holds(left([['apr_r', false, 'not Carol']]));
-    await recordApproval(r.session, 'apr_r', true);
+    await expect(recordApproval(r.session, 'apr_r', true)).rejects.toMatchObject({ code: 'approval_not_pending' });
     await r.next();
     expect({ ran: r.ran, read: r.read('r') }).toEqual({ ran: [], read: ['not Carol'] });
   });

@@ -203,9 +203,9 @@ describe('an id that was asked under keeps its answer', () => {
     await r.waits(user, step(['c1', 'ALICE', 'a1']));
     const answers = [await told(recordApproval(r.session, id, false, 'not this one')), await told(recordApproval(r.session, id, true))];
     const before = await r.stored();
-    await recordApproval(r.session, 'a1', true);
+    const late = await told(recordApproval(r.session, 'a1', true));
     await r.agent.send(r.session, '');
-    expect({ answers, before, ran: r.ran }).toEqual({ answers: ['accepted', 'approval_not_pending'], before: ['a1 no'], ran: [] });
+    expect({ answers, before, late, ran: r.ran }).toEqual({ answers: ['accepted', 'approval_not_pending'], before: ['a1 no'], late: 'approval_not_pending', ran: [] });
   });
 
   it.each([['a space', ' '], ['a character that shows nothing', String.fromCodePoint(0x200B)]])('a denial whose id is only %s is stored and stops the step, given before or after the approval of the call; an approval under that id is refused', async (_what, id) => {
@@ -268,8 +268,8 @@ describe('a decision stored before its question', () => {
 
   it('a denial still stops the call', async () => {
     const r = await decidedFirst(false);
-    await recordApproval(r.session, 'a1', true);
+    const answer = await told(recordApproval(r.session, 'a1', true));
     await r.agent.send(r.session, '');
-    expect(r.ran).toEqual([]);
+    expect({ answer, ran: r.ran }).toEqual({ answer: 'approval_not_pending', ran: [] });
   });
 });

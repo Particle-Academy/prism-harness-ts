@@ -150,7 +150,7 @@ describe('one question with a long id', () => {
   it.each<[string, JsonValue, string, string]>([['stored as a number, with all digits', NUMBER, ROUNDED, LONG], ['stored as text, as the number reads', LONG, LONG, ROUNDED]])('%s: a denial counts, before the approval and after it', async (_how, stored, yes, no) => {
     for (const answers of [[[yes, true], [no, false]], [[no, false], [yes, true]]] as [string, boolean][][]) {
       const c = await chat(step(stored));
-      for (const [id, approved] of answers) expect(await c.answer(id, approved)).toBe('accepted');
+      for (const [at, [id, approved]] of answers.entries()) expect(await c.answer(id, approved)).toBe(at === 1 && approved ? REFUSED : 'accepted');
       expect(await c.goOn('c1')).toEqual({ ran: [], read: [DENIED] });
     }
   });

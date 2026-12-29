@@ -22,6 +22,7 @@ import {
 } from '../src/index.js';
 import { endedByStart, REPEATED_CALL_ID, REPEATED_CALL_ID_RESULT } from '../src/thread-rows.js';
 import { approvalDecisions, pendingApprovalCalls } from '../src/plans/thread.js';
+import { HARNESS_RECORDING } from '../src/thread.js';
 import { recordingInRunLeased } from './support/run-own-rows.js';
 
 // G-387 round 13: the round-12 review findings, at the public seams (the
@@ -782,9 +783,12 @@ describe('G-399: a row between the results does not hide one', () => {
     const r = new Rig();
     const root = r.session('g399-stored');
     await root.usingMode('work');
+    // The step is one of the harness: only then is it known that its call did not run yet.
     await root.thread().record([
       { type: 'user', content: 'Go' },
       { ...assistantRowOf([{ id: 'c1', name: 'echo', arguments: { n: 1 } }], [{ approval_id: 'apr_1', tool_call_id: 'c1', arguments_format: 1 }]), harness_tool_names: ['echo', 'free'] },
+    ], 'run_1', HARNESS_RECORDING);
+    await root.thread().record([
       { type: 'system', content: 'Note 1.' },
       { type: 'tool_result', tool_results: [], tool_approval_responses: [{ approval_id: 'apr_1', approved: true, reason: null }] },
       { type: 'system', content: 'Note 2.' },

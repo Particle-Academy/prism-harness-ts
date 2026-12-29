@@ -203,16 +203,17 @@ describe('G-472 review F5: a child start\'s mode writes are decided inside the w
   });
 });
 
-describe('G-472 (PHP review shape 2): a decision is written only while its writer still holds the session lock', () => {
-  it("a lapsed holder's denial, after another worker recorded an approval, writes nothing: exactly one decision is recorded", async () => {
+describe('G-472 (PHP review shape 2): a decision is judged on the rows as they are when it is written', () => {
+  it('a denial given while another worker records an approval is stored behind it, and the call does not run', async () => {
     const w = rig(['slow']);
     w.a.queue.push({ text: '', finishReason: 'tool_calls', toolCalls: [{ id: 'c1', name: 'slow', arguments: { n: 1 } }] });
     const parked = await w.a.runtime.send(w.a.session(), 'go');
     const approval = parked.pendingApprovals[0]!.id;
     const thread = `${w.a.session().key()}:thread`;
     let fired = false;
-    // Inside A's decision, after it took the session lock and before it
-    // writes: its lock lapses and B records the other decision, whole.
+    // Inside A's decision, before it writes: B records the other decision,
+    // whole. A decision takes no session lock; it is judged and written in one
+    // step under the thread's lock, so A's no is judged with B's yes stored.
     w.durable.onGet = async (key) => {
       if (fired || key !== thread) return;
       fired = true;
@@ -222,10 +223,12 @@ describe('G-472 (PHP review shape 2): a decision is written only while its write
     };
     const a = await code(recordDecisions(w.a.session(), [{ approvalId: approval, approved: false }]));
     expect(fired).toBe(true);
-    expect(a).toBe('session_lock_lost');
+    expect(a).toBe('ok');
     const decisions = (await rows(w.b.session())).flatMap((row) => (row.type === 'tool_result' ? row.tool_approval_responses as JsonObject[] : []))
       .filter((response) => response.approval_id === approval);
-    expect(decisions.map((response) => response.approved)).toEqual([true]);
+    expect(decisions.map((response) => response.approved)).toEqual([true, false]);
+    await w.a.runtime.send(w.a.session(), '');
+    expect(w.ran).toEqual([]);
   });
 
   it('denial wins under a valid lock: an approval and then a denial before the call runs revokes it, and the call never runs', async () => {
@@ -250,15 +253,12 @@ describe('G-472 (coordinator ruling, identical name in every language): a lapsed
         const parked = await w.a.runtime.send(w.a.session(), 'go');
         const approval = parked.pendingApprovals[0]!.id;
         const thread = `${w.a.session().key()}:thread`;
-        // Armed once A has taken its fence (under the session lock); fired as
-        // A's decision write takes the thread lock, after its pending check.
-        let armed = false;
+        // Fired as A's decision write takes the thread lock, after its first
+        // check: it is judged again there, on what B has stored meanwhile.
         let fired = false;
-        w.durable.afterPut = async (key) => { if (!armed && !fired && key.endsWith(':write-fence')) armed = true; };
         w.durable.beforeLock = async (key) => {
-          if (!armed || fired || key !== thread) return;
+          if (fired || key !== thread) return;
           fired = true;
-          w.durable.afterPut = null;
           w.durable.beforeLock = null;
           w.clock.now += 3600;
           await w.b.runtime.decide(w.b.session(), approval, second);
@@ -267,7 +267,11 @@ describe('G-472 (coordinator ruling, identical name in every language): a lapsed
         const decided = path === 'decide'
           ? w.a.runtime.decide(w.a.session(), approval, first)
           : drain(w.a.runtime.streamDecision(w.a.session(), [{ approvalId: approval, approved: first }]));
-        expect(await code(decided)).toBe('session_lock_lost');
+        // The same yes again is no error. The stream then goes on under the id
+        // of the run that asked, and B has answered that step already: a run
+        // cannot begin again under an id a stored step names (run_id_taken).
+        const same = path === 'decide' ? 'ok' : 'run_id_taken';
+        expect(await code(decided)).toBe(first === second ? same : 'approval_not_pending');
         expect(fired).toBe(true);
         // A decision row is a result row that answers no call (the decision
         // path writes it); the resume's own result row repeats the response.

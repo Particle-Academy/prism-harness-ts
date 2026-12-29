@@ -134,7 +134,7 @@ describe('G-500: a person denial in the failed step stays a person denial', () =
 
     expect((w.first as {code?: string}).code).toBe('call_not_authorized');
     expect(w.state.handlers).toEqual({lookup: 0, other: 0, extra: 0});
-    expect(decisions).toEqual(['tool_approved:lookup:person', 'tool_denied:other:person', 'tool_denied:extra:policy']);
+    expect(decisions).toEqual(['tool_denied:lookup:policy', 'tool_denied:other:person', 'tool_denied:extra:policy']);
     const results = (await w.child().thread().messages()).map(entry => entry.message)
       .flatMap(row => (Array.isArray(row.tool_results) ? row.tool_results : []) as {tool_name?: string; result?: string}[]);
     expect(results.find(result => result.tool_name === 'other')?.result).toBe('not this one');
@@ -164,8 +164,8 @@ describe('G-500: a missing run record fails closed', () => {
 /*
  * Finding 2, the scenario of the reference: alpha approved, bravo approved
  * then revoked, charlie denied by the host, delta approved. The resume is a
- * NEW run that fails: only delta gets a policy tool_denied; bravo gets no
- * tool_denied, and charlie keeps the person denial.
+ * NEW run that fails: bravo and delta get one policy tool_denied each, and
+ * charlie keeps the person denial.
  */
 describe('G-500 finding 2: alpha / bravo / charlie / delta', () => {
   it('results, the events of the resume run, and the policy payload', async () => {
@@ -186,8 +186,8 @@ describe('G-500 finding 2: alpha / bravo / charlie / delta', () => {
       delta: 'Not run: an earlier call in this step was refused by the tool authorization policy, and the subagent run ended.',
     });
     const denied = w.resumed.filter(event => event.type === 'tool_denied') as unknown as {tool: string; decidedBy: string}[];
-    expect(denied.filter(event => event.tool === 'bravo')).toEqual([]);
-    expect(denied.filter(event => event.decidedBy === 'policy').map(event => event.tool)).toEqual(['delta']);
+    expect(denied.filter(event => event.tool === 'bravo').map(event => event.decidedBy)).toEqual(['policy']);
+    expect(denied.filter(event => event.decidedBy === 'policy').map(event => event.tool)).toEqual(['bravo', 'delta']);
     const policy = w.resumed.find(event => event.type === 'tool_denied' && (event as {tool: string}).tool === 'delta');
     expect(policy).toEqual({
       type: 'tool_denied', runId: failed!.runId, sessionKey: w.child().key(), policyRevision: '', server: null, tool: 'delta',

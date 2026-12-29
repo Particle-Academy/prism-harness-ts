@@ -19,6 +19,7 @@ import {
 // the subagent's model reads. Offline.
 
 const NOT_AUTHORIZED = 'Not run: this call to pay is not authorized.';
+const ENDED = 'Not run: an earlier call in this step was refused by the tool authorization policy, and the subagent run ended.';
 
 class Durable extends MemorySessionStore {
   override durability(): 'durable' { return 'durable'; }
@@ -54,19 +55,20 @@ async function rig() {
 }
 
 describe('a subagent with two approved calls, the first refused by the application', () => {
-  it('runs the second once, and the first never, also when the subagent is called again and the policy would allow it', async () => {
+  it('ends its run there: neither call runs, also when the subagent is called again and the policy would allow it', async () => {
     const r = await rig();
     await r.ask('Pay both.');
     const ids = (await r.child.thread().messages()).flatMap(({ message }) => (message.tool_approval_requests ?? []) as JsonObject[]).map((one) => String(one.approval_id));
     expect([r.ran, ids.length]).toEqual([[], 2]);
     for (const id of ids) await recordApproval(r.child, id, true);
     await r.ask('Go on.');
-    expect([r.ran, r.read('c1'), r.read('c2')]).toEqual([['B'], [NOT_AUTHORIZED], ['pay: B']]);
+    // The run ended before another request, so the model has read nothing yet.
+    expect([r.ran, r.read('c1'), r.read('c2')]).toEqual([[], [], []]);
 
     r.policy.refuses = false;
     await r.agent.send(r.child, '');
     await r.ask('Try again.');
     await r.agent.send(r.child, 'next');
-    expect([r.ran, r.read('c1'), r.read('c2')]).toEqual([['B'], [NOT_AUTHORIZED], ['pay: B']]);
+    expect([r.ran, r.read('c1'), r.read('c2')]).toEqual([[], [NOT_AUTHORIZED], [ENDED]]);
   });
 });
