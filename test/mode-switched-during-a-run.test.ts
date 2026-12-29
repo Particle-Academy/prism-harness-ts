@@ -259,14 +259,19 @@ describe('another worker records a step with a narrower tool list', () => {
 
   it('after the resume\'s last look and before the model is asked: only its tools are offered, and no other runs', async () => {
     const r = await approved([['a', 'narrow']], [asks(['w', 'wide'])]);
-    const session = r.open();
-    const lock: typeof session.lock = session.lock.bind(session);
-    vi.spyOn(session, 'lock').mockImplementation(async <T>(callback: (live: Session) => T | Promise<T>, ttl = 10, wait = 5): Promise<T> => {
-      const resolved = await lock(callback, ttl, wait);
-      await land(r);
-      return resolved;
-    });
-    await ends(r.agent.send(session, ''));
+    // The turn holds the session's lock to its end: the step lands once the outcome of the approved call is stored.
+    let landed = false;
+    const lock = MemorySessionStore.prototype.withLock;
+    const spy = vi.spyOn(Durable.prototype, 'withLock').mockImplementation(async function <T>(this: Durable, key: string, callback: () => T | Promise<T>, ttl?: number, wait?: number): Promise<T> {
+      const done = await lock.call(this, key, callback, ttl, wait) as T;
+      if (!landed && key.endsWith(':thread') && JSON.stringify(await this.get(key)).includes('"result":"NARROW"')) {
+        landed = true;
+        await land(r);
+      }
+      return done;
+    } as typeof lock);
+    try { await ends(r.agent.send(r.open(), '')); } finally { spy.mockRestore(); }
+    expect(landed).toBe(true);
     expect(r.ran).toEqual(['narrow']);
     expect(offers(r)).toEqual([['narrow']]);
   });

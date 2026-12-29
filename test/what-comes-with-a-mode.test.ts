@@ -60,7 +60,7 @@ function rig(agent: Agent, second: ModeConfig, options: Options = {}) {
     work: { system_prompt: 'Work.', tools: [], max_steps: 8 },
     other: { system_prompt: 'Work.', tools: [], max_steps: 8 },
   };
-  const all = new ModeRegistry(agent === 'general' ? { default: 'first', modes } : { default: 'none', modes: {}, agents: { scout: { default: 'first', modes } } });
+  const all = new ModeRegistry(agent === 'general' ? { default: 'first', modes } : { default: 'none', modes: {}, agents: { scout: { owner: 'app', default: 'first', modes } } });
   const own = all.forAgent(agent === 'general' ? null : 'scout');
   const tools = new ToolRegistry();
   const registry = tools.forAgent(agent === 'general' ? null : 'scout');
@@ -82,11 +82,11 @@ function rig(agent: Agent, second: ModeConfig, options: Options = {}) {
   const harness = new PrismHarness({ drivers: { m: () => memory, d: () => durable }, stores: { ephemeral: 'm', durable: 'd' }, runtime, plans });
   const user = { type: 'User', id: 1 };
   const open = (): Session => (agent === 'general' ? harness.for(user) : harness.forAgent('scout').for(user)).session('chat');
-  registry.register({ name: 'flip', handle: async () => { await open().usingMode('second'); return 'switched'; } });
+  registry.register({ name: 'flip', handle: async () => { await open().usingMode('second'); return 'switched'; } }, 'app');
   const worker = new SubagentRunner(harness, runtime)
     .tool(options.runs ?? own.resolve('first').subagents.worker!, open(), RunContext.root('host', new RunBudget(100)), 'host_run');
-  if (options.wrapped === true) registry.registerProvider(() => [worker], undefined, 'crew');
-  else registry.register(worker);
+  if (options.wrapped === true) registry.registerProvider(() => [worker], 'app', 'crew');
+  else registry.register(worker, 'app');
 
   const results = async (): Promise<JsonObject[]> => (await open().thread().messages()).flatMap(({ message }) => (message.type === 'tool_result' ? message.tool_results as JsonObject[] : []));
   return {
