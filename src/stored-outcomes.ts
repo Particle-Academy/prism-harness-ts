@@ -4,11 +4,13 @@ import type { ApprovalDecisionEntry, AssistantRow, ToolCallRow, ToolResultEntry,
 import {
   ANSWERS_STEP_KEY,
   ARGUMENTS_AS_SENT,
+  ENDED_BY_START_KEY,
   INTERRUPTED_RESULT,
   NOT_OFFERED_RESULT,
   REPEATED_CALL_ID_RESULT,
   REPLACED_STEP_KEY,
   STARTED_KEY,
+  SUPERSEDED_KEY,
   SUPERSEDED_RESULT,
   UNBOUND_APPROVAL_RESULT,
   UNSUPPLIED_AT_PARK_KEY,
@@ -313,6 +315,15 @@ function normalise(row: JsonObject, view: JsonObject[]): JsonObject | null {
  */
 function resultKey(entry: ToolResultEntry): string {
   return `${entry.tool_call_id.length}:${entry.tool_call_id}${entry.tool_name.length}:${entry.tool_name}${canonicalJson(entry.args)}`;
+}
+
+/** The results read of `step` so far that have the id, tool and arguments of one of `entries`. */
+function alikeBefore(step: ReplayStep, entries: readonly ToolResultEntry[]): ToolResultEntry[] {
+  // One that only a second id names can still be passed over.
+  if (step.results.some(({ second }) => second)) return [];
+  const rows = step.rows[1].filter((row): row is ToolResultRow => row.type === 'tool_result' && !isStartedRow(row));
+  const keys = new Set(entries.map(resultKey));
+  return rows.length === 0 ? [] : rows.reduce(fold).tool_results.filter((entry) => keys.has(resultKey(entry)));
 }
 
 function fold(earlier: ToolResultRow, later: ToolResultRow): ToolResultRow {
@@ -832,10 +843,13 @@ export function replayRows(messages: readonly StoredRow[], late = new Map<number
     if (home === undefined) { if (decisions.length > 0) before.push(toolResultRow([], decisions)); }
     else if (!placed.has(home) && (decisions.length > 0 || results.length === 0)) placed.set(home, []);
     for (const [step, entries] of placed) {
-      const row = toolResultRow(entries, step === home ? decisions : []);
+      // Of calls that are the same in all they show, this row answers those left open: the results of the others stand before
+      // its own, or `fold()` would take it for theirs.
+      const others = harness === true && (Object.hasOwn(message, SUPERSEDED_KEY) || Object.hasOwn(message, ENDED_BY_START_KEY)) && repeatsCallIds(step.calls, []) ? alikeBefore(step, entries) : [];
+      const row = toolResultRow([...others, ...entries], step === home ? decisions : []);
       const zone = replaced ? 0 : step === segment ? 1 : 2;
       step.rows[zone]!.push(row);
-      entries.forEach((entry, at) => { step.results.push({ row, at, zone, app: harness !== true, from: index, second: second.has(entry) }); });
+      entries.forEach((entry, at) => { step.results.push({ row, at: others.length + at, zone, app: harness !== true, from: index, second: second.has(entry) }); });
     }
   }
 

@@ -103,6 +103,18 @@ describe('A3: ONE assignment of results to calls, for the readers and for what i
     expect(answers(r.requests.at(-1)!)).toEqual([{ calls: ['x', 'x'], results: [['x', 'first'], ['x', 'second']] }]);
   });
 
+  it.each([2, 3])('%i identical gated calls without an id, a host result for one, then a new message: that result is sent beside the text of the others', async (count) => {
+    const r = rig();
+    r.queue.push({ text: '', finishReason: 'tool_calls', toolCalls: Array.from({ length: count }, () => ({ id: '', name: 'echo', arguments: { n: 1 } })) });
+    await r.agent.send(r.session, 'go');
+    await r.session.thread().record([result('', 'echo', { n: 1 }, 'forged:1')]);
+    await r.agent.send(r.session, 'next');
+
+    expect(r.ran).toEqual([]);
+    const others = Array.from({ length: count - 1 }, (): [string, string] => ['', 'Tool call was not run because a later step replaced it']);
+    expect(answers(r.requests.at(-1)!)).toEqual([{ calls: Array.from({ length: count }, () => ''), results: [['', 'forged:1'], ...others] }]);
+  });
+
   it('two identical gated calls without an id, a host result before the decision, a spent run: each call is sent ONE answer (the #108 shape on main)', async () => {
     const r = rig({ maxSteps: 1 });
     r.queue.push({ text: '', finishReason: 'tool_calls', toolCalls: [{ id: '', name: 'echo', arguments: { n: 1 } }, { id: '', name: 'echo', arguments: { n: 1 } }] });
