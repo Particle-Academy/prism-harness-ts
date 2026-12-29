@@ -158,6 +158,16 @@ function harnessAsker(entries: readonly ThreadMessage[], approvalId: string): st
   return issued?.harness === true && typeof issued.runId === 'string' && issued.runId !== '' ? issued.runId : null;
 }
 
+/**
+ * The runs that stored the start of a call of the step that still waits. A row
+ * that only holds an answer names the run that was current then, not one that
+ * acted on it.
+ */
+function startersOf(entries: readonly ThreadMessage[], rows: readonly JsonObject[]): string[] {
+  return [...new Set(entries.slice((pausedStepIndex(rows) ?? entries.length) + 1)
+    .flatMap((entry) => (entry.harness === true && typeof entry.runId === 'string' && entry.runId !== '' && isStartedRow(entry.message) ? [entry.runId] : [])))];
+}
+
 /** The newest `count` of `flags` by their time, and every one whose key is in `kept`. An object lists ids that are numbers first, so its order says nothing. */
 function newest(flags: ReadonlyMap<string, JsonValue>, count: number, kept: ReadonlySet<string | null>): [string, JsonValue][] {
   return [...flags].sort(([, one], [, other]) => String(one) < String(other) ? -1 : String(one) > String(other) ? 1 : 0).filter(([key], at) => at >= flags.size - count || kept.has(key));
@@ -1025,12 +1035,15 @@ export class Session {
    * RUN_HISTORY runs are kept, by an explicit sequence rather than key
    * order, and a run whose approvals the thread is still parked on is never
    * dropped: a resume that keeps failing must not forget the tree it resumes.
+   * Nor is a run that started a call of the step that still waits: a Stop of
+   * its tree is a Stop of the calls behind that one.
    */
   async #rememberRunTree(id: string, tree: { session: string; run: string } | 'host' | 'none', depth: number, provisional = false, continues: string | null = null): Promise<void> {
     this.#assertWritable();
     // Read before the lock: stale, it can only keep an extra entry or miss
     // pinning a run that parked a moment ago, which has the newest seq.
     const parked = new Set(await this.#parkedRunIds());
+    const carried = new Set(startersOf(await this.#threadOf().messages(), await this.#threadOf().readerRows()));
     const name = this.#runTreesKey();
     // Under a lock on that key: send() holds no session lock, and two turns
     // beginning together on one session must both be kept.
@@ -1076,7 +1089,7 @@ export class Session {
         }
       }
       for (const { runId } of order) {
-        if (count < RUN_HISTORY || parked.has(runId) || pinned.has(runId)) {
+        if (count < RUN_HISTORY || parked.has(runId) || carried.has(runId) || pinned.has(runId)) {
           kept[runId] = runs[runId]!;
           count += 1;
         }
@@ -1574,12 +1587,12 @@ export class Session {
     if (isJsonObject(approvals) && Object.hasOwn(approvals, approvalId)) return true;
     const rows = await this.#threadOf().readerRows();
     if (!unresolvedApprovalIds(rows).includes(approvalId)) return false;
-    // The runs that stored the start of another call of the step. A row that
-    // only holds an answer names the run that was current then, not one that acted on it.
-    const began = new Set(entries.slice((pausedStepIndex(rows) ?? entries.length) + 1)
-      .flatMap((entry) => (entry.harness === true && typeof entry.runId === 'string' && entry.runId !== '' && isStartedRow(entry.message) ? [entry.runId] : [])));
-    // Its tree too, whether or not that run stored a task: it started a call.
-    for (const runId of began) if (await this.cancelRequestedFor(runId) || await RunTrees.treeCancelled(this, await this.runTree(runId, true))) return true;
+    // The runs that started another call of the step. Their trees too, whether
+    // or not that run stored a task, and the one its approved calls had.
+    for (const runId of startersOf(entries, rows)) {
+      if (await this.cancelRequestedFor(runId) || await RunTrees.treeCancelled(this, await this.runTree(runId, true))
+        || await RunTrees.treeCancelled(this, { session: this.key(), run: RunTrees.askedIn(runId) })) return true;
+    }
 
     return false;
   }
@@ -1722,11 +1735,19 @@ export class Session {
    * Mark the run tree a cancelled run belongs to, so the other runs of it,
    * parked in other sessions or running in other processes, stop too: the
    * tree it began in (G-381). A run in the host's tree, or in none, marks
-   * nothing; only its own flag is set.
+   * nothing; only its own flag is set. A subagent that an approved call started
+   * beside a new message is in the tree of the run that asked, or in one of its
+   * own: that tree is marked too.
    */
   async #cancelTreeOf(runId: string): Promise<void> {
     const tree = await this.runTree(runId);
-    if (tree !== null) await RunTrees.cancelTree(this, tree);
+    if (tree === null) return;
+    await RunTrees.cancelTree(this, tree);
+    const own = { session: this.key(), run: RunTrees.askedIn(runId) };
+    if (await RunTrees.known(this, own)) await RunTrees.cancelTree(this, own);
+    const entry = (await this.#runRecords())[runId];
+    const asked = isJsonObject(entry) && typeof entry.resolves === 'string' ? await this.runTree(entry.resolves) : null;
+    if (asked !== null && (asked.session !== tree.session || asked.run !== tree.run)) await RunTrees.cancelTree(this, asked);
   }
 
   /**
@@ -1748,7 +1769,7 @@ export class Session {
     const entries = await this.#threadOf().messages();
     const rows = await this.#threadOf().readerRows();
     const paused = new Set(pausedApprovalIds(rows));
-    const askers = new Set([...paused].map((approvalId) => approvalRunId(entries, approvalId)));
+    const askers = new Set([...[...paused].map((approvalId) => approvalRunId(entries, approvalId)), ...startersOf(entries, rows)]);
     const now = new Date().toISOString();
     const pending = new Set(pendingApprovalIds(rows));
     for (const approvalId of answersStep ? unresolvedApprovalIds(rows) : []) {

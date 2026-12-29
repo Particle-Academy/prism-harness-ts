@@ -1412,7 +1412,7 @@ export class AgentRuntime {
    * to the turn, so to the plan once.
    */
   async #asTheRunThatAsked<T>(session: Session, mode: AgentMode, pays: boolean, turn: { runId: string; run: RunContext; fence: RunWriteFence | null; renew: (() => Promise<void>) | null }, paused: ReturnType<typeof pausedRunState>, stored: readonly JsonObject[], ttl: number, work: () => Promise<T>): Promise<T> {
-    const asker = randomUUID();
+    const asker = RunTrees.askedIn(turn.runId);
     const plans = session.planService();
     const membership = RunTrees.membershipOf(session, asker, undefined, null, await session.childDepth(), await session.resumedRunTree());
     let asking = this.#boundedRun(session, new RunContext(RunLedger.start(turn.runId), new RunBudget(mode.maxSteps), null, 0, {}, turn.run.binding));

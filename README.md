@@ -1178,7 +1178,8 @@ const outcome = await session.cancel(runId); // 'ok' | 'not-running' | 'no-turn'
   Where a later run ended without carrying the answers out, `cancel()` takes
   the id of the run that asked or of that later run.
 - **The whole tree stops.** Cancelling a run stops the run tree it belongs to:
-  its subagents' child runs. A subagent child parked on an approval, in its own
+  its subagents' child runs, also one that an approved call started beside a new
+  message. A subagent child parked on an approval, in its own
   session, is cancelled with the tree: its approvals read `cancelled` and cannot
   be decided, and no later turn on the child continues that tree. A plan whose
   step turn was cancelled, or whose step is held on an approval of a cancelled

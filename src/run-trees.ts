@@ -392,6 +392,21 @@ export const RunTrees = {
     return tree !== null && isJsonObject(await session.planStore().get(treeCancelledKey(tree)));
   },
 
+  /** Whether this tree has a budget record: a subagent was started in it. @internal */
+  async known(session: Session, tree: RunTreeRef): Promise<boolean> {
+    return record(await session.planStore().get(key(tree)), tree) !== null;
+  },
+
+  /**
+   * The id of the run tree the approved calls get that run `runId` carries out
+   * beside a new message, where the run that asked has none to go on in.
+   * Named after `runId`, so a Stop of either is found from the other.
+   * @internal
+   */
+  askedIn(runId: string): string {
+    return `${runId}:asked`;
+  },
+
   /**
    * A run is over: its membership is dropped, and a run that holds part of a
    * tree settles what the tree spent under it. The settle is a REFUND,

@@ -1690,6 +1690,85 @@ describe('a stop after a person answered', () => {
   });
 });
 
+describe('a stop that reaches a step by another way', () => {
+  const OP = 'chat::sub::run_op';
+  const asking = (tool: string): Record<string, ModeConfig> => delegating(
+    { tools: ['run_op', 'weather'], requires_approval: ['run_op', 'weather'] },
+    { tools: [tool], ...(tool === 'weather' ? { requires_approval: ['weather'] } : {}) },
+  );
+
+  /** A step the application stored: the subagent, and `weather` where `both`. Both have their yes. */
+  async function stored(r: Rig, both: boolean): Promise<void> {
+    const calls = [{ id: 'own_1', name: 'run_op', arguments: { task: 'Run the billing Op' } }, { id: 'own_2', name: 'weather', arguments: { city: 'Detroit' } }].slice(0, both ? 2 : 1);
+    await r.worker().thread().record([
+      { type: 'user', content: 'go' },
+      { type: 'assistant', content: '', tool_calls: calls, tool_approval_requests: calls.map(({ id }) => ({ approval_id: `apr_${id}`, tool_call_id: id })) },
+    ]);
+    await recordDecisions(r.worker(), calls.map(({ id }) => ({ approvalId: `apr_${id}`, approved: true })));
+  }
+
+  describe.each([['without a message', ''], ['with a new message', 'Something else']])('the turn that carries the answers out is one %s', (_how, prompt) => {
+    it.each([[0, true], [25, true], [0, false], [25, false]])('%i turns later, the subagent of the first call stopped: %s', async (turns, stops) => {
+      const r = await Rig.make({ modes: asking('search') });
+      await stored(r, true);
+      let outcome: string | null = null;
+      if (stops) r.during.search = async () => { outcome = await cancel(r.web('Ada', true, OP), await r.runId('Ada', OP)); };
+      r.calls([['search', { query: 'tigers' }]]);
+      if (!stops) r.text('Op done.');
+      r.text('Done.');
+      await r.turn('send', prompt);
+      expect(outcome).toBe(stops ? 'ok' : null);
+      expect(r.ran).toEqual({ search: 1, weather: stops ? 0 : 1 });
+      delete r.during.search;
+      r.queue.length = 0;
+
+      // While the step waits, a turn whose context was cancelled begins and is refused before anything of it is read.
+      for (let n = 0; n < turns; n += 1) {
+        const context = RunContext.root(`host_${n}`, new RunBudget(20));
+        if (stops) context.ledger.cancel('gone');
+        else r.text('Ok.');
+        const refused = await r.runtime.send(r.worker(), 'More', undefined, context).then(() => null, code);
+        expect(refused).toBe(stops ? 'run_not_permitted' : null);
+      }
+      for (const later of ['Something else', 'And more']) {
+        r.text('Fine.');
+        expect(await r.turn('send', later)).toBeNull();
+        expect(r.ran).toEqual({ search: 1, weather: stops ? 0 : 1 });
+      }
+      expect((await r.outputs()).own_2).toBe(stops ? REFUSAL : 'Sunny');
+    }, 60_000);
+  });
+
+  it.each([['a run', true], ['a run', false], ['the application', true], ['the application', false]])('the subagent of an approved call beside a message waits for a person, asked by %s, and that turn is stopped: %s', async (who, stops) => {
+    const r = await Rig.make({ modes: asking('weather') });
+    if (who === 'the application') await stored(r, false);
+    else {
+      r.calls([['run_op', { task: 'Run the billing Op' }]]);
+      const { pendingApprovals } = await r.runtime.send(r.worker(), 'go');
+      await recordApproval(r.worker(), pendingApprovals[0]!.id, true);
+    }
+    r.calls([['weather', { city: 'Detroit' }]]);   // the subagent
+    r.text('Done.');                               // the turn with the message
+    let asks = 0;
+    let outcome: string | null = null;
+    r.onRequest = async () => { asks += 1; if (asks === 2 && stops) outcome = await cancel(r.web(), await r.runId()); };
+    await r.turn('send', 'Something else');
+    r.onRequest = null;
+    expect(asks).toBe(2);
+    expect(outcome).toBe(stops ? 'ok' : null);
+    const child = r.worker('Ada', OP);
+    const [asked] = await r.pending(child);
+    expect(asked).toBeTypeOf('string');
+    expect(await approvalStatus(child, asked!)).toBe(stops ? 'cancelled' : 'pending');
+
+    await recordApproval(child, asked!, true).catch(() => undefined);
+    r.queue.length = 0;
+    r.text('Op done.');
+    await r.runtime.send(child, '').catch(() => undefined);
+    expect(r.ran.weather).toBe(stops ? 0 : 1);
+  });
+});
+
 describe('a stop of a plan step a person answered', () => {
   /** A plan of two steps a person approved, its first step waiting on the given calls. Returns what it asked. */
   async function waiting(r: Rig, calls: Call[]): Promise<string[]> {

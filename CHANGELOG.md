@@ -166,6 +166,8 @@
 - A cancel that lands during a run's last step still ends it `cancelled`, under
   a lock of its own, so a cancel that returned `ok` is never followed by a run
   that reads `completed`.
+- A session keeps the run tree of its last 20 runs, and, for a step that still
+  waits, those of the run that asked and of each run that started a call of it.
 - Cancelling a run stops its whole run tree: subagent children, running or
   parked in their own sessions, and a root parked in the tree a cancelled child
   belongs to. A plan whose step turn was cancelled, or whose held step waits
