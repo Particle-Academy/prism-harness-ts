@@ -1822,10 +1822,15 @@ export function askedUnder(messages: readonly StoredRow[]): Map<string, number> 
  * step that asked for it was superseded (G-397): a decision recorded after
  * the superseding row never runs anything, so it is refused.
  *
+ * Where a call is asked about, a question under the same id behind a reply
+ * without a call asks for nothing: such a reply is no step that waits.
+ *
  * @internal
  */
 export function approvalSuperseded(messages: readonly StoredRow[], approvalId: string): boolean {
-  return questionsAsked(messages).some((question) => question.approvalId === approvalId && supersededAt(messages, question.step) !== -1);
+  const steps = questionsAsked(messages).flatMap((question) => (question.approvalId === approvalId ? [question.step] : []));
+  const holding = steps.filter((step) => isToolCallStep(messages[step]!.message));
+  return (holding.length > 0 ? holding : steps).some((step) => supersededAt(messages, step) !== -1);
 }
 
 /** Each step that asks under `approvalId`, with the places of all the calls its questions under that id could mean. */
