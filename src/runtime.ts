@@ -2784,6 +2784,8 @@ export class AgentRuntime {
       const stepMark = stored === undefined ? null : {
         mark: typeof stored[PARK_MARK_KEY] === 'string' && stored[PARK_MARK_KEY] !== '' ? stored[PARK_MARK_KEY] as string : null,
         stamped: Object.hasOwn(stored, UNSUPPLIED_AT_PARK_KEY) || Object.hasOwn(stored, PARK_MARK_KEY),
+        // A run began to carry the step's approvals out before this one.
+        begun: startedCalls(await thread.read(), work.stepIndex).size > 0,
       };
       if (stored !== undefined && Object.hasOwn(stored, PARK_MARK_KEY) && !Object.hasOwn(stored, UNSUPPLIED_AT_PARK_KEY)) {
         throw HarnessError.offerUnverifiable();

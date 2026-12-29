@@ -1812,13 +1812,14 @@ export class Session {
   /**
    * Whether the approvals asked in run `askedRunId` cannot be accounted for
    * by run `runId`, about to run one, so it must not: the asking run
-   * has no record left and is not the run `runId` continues, or another run
+   * has no record left and is not the run `runId` continues (but for a step of
+   * an earlier version, which kept no such record), or another run
    * already took them up (and, the step still being open, did not finish
    * them).
    *
    * @internal Read by the runtime before an approved call runs.
    */
-  async approvalsUnaccounted(askedRunId: string, runId: string, step: { mark: string | null; stamped: boolean } | null = null): Promise<boolean> {
+  async approvalsUnaccounted(askedRunId: string, runId: string, step: { mark: string | null; stamped: boolean; begun: boolean } | null = null): Promise<boolean> {
     const runs = await this.#runRecords();
     const asked = Object.hasOwn(runs, askedRunId) ? runs[askedRunId] : undefined;
     // A step this build parked carries a mark the asking run's record must
@@ -1828,8 +1829,13 @@ export class Session {
     }
     if (!isJsonObject(asked)) {
       const current = Object.hasOwn(runs, runId) ? runs[runId] : undefined;
-
-      return !isJsonObject(current) || current.continues !== askedRunId;
+      if (isJsonObject(current) && current.continues === askedRunId) return false;
+      // A step an earlier version recorded carries no stamp, and that version
+      // kept no run record: nothing was lost, so its approval counts, unless
+      // a run took the step up since (its record says so, or a start stored
+      // for one of the step's calls does).
+      return step === null || step.stamped || step.begun
+        || Object.entries(runs).some(([id, entry]) => id !== runId && isJsonObject(entry) && entry.resolves === askedRunId);
     }
     const by = asked.resolved_by;
 

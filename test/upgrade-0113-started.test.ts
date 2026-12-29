@@ -60,9 +60,8 @@ async function upgraded(started: boolean, slot = true): Promise<{ session: Sessi
   const harness = new PrismHarness({ drivers: { m: () => new MemorySessionStore(), d: () => new Durable() }, stores: { ephemeral: 'm', durable: 'd' } });
   const session = harness.for({ type: 'User', id: 1 }).session('upgrade');
   await session.thread().messages();
-  // 0.11.3 kept no run record; its run slot still holds the run that parked
-  // (a resume continues it). With neither, the parked approval cannot be
-  // accounted for and is refused.
+  // 0.11.3 kept no run record; its run slot can still hold the run that
+  // parked, or be gone. The person's yes counts either way.
   if (slot) await session.beginRun(started ? 'run_2' : 'run_1', 'guarded', 'synthetic', 'offline');
   const thread = session.thread() as unknown as { store: MemorySessionStore; key: string };
   const payload = ((await thread.store.get(thread.key)) ?? {}) as JsonObject;
@@ -101,13 +100,14 @@ describe('upgrade from 0.11.3: a call that started and then crashed never runs a
     expect(ran).toEqual([1]);
   });
 
-  it('the same thread with its run slot gone too: the approval cannot be accounted for, and the call never runs', async () => {
+  it('the same thread with its run slot gone too: the approval still counts, and the call runs once', async () => {
     const { session, ran, agent } = await upgraded(false, false);
     await agent.send(session, '');
+    await agent.send(session, '');
 
-    expect(ran).toEqual([]);
+    expect(ran).toEqual([1]);
     const results = (await session.thread().messages()).flatMap((entry) => (entry.message.type === 'tool_result' ? entry.message.tool_results as JsonObject[] : []));
-    expect(results.map((entry) => entry.result)).toEqual(['Not run: the run this call was approved in cannot be accounted for.']);
+    expect(results.map((entry) => entry.result)).toEqual(['ran:1']);
   });
 });
 

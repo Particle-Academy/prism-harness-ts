@@ -1521,6 +1521,25 @@ describe('a stop after a person answered', () => {
     expect(await approvalStatus(child, asked!)).toBe('cancelled');
   });
 
+  it('a subagent that was stopped is started again at once: its approval reads cancelled, and the call never runs', async () => {
+    const r = await Rig.make({ modes: delegating({ tools: ['run_op'] }, { tools: ['weather'], requires_approval: ['weather'] }) });
+    r.calls([['run_op', { task: 'Run the billing Op' }]]);
+    r.calls([['weather', { city: 'Detroit' }]]);
+    r.text('Root done.');
+    await r.runtime.send(r.worker(), 'go', undefined, RunContext.root('host_root', new RunBudget(20)));
+    const child = r.worker('Ada', 'chat::sub::run_op');
+    const [asked] = await r.pending(child);
+    await recordApproval(child, asked!, true);
+    expect(await cancel(r.web('Ada', true, 'chat::sub::run_op'), await r.runId('Ada', 'chat::sub::run_op'))).toBe('ok');
+    r.queue.length = 0;
+    r.calls([['run_op', { task: 'Again' }]]);
+    r.text('Child done.');
+    r.text('Root done.');
+    await r.runtime.send(r.worker(), 'again').catch(() => undefined);
+    expect(r.ran.weather).toBe(0);
+    expect(await approvalStatus(child, asked!)).toBe('cancelled');
+  });
+
   it.each(['the run', 'the approval'])('the stop of a step that still waits stays, however many runs are cancelled later: %s', async (flag) => {
     const r = await Rig.make({ requiresApproval: ['weather'] });
     const [asked] = await answered(r, [['weather', { city: 'Detroit' }]]);
