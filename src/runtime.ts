@@ -73,6 +73,8 @@ import {
   applicationResults,
   approvalSuperseded,
   askedEarlier,
+  ofTheApplication,
+  shownAResult,
   askedUnder,
   isOutcome,
   mayHaveRunUnasked,
@@ -2923,7 +2925,10 @@ export class AgentRuntime {
   ): Promise<HarnessTool[]> {
     // A read without the lock first: nearly every send() has nothing to resolve
     // and should not wait on the session lock to find that out.
-    const ungatedOpen = async (live: Session): Promise<boolean> => ungatedAnswers(await live.thread().readerRows(), mode).length > 0;
+    const ungatedOpen = async (live: Session): Promise<boolean> => {
+      const rows = await live.thread().readerRows();
+      return unansweredUngatedCalls(rows, (name) => mode.needsApproval(name)).length > 0 && ungatedAnswers(rows, mode, await live.thread().read()).length > 0;
+    };
     if ((await this.#unresolved(session, mode)) === null && !(await ungatedOpen(session))) return offered;
 
     // Then under the session lock, reading again inside it. Two workers resuming
@@ -2989,7 +2994,7 @@ export class AgentRuntime {
       // Whether the step asked about what `now` has under the tool's name. Of a step the application recorded that is not
       // known. A row that names a run and does not say that the harness wrote it is taken as one without the declaration.
       const askedAbout = (name: string, now: AgentMode): boolean => {
-        if (asking === undefined || (stepEntry === undefined && asking.runId === null)) return true;
+        if (asking === undefined || ofTheApplication(asking)) return true;
         const { [ASKED_SUBAGENTS_KEY]: _claimed, ...unsaid } = asking.message;
         return wasAskedAbout(stepEntry === undefined ? unsaid : asking.message, name, this.#subagentUnder(live, now, bounded.find((tool) => tool.name === name) ?? name), {
           runId: asking.runId, before, mode: mode.name, declaredSomewhere: this.#modes.forAgent(live.agent).declaresSubagent(name),
@@ -3238,7 +3243,8 @@ export class AgentRuntime {
           // every call.
           const index = indexAt(rows, position);
           // Nothing is stored for one of an application's step, which may have run, nor for one with a result of its own.
-          const ungated = failure !== undefined || pausedStepIndex(rows) !== index || rows[index]?.harness !== true ? [] : unansweredUngatedCalls(rows, (name) => mode.needsApproval(name)).filter((at) => answered?.has(at) !== true).map((at) => interruptedEntry(stepCalls(rows[index])[at]!));
+          const shown = shownAResult(messages, work.stepIndex);
+          const ungated = failure !== undefined || pausedStepIndex(rows) !== index || ofTheApplication(messages[work.stepIndex]) ? [] : unansweredUngatedCalls(rows, (name) => mode.needsApproval(name)).filter((at) => answered?.has(at) !== true && !shown.has(at)).map((at) => interruptedEntry(stepCalls(rows[index])[at]!));
           // Nor is an earlier result repeated after a newer one for the same call.
           const newer = new Set(messages.slice(work.read).flatMap(({ message }) => threadView([message]))
             .flatMap((row) => (row.type === 'tool_result' ? (row as ToolResultRow).tool_results : [])).map(({ tool_call_id }) => tool_call_id));
@@ -4200,18 +4206,21 @@ function withoutOwnStarts(messages: readonly ThreadMessage[], position: number):
  * The row answering the paused step's UNGATED calls that have no outcome
  * (round 17): each interrupted, the row naming its step; none when there are
  * none. A call of a step the application recorded may have run in the
- * application: nothing is stored for it, so its result can still land.
+ * application: nothing is stored for it, so its result can still land. Nor for
+ * a call the model is shown a result for.
  */
-function ungatedAnswers(rows: readonly JsonObject[], mode: AgentMode, messages: readonly ThreadMessage[] = []): JsonObject[] {
+function ungatedAnswers(rows: readonly JsonObject[], mode: AgentMode, messages: readonly ThreadMessage[]): JsonObject[] {
   const step = pausedStepIndex(rows);
   if (step === null) return [];
   const calls = stepCalls(rows[step]);
   // A call whose tool no source supplied when its step parked (G-493) is not offered.
   const unsupplied = unsuppliedAtPark(rows[step]);
-  const answered = resultOwners(messages).get(messages.findIndex(({ position }) => position === positionAt(rows, step)));
+  const index = messages.findIndex(({ position }) => position === positionAt(rows, step));
+  const answered = resultOwners(messages).get(index);
+  const shown = shownAResult(messages, index);
   const absent = (at: number): boolean => unsupplied(typeof calls[at]!.id === 'string' ? calls[at]!.id as string : '');
-  const open = unansweredUngatedCalls(rows, (name) => mode.needsApproval(name)).filter((at) => rows[step]!.harness === true || absent(at))
-    .filter((at) => answered?.has(at) !== true);
+  const open = unansweredUngatedCalls(rows, (name) => mode.needsApproval(name)).filter((at) => !ofTheApplication(messages[index]) || absent(at))
+    .filter((at) => answered?.has(at) !== true && !shown.has(at));
   if (open.length === 0) return [];
   return [answeringStep(toolResultRow(open.map((at) => (absent(at) ? notOfferedEntry(calls[at]!) : interruptedEntry(calls[at]!)))) as unknown as JsonObject, positionAt(rows, step))];
 }

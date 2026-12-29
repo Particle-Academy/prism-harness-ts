@@ -1008,6 +1008,41 @@ function withRefusedArguments(row: AssistantRow, stored: readonly JsonObject[]):
 }
 
 /**
+ * Whether the application recorded this step, so that what became of its calls
+ * is the application's to say: a row that names no run and does not say that the
+ * harness wrote it. One that names a run and does not say so is taken as a step
+ * the harness stored without the declaration.
+ *
+ * @internal
+ */
+export function ofTheApplication(step: StoredRow | undefined): boolean {
+  return step === undefined || (step.harness !== true && step.runId === null);
+}
+
+/**
+ * The calls of the step at `index` for which the model is shown a stored result
+ * of their own, by their place, where the step repeats a call id: counted by id
+ * and tool name, as `requestView()` counts them. Empty for any other step.
+ *
+ * @internal
+ */
+export function shownAResult(messages: readonly StoredRow[], index: number): Set<number> {
+  const calls = list(messages[index]?.message.tool_calls);
+  if (calls.length === 0 || !repeatsCallIds(calls, [])) return new Set();
+  const view = threadView(replayRows(messages));
+  const ordinal = messages.slice(0, index).filter(({ message }) => isToolCallStep(message)).length;
+  const at = view.flatMap((row, place) => (isToolCallStep(row) ? [place] : []))[ordinal];
+  const next = at === undefined ? undefined : view[at + 1];
+  const held = (next?.type === 'tool_result' ? list(next.tool_results) : []).map((entry) => ownerKey(text(entry.tool_call_id), text(entry.tool_name)));
+  return new Set(calls.flatMap((call, place) => {
+    const found = held.indexOf(ownerKey(text(call.id), text(call.name)));
+    if (found === -1) return [];
+    held.splice(found, 1);
+    return [place];
+  }));
+}
+
+/**
  * Whether the harness recorded the step at `index` and asked nobody about its
  * call at `place`: the call needed nobody then, so it may have run, whatever the
  * mode the session has now says about its tool.
