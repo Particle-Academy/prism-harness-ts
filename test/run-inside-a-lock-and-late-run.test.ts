@@ -7,8 +7,17 @@ function app() {
   let place: { status: string; act: () => Promise<unknown> } | null = null;
   let later: (() => Promise<unknown>) | null = null;
   let inside = 0;
+  /** The locks the end of a run is written under, one inside the other: nothing else runs before the last of them is free. */
+  const watched = (key: string): boolean => key.endsWith(':mode') || key.endsWith(':cancel-lock');
+  const watching = async <T>(take: (work: () => Promise<T>) => Promise<T>, callback: () => T | Promise<T>): Promise<T> => {
+    const result = await take(async () => { inside += 1; try { return await callback(); } finally { inside -= 1; } });
+    if (inside > 0) return result;
+    const act = later; later = null;
+    await act?.();
+    return result;
+  };
   class Memory extends MemorySessionStore {
-    /** Right before a run with that status is written: at once when nobody holds the lock of the settings, else as soon as it is free. */
+    /** Right before a run with that status is written: at once when nobody holds a lock it is written under, else as soon as it is free. */
     override async put(key: string, payload: JsonObject, ttl: number | null = null): Promise<void> {
       if (place !== null && key.endsWith(':ephemeral') && (payload.run as JsonObject | undefined)?.status === place.status) {
         const { act } = place; place = null;
@@ -16,15 +25,16 @@ function app() {
       }
       await super.put(key, payload, ttl);
     }
+    override async withLock<T>(key: string, callback: () => T | Promise<T>, ttl?: number, wait?: number): Promise<T> {
+      if (!watched(key)) return await super.withLock(key, callback, ttl, wait);
+      return await watching<T>(async (work) => await super.withLock(key, work, ttl, wait), callback);
+    }
   }
   class Durable extends MemorySessionStore {
     override durability(): 'durable' { return 'durable'; }
     override async withLock<T>(key: string, callback: () => T | Promise<T>, ttl?: number, wait?: number): Promise<T> {
-      if (!key.endsWith(':mode')) return await super.withLock(key, callback, ttl, wait);
-      const result = await super.withLock(key, async () => { inside += 1; try { return await callback(); } finally { inside -= 1; } }, ttl, wait);
-      const act = later; later = null;
-      await act?.();
-      return result;
+      if (!watched(key)) return await super.withLock(key, callback, ttl, wait);
+      return await watching<T>(async (work) => await super.withLock(key, work, ttl, wait), callback);
     }
   }
   const memory = new Memory(), durable = new Durable();
