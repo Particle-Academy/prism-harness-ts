@@ -288,6 +288,30 @@ describe('G-418 fourth edition: a host repeat is a copy only when its row shows 
     await r.agent.send(r.session, 'next');
     expect(r.ran).toEqual([]);
   });
+
+  const reply: JsonObject = { type: 'assistant', content: 'One moment.', tool_calls: [], additional_content: {} };
+  it.each<[string, string, JsonObject[]]>([
+    ['a copy, a text reply', '', [reply]],
+    ['a copy with a text of its own', 'Once more.', []],
+    ['a copy with a text of its own, a text reply', 'Once more.', [reply]],
+  ])('%s, then a question about it in a row of its own: an approval of it is refused, stores nothing and runs nothing', async (_what, content, between) => {
+    const r = rig({ tools: ['echo'], gated: ['echo'] });
+    await r.session.thread().record([{ type: 'user', content: 'go' }, hostStep([['c1', 'echo', { n: 1 }, 'apr_1']])]);
+    await recordApproval(r.session, 'apr_1', true);
+    await r.agent.send(r.session, '');
+    expect(r.ran).toEqual([{ tool: 'echo', n: 1 }]);
+
+    await r.session.thread().record([
+      { type: 'user', content: 'again' }, hostStep([['c1', 'echo', { n: 1 }, null]], { content }), ...between,
+      { type: 'tool_approval_request', approvals: [{ id: 'c1', tool: 'echo', arguments: { n: 1 } }] },
+    ]);
+    const stored = (await r.session.thread().messages()).length;
+    expect(await recordApproval(r.session, 'c1', true).then(() => 'recorded', (error: unknown) => String((error as { code?: string }).code))).toBe('approval_not_pending');
+    expect((await r.session.thread().messages()).length).toBe(stored);
+
+    await r.agent.send(r.session, 'next');
+    expect(r.ran).toEqual([{ tool: 'echo', n: 1 }]);
+  });
 });
 
 describe('ruling 6 exact pass: ONE canonicaliser for arguments, readers and replay alike (coordinator ruling)', () => {
