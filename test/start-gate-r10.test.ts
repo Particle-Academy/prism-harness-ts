@@ -522,6 +522,7 @@ describe('item 3: the mode a runner start wrote reads as absent until its task r
       const key = `${r.child().key()}:ephemeral`;
       const { mode: _work, ...state } = (await r.ephemeral.get(key)) ?? {};
       await r.ephemeral.put(key, prior === null ? state : { ...state, mode: prior });
+      if (prior === null) await r.durable.forget(`${r.child().key()}:mode`);
       failChildRegistry();
       failUndo();
 

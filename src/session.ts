@@ -302,7 +302,9 @@ export class Session {
    * durable copy, so a short-lived state in which they agree only repeats that copy, and the durable one counts: another
    * process, with a short-lived store of its own, can have switched it since. `keep` is the short-lived mode where the
    * durable copy has to be brought up to it. The mode is null when none was chosen, or after `forget()`. What is there and
-   * names no mode gives an empty name, which is no configured mode, so nothing runs in it.
+   * names no mode gives an empty name, which is no configured mode, so nothing runs in it. A runner start puts its mode in
+   * both copies too, `mode` without `mode_kept` until its task is stored: a mode another process set since replaces its
+   * durable copy, and counts.
    */
   async #modeIn(state: JsonObject): Promise<{ mode: string | null; keep: string | null }> {
     let { mode } = state;
@@ -310,20 +312,42 @@ export class Session {
     // round 9): until then the mode is the one the session had before it.
     if (Object.hasOwn(state, 'mode_provisional')) {
       const mark = state.mode_provisional;
+      const kept = Object.hasOwn(state, 'mode_kept') ? null : await this.#keptMode();
+      if (kept !== null) return { mode: typeof kept.mode === 'string' ? kept.mode : kept.mode === null && kept.forgotten === true ? null : '', keep: null };
       if (!(isJsonObject(mark) && await this.#taskRecorded(mark.run))) {
         const prior = isJsonObject(mark) ? mark.prior : null;
         if (typeof prior === 'string') return { mode: prior, keep: null };
         mode = undefined;
       }
     }
-    // A runner start, or 0.11.3 or older, switched it: they write `mode` alone.
+    // 0.11.3 or older switched it: they write `mode` alone.
     if (typeof mode === 'string' && mode !== state.mode_kept) return { mode, keep: mode };
-    const kept = await this.#durable.get(this.#modeKey());
+    const kept = await this.#keptMode();
     // Not kept although it was written: the entry was lost, or the store does not take its key. `forget()` leaves a mark.
     if (kept === null && typeof mode === 'string') return { mode, keep: mode };
     if (typeof kept?.mode === 'string') return { mode: kept.mode, keep: null };
     const none = (mode === undefined || mode === null || typeof mode === 'string') && (kept === null || (kept.mode === null && kept.forgotten === true));
     return { mode: none ? null : '', keep: null };
+  }
+
+  /** The durable copy of the mode. What a runner start put there counts once its task is stored; until then, what was there before it. */
+  async #keptMode(): Promise<JsonObject | null> {
+    const entry = await this.#durable.get(this.#modeKey());
+    if (entry === null || !Object.hasOwn(entry, 'provisional')) return entry;
+    const { provisional: mark, ...named } = entry;
+    if (!isJsonObject(mark)) return { mode: '' };
+    if (await this.#taskRecorded(mark.run)) return named;
+
+    return isJsonObject(mark.prior) ? mark.prior : null;
+  }
+
+  /** End what the start of run `runId` put in the durable copy of the mode, unless the mode was set since: it stays, or what was there before comes back. Under the lock of the mode. */
+  async #endStartMode(runId: string, stays: boolean, fence: RunWriteFence | null): Promise<void> {
+    const entry = await this.#durable.get(this.#modeKey());
+    const mark = entry?.provisional;
+    if (entry === null || !isJsonObject(mark) || mark.run !== runId) return;
+    const { provisional: _mark, ...named } = entry;
+    await writeAsRun(this.#durable, this.#modeKey(), stays ? named : isJsonObject(mark.prior) ? mark.prior : 'forget', fence);
   }
 
   async usingMode(mode: string): Promise<this> {
@@ -645,14 +669,15 @@ export class Session {
     }, 10, 5);
     // Decided from the state the write applies to, under its lock (G-472 W2a
     // F5): a mode or run another worker wrote meanwhile is kept.
-    await this.#changeState((state) => {
+    await this.#changeState(async (state) => {
+      await this.#endStartMode(runId, true, fence);
       const run = state.run;
       const mark = state.mode_provisional;
       const runMarked = isJsonObject(run) && run.id === runId && Object.hasOwn(run, 'provisional');
       const modeMarked = isJsonObject(mark) && mark.run === runId;
       if (!runMarked && !modeMarked) return null;
       const { mode_provisional: _m, run: _r, ...rest } = state;
-      const next: JsonObject = { ...rest, ...(modeMarked ? {} : Object.hasOwn(state, 'mode_provisional') ? { mode_provisional: mark! } : {}) };
+      const next: JsonObject = { ...rest, ...(modeMarked ? { mode_kept: state.mode ?? null } : Object.hasOwn(state, 'mode_provisional') ? { mode_provisional: mark! } : {}) };
       if (run !== undefined) {
         if (runMarked) {
           const { provisional: _p, prior: _q, ...kept } = run as JsonObject;
@@ -823,6 +848,9 @@ export class Session {
           await this.#changeState(async (state) => {
             priorMode = this.#resolvedMode ?? (await this.#modeIn(state)).mode;
             const { mode_provisional: _old, mode_kept: _kept, ...kept } = state;
+            // The durable copy first, as usingMode(): every process reads it, and one that sets the mode meanwhile replaces it.
+            const before = typeof priorMode === 'string' ? { mode: priorMode } : await this.#keptMode();
+            await writeAsRun(this.#durable, this.#modeKey(), { mode, provisional: { run: hold.runId, prior: before } }, fence);
             return { ...kept, mode, mode_provisional: { run: hold.runId, prior: priorMode } };
           }, undefined, fence);
         } catch (error) {
@@ -876,11 +904,12 @@ export class Session {
     if (start.mode !== null && restored) {
       // Only while the slot is still this start's, checked against the state
       // the write applies to, under its lock (G-472 W2a F5).
-      await this.#changeState((state) => {
+      await this.#changeState(async (state) => {
+        await this.#endStartMode(start.holdRunId, false, fence);
         const mark = state.mode_provisional;
         if (state.mode !== start.mode || !isJsonObject(mark) || mark.run !== start.holdRunId) return null;
         const { mode: _written, mode_provisional: _mark, ...rest } = state;
-        return start.priorMode === null ? rest : { ...rest, mode: start.priorMode };
+        return start.priorMode === null ? rest : { ...rest, mode: start.priorMode, mode_kept: start.priorMode };
       }, undefined, fence);
     }
   }

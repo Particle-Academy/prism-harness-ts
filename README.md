@@ -116,7 +116,8 @@ store. A fresh worker sees the conversation and the mode as the last request lef
 them, and the model and provider for as long as the `ephemeral` slot keeps them. A looser
 mode lasts too: switch back with `usingMode()` when you meant it for one turn. All
 workers of a session must use the same durable store: without it, a worker can miss a mode
-that another worker switched.
+that another worker switched. A mode set on a subagent's session while it works counts before
+its next call, as for any other session.
 
 ## The two halves
 

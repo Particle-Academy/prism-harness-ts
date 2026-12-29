@@ -170,13 +170,13 @@ describe('G-472 review F5: a child start\'s mode writes are decided inside the w
     const start = w.a.session();
     await start.usingMode('chat');
     let fired = false;
-    w.ephemeral.beforeLock = async (key) => {
-      if (fired || !key.endsWith(':ephemeral')) return;
+    w.durable.beforeLock = async (key) => {
+      if (fired || !key.endsWith(':mode')) return;
       fired = true;
       await w.b.session().usingMode('safe');
     };
     const result = await start.rememberChildStart(null, 1, 0, { runId: 'run_1', steps: 0, at: w.clock.now }, 60, refs, 'wide');
-    w.ephemeral.beforeLock = null;
+    w.durable.beforeLock = null;
     expect(fired).toBe(true);
     expect(typeof result).toBe('object');
     const state = await w.b.session().state();
@@ -191,13 +191,13 @@ describe('G-472 review F5: a child start\'s mode writes are decided inside the w
     const committed = await start.rememberChildStart(null, 1, 0, { runId: 'run_1', steps: 0, at: w.clock.now }, 60, refs, 'wide');
     expect(typeof committed).toBe('object');
     let fired = false;
-    w.ephemeral.beforeLock = async (key) => {
-      if (fired || !key.endsWith(':ephemeral')) return;
+    w.durable.beforeLock = async (key) => {
+      if (fired || !key.endsWith(':mode')) return;
       fired = true;
       await w.b.session().usingMode('safe');
     };
     await start.undoChildStart(committed as ChildStart, w.clock.now, 60);
-    w.ephemeral.beforeLock = null;
+    w.durable.beforeLock = null;
     expect(fired).toBe(true);
     expect((await w.b.session().state()).mode).toBe('safe');
   });

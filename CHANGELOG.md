@@ -166,6 +166,9 @@
 - A cancel that lands during a run's last step still ends it `cancelled`, under
   a lock of its own, so a cancel that returned `ok` is never followed by a run
   that reads `completed`.
+- A mode set on a subagent's session while the subagent starts or works counts
+  before its next call, also where the processes share only the durable store.
+  A start that fails leaves a mode that was set meanwhile.
 - A second `session.cancel()` of a run that is still running also ends the
   approvals given since the first. It announces nothing again.
 - A session keeps the run tree of its last 20 runs, and, for a step that still
