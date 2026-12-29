@@ -635,7 +635,7 @@ function expected(c: Case): Expected {
 }
 
 /** What a decision that must not be recorded breaks. */
-const REFUSED = 'G-397: a decision is refused exactly when its step was superseded first, or when it is a denial and every call it could mean has a result or may have run';
+const REFUSED = 'G-397: a decision is refused exactly when its step was superseded first, or when it is a denial and every call it could mean has a result or may have run, or when it is an approval after a recorded denial';
 
 /** The order the case records its rows and decisions in, after the park. */
 type Action = 'insert' | 'later' | 'old' | 'new';
@@ -1025,6 +1025,8 @@ async function runCase(c: Case): Promise<void> {
   // denial is also refused when every call its question could mean has a
   // result, and so is a first approval; a decision that repeats a recorded one is not. A list with a
   // refused decision records its denials in time and none of its approvals.
+  // An approval after a recorded denial is refused as well, but not one in the
+  // same list as a denial of its question: there the denial stands, and no more.
   // A denial is refused too when every call it could mean may have run. Before the first resume no call
   // is started, so here only a result without a call id says that of a call; a stored start has rows of its own.
   const supersedes = c.insert !== null && SUPERSEDES.includes(c.insert.kind);
@@ -1044,7 +1046,8 @@ async function runCase(c: Case): Promise<void> {
     const superseded = step === 'old' ? oldSuperseded : newSuperseded;
     const repeats = (d: Decision): boolean => !d.approved && standing.get(d.approvalId)?.approved === false;
     const mayHaveRun = step === 'new' && forgedLanded && forgedWithoutId(c);
-    const isRefused = (d: Decision): boolean => !repeats(d) && (superseded || (!d.approved && mayHaveRun) || ((!d.approved || !standing.has(d.approvalId)) && answered(step, d.approvalId)));
+    const afterNo = (d: Decision): boolean => d.approved && standing.get(d.approvalId)?.approved === false && !list.some((other) => !other.approved && other.approvalId === d.approvalId);
+    const isRefused = (d: Decision): boolean => !repeats(d) && (superseded || afterNo(d) || (!d.approved && mayHaveRun) || ((!d.approved || !standing.has(d.approvalId)) && answered(step, d.approvalId)));
     const no = list.filter(isRefused);
     accepted(list.filter((d) => !d.approved && !no.includes(d)));
     if (no.length === 0) accepted(list.filter((d) => d.approved));
