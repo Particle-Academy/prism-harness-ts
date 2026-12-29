@@ -157,7 +157,7 @@ export type HarnessErrorCode =
  */
 export const HARNESS_ERROR_CODES = [
   'session_locked', 'session_lock_lost', 'offer_probe_required', 'run_live', 'unsafe_state_configuration', 'unknown_store_driver', 'tool_not_available', 'run_not_permitted', 'run_id_taken', 'run_cancelled', 'parked_elsewhere',
-  'child_binding_missing', 'plan_budget_exhausted', 'model_step_failed', 'unmappable_content', 'no_agent_runtime',
+  'child_binding_missing', 'plan_budget_exhausted', 'model_step_failed', 'duplicate_tool_call_id', 'unmappable_content', 'no_agent_runtime',
   'mode_not_configured', 'mode_malformed', 'unsafe_authorization_configuration', 'call_not_authorized',
   'tool_policy_refused', 'skill_path_refused', 'approval_not_pending', 'duplicate_task_id', 'task_identifier_blank',
   'task_lease_invalid', 'task_not_found', 'task_already_terminal', 'task_lease_not_held', 'task_outcome_invalid',
