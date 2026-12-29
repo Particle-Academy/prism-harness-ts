@@ -160,8 +160,8 @@ class Trip {
     this.queue.push({ text, finishReason: 'stop' });
   }
 
-  async active(): Promise<void> {
-    this.calls(['plan_draft', { goal: 'Plan the trip', steps: [{ title: 'Step 1', instruction: 'Do part 1 of the work.', owner: 'agent' }] }]);
+  async active(steps = 1): Promise<void> {
+    this.calls(['plan_draft', { goal: 'Plan the trip', steps: Array.from({ length: steps }, (_, at) => ({ title: `Step ${at + 1}`, instruction: `Do part ${at + 1} of the work.`, owner: 'agent' })) }]);
     const waiting = (await this.runtime.send(this.session(), 'Plan the trip')).pendingApprovals[0]!;
     this.text('Plan approved.');
     await recordApproval(this.session(), waiting.id, true);
@@ -181,8 +181,8 @@ class Trip {
   }
 
   /** A plan whose step asked about the weather; the approval's id. */
-  async asks(): Promise<string> {
-    await this.active();
+  async asks(steps = 1): Promise<string> {
+    await this.active(steps);
     this.calls(['weather', { city: 'Paris' }]);
     await this.advance();
     const waiting = await this.pending();
@@ -281,7 +281,8 @@ describe('a call that a step of a cancelled plan asked for', () => {
 
   it('keeps the reason of a no given before the cancel', async () => {
     const trip = new Trip();
-    await recordApproval(trip.session(), await trip.asks(), false, 'too far');
+    // The no ends the step that asked. A second step keeps the plan live until the cancel.
+    await recordApproval(trip.session(), await trip.asks(2), false, 'too far');
 
     await trip.cancel();
 
