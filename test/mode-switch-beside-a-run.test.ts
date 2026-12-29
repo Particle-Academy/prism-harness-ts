@@ -252,7 +252,8 @@ describe('the lock of the session\'s settings cannot be had', () => {
     const context = RunContext.root('run', new RunBudget(6));
     r.during.answer = async () => { r.lock.held = true; };
     const told = await code(r.send('pay', context));
-    const rows = (await r.open().thread().messages()).map(({ message }) => (message.type === 'tool_result' ? (message.tool_results as JsonObject[])[0]!.result : message.content));
+    // Without the row that says a call was started, which holds no result.
+    const rows = (await r.open().thread().messages()).filter(({ message }) => !('harness_started' in message)).map(({ message }) => (message.type === 'tool_result' ? (message.tool_results as JsonObject[])[0]!.result : message.content));
     r.lock.held = false;
     await r.send('');
     expect({ told, rows, cost: context.ledger.costUsd, ran: r.ran }).toEqual({ told: 'session_locked', rows: ['pay', '', 'paid', 'done'], cost: 2, ran: ['payment 1'] });

@@ -6,12 +6,12 @@ import { answeringStep, startedRow } from '../src/thread-rows.js';
 
 /** A result the application records for a call stands. Judged by the stored results, by what ran, by what the model reads and by the steps. */
 class Durable extends MemorySessionStore {
-  /** Called once, just before the next write to the thread. */
+  /** Called once, just before the next write a run makes to the thread: not when the run takes its lease, which is done under the same lock. */
   before: (() => Promise<void>) | null = null;
   override durability(): 'durable' { return 'durable'; }
   override async withLock<T>(key: string, callback: () => Promise<T>, ttl?: number, wait?: number): Promise<T> {
     const now = this.before;
-    if (now !== null && key.endsWith(':thread')) { this.before = null; await now(); }
+    if (now !== null && key.endsWith(':thread') && await this.get(`${key.slice(0, -':thread'.length)}:lease-mirror`) !== null) { this.before = null; await now(); }
     return await super.withLock(key, callback, ttl, wait);
   }
 }

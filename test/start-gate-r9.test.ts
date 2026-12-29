@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { HARNESS_RECORDING } from '../src/thread.js';
 import {
   AgentRuntime,
   HarnessError,
@@ -163,14 +164,14 @@ async function durableOf(r: Rig, session: Session): Promise<string> {
 }
 
 /** A child the runner never bound, parked on an approval nobody can answer (its binding is gone). */
-async function deadChild(r: Rig): Promise<void> {
+async function deadChild(r: Rig, origin?: typeof HARNESS_RECORDING): Promise<void> {
   const child = r.child();
   await child.rememberChildRefs({ tree: { session: r.session().key(), run: 'run_root' }, planLedger: null });
   await child.usingMode('work');
   await child.thread().record([{ type: 'user', content: 'Work.' }], 'run_child');
   const row = assistantRow('', [{ id: 'e1', name: 'echo', arguments: {} }], {}, [{ approval_id: 'apr_dead', tool_call_id: 'e1', arguments_format: 1 }]) as unknown as JsonObject;
   row.harness_tool_names = ['echo'];
-  await child.thread().record([row], 'run_child');
+  await child.thread().record([row], 'run_child', origin);
   await expect(recordApproval(r.child(), 'apr_dead', true)).rejects.toMatchObject({ code: 'child_binding_missing' });
 }
 
@@ -335,7 +336,8 @@ describe('R12-2 / Py F3: a runner start acts on no recorded decision before its 
     it(`through the ${via}: a decision recorded between (b) and the task row is never acted on by this start`, async () => {
       const r = new Rig();
       await r.session().usingMode('lead');
-      await deadChild(r);
+      // A step the harness recorded: only for a call of one is it stored that it did not run.
+      await deadChild(r, HARNESS_RECORDING);
       let accepted = false;
       betweenCommitAndTask(async (child) => {
         accepted = await recordApproval(child, 'apr_dead', true).then(() => true, () => false);
