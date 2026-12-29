@@ -1405,8 +1405,13 @@ export class AgentRuntime {
    * the running turn is this one, and a cancel through it stops the turn
    * before the next approved call and before the next model step. What the
    * asking run has spent stops nothing of the turn.
+   *
+   * `pays`: the turn serves the plan's step itself and holds the plan's budget
+   * already. No second hold is taken: the subagent has the steps the asking
+   * run had left, never more than the turn has, and what it spends is charged
+   * to the turn, so to the plan once.
    */
-  async #asTheRunThatAsked<T>(session: Session, mode: AgentMode, turn: { runId: string; run: RunContext; fence: RunWriteFence | null; renew: (() => Promise<void>) | null }, paused: ReturnType<typeof pausedRunState>, stored: readonly JsonObject[], ttl: number, work: () => Promise<T>): Promise<T> {
+  async #asTheRunThatAsked<T>(session: Session, mode: AgentMode, pays: boolean, turn: { runId: string; run: RunContext; fence: RunWriteFence | null; renew: (() => Promise<void>) | null }, paused: ReturnType<typeof pausedRunState>, stored: readonly JsonObject[], ttl: number, work: () => Promise<T>): Promise<T> {
     const asker = randomUUID();
     const plans = session.planService();
     const membership = RunTrees.membershipOf(session, asker, undefined, null, await session.childDepth(), await session.resumedRunTree());
@@ -1417,13 +1422,21 @@ export class AgentRuntime {
       asking.ledger.carryAgentSpend(session.agent, paused.agentSpend.cost_usd, paused.agentSpend.unmetered_runs);
     }
     RunTrees.enter(session, asker, membership, asking);
+    const shared = pays && plans !== null ? plans.spendsFrom(asker, turn.runId) : null;
+    let before = { steps: 0, cost: 0, unmetered: 0 };
     try {
       const { facts } = await this.#allowanceFacts(session, asker, mode, 'none', undefined, paused, stored, false, ttl, true);
       asking.ledger.recordSteps(facts.used);
       const startSteps = asking.ledger.steps;
+      before = { steps: startSteps, cost: asking.ledger.costUsd, unmetered: asking.ledger.unmeteredRuns };
+      if (pays) {
+        const cost = turn.run.ledger.remainingCost(turn.run.budget);
+        asking = asking.withBudget(new RunBudget(asking.budget.maxSteps, cost === null ? null : before.cost + cost, asking.budget.maxSeconds, asking.budget.maxOutputTokensPerCall));
+      }
       const own = RunBudgets.allowance(facts);
       const held = await RunTrees.holdTree(session, asker, asking, membership, ttl, own.own_left);
-      const planned = plans === null ? { run: held.run, planLeft: null }
+      const planned = pays ? { run: held.run, planLeft: Math.max(0, turn.run.budget.maxSteps - turn.run.ledger.steps) }
+        : plans === null ? { run: held.run, planLeft: null }
         : await plans.planTurn(session, asker, held.run, undefined, '', Math.min(own.own_left, held.treeLeft ?? Number.POSITIVE_INFINITY));
       const granted: AllowanceFacts = { ...facts, treeLeft: held.treeLeft, planLeft: planned.planLeft };
       const { budget } = planned.run;
@@ -1432,8 +1445,15 @@ export class AgentRuntime {
 
       return await activeTurns.run({ sessionKey: session.key(), ...turn, run: asking, member: asker }, work);
     } finally {
+      if (pays) {
+        const { ledger } = asking;
+        turn.run.ledger.recordSteps(ledger.steps - before.steps);
+        if (ledger.costUsd > before.cost) turn.run.ledger.recordCost(ledger.costUsd - before.cost);
+        for (let left = ledger.unmeteredRuns - before.unmetered; left > 0; left--) turn.run.ledger.recordCost(null);
+      }
       // Neither throws: each reports its own failure.
-      if (plans !== null) await plans.settleRun(session, asker, turn.fence);
+      if (shared !== null) shared();
+      else if (plans !== null) await plans.settleRun(session, asker, turn.fence);
       await RunTrees.finished(session, asker, turn.fence);
     }
   }
@@ -1898,10 +1918,9 @@ export class AgentRuntime {
           else {
             if (gates !== null) this.#resumeGates.set(runId, gates);
             const carry = (): Promise<HarnessTool[]> => this.#resolveApprovals(session, mode, carried, runId, turn, called, startedTools, false, left, steps, stepping?.locked === true, toolNames, carryOffer);
-            // A turn that serves the plan's step itself already holds that plan's budget.
-            const borrows = !linked && (contextKind === 'none' || contextKind === 'metadata') && planned.planLeft === null;
+            const borrows = !linked && (contextKind === 'none' || contextKind === 'metadata');
             try {
-              await (borrows ? this.#asTheRunThatAsked(session, mode, { runId, run: turn, fence: runFence, renew: renewLease }, tail, stored, holdTtl, carry) : carry());
+              await (borrows ? this.#asTheRunThatAsked(session, mode, planned.planLeft !== null, { runId, run: turn, fence: runFence, renew: renewLease }, tail, stored, holdTtl, carry) : carry());
             } finally {
               this.#resumeGates.delete(runId);
             }

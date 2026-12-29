@@ -22,7 +22,8 @@
 - A subagent that an approved call starts beside a new message spends from the
   run that asked for the approval: from the steps that run had left, and from
   the shared budget of its plan. The turn with the new message keeps its own
-  budget. A cancel through the run context an approved call reads also stops
+  budget; a turn of `plan.advance()` pays for the subagent itself, so the plan
+  is charged once. A cancel through the run context an approved call reads also stops
   the turn before the next approved call and before the next model step.
 - Behaviour change: a tool that sends a new message to the session its own run
   is on is refused at once with `session_locked`, and nothing of the message is

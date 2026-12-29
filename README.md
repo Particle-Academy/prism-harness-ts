@@ -1603,7 +1603,9 @@ such as the person chatting while a step waits on their approval, spends
 nothing from the plan's budget and is never refused for it. What a subagent uses
 that an approved call starts is taken from the run that asked for the approval,
 also when the call is carried out beside a new message; the turn with the message
-keeps its own budget. A decision on an
+keeps its own budget. Where `advance()` carries the call out, the subagent has at
+most the steps that run had left, and the turn's own share of the plan's budget
+pays for it. A decision on an
 approval the step asked for (`recordApproval()`, `recordDecisions()`,
 `runtime.decide()` or `streamDecision()`) is accepted even when the shared
 budget's steps are spent: the resume runs the approved call and takes no model

@@ -391,6 +391,20 @@ export class Plans {
   }
 
   /**
+   * The run `asker` asked for an approved call that the turn `runId` carries
+   * out and pays for: until the returned undo is called, a subagent it starts
+   * is saved with the plan budget that turn holds. It takes no hold.
+   * @internal Called by the runtime.
+   */
+  spendsFrom(asker: string, runId: string): () => void {
+    const turn = this.#budgetTurns.get(runId);
+    if (turn === undefined) return () => {};
+    this.#budgetTurns.set(asker, turn);
+
+    return () => { this.#budgetTurns.delete(asker); };
+  }
+
+  /**
    * Mark the turn advance() runs for the step it claimed as the plan's own
    * until the returned release is called.
    * @internal

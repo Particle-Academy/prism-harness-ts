@@ -41,6 +41,8 @@ const WEATHER: Call = ['weather', { city: 'Paris' }];
 /** `on.lookup`: what the next `lookup` does while it runs. */
 function rig(mode: Partial<ModeConfig>, config: PlansConfig | null = null) {
   const queue: LlmResponse[] = [];
+  /** What every answer of the model costs. */
+  const costUsd = 0.01;
   const requests: LlmRequest[] = [];
   const ran: string[] = [];
   const on: { lookup: (() => Promise<unknown> | void) | null } = { lookup: null };
@@ -87,9 +89,9 @@ function rig(mode: Partial<ModeConfig>, config: PlansConfig | null = null) {
 
   let made = 0;
   const calls = (...asked: Call[]): void => {
-    queue.push({ text: '', finishReason: 'tool_calls', toolCalls: asked.map(([name, args]) => ({ id: `call_${++made}`, name, arguments: args })) });
+    queue.push({ text: '', finishReason: 'tool_calls', costUsd, toolCalls: asked.map(([name, args]) => ({ id: `call_${++made}`, name, arguments: args })) });
   };
-  const text = (answer: string): void => { queue.push({ text: answer, finishReason: 'stop' }); };
+  const text = (answer: string): void => { queue.push({ text: answer, finishReason: 'stop', costUsd }); };
   const send = async (prompt: string) => await runtime.send(session(), prompt);
   const rows = async (): Promise<JsonObject[]> => (await session().thread().messages()).map((entry) => entry.message);
   /** Every question stored on the session so far, by its approval id. */
@@ -114,8 +116,8 @@ function rig(mode: Partial<ModeConfig>, config: PlansConfig | null = null) {
 type Rig = ReturnType<typeof rig>;
 
 /** A plan with one shared budget whose step asked for the subagent and got its yes, with one step of that budget used. */
-async function planned(maxSteps: number): Promise<Rig> {
-  const r = rig({ requires_approval: ['research'] }, { budget: { mode: 'shared', max_steps: maxSteps } });
+async function planned(maxSteps: number, given: { mode?: Partial<ModeConfig>; maxCostUsd?: number } = {}): Promise<Rig> {
+  const r = rig({ requires_approval: ['research'], ...given.mode }, { budget: { mode: 'shared', max_steps: maxSteps, max_cost_usd: given.maxCostUsd ?? null } });
   r.calls(['plan_draft', { goal: 'Plan the trip', steps: [{ title: 'Step 1', instruction: 'Do part 1 of the work.', owner: 'agent' }] }]);
   const plan = (await r.send('Plan the trip')).pendingApprovals[0]!;
   await recordApproval(r.session(), plan.id, true);
@@ -218,6 +220,90 @@ describe('an approved subagent carried out beside a new message', () => {
     expect(await r.outcomes()).toEqual(['The [research] subagent did not run: its run has no steps left.']);
     expect(answer.text).toBe('Answer.');
     expect(r.requests.length - before).toBe(1);
+  });
+});
+
+describe.each([['advance()', false], ['streamAdvance()', true]])("an approved subagent carried out by the plan's next turn, with %s", (_how, streams) => {
+  const advance = async (r: Rig): Promise<string> => {
+    const plan = await r.session().plan();
+    if (!streams) return (await plan.advance()).status;
+    const steps = plan.streamAdvance();
+    for (;;) {
+      const next = await steps.next();
+      if (next.done === true) return next.value.status;
+    }
+  };
+  const cost = async (r: Rig): Promise<number> => (await (await r.session().plan()).budget())!.cost_usd;
+
+  /** One more advance starts no call again, and leaves nothing held. */
+  async function nothingMore(r: Rig, ran: string[]): Promise<void> {
+    r.text('Nothing to add.');
+    await advance(r);
+    expect(r.ran).toEqual(ran);
+    expect(await r.outcomes()).toHaveLength(1);
+    expect(await held(r)).toEqual({});
+  }
+
+  it('neither limit is tight: it runs once, and the plan is charged once', async () => {
+    const r = await planned(20, { maxCostUsd: 1 });
+    const spent = await cost(r);
+    r.calls(lookup('a'));   // the subagent
+    r.text('Found it.');    // the subagent
+    r.text('Step done.');   // the turn of the plan
+    expect(await advance(r)).toBe('ran');
+
+    expect(r.ran).toEqual(['lookup']);
+    expect(await r.outcomes()).toEqual(['Found it.']);
+    expect(await used(r)).toBe(4);
+    expect(await cost(r) - spent).toBeCloseTo(0.03, 6);
+    expect(await held(r)).toEqual({});
+    await nothingMore(r, ['lookup']);
+  });
+
+  it('the plan has no more steps than one turn may take: it runs once', async () => {
+    const r = await planned(4);
+    r.calls(lookup('a'));
+    r.text('Found it.');
+    r.text('Step done.');
+    expect(await advance(r)).toBe('ran');
+
+    expect(r.ran).toEqual(['lookup']);
+    expect(await r.outcomes()).toEqual(['Found it.']);
+    expect(await used(r)).toBe(4);
+    expect(await held(r)).toEqual({});
+    await nothingMore(r, ['lookup']);
+  });
+
+  it('the plan has a cost limit that is nearly spent: it runs once, and stops there', async () => {
+    const r = await planned(20, { maxCostUsd: 0.02 });
+    const before = r.requests.length;
+    r.calls(lookup('a'));   // the subagent: what was left of the cost
+    await advance(r);
+
+    expect(r.ran).toEqual(['lookup']);
+    expect(r.requests.length - before).toBe(1);
+    const outcomes = await r.outcomes();
+    expect(outcomes).toHaveLength(1);
+    expect(outcomes[0]).toMatch(/^The \[research\] subagent stopped early: its run's cost budget is spent/);
+    expect(await used(r)).toBe(2);
+    expect(await cost(r)).toBeCloseTo(0.02, 6);
+    expect(await held(r)).toEqual({});
+    await nothingMore(r, ['lookup']);
+  });
+
+  it('it takes no more steps than the run that asked had left', async () => {
+    const r = await planned(20, { mode: { max_steps: 3 } });
+    for (const q of ['a', 'b']) r.calls(lookup(q));   // the subagent: two of the three steps were left
+    r.text('Step done.');                             // the turn of the plan
+    expect(await advance(r)).toBe('ran');
+
+    expect(r.ran).toEqual(['lookup', 'lookup']);
+    const outcomes = await r.outcomes();
+    expect(outcomes).toHaveLength(1);
+    expect(outcomes[0]).toMatch(/^The \[research\] subagent stopped early: its run has no steps left/);
+    expect(await used(r)).toBe(4);
+    expect(await held(r)).toEqual({});
+    await nothingMore(r, ['lookup', 'lookup']);
   });
 });
 
