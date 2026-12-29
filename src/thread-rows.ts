@@ -2307,9 +2307,10 @@ const EVERY_CALL = (): boolean => true;
  * with such a call first.
  *
  * `repeated` is true when a call id repeats among the step's calls (an empty
- * id is an id like any other) or among its requests, or an approval id
- * repeats among its requests. Such a step cannot be
- * paired safely, and none of its gated calls may run.
+ * id is an id like any other), or an approval id repeats among its requests.
+ * Such a step cannot be paired safely, and none of its gated calls may run.
+ * Several questions about ONE call stop that call alone (`unclearQuestions`):
+ * the other calls of the step follow their own answers.
  *
  * @internal
  */
@@ -2342,7 +2343,7 @@ export function pairStepApprovals(
   // one approval id) cannot say which call a decision belongs to either: the
   // step fails closed like one that repeats a call id (G-397, round 13).
   const approvals = requests.map((request) => text(request.approval_id));
-  return { approvalIds, repeated: new Set(ids).size !== ids.length || new Set(asked).size !== asked.length || new Set(approvals).size !== approvals.length };
+  return { approvalIds, repeated: new Set(ids).size !== ids.length || new Set(approvals).size !== approvals.length };
 }
 
 /**
@@ -2395,8 +2396,8 @@ function stepResultsByPosition$(rows: readonly JsonObject[], index: number): boo
 
 /**
  * Whether the step the run paused at the transcript tail (the last assistant
- * row, unless a user row comes after it) repeats a call id, among its calls
- * or its approval requests (G-392). Every decision recorded for such a step
+ * row, unless a user row comes after it) repeats a call id among its calls, or
+ * an approval id among its requests (G-392). Every decision recorded for such a step
  * is recorded as a denial (round 13, as the PHP reference records it).
  *
  * @internal

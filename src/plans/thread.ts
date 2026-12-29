@@ -87,8 +87,11 @@ export function approvedCallsAwaitingResult(rows: readonly JsonObject[], name: s
     }
   }
 
+  // A call that several questions ask about runs on none of them.
+  const asked = list(row.tool_approval_requests);
   const approvedCalls = new Set(ownRequests(rows, step)
-    .filter((request) => typeof request.approval_id === 'string' && decided.get(request.approval_id) === true && typeof request.tool_call_id === 'string')
+    .filter((request) => typeof request.approval_id === 'string' && decided.get(request.approval_id) === true && typeof request.tool_call_id === 'string'
+      && asked.filter((other) => other.tool_call_id === request.tool_call_id).length === 1)
     .map((request) => request.tool_call_id as string));
 
   return stepCalls(row).filter((call) => typeof call.id === 'string' && approvedCalls.has(call.id)
