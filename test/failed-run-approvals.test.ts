@@ -305,11 +305,11 @@ describe('approvals a failed run took up', () => {
     const failedResolvers = Object.values(runs).filter(entry => (entry as JsonObject).ended === 'failed' && (entry as JsonObject).resolves !== undefined);
     const old = Object.keys(runs).filter(id => !id.startsWith('forge_') && id !== 'run_after_forge');
 
-    // The newest twenty, the parked asking run, and one pinned resolver.
+    // The newest twenty, the parked asking run, the run that started a call of its step, and one pinned resolver.
     expect(Object.keys(runs).length).toBeLessThanOrEqual(22);
     expect(Object.keys(runs)).toContain(ids.asked);
     expect(failedResolvers.length).toBeLessThanOrEqual(21);
-    expect(old).toEqual([ids.asked]);
+    expect(old).toEqual([ids.failed, ids.asked]);
   }, 120_000);
 
   it('a run that failed before it started two approved calls takes nothing from their approvals: the next run starts each once (Q7)', async () => {

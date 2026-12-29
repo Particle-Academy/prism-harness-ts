@@ -347,9 +347,12 @@ async function directStart(r: Rig, via: 'runner' | 'tool outside a turn', task: 
   return String(await r.tools.a!.handle({ task }));
 }
 
-/** The child's thread and records, as text. */
-async function childText(r: Rig): Promise<string> {
-  return JSON.stringify([await durableOf(r, r.child()), await r.child().thread().messages()]);
+/** What the child's thread holds behind its first `from` rows: 'outcome' for a stored result, the text of a task. */
+async function childRowsFrom(r: Rig, from: number): Promise<string[]> {
+  return (await r.child().thread().messages()).slice(from).map((entry) => entry.message).flatMap((row) => {
+    if (row.type === 'user') return [String(row.content)];
+    return row.type === 'tool_result' && (row.tool_results as JsonObject[]).some((entry) => entry.tool_name === 'echo') ? ['outcome'] : [];
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -437,62 +440,64 @@ describe('item 1: an unconfirmed child record keeps the tree it was confirmed in
 });
 
 // ---------------------------------------------------------------------------
-// Item 2 (Py I3): a decision a person recorded blocks a re-delegation, as an
-// answerable pending approval does, until a resume acts on it.
+// Item 2 (Py I3): a decision a person recorded is never lost by a
+// re-delegation: the start carries it out first, then the child gets its task.
 // ---------------------------------------------------------------------------
 
 describe("item 2: a model cannot void a person's decision by delegating", () => {
   for (const via of ['runner', 'tool'] as const) {
     for (const approved of [true, false]) {
-      it(`through the ${via}: a person ${approved ? 'approves' : 'denies'}, the parent re-delegates before any resume: refused child_waiting, nothing written; a host resume then acts on it once`, async () => {
+      it(`through the ${via}: a person ${approved ? 'approves' : 'denies'}, the parent re-delegates before any resume: ${approved ? 'the approved call runs once' : 'the call does not run'}, and the child reads the outcome before its new task; one more start runs nothing again`, async () => {
         const r = new Rig();
         await r.session().usingMode('lead');
         const approval = await parkedChild(r);
         await recordApproval(r.child(), approval, approved);
-        const before = await childText(r);
+        const before = (await r.child().thread().messages()).length;
         const requests = r.childRequests();
 
-        const framed = await start(r, via, 'Start over');
+        const framed = await start(r, via, 'Start over', ['Child done.']);
 
-        expect(framed).toMatch(/waiting on a person/);
-        expect(r.childRequests()).toBe(requests);
-        expect(r.ran.echo).toBeUndefined();
-        expect(await childText(r)).toBe(before);
+        expect(framed).toMatch(/Child done\./);
+        expect(r.childRequests()).toBe(requests + 1);
+        expect(r.ran.echo).toBe(approved ? 1 : undefined);
+        const told = await childRowsFrom(r, before);
+        expect(told[0]).toBe('outcome');
+        expect(told.at(-1)).toBe('Start over');
+        expect(told.filter((row) => row === 'Start over')).toHaveLength(1);
 
         r.queue.length = 0;
-        r.text('Child done.');
-        await r.runtime.send(r.child(), '');
-        expect(r.ran.echo).toBe(approved ? 1 : undefined);
-        r.text('Again.');
-        await r.runtime.send(r.child(), '').catch(() => null);
+        expect(await start(r, via, 'One more', ['Child done again.'])).toMatch(/Child done again\./);
         expect(r.ran.echo).toBe(approved ? 1 : undefined);
       });
     }
   }
 
-  it("(b)'s locked re-check: a person deciding between the gate read and (b) refuses the start; a host resume then runs the approved call once", async () => {
+  it("(b)'s locked re-check: a person deciding between the gate read and (b): the start runs the approved call once, before its task; one more start runs nothing again", async () => {
     const r = new Rig();
     await r.session().usingMode('lead');
     await finishedChild(r);
     const childKey = `${r.child().key()}:durable`;
-    let after = '';
+    let after = 0;
     r.durable.onLock = async (key) => {
       if (key !== childKey) return;
       r.durable.onLock = null;
       const parked = await r.runtime.send(r.child(), 'Host question');
       await recordApproval(r.child(), parked.pendingApprovals[0]!.id, true);
-      after = await childText(r);
+      after = (await r.child().thread().messages()).length;
+      expect(r.ran.echo).toBeUndefined();
+      r.text('Child done.');
     };
 
     const result = await r.run(ROOT(), 'Start over');
 
-    expect(after).not.toBe('');
-    expect(result.outcome).toBe('denied');
-    expect(result.text).toMatch(/waiting on a person/);
-    expect(await childText(r)).toBe(after);
-    expect(r.ran.echo).toBeUndefined();
-    r.text('Child done.');
-    await r.runtime.send(r.child(), '');
+    expect(after).toBeGreaterThan(0);
+    expect(result.outcome).toBe('completed');
+    expect(r.ran.echo).toBe(1);
+    const told = await childRowsFrom(r, after);
+    expect(told[0]).toBe('outcome');
+    expect(told.at(-1)).toBe('Start over');
+    r.text('Child done again.');
+    expect((await r.run(ROOT(), 'One more')).outcome).toBe('completed');
     expect(r.ran.echo).toBe(1);
   });
 
