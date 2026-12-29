@@ -1488,6 +1488,7 @@ export type StoredRow = { position: number; message: JsonObject; runId: string |
  *   Thread.record does, whatever run id it was given.
  *
  * Rows of any other kind (a system row, a tool result row) never supersede.
+ * A result that names another step makes its run no owner of this one.
  * No call of a superseded step starts, also when the step is superseded while
  * an earlier call of it runs. A call that has started is not stopped.
  *
@@ -1505,7 +1506,9 @@ export function supersededAt(rows: readonly StoredRow[], index: number): number 
     const { message } = row;
     const run = inside(row);
     if (isToolCallStep(message)) return at;
-    if (message.type === 'tool_result' && run !== null && list(message.tool_results).length > 0) owners.add(run);
+    // A row that names another step holds the results of that one: its run does not own this step.
+    const names = answeredStep(message);
+    if (message.type === 'tool_result' && run !== null && list(message.tool_results).length > 0 && (names === undefined || names === rows[index]!.position)) owners.add(run);
     if ((message.type === 'user' || message.type === 'assistant') && (run === null || !owners.has(run))) return at;
   }
   return -1;
