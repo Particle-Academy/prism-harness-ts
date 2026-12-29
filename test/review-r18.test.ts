@@ -321,8 +321,8 @@ describe('G-418 fourth edition: a host repeat is a copy only when its row shows 
     ['the question, a copy, the question again: the approval is taken', 'recorded', [waits, question, waits, question]],
     // The text reply replaced the step that asked.
     ['the question, a text reply, the question again: the approval is refused', 'approval_not_pending', [waits, question, reply, question]],
-    // The approval belongs to the first row that asked under its id, and that one holds no call.
-    ['a text reply, the question, the call, the question again: the approval is refused', 'approval_not_pending', [reply, question, waits, question]],
+    // One of the two places holds a call, so the approval is taken. The id was asked under earlier, so it starts nothing here.
+    ['a text reply, the question, the call, the question again: the approval is taken', 'recorded', [reply, question, waits, question]],
   ])('a question in a row of its own stored twice for a call that waits: %s, and the call does not run', async (_what, answer, rows) => {
     const r = rig({ tools: ['echo'], gated: ['echo'] });
     await r.session.thread().record([{ type: 'user', content: 'go' }, ...rows]);
