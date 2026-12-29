@@ -72,6 +72,7 @@ import {
   applicationResult,
   applicationResults,
   approvalSuperseded,
+  approvalToolScope as approvedScope,
   askedEarlier,
   ofTheApplication,
   shownAResult,
@@ -333,6 +334,11 @@ function responseToolCalls(value: unknown): LlmToolCall[] {
     }
   }
   return [];
+}
+
+/** The tools of the calls a person approved in the step that waits last, whatever list the step names. */
+function approvedToolNames(messages: readonly ThreadMessage[]): string[] {
+  return approvedScope(withOwnYeses(messages).map(({ message: { harness_tool_names: _list, ...message } }): JsonObject => message))?.names ?? [];
 }
 
 /** The system clock in whole Unix seconds (the run lease's default clock). */
@@ -1860,14 +1866,15 @@ export class AgentRuntime {
           ? new HarnessError(PLAN_BUDGET_EXHAUSTED, 'This plan step may not proceed (plan_budget_exhausted): the shared plan budget has nothing left for it.')
           : HarnessError.runNotPermitted('This run may not start: its step budget has nothing left (its own ceiling, its run tree or a cost budget is spent).');
       }
-      // A new message supersedes the paused step (below): its approved scope
-      // does not narrow the new turn's tools. What is carried out beside the
-      // message is held to that scope, as a resume is.
-      const scoped = scope !== null && !(started === null && prompt !== '');
+      // A new message supersedes the paused step (below), and its turn keeps
+      // the tools that step was offered: of a step without the harness's list,
+      // the tools of its approved calls. What is carried out beside the message
+      // is held to the scope of a resume.
+      const beside = started === null && prompt !== '';
       // The reader this run's own pipeline put in the offer (G-391.4): a
       // session with no agent gets it from its mode's skills, not its tools.
       const ownReader = session.agent === null && this.#reader(session, mode, []) !== null;
-      const inScope = (tools: readonly HarnessTool[]): HarnessTool[] => (scope === null ? [...tools] : tools.filter(tool => scope.names.includes(tool.name)
+      const inScope = (tools: readonly HarnessTool[], names = scope?.names): HarnessTool[] => (names === undefined ? [...tools] : tools.filter(tool => names.includes(tool.name)
         && (mode.tools.includes('*') || mode.tools.includes(tool.name) || planApprovalGate(tool) !== null
           || (ownReader && tool.name === 'skill_read'))));
       const gates = scope === null ? null : scope.legacy
@@ -1875,7 +1882,7 @@ export class AgentRuntime {
         : { person: new Set<string>(), ordinary: new Set(scope.requested) };
       const carryOffer = new ToolOffer();
       const carried = carries ? carryOffer.settle(inScope(offered), this.#declared(mode), true) : [];
-      if (scoped) {
+      if (scope !== null) {
         // A2 (round 18): every tool the resumed step's requests name (approved,
         // denied or unanswered) is gated for this whole run, the resolution
         // and the continuation alike: PERSON-gated when the step had no
@@ -1885,13 +1892,13 @@ export class AgentRuntime {
         // parked (in a step whose offer may leave the tool ungated) is
         // resolved and continued under a gate.
         if (started === null && prompt === '' && gates !== null) this.#resumeGates.set(runId, gates);
-        if (scope.legacy) console.warn('Pending approval has no valid stored tool scope; offering the requested tools only.');
-        offered = inScope(offered);
+        if (scope.legacy) console.warn(`Pending approval has no valid stored tool scope; offering ${beside ? 'approved requests' : 'the requested tools'} only.`);
+        offered = inScope(offered, beside && scope.legacy ? approvedToolNames(await thread.messages()).filter((name) => scope.names.includes(name)) : scope.names);
       }
       // G-391.4: the tools the mode's skills declare are held back from the
       // resolved offer until a skill_read of the skill succeeds in this run.
       const toolOffer = new ToolOffer();
-      offered = toolOffer.settle(offered, this.#declared(mode), scoped);
+      offered = toolOffer.settle(offered, this.#declared(mode), scope !== null && !beside);
       const called: string[] = [];
 
       // The tools this turn calls run inside it: a subagent tool reads the
