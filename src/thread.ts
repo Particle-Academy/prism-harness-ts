@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomBytes } from 'node:crypto';
 import type { JsonObject, JsonValue } from './json.js';
 import { isJsonObject } from './json.js';
-import { ANSWERS_STEP_KEY, CALL_BINDING_KEY, ENDED_BY_START_KEY, NOT_RUN_KEY, REPLACED_STEP_KEY, STARTED_KEY, SUPERSEDED_KEY, markedOwners, onlyACopy, storedAsRun, UNSUPPLIED_AT_PARK_KEY, PARK_MARK_KEY, offerDigest, unsuppliedNames, pausedStepIndex, positionAt, supersededRow, supersedes, withBoundRequests, withPositions, withoutCopiedCalls } from './thread-rows.js';
+import { ANSWERS_STEP_KEY, CALL_BINDING_KEY, ENDED_BY_START_KEY, NOT_RUN_KEY, REPLACED_STEP_KEY, STARTED_KEY, SUPERSEDED_KEY, isToolStep, markedOwners, onlyACopy, stepCalls, storedAsRun, UNSUPPLIED_AT_PARK_KEY, PARK_MARK_KEY, offerDigest, unsuppliedNames, pausedStepIndex, positionAt, supersededRow, supersedes, withBoundRequests, withPositions, withoutCopiedCalls } from './thread-rows.js';
 import { UNREADABLE_ENTRY, answersWhenReplaced, storedRows } from './stored-outcomes.js';
 import { HarnessError } from './errors.js';
 
@@ -686,11 +686,23 @@ function planned(rows: readonly JsonObject[], runIds: readonly (string | null)[]
   const at = supersedingAt(rows, runIds, messages, inRun, forced);
   if (at === -1) return plain;
   const before = messages.slice(0, at).filter((message) => message.type === 'tool_result').map((message) => (inRun === null ? message : { ...message, harness: true }));
+  // The selector also gives an answer without a tool call: nothing of it is open.
   const step = pausedStepIndex(rows);
-  const denial = step === null ? null : supersededRow(rows, before, answersWhenReplaced(stored(), positionAt(rows, step)));
+  if (step === null || !isToolStep(rows[step])) return plain;
+  const denial = supersededRow(rows, before, whenReplaced(stored(), positionAt(rows, step), stepCalls(rows[step])));
   if (denial === null) return plain;
 
   return [...plain.slice(0, at), { message: denial as unknown as JsonObject, own: true }, ...plain.slice(at)];
+}
+
+/**
+ * What is stored for each open call of the paused step (`answersWhenReplaced`).
+ * Where the stored rows have no such step at its position, whether a call of it
+ * ran is not known: nothing is stored for any.
+ */
+function whenReplaced(messages: readonly ThreadMessage[], position: number, calls: readonly JsonObject[]): ReadonlyMap<number, string | null> {
+  const step = messages.find((entry) => entry.position === position)?.message;
+  return stepCalls(step).length === calls.length ? answersWhenReplaced(messages, position) : new Map(calls.map((_call, at) => [at, null]));
 }
 
 /** The stored entries that hold a row: not one that is no object, nor what a log keeps of one. */
