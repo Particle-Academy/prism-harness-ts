@@ -139,7 +139,12 @@ the default mode. It also drops the model, the provider and the run record. The 
 the capabilities and the task lists stay. In the
 durable store it leaves one entry that says the mode was forgotten. The entry holds the
 session's key as the store writes it, and nothing of the conversation. Without a named
-agent, that key contains the participant's id and the scope in readable form.
+agent, that key contains the participant's id and the scope in readable form. While a run works,
+`forget()` keeps that run's record without its mode, provider and model, so that `cancel()` still
+reaches it. The ephemeral store has to keep a run's state as long as the run can last
+(`ttlSeconds`, and no early eviction): `cancel()` cannot find a working run whose state is
+gone. One that waits for a person it finds in the conversation; the events of that cancel carry no
+parent, root or turn id.
 
 `usingMode()` throws when a store cannot write the change. The new mode can already be in
 use then: set the mode you want again before the next run.
@@ -1156,7 +1161,13 @@ const outcome = await session.cancel(runId); // 'ok' | 'not-running' | 'no-turn'
   `run_cancelled`. A run whose approvals a person already decided, but that no
   resume has acted on yet (`decide()` records a decision and runs nothing), is
   still parked, and is cancelled the same way: the approved call never runs,
-  and its approval reads `cancelled`, because it never ran.
+  and its approval reads `cancelled`, because it never ran. That holds for a
+  later turn with a new message too, and for the approved calls a cancelled run
+  had not started yet when it was carrying out several: the model reads
+  `Not run: the run was cancelled.` for each. What is asked after the cancel is
+  not affected. A cancel on the ledger of a `RunContext` stops that run only.
+  Where a later run ended without carrying the answers out, `cancel()` takes
+  the id of the run that asked or of that later run.
 - **The whole tree stops.** Cancelling a run stops the run tree it belongs to:
   its subagents' child runs. A subagent child parked on an approval, in its own
   session, is cancelled with the tree: its approvals read `cancelled` and cannot

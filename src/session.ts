@@ -10,8 +10,8 @@ import { StoreTaskSource } from './store-task-source.js';
 import type { StoreTaskSourceOptions } from './store-task-source.js';
 import { HarnessError } from './errors.js';
 import { Thread, forgetThreadSnapshot, takeParkedIn } from './thread.js';
-import { endedByStart, pausedApprovalIds, pendingApprovalIds, revocableApprovalIds, standingDecisions, stepRequests, storedBinding, supersededApprovals, unresolvedApprovalIds } from './thread-rows.js';
-import { lateNo } from './stored-outcomes.js';
+import { endedByStart, isStartedRow, pausedApprovalIds, pausedStepIndex, pendingApprovalIds, revocableApprovalIds, standingDecisions, stepRequests, storedBinding, supersededApprovals, unresolvedApprovalIds } from './thread-rows.js';
+import { CANCELLED_RESULT, endedUnstarted, lateNo, storedRows } from './stored-outcomes.js';
 import type { ThreadMessage } from './thread.js';
 import type { HarnessEvent } from './events.js';
 import { RunTrees } from './run-trees.js';
@@ -42,6 +42,9 @@ export interface ChildRefs {
 
 /** How many recent runs' trees a session keeps durably (G-381), as the reference does. */
 const RUN_HISTORY = 20;
+
+/** How many approvals ended by a cancel a session remembers beside those of the step that waits. */
+const CANCELLED_APPROVALS = 200;
 
 export interface RunState extends JsonObject {
   id: string;
@@ -144,6 +147,18 @@ function approvalRunId(entries: readonly ThreadMessage[], approvalId: string): s
   const issued = entries.find((entry) => stepRequests(entry.message).some((request) => request.approval_id === approvalId));
 
   return typeof issued?.runId === 'string' && issued.runId !== '' ? issued.runId : null;
+}
+
+/** The same, or null where the application stored the step. */
+function harnessAsker(entries: readonly ThreadMessage[], approvalId: string): string | null {
+  const issued = entries.find((entry) => stepRequests(entry.message).some((request) => request.approval_id === approvalId));
+
+  return issued?.harness === true && typeof issued.runId === 'string' && issued.runId !== '' ? issued.runId : null;
+}
+
+/** The newest `count` of `flags` by their time, and every one whose key is in `kept`. An object lists ids that are numbers first, so its order says nothing. */
+function newest(flags: ReadonlyMap<string, JsonValue>, count: number, kept: ReadonlySet<string | null>): [string, JsonValue][] {
+  return [...flags].sort(([, one], [, other]) => String(one) < String(other) ? -1 : String(one) > String(other) ? 1 : 0).filter(([key], at) => at >= flags.size - count || kept.has(key));
 }
 
 export interface SessionOptions {
@@ -350,6 +365,10 @@ export class Session {
   /**
    * Drop the ephemeral half and the mode. THE CONVERSATION IS UNTOUCHED. The entry of the mode stays, as a mark that it was
    * forgotten: another process can still hold the mode, and without the mark it could not tell this from a lost entry.
+   *
+   * The record of a run that still works stays without its mode, provider and
+   * model until the run ends: `cancel()` finds the run by it. The next
+   * `forget()` after that drops it.
    */
   async forget(): Promise<this> {
     this.#assertWritable();
@@ -359,10 +378,32 @@ export class Session {
     const name = this.#ephemeralKey();
     await this.#durable.withLock(this.#modeKey(), async () => {
       await this.#durable.put(this.#modeKey(), { mode: null, forgotten: true });
-      await this.#ephemeral.withLock(name, async () => { await this.#ephemeral.forget(name); }, 10, 5);
+      await this.#ephemeral.withLock(name, async () => {
+        const kept = await this.#runToKeep((await this.#ephemeral.get(name)) ?? {});
+        if (kept === null) await this.#ephemeral.forget(name);
+        else await this.#ephemeral.put(name, kept, this.#ttlSeconds);
+      }, 10, 5);
     }, 10, 5);
 
     return this;
+  }
+
+  /**
+   * What `forget()` keeps of `state`: the run that has not ended, and the ids
+   * of the runs before it; null for nothing. A run that waits for a person is
+   * found by the thread, so nothing of it is kept.
+   */
+  async #runToKeep(state: JsonObject): Promise<JsonObject | null> {
+    const run = state.run;
+    if (!isJsonObject(run) || run.status !== 'running' || typeof run.parked_at === 'string') return null;
+    const working = (await this.#runIn(state))?.id === run.id || Object.hasOwn(run, 'provisional');
+    if (!working || (!Object.hasOwn(run, 'root_run_id') && RunTrees.memberOf(String(run.id)) === null && await this.#parkedOn(String(run.id)))) return null;
+    const plain = ({ mode: _mode, provider: _provider, model: _model, ...rest }: JsonObject): JsonObject => rest;
+
+    return {
+      run: { ...plain(run), ...(isJsonObject(run.prior) ? { prior: plain(run.prior) } : {}) },
+      ...(Array.isArray(state.run_history) ? { run_history: state.run_history } : {}),
+    };
   }
 
   // -- durable half ----------------------------------------------------------
@@ -1212,12 +1253,17 @@ export class Session {
    * A run parked on a person (undecided approvals, or decisions no resume
    * has acted on yet) is cancelled at once: every approval it is waiting on
    * reads as settled-cancelled (`approvalStatus()`), deciding one is
-   * refused, and an empty-prompt turn that would continue it is refused.
+   * refused, and an empty-prompt turn that would continue it is refused. No
+   * later turn starts an approved call of it either.
    *
-   * The id must be this session's run, matched exactly: its current run or
-   * one of its last 20. Any other id is `refused`, whatever session it
-   * belongs to. Nothing a thread row or a tool result says can set the flag:
-   * only this method writes it.
+   * So is a run that ended while the thread still waits: the one that asked,
+   * and the session's last run, which may have ended before it carried the
+   * answers out.
+   *
+   * The id must be this session's run, matched exactly: its current run, one
+   * of its last 20, or, where the session's state is gone, the run the
+   * harness's own row names as the one the thread waits for. Any other id is
+   * `refused`, whatever session it belongs to. Only this method sets the flag.
    *
    * WHO MAY CANCEL IS THE APPLICATION'S DECISION, as for approvals: the
    * session is scoped to a participant, but whether this user may stop THIS
@@ -1236,9 +1282,21 @@ export class Session {
       const stored = isJsonObject(state.run) && typeof state.run.id === 'string' ? state.run as RunState : null;
       // A runner start still running before its task row (G-387): its own
       // run is the one executing, so it is the one a cancel of its id stops.
-      const run = stored !== null && stored.id === runId && Object.hasOwn(stored, 'provisional') && stored.status === 'running'
+      let run: RunState | null = stored !== null && stored.id === runId && Object.hasOwn(stored, 'provisional') && stored.status === 'running'
         ? stored : await this.#currentRun();
-      if (run === null) return 'no-turn';
+      const named = (id: string): RunState => ({ id } as RunState);
+      if (run === null) {
+        // The state is gone, and the thread still names the run that waits
+        // for a person: a yes to it is not carried out either.
+        const waiting = await this.#waitingRuns();
+        if (waiting.length === 0) return 'no-turn';
+        run = named(waiting.includes(runId) ? runId : waiting[0]!);
+      }
+      const last = run.id === runId;
+      // An earlier run asked what the thread still waits on, and the run after
+      // it ended without carrying the answers out.
+      const executing = run.status === 'running' && typeof run.parked_at !== 'string';
+      if (!last && !executing && await this.#stepWaitsFor(runId, false)) run = named(runId);
       if (run.id !== runId) {
         const history = Array.isArray(state.run_history) ? state.run_history : [];
 
@@ -1266,14 +1324,16 @@ export class Session {
         // Twice is harmless: the flag is already set, and the run stops
         // once. Only the first cancel announces it.
         if (!requested) {
-          await this.#recordCancel(runId);
+          // A runner start that has not recorded its task answers no step
+          // yet: what its session waits on stays as it is.
+          await this.#recordCancel(runId, !Object.hasOwn(run, 'provisional') || await this.#taskRecorded(runId));
           await this.#cancelTreeOf(runId);
           events.push({ type: 'run.cancel_requested', ...tags, state: 'running', at: new Date().toISOString() });
         }
 
         return 'ok';
       }
-      if (requested || run.status === 'cancelled' || !(legacyParked || await this.#parkedOn(runId))) return 'not-running';
+      if (requested || !(legacyParked || await this.#stepWaitsFor(runId, last))) return 'not-running';
       // Parked on a person: no process is running it, so it is settled here.
       // Its approvals now read as cancelled and cannot be decided.
       await this.#recordCancel(runId);
@@ -1297,7 +1357,8 @@ export class Session {
         }, runId);
       }
       events.push({ type: 'run.cancel_requested', ...tags, state: 'parked', at });
-      events.push({ type: 'run.cancelled', ...tags, at });
+      // A run that ended cancelled on its own ledger has announced that.
+      if (run.status !== 'cancelled') events.push({ type: 'run.cancelled', ...tags, at });
 
       return 'ok';
     });
@@ -1438,9 +1499,9 @@ export class Session {
 
   /**
    * Where an approval stands (G-285): `pending`, `approved`, `denied`,
-   * `cancelled` (its run was cancelled before anyone decided, or it was
-   * approved and never started when its run was cancelled: it never ran and
-   * never will), `superseded` (a later turn or a runner start ended it), or
+   * `cancelled` (its run, or a run that carried the answers out, was
+   * cancelled before the call started: it never ran and never will),
+   * `superseded` (a later turn or a runner start ended it), or
    * `unknown` (this thread never issued it). An approval in a cancelled run
    * never reads `pending`. A read: allowed in a read-only resolution view.
    */
@@ -1454,17 +1515,19 @@ export class Session {
     if (decided !== undefined) {
       if (supersededApprovals(rows).has(approvalId) || endedByStart(rows).has(approvalId)) return 'superseded';
       // Approved, never started, in a run a person then cancelled: it never
-      // ran and now never will, so it is not `approved`.
-      if (decided.approved && revocableApprovalIds(rows).includes(approvalId) && await this.cancelRequestedFor(runId)) return 'cancelled';
+      // ran and now never will, so it is not `approved`. Also once the call
+      // has the outcome that says so.
+      if (decided.approved && (await this.#endedByCancel(approvalId)
+        || (revocableApprovalIds(rows).includes(approvalId) && await this.approvalCancelled(approvalId)))) return 'cancelled';
 
       if (decided.approved) return 'approved';
       // A no stored after the call had run, or may have, stopped nothing: the
       // call never reads as denied.
-      const late = lateNo(await this.#threadOf().read(), approvalId);
+      const late = lateNo(storedRows(await this.#threadOf().messages()), approvalId);
 
       return late === null ? 'denied' : late.approved ? 'approved' : 'superseded';
     }
-    if (await this.cancelRequestedFor(runId)) return 'cancelled';
+    if (await this.approvalCancelled(approvalId) || await this.#endedByCancel(approvalId)) return 'cancelled';
 
     return pendingApprovalIds(rows).includes(approvalId) ? 'pending' : 'superseded';
   }
@@ -1488,14 +1551,34 @@ export class Session {
   }
 
   /**
-   * Whether an approval id belongs to a run a person cancelled (G-285).
+   * Whether a person's Stop ended what this approval was asked for: the run
+   * that asked was cancelled, or the approval was open when a run of this
+   * session was, or a run that began to carry the answers to its step out
+   * was. The call then never starts, whatever turn comes next. A cancel on
+   * the ledger of a run context is not one. Read from the stores every time.
    *
-   * @internal Read by the decision writer.
+   * @internal Asked before an approved call starts, when a turn begins, and by the decision writer.
    */
   async approvalCancelled(approvalId: string): Promise<boolean> {
-    const runId = approvalRunId(await this.#threadOf().messages(), approvalId);
+    const entries = await this.#threadOf().messages();
+    const asker = approvalRunId(entries, approvalId);
+    if (asker !== null && await this.cancelRequestedFor(asker)) return true;
+    const approvals = (await this.#durable.get(this.#cancelKey()))?.approvals;
+    if (isJsonObject(approvals) && Object.hasOwn(approvals, approvalId)) return true;
+    const rows = await this.#threadOf().readerRows();
+    if (!unresolvedApprovalIds(rows).includes(approvalId)) return false;
+    // The runs that stored the start of another call of the step. A row that
+    // only holds an answer names the run that was current then, not one that acted on it.
+    const began = new Set(entries.slice((pausedStepIndex(rows) ?? entries.length) + 1)
+      .flatMap((entry) => (entry.harness === true && typeof entry.runId === 'string' && entry.runId !== '' && isStartedRow(entry.message) ? [entry.runId] : [])));
+    for (const runId of began) if (await this.cancelRequestedFor(runId)) return true;
 
-    return runId !== null && await this.cancelRequestedFor(runId);
+    return false;
+  }
+
+  /** Whether the call of this approval was ended because a person cancelled the run, and never started. */
+  async #endedByCancel(approvalId: string): Promise<boolean> {
+    return endedUnstarted(storedRows(await this.#threadOf().messages()), approvalId, CANCELLED_RESULT);
   }
 
   /**
@@ -1507,10 +1590,8 @@ export class Session {
    */
   async resumesCancelledRun(prompt: string): Promise<boolean> {
     if (prompt !== '') return false;
-    const entries = await this.#threadOf().messages();
     for (const approvalId of pausedApprovalIds(await this.#threadOf().readerRows())) {
-      const runId = approvalRunId(entries, approvalId);
-      if (runId !== null && await this.cancelRequestedFor(runId)) return true;
+      if (await this.approvalCancelled(approvalId)) return true;
     }
     // ONE rule for every cancelled run (ruling R1', 2026-12-16): an empty
     // prompt continues the current run, and a run a person cancelled, parked
@@ -1593,6 +1674,32 @@ export class Session {
   }
 
   /**
+   * Whether the thread still waits on a question run `runId` asked, or on an
+   * answer nothing carried out yet, and no cancel ended it. `last`: the
+   * session's last run, stopped for the whole step, whoever asked. A question
+   * the application stored counts for it only once it is answered.
+   */
+  async #stepWaitsFor(runId: string, last: boolean): Promise<boolean> {
+    const entries = await this.#threadOf().messages();
+    const rows = await this.#threadOf().readerRows();
+    const pending = new Set(pendingApprovalIds(rows));
+    for (const approvalId of unresolvedApprovalIds(rows)) {
+      const counts = approvalRunId(entries, approvalId) === runId || (last && (!pending.has(approvalId) || harnessAsker(entries, approvalId) !== null));
+      if (counts && !(await this.approvalCancelled(approvalId))) return true;
+    }
+
+    return false;
+  }
+
+  /** The runs that asked what the thread still waits on, as the harness's own rows name them. */
+  async #waitingRuns(): Promise<string[]> {
+    const entries = await this.#threadOf().messages();
+    const runs = unresolvedApprovalIds(await this.#threadOf().readerRows()).map((approvalId) => harnessAsker(entries, approvalId));
+
+    return [...new Set(runs.filter((runId): runId is string => runId !== null))];
+  }
+
+  /**
    * Mark the run tree a cancelled run belongs to, so the other runs of it,
    * parked in other sessions or running in other processes, stop too: the
    * tree it began in (G-381). A run in the host's tree, or in none, marks
@@ -1603,14 +1710,37 @@ export class Session {
     if (tree !== null) await RunTrees.cancelTree(this, tree);
   }
 
-  /** `{"runs": {"<runId>": "<iso8601>"}}`, the newest 20 kept in insertion order: the reference's shape. */
-  async #recordCancel(runId: string): Promise<void> {
+  /**
+   * Flag the run as cancelled and, in the same write, the approvals whose
+   * calls it would have started: a run that carries answers out can have an id
+   * of its own, and the run that asked is then not flagged. A question the
+   * application stored counts only once it is answered: one it stores while
+   * the run goes on is a new question.
+   *
+   * `{"runs": {"<runId>": "<iso8601>"}, "approvals": {"<approvalId>": "<iso8601>"}}`,
+   * the reference's shape. Bounded: the newest flags are the ones a run or an
+   * approval can still ask about. Those of the step that still waits are never
+   * dropped, however many runs are cancelled later.
+   */
+  async #recordCancel(runId: string, answersStep = true): Promise<void> {
     const record = await this.#durable.get(this.#cancelKey());
-    const runs: JsonObject = isJsonObject(record?.runs) ? { ...record.runs } : {};
-    delete runs[runId];
-    runs[runId] = new Date().toISOString();
-    // Bounded: the newest flags are the ones a run or an approval can still ask about.
-    await this.#durable.put(this.#cancelKey(), { runs: Object.fromEntries(Object.entries(runs).slice(-RUN_HISTORY)) });
+    const runs = new Map(Object.entries(isJsonObject(record?.runs) ? record.runs : {}));
+    const approvals = new Map(Object.entries(isJsonObject(record?.approvals) ? record.approvals : {}));
+    const entries = await this.#threadOf().messages();
+    const rows = await this.#threadOf().readerRows();
+    const paused = new Set(pausedApprovalIds(rows));
+    const askers = new Set([...paused].map((approvalId) => approvalRunId(entries, approvalId)));
+    const now = new Date().toISOString();
+    const pending = new Set(pendingApprovalIds(rows));
+    for (const approvalId of answersStep ? unresolvedApprovalIds(rows) : []) {
+      if (!pending.has(approvalId) || harnessAsker(entries, approvalId) !== null) approvals.set(approvalId, now);
+    }
+    runs.delete(runId);
+    runs.set(runId, now);
+    await this.#durable.put(this.#cancelKey(), {
+      runs: Object.fromEntries(newest(runs, RUN_HISTORY, askers)),
+      approvals: Object.fromEntries(newest(approvals, CANCELLED_APPROVALS, paused)),
+    });
   }
 
   /**

@@ -83,6 +83,8 @@ class Rig {
    */
   onCancelRead: (() => Promise<boolean>) | null = null;
   onRequest: ((request: number) => Promise<void>) | null = null;
+  /** Whether a store of this rig holds the lock of a session's thread: a start is stored under it. */
+  threadLocked = false;
   readonly runtime: AgentRuntime;
   readonly harness: PrismHarness;
   readonly modes: ModeRegistry;
@@ -285,6 +287,18 @@ class CancelReadStore extends FileSessionStore {
     }
 
     return super.get(key);
+  }
+
+  override async withLock<T>(key: string, callback: () => T | Promise<T>, ttlSeconds?: number, waitSeconds?: number): Promise<T> {
+    return super.withLock(key, async () => {
+      if (!key.endsWith(':thread')) return callback();
+      this.rig.threadLocked = true;
+      try {
+        return await callback();
+      } finally {
+        this.rig.threadLocked = false;
+      }
+    }, ttlSeconds, waitSeconds);
   }
 }
 
@@ -1308,5 +1322,422 @@ describe('durable cancel under the run lease (G-285 with G-414)', () => {
     const state = await r.web().state();
     expect(typeof (state.run as JsonObject).parked_at).toBe('string');
     expect(state.model).toBe('model-another-worker-chose');
+  });
+});
+
+// A person's Stop ends what they were asked and answered before it: no turn
+// after it starts the call. What is asked after the Stop is a new question.
+describe('a stop after a person answered', () => {
+  const WAYS: Path[] = ['send', 'streamSteps', 'sendStructured'];
+
+  /** One step with the given calls, asked, answered in order, and not acted on. Returns the approval ids. */
+  async function answered(r: Rig, calls: Call[], answers: boolean[] = [true]): Promise<string[]> {
+    r.calls(calls);
+    const asked = (await r.runtime.send(r.worker(), 'go')).pendingApprovals.map(({ id }) => id);
+    expect(asked).toHaveLength(answers.length);
+    for (const [at, id] of asked.entries()) await recordApproval(r.worker(), id, answers[at]!);
+
+    return asked;
+  }
+
+  const refusal = async (attempt: Promise<unknown>): Promise<string | null> => code(await attempt.then(() => null, (error: unknown) => error));
+  const times = (text: string, part: string): number => text.split(part).length - 1;
+
+  it.each(WAYS)('a later turn with a new message does not start the call, and the model reads once why (%s)', async (path) => {
+    const r = await Rig.make({ requiresApproval: ['weather'] });
+    const [asked] = await answered(r, [['search', { query: 'tigers' }], ['weather', { city: 'Detroit' }]]);
+    expect(await cancel(r.web(), await r.runId())).toBe('ok');
+    r.events = [];
+
+    for (const prompt of ['Something else', 'And more']) {
+      r.text('Fine.');
+      expect(await r.turn(path, prompt)).toBeNull();
+      expect(r.ran).toEqual({ search: 1, weather: 0 });
+      expect(await r.outputs()).toEqual({ call_g285_1: 'Found it', call_g285_2: REFUSAL });
+      expect(times(await r.threadText(), REFUSAL)).toBe(1);
+      expect(times(JSON.stringify(r.requests.at(-1)!.messages), REFUSAL)).toBe(1);
+      expect(await approvalStatus(r.web(), asked!)).toBe('cancelled');
+    }
+    expect(r.names()).toEqual(['run.finished', 'run.finished']);
+  });
+
+  it('an answer to the call is refused before a later turn and after it', async () => {
+    const r = await Rig.make({ requiresApproval: ['weather'] });
+    const [asked] = await answered(r, [['weather', { city: 'Detroit' }]]);
+    expect(await cancel(r.web(), await r.runId())).toBe('ok');
+    const refusals = async (): Promise<(string | null)[]> => [
+      await refusal(recordApproval(r.worker(), asked!, true)),
+      await refusal(r.runtime.decide(r.worker(), asked!, true)),
+      await refusal(drain(r.runtime.streamDecision(r.worker(), [{ approvalId: asked!, approved: true }]))),
+    ];
+    const all = ['approval_not_pending', 'approval_not_pending', 'approval_not_pending'];
+    expect(await refusals()).toEqual(all);
+    r.text('Fine.');
+    expect(await r.turn('send', 'Something else')).toBeNull();
+    expect(await refusals()).toEqual(all);
+    expect(r.ran.weather).toBe(0);
+    expect(await approvalStatus(r.web(), asked!)).toBe('cancelled');
+  });
+
+  it('a question nobody answered ends with the run, and the model reads why', async () => {
+    const r = await Rig.make({ requiresApproval: ['weather'] });
+    r.calls([['weather', { city: 'Detroit' }]]);
+    const asked = (await r.runtime.send(r.worker(), 'go')).pendingApprovals[0]!.id;
+    expect(await cancel(r.web(), await r.runId())).toBe('ok');
+    r.text('Fine.');
+    expect(await r.turn('send', 'Something else')).toBeNull();
+    expect(r.ran.weather).toBe(0);
+    expect(await r.outputs()).toEqual({ call_g285_1: REFUSAL });
+    expect(await approvalStatus(r.web(), asked)).toBe('cancelled');
+  });
+
+  // The run that carries the answers out has an id of its own.
+  it.each(WAYS)('a stop during the first of two approved calls: the second never starts (%s)', async (path) => {
+    const r = await Rig.make({ requiresApproval: ['search', 'weather'] });
+    const asked = await answered(r, [['search', { query: 'tigers' }], ['weather', { city: 'Detroit' }]], [true, true]);
+    const asking = await r.runId();
+    let outcome: string | null = null;
+    r.during.search = async () => {
+      const resuming = await r.runId();
+      expect(resuming).not.toBe(asking);
+      outcome = await cancel(r.web(), resuming);
+    };
+    const requests = r.requests.length;
+
+    expect(code(await r.turn(path, ''))).toBe('run_cancelled');
+    expect(outcome).toBe('ok');
+    expect(r.ran).toEqual({ search: 1, weather: 0 });
+    expect(r.requests).toHaveLength(requests);
+    expect(await approvalStatus(r.web(), asked[1]!)).toBe('cancelled');
+    expect(code(await r.turn(path, ''))).toBe('run_cancelled');
+    for (const prompt of ['Something else', 'And more']) {
+      r.text('Fine.');
+      expect(await r.turn(path, prompt)).toBeNull();
+      expect(r.ran).toEqual({ search: 1, weather: 0 });
+      expect((await r.outputs()).call_g285_2).toBe(REFUSAL);
+      expect(await approvalStatus(r.web(), asked[1]!)).toBe('cancelled');
+    }
+  });
+
+  it('the run that asked is cancelled while another run carries the answers out: the second call never starts', async () => {
+    const r = await Rig.make({ requiresApproval: ['search', 'weather'] });
+    const asked = await answered(r, [['search', { query: 'tigers' }], ['weather', { city: 'Detroit' }]], [true, true]);
+    const store = new FileSessionStore(join(r.directory, 'durable'));
+    const asking = await r.runId();
+    // As another process can have left it: the flag of the run that asked, and nothing else.
+    r.during.search = async () => { await store.put(`${r.web().key()}:cancel`, { runs: { [asking]: new Date().toISOString() } }); };
+
+    await r.turn('send', '');
+    expect(r.ran).toEqual({ search: 1, weather: 0 });
+    expect(await approvalStatus(r.web(), asked[1]!)).toBe('cancelled');
+  });
+
+  it('a cancel record that names no approval: the run that started the first call says it', async () => {
+    const r = await Rig.make({ requiresApproval: ['search', 'weather'] });
+    const asked = await answered(r, [['search', { query: 'tigers' }], ['weather', { city: 'Detroit' }]], [true, true]);
+    r.during.search = async () => { await cancel(r.web(), await r.runId()); };
+    expect(code(await r.turn('send', ''))).toBe('run_cancelled');
+    const store = new FileSessionStore(join(r.directory, 'durable'));
+    const key = `${r.web().key()}:cancel`;
+    const record = (await store.get(key))!;
+    expect(Object.keys(record.approvals as JsonObject)).toContain(asked[1]);
+    await store.put(key, { runs: record.runs! });
+
+    expect(await approvalStatus(r.web(), asked[1]!)).toBe('cancelled');
+    r.text('Fine.');
+    await r.turn('send', 'Something else');
+    expect(r.ran).toEqual({ search: 1, weather: 0 });
+    expect(await approvalStatus(r.web(), asked[1]!)).toBe('cancelled');
+  });
+
+  it('a step the application stored: a stop of the run that carries it out ends its second call', async () => {
+    const r = await Rig.make({ requiresApproval: ['search', 'weather'] });
+    await r.worker().thread().record([
+      { type: 'user', content: 'go' },
+      {
+        type: 'assistant', content: '',
+        tool_calls: [{ id: 'own_1', name: 'search', arguments: { query: 'tigers' } }, { id: 'own_2', name: 'weather', arguments: { city: 'Detroit' } }],
+        tool_approval_requests: [{ approval_id: 'own_apr_1', tool_call_id: 'own_1' }, { approval_id: 'own_apr_2', tool_call_id: 'own_2' }],
+      },
+    ]);
+    await recordDecisions(r.worker(), [{ approvalId: 'own_apr_1', approved: true }, { approvalId: 'own_apr_2', approved: true }]);
+    let outcome: string | null = null;
+    r.during.search = async () => { outcome = await cancel(r.web(), await r.runId()); };
+    expect(code(await r.turn('send', ''))).toBe('run_cancelled');
+    expect(outcome).toBe('ok');
+    r.text('Fine.');
+    await r.turn('send', 'Something else');
+    expect(r.ran).toEqual({ search: 1, weather: 0 });
+  });
+
+  // The turn has read the conversation and checked the run; the stop lands
+  // while the start is being stored.
+  it('a stop that lands while the start is being stored: no start is stored, and the call never runs', async () => {
+    const r = await Rig.make({ requiresApproval: ['weather'] });
+    const [asked] = await answered(r, [['weather', { city: 'Detroit' }]]);
+    let outcome: string | null = null;
+    r.onCancelRead = async () => {
+      if (!r.threadLocked) return false;
+      const run = (await r.web().state()).run as JsonObject | undefined;
+      outcome = await cancel(r.web(), run?.id as string);
+
+      return true;
+    };
+
+    expect(code(await r.turn('send', ''))).toBe('run_cancelled');
+    expect(outcome).toBe('ok');
+    expect(r.ran.weather).toBe(0);
+    expect(await r.threadText()).not.toContain('"harness_started"');
+    expect(await approvalStatus(r.web(), asked!)).toBe('cancelled');
+    r.text('Fine.');
+    await r.turn('send', 'Something else');
+    expect(r.ran.weather).toBe(0);
+  });
+
+  it.each([['a tree of the harness', false], ['a tree of the application', true]])('a subagent that was stopped starts no approved call, whoever starts it next: %s', async (_what, host) => {
+    const r = await Rig.make({ modes: delegating({ tools: ['run_op'] }, { tools: ['weather'], requires_approval: ['weather'] }) });
+    const context = (id: string): RunContext | undefined => (host ? RunContext.root(id, new RunBudget(20)) : undefined);
+    r.calls([['run_op', { task: 'Run the billing Op' }]]);
+    r.calls([['weather', { city: 'Detroit' }]]);
+    r.text('Root done.');
+    await r.runtime.send(r.worker(), 'go', undefined, context('host_root'));
+    const child = r.worker('Ada', 'chat::sub::run_op');
+    const [asked] = await r.pending(child);
+    expect(asked).toBeTypeOf('string');
+    await recordApproval(child, asked!, true);
+    expect(await cancel(r.web('Ada', true, 'chat::sub::run_op'), await r.runId('Ada', 'chat::sub::run_op'))).toBe('ok');
+
+    for (const later of [undefined, RunContext.root('host_later', new RunBudget(20))]) {
+      r.queue.length = 0;
+      r.text('Fine.');
+      await r.runtime.send(child, 'Carry on', undefined, later).catch(() => undefined);
+    }
+    r.queue.length = 0;
+    r.calls([['run_op', { task: 'Again' }]]);
+    r.text('Child done.');
+    r.text('Root done.');
+    await r.runtime.send(r.worker(), 'again').catch(() => undefined);
+    expect(r.ran.weather).toBe(0);
+    expect(await approvalStatus(child, asked!)).toBe('cancelled');
+  });
+
+  it.each(['the run', 'the approval'])('the stop of a step that still waits stays, however many runs are cancelled later: %s', async (flag) => {
+    const r = await Rig.make({ requiresApproval: ['weather'] });
+    const [asked] = await answered(r, [['weather', { city: 'Detroit' }]]);
+    const runId = await r.runId();
+    expect(await cancel(r.web(), runId)).toBe('ok');
+    const store = new FileSessionStore(join(r.directory, 'durable'));
+    const key = `${r.web().key()}:cancel`;
+    const record = (await store.get(key))!;
+    expect(Object.keys(record.runs as JsonObject)).toEqual([runId]);
+    expect(Object.keys(record.approvals as JsonObject)).toEqual([asked]);
+    // As recorded long ago, with 250 later ones, ids that are numbers among them.
+    const at = (n: number): string => new Date(Date.UTC(2020, 0, 1) + n * 1000).toISOString();
+    const others = (name: string): JsonObject => Object.fromEntries(Array.from({ length: 250 }, (_, n) => [n % 2 === 0 ? `${name}_${n}` : String(n), at(n + 1)]));
+    await store.put(key, flag === 'the run'
+      ? { runs: { [runId]: at(0), ...others('run') } }
+      : { runs: {}, approvals: { [asked!]: at(0), ...others('apr') } });
+    // One more stop writes the record again: of a run that is starting, so it names no approval of the step.
+    const starting = '6f1c1f0e-0000-4000-8000-000000000001';
+    await r.rewriteRun((run) => ({ ...run, id: starting, status: 'running', parked_at: null, provisional: starting, prior: run }));
+    expect(await cancel(r.web(), starting)).toBe('ok');
+
+    const kept = (await store.get(key))!;
+    expect(Object.keys(kept.runs as JsonObject)).toHaveLength(flag === 'the run' ? 21 : 1);
+    if (flag === 'the run') expect(Object.keys(kept.runs as JsonObject)).toEqual(expect.arrayContaining([runId, 'run_248', '249', starting]));
+    else expect(Object.keys(kept.approvals as JsonObject)).toEqual(expect.arrayContaining([asked, 'apr_248', '249']));
+    expect(Object.keys((kept.approvals ?? {}) as JsonObject)).toHaveLength(flag === 'the run' ? 0 : 201);
+    expect(await approvalStatus(r.web(), asked!)).toBe('cancelled');
+    r.text('Fine.');
+    await r.turn('send', 'Something else');
+    expect(r.ran.weather).toBe(0);
+  });
+
+  it('control: a new turn after the stop runs its calls, and an approved one once', async () => {
+    const r = await Rig.make({ requiresApproval: ['weather'] });
+    await answered(r, [['weather', { city: 'Detroit' }]]);
+    await cancel(r.web(), await r.runId());
+    r.calls([['search', { query: 'lions' }], ['weather', { city: 'Rome' }]]);
+    const { pendingApprovals } = await r.runtime.send(r.worker(), 'Something else');
+    expect(pendingApprovals).toHaveLength(1);
+    expect(r.ran).toEqual({ search: 1, weather: 0 });
+    expect(await approvalStatus(r.web(), pendingApprovals[0]!.id)).toBe('pending');
+
+    await recordApproval(r.worker(), pendingApprovals[0]!.id, true);
+    r.text('It is sunny in Rome.');
+    expect(await r.turn('send', '')).toBeNull();
+    expect(r.ran).toEqual({ search: 1, weather: 1 });
+    expect(await approvalStatus(r.web(), pendingApprovals[0]!.id)).toBe('approved');
+    r.text('Fine.');
+    await r.turn('send', 'And more');
+    expect(r.ran).toEqual({ search: 1, weather: 1 });
+  });
+
+  it.each([['the run that asked', true], ['the last run', false]] as const)('the last run ended before it carried all answers out: a stop by the id of %s ends what still waits', async (_which, byAsker) => {
+    for (const [reason, status] of [['cancelled', 'cancelled'], ['the person closed the window', null]] as const) {
+      const r = await Rig.make({ requiresApproval: ['search', 'weather'] });
+      const asked = await answered(r, [['search', { query: 'tigers' }], ['weather', { city: 'Detroit' }]], [true, true]);
+      const asking = await r.runId();
+      const context = RunContext.root('host_run', new RunBudget(20));
+      r.during.search = async () => { context.ledger.cancel(reason); };
+      await r.runtime.send(r.worker(), '', undefined, context).catch(() => undefined);
+      const last = await r.runId();
+      expect(last).not.toBe(asking);
+      expect(r.ran).toEqual({ search: 1, weather: 0 });
+      if (status === null) expect((await r.web().run())?.status).not.toBe('cancelled');
+      else expect((await r.web().run())?.status).toBe(status);
+      // No person stopped it: the answer still stands.
+      expect(await approvalStatus(r.web(), asked[1]!)).toBe('approved');
+      r.events = [];
+      const runId = byAsker ? asking : last;
+
+      expect(await cancel(r.web(), randomUUID())).toBe('refused');
+      expect(await cancel(r.web(), runId)).toBe('ok');
+      expect(await cancel(r.web(), asking)).toBe('not-running');
+      expect(await cancel(r.web(), last)).toBe('not-running');
+      // A run that ended cancelled has announced that already.
+      expect(r.names()).toEqual(status === 'cancelled' && !byAsker ? ['run.cancel_requested'] : ['run.cancel_requested', 'run.cancelled']);
+      expect(field(r.events[0], 'runId')).toBe(runId);
+      expect(await approvalStatus(r.web(), asked[1]!)).toBe('cancelled');
+      expect(code(await r.turn('send', ''))).toBe('run_cancelled');
+
+      delete r.during.search;
+      r.text('Fine.');
+      expect(await r.turn('send', 'Something else')).toBeNull();
+      expect(r.ran).toEqual({ search: 1, weather: 0 });
+      expect((await r.outputs()).call_g285_2).toBe(REFUSAL);
+    }
+  });
+
+  it('a stop of a run that has ended leaves the question of the running one alone', async () => {
+    const r = await Rig.make({ requiresApproval: ['weather'] });
+    r.calls([['weather', { city: 'Detroit' }]]);
+    await r.runtime.send(r.worker(), 'go');
+    const asking = await r.runId();
+    let outcome: string | null = null;
+    r.during.search = async () => { outcome = await cancel(r.web(), asking); };
+    r.calls([['search', { query: 'lions' }], ['weather', { city: 'Rome' }]]);
+    const { pendingApprovals } = await r.runtime.send(r.worker(), 'Something else');
+    expect(outcome).toBe('not-running');
+    expect(pendingApprovals).toHaveLength(1);
+    expect(await cancel(r.web(), asking)).toBe('not-running');
+    expect(await approvalStatus(r.web(), pendingApprovals[0]!.id)).toBe('pending');
+
+    await recordApproval(r.worker(), pendingApprovals[0]!.id, true);
+    r.text('Sunny.');
+    expect(await r.turn('send', '')).toBeNull();
+    expect(r.ran.weather).toBe(1);
+    expect(await cancel(r.web(), await r.runId())).toBe('not-running');
+  });
+});
+
+describe('a stop of a plan step a person answered', () => {
+  /** A plan of two steps a person approved, its first step waiting on the given calls. Returns what it asked. */
+  async function waiting(r: Rig, calls: Call[]): Promise<string[]> {
+    r.calls([['plan_draft', { goal: 'Plan the trip', steps: [1, 2].map((n) => ({ title: `Step ${n}`, instruction: `Do part ${n}.`, owner: 'agent' })) }]]);
+    const pending = (await r.runtime.send(r.worker(), 'Plan the trip')).pendingApprovals[0]!;
+    r.text('Plan approved.');
+    await recordApproval(r.worker(), pending.id, true);
+    await r.runtime.send(r.worker(), '');
+    r.calls(calls);
+    await (await r.worker().plan()).advance();
+
+    return r.pending(r.worker());
+  }
+
+  it('the plan is resumed: the call never starts', async () => {
+    const r = await Rig.make({ plans: true, requiresApproval: ['weather'] });
+    const [asked] = await waiting(r, [['weather', { city: 'Detroit' }]]);
+    await recordApproval(r.worker(), asked!, true);
+    expect(await cancel(r.web(), await r.runId())).toBe('ok');
+    await (await r.worker().plan()).advance();
+    expect(((await (await r.worker().plan()).current())?.toJSON() as Record<string, any>).blockedReason).toBe('run_cancelled');
+
+    await (await r.worker().plan()).resume(RunContext.metadata(null, 'user:ada'));
+    const requests = r.requests.length;
+    r.text('Fine.');
+    await (await r.worker().plan()).advance();
+    expect(r.ran.weather).toBe(0);
+    expect(r.requests).toHaveLength(requests + 1);
+    expect(await approvalStatus(r.web(), asked!)).toBe('cancelled');
+  });
+
+  it.each([['without resume()', false], ['with resume()', true]])('one call refused and one approved, then the stop, and the plan goes on %s: neither starts', async (_how, resumes) => {
+    const r = await Rig.make({ plans: true, requiresApproval: ['weather'] });
+    const asked = await waiting(r, [['weather', { city: 'Detroit' }], ['weather', { city: 'Rome' }]]);
+    expect(asked).toHaveLength(2);
+    await recordApproval(r.worker(), asked[0]!, false);
+    await recordApproval(r.worker(), asked[1]!, true);
+    expect(await cancel(r.web(), await r.runId())).toBe('ok');
+    r.text('Fine.');
+    r.text('Fine.');
+    await (await r.worker().plan()).advance();
+    if (resumes) {
+      await (await r.worker().plan()).resume(RunContext.metadata(null, 'user:ada')).catch(() => undefined);
+      await (await r.worker().plan()).advance();
+    }
+    expect(r.ran.weather).toBe(0);
+    expect(await approvalStatus(r.web(), asked[0]!)).toBe('denied');
+    expect(await approvalStatus(r.web(), asked[1]!)).toBe('cancelled');
+  });
+});
+
+describe('a stop after forget()', () => {
+  it.each<Path>(['send', 'streamSteps', 'sendStructured'])('another process forgets the state while the run works: the run is still stopped (%s)', async (path) => {
+    const r = await Rig.make();
+    await r.web().usingModel('model-of-the-session');
+    let outcome: string | null = null;
+    let foreign: string | null = null;
+    let left: JsonObject = {};
+    r.during.search = async () => {
+      const runId = await r.runId();
+      await r.web().forget();
+      left = await r.web().state();
+      foreign = await cancel(r.web(), randomUUID());
+      outcome = await cancel(r.web(), runId);
+    };
+    r.calls([['search', { query: 'tigers' }], ['weather', { city: 'Detroit' }]]);
+    r.text('Never asked for.');
+
+    expect(code(await r.turn(path))).toBe('run_cancelled');
+    expect({ foreign, outcome }).toEqual({ foreign: 'refused', outcome: 'ok' });
+    expect(r.ran).toEqual({ search: 1, weather: 0 });
+    expect(Object.keys(left).sort()).toEqual(['run', 'run_history']);
+    for (const name of ['mode', 'provider', 'model']) expect(left.run).not.toHaveProperty(name);
+    expect((await r.web().run())?.status).toBe('cancelled');
+    expect((await r.web().state()).model).toBeUndefined();
+    expect(r.names()).toEqual(['run.cancel_requested', 'run.cancelled']);
+
+    // The run has ended: the next forget() drops its record too.
+    await r.web().forget();
+    expect(await r.web().state()).toEqual({});
+  });
+
+  it.each([['answered', true], ['not answered', false]])('a run that waits for a person is found in the conversation: %s', async (_form, answer) => {
+    const r = await Rig.make({ requiresApproval: ['weather'] });
+    r.calls([['weather', { city: 'Detroit' }]]);
+    const asked = (await r.runtime.send(r.worker(), 'go')).pendingApprovals[0]!.id;
+    if (answer) await recordApproval(r.worker(), asked, true);
+    const runId = await r.runId();
+    await r.web().forget();
+    expect(await r.web().state()).toEqual({});
+    r.text('Bob is done.');
+    await r.runtime.send(r.worker('Bob'), 'mine');
+    const foreign = await r.runId('Bob');
+    r.events = [];
+
+    expect(await cancel(r.web(), foreign)).toBe('refused');
+    expect(r.events).toEqual([]);
+    expect(await cancel(r.web(), runId)).toBe('ok');
+    expect(r.names()).toEqual(['run.cancel_requested', 'run.cancelled']);
+    expect(['parentRunId', 'rootRunId', 'turnId'].map((name) => field(r.events[1], name))).toEqual([null, null, null]);
+    expect(await cancel(r.web(), runId)).toBe('not-running');
+    expect(await approvalStatus(r.web(), asked)).toBe('cancelled');
+
+    r.text('Fine.');
+    expect(await r.turn('send', 'Something else')).toBeNull();
+    expect(r.ran.weather).toBe(0);
+    expect(await r.outputs()).toEqual({ call_g285_1: REFUSAL });
+    expect(await approvalStatus(r.web(), asked)).toBe('cancelled');
   });
 });

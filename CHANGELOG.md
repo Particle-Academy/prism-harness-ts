@@ -124,7 +124,17 @@
   has acted on, is settled at once: its approvals read `cancelled`
   (`session.approvalStatus()`), every decision path refuses them with
   `approval_not_pending`, and an empty-prompt turn that would continue it
-  rejects with `run_cancelled`. The approved call never runs.
+  rejects with `run_cancelled`. The approved call never runs, in a later turn
+  with a new message either, and neither do the approved calls a cancelled run
+  had not started yet when it was carrying out several. The model reads
+  `Not run: the run was cancelled.` for each, once. What is asked after the
+  cancel is not affected.
+- Where a later run ended without carrying the answers out, `session.cancel()`
+  takes the id of the run that asked or of that later run. A cancel on the
+  ledger of a `RunContext` stops that run only.
+- `session.forget()` keeps the record of a run that is still working, without
+  its mode, provider and model, so that `cancel()` still reaches it. A run that
+  waits for a person is found in the conversation.
 - A cancel that lands during a run's last step still ends it `cancelled`, under
   a lock of its own, so a cancel that returned `ok` is never followed by a run
   that reads `completed`.
@@ -661,8 +671,6 @@
   message. This package has no content-capture setting, so exception text is
   never written there. A structured run's schema violation still records its
   code alone. The exception is still thrown to the caller.
-
-## 0.12.0
 
 Includes every fix released on the 0.11 line in 0.11.1 and 0.11.2.
 

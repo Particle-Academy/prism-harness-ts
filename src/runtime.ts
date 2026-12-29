@@ -64,6 +64,7 @@ import {
 } from './thread-rows.js';
 import {
   ASKED_MORE_THAN_ONCE,
+  CANCELLED_RESULT,
   DENIED_RESULT,
   INTERRUPTED_RESULT,
   NOT_OPEN_RESULT,
@@ -462,7 +463,7 @@ const REFUSED_CALL: ToolCallOutcome = { ok: false, code: 'tool_call_refused', re
  * CancelGuardedTool::REFUSAL). The harness never reads a result back to
  * decide a cancel: a tool returning these words is just a tool's text.
  */
-export const CANCELLED_TOOL_RESULT = 'Not run: the run was cancelled.';
+export const CANCELLED_TOOL_RESULT = CANCELLED_RESULT;
 
 export interface RuntimeConfig {
   provider?: string | null;
@@ -1772,6 +1773,8 @@ export class AgentRuntime {
         // not this delegation's to act on. Its task row ends them: each
         // pending call is recorded as not run, in the same write as the task.
         const outOfTime = turn.budget.maxSeconds !== null && turn.ledger.elapsedSeconds() >= turn.budget.maxSeconds;
+        // What a person's Stop ended is said first, whatever turn this is.
+        await this.#endCancelledCalls(session, mode, runId);
         const ended = started !== null ? await this.#endApprovals(session, mode, runId, steps) : null;
         // A NEW message supersedes the paused step (DECISION B, G-387 round
         // 13, as the PHP reference does): each of its open calls is denied,
@@ -2868,7 +2871,7 @@ export class AgentRuntime {
             // only a call that would otherwise run is answered here.
             this.#toolDecision('tool_denied', live, runId, input, declared, 'policy');
             answer(toolResultEntry(input, CHILD_RUN_REVOKED_RESULT), REFUSED_CALL);
-          } else if (approved && await run.ledger.cancelRequested()) {
+          } else if (approved && await this.#stoppedByPerson(live, runId, approvalId)) {
             // G-285: an approved call is still a call, and a cancel that landed
             // since the turn began refuses it before it starts. Not run.
             answer(toolResultEntry(input, CANCELLED_TOOL_RESULT), REFUSED_CALL);
@@ -2879,7 +2882,8 @@ export class AgentRuntime {
             const open = this.#stillOpen(await thread.read(), work.stepIndex, at, approvalId);
             // The run was stopped by its host, or its time is over: this call and those after it keep waiting, their
             // approvals stored, for a run that may go on.
-            left.open = open && run.ledger.stopped(run.budget);
+            // So does a cancel on the ledger of the run's context: it stops this run only.
+            left.open = open && (await run.ledger.cancelRequested() || run.ledger.stopped(run.budget));
             if (left.open) break;
             // An approval decided into a run that has since ended FAILED never
             // runs; nor one whose run cannot be accounted for: its
@@ -3035,8 +3039,9 @@ export class AgentRuntime {
    * it read in the thread lock with the write: both readings of the stored
    * rows have the call open and its approval STANDING (a denial recorded by any
    * channel before this row revoked it, round 16), the session's mode has the
-   * tool, and the run was neither cancelled by a person nor stopped. Anything
-   * else writes nothing, and the call does not run.
+   * tool, and the run was not stopped. A person's Stop is asked last: on this
+   * run, on the run that asked, and on one that began to carry the answers
+   * out. Anything else writes nothing, and the call does not run.
    */
   async #start(session: Session, runId: string, run: RunContext, mode: AgentMode, offered: readonly HarnessTool[], work: { position: number; stepIndex: number }, at: number, call: LlmToolCall, approvalId: string): Promise<'started' | 'closed' | 'gone' | 'cancelled' | 'stopped'> {
     const { position, stepIndex } = work;
@@ -3048,12 +3053,48 @@ export class AgentRuntime {
         if (answeredCalls(rows, indexAt(rows, position))[at] !== false || turnDecisions(rows).get(approvalId)?.approved !== true) return [];
         // The mode can have been switched while the policies were asked.
         why = await this.#inModeNow(session, mode, offered, call.name, rows) === null ? 'gone'
-          : await run.ledger.cancelRequested() ? 'cancelled'
-            : run.ledger.stopped(run.budget) ? 'stopped' : 'started';
+          : await run.ledger.cancelRequested() || run.ledger.stopped(run.budget) ? 'stopped' : 'started';
+        // Asked last: a person's Stop that landed since, on this run or on what the approval was asked for.
+        if (why !== 'gone' && await this.#stoppedByPerson(session, runId, approvalId)) why = 'cancelled';
         return why === 'started' ? [startedRow(call, approvalId, position)] : [];
       },
     }));
     return why;
+  }
+
+  /** Whether a person's Stop keeps the call of this approval from starting. A cancel on the ledger of a run context is not one. */
+  async #stoppedByPerson(session: Session, runId: string, approvalId: string): Promise<boolean> {
+    return await session.cancelRequestedFor(runId) || await session.approvalCancelled(approvalId);
+  }
+
+  /**
+   * End the open calls of the paused step that a person's Stop kept from
+   * starting, before the turn reads the conversation: the model reads
+   * CANCELLED_RESULT for them, once. Left to the outcomes that say so: a call
+   * whose start is stored or that may have run, and one a person refused.
+   */
+  async #endCancelledCalls(session: Session, mode: AgentMode, runId: string): Promise<void> {
+    const work = await this.#unresolved(session, mode);
+    if (work === null) return;
+    const ended: { at: number; approvalId: string; entry: ToolResultEntry }[] = [];
+    for (const [offset, call] of work.calls.entries()) {
+      const at = work.indices[offset]!;
+      const approvalId = work.approvalIds[offset];
+      if (approvalId === undefined || work.unclear.has(at) || work.decisions.get(approvalId)?.approved === false || work.refusedAlso.get(at)?.approved === false) continue;
+      if (!(await session.approvalCancelled(approvalId))) continue;
+      const usable = !work.unusable.has(call.id) && copiedArguments(call.arguments) !== null;
+      ended.push({ at, approvalId, entry: toolResultEntry({ id: call.id, name: call.name, arguments: usable ? call.arguments : {}, resultId: call.result_id }, CANCELLED_TOOL_RESULT) });
+    }
+    if (ended.length === 0) return;
+    await recordingInRun(runId, () => session.thread().record([toolResultRow([])], runId, {
+      build: (_rows, stored) => {
+        const messages = stored();
+        if (supersededAt(messages, work.stepIndex) !== -1) return [];
+        const closed = new Set([...resultOwners(messages).get(work.stepIndex) ?? [], ...startedCalls(messages, work.stepIndex)]);
+        const open = ended.filter(({ at, approvalId }) => !closed.has(at) && this.#deniedSince(messages, work.stepIndex, at, approvalId) === undefined);
+        return open.length === 0 ? [] : [answeringStep(toolResultRow(open.map(({ entry }) => entry)), work.position)];
+      },
+    }));
   }
 
   /**

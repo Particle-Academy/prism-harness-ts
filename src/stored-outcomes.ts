@@ -1789,6 +1789,19 @@ function meantBy(messages: readonly StoredRow[], approvalId: string): { step: nu
   });
 }
 
+/** What a call reads that a person's Stop kept from starting. */
+export const CANCELLED_RESULT = 'Not run: the run was cancelled.';
+
+/**
+ * Whether the call asked about under `approvalId` never started and has `text`
+ * as its stored outcome.
+ *
+ * @internal
+ */
+export function endedUnstarted(messages: readonly StoredRow[], approvalId: string, text: string): boolean {
+  return meantBy(messages, approvalId).some(({ step, places }) => places.some((at) => !startedCalls(messages, step).has(at) && storedResult(messages, step, at) === text));
+}
+
 /** The approval ids the started rows of the step at `index` name. */
 function startedUnder(messages: readonly StoredRow[], index: number): Set<string> {
   const position = messages[index]!.position;
