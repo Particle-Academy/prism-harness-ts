@@ -393,9 +393,9 @@ describe('a step the application recorded', () => {
 
   it.each<[string, JsonObject[], string, unknown[]]>([
     ['behind another open one, its tool needs nobody now, after a message', [first, step([call('c1', 'ALICE', 'look')], [['q1', 'c1']])], 'go on', [UNCERTAIN]],
-    ['with two calls, the tool of the first needs nobody now, after a message', [both('look')], 'go on', [UNCERTAIN, NOT_ASKED]],
+    ['with two calls, the tool of the first needs nobody now, after a message', [both('look')], 'go on', [UNCERTAIN, UNCERTAIN]],
     ['with two calls, the tool of the first needs nobody now, after an answer of the model', [both('look')], '', [UNCERTAIN, NOT_ASKED]],
-    ['behind another open one, its tool needs a person, after a message', [first, step([call('c1', 'ALICE')], [['q1', 'c1']])], 'go on', [NOT_ASKED]],
+    ['behind another open one, its tool needs a person, after a message', [first, step([call('c1', 'ALICE')], [['q1', 'c1']])], 'go on', [UNCERTAIN]],
   ])('%s: a late approval is refused and starts nothing', async (_what, rows, prompt, texts) => {
     const { session, agent, ran, read } = app();
     await session.thread().record([{ type: 'user', content: 'go' }, ...rows]);
@@ -429,7 +429,7 @@ describe('a step the application recorded', () => {
     expect({ turn, late }).toEqual({ turn: 'accepted', late: 'approval_not_pending' });
     for (let request = 0; request < 2; request += 1) {
       await agent.send(session, '');
-      expect({ ran, read: read('c2') }).toEqual({ ran: ['ALICE'], read: [NOT_ASKED] });
+      expect({ ran, read: read('c2') }).toEqual({ ran: ['ALICE'], read: [UNCERTAIN] });
     }
   });
 

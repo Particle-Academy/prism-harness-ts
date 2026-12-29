@@ -468,14 +468,13 @@ describe('item 5: the row index is never stale', () => {
 });
 
 // ---------------------------------------------------------------------------
-// DECISION 7 (coordinator, from Py #94): the replay and the outcome readers
-// AGREE. A later result with the SAME key (id + tool + canonical arguments)
-// written after a host row is never what the model is sent: the FIRST one,
-// the one the outcome readers count, is.
+// Two results with the SAME key (id + tool + canonical arguments), the second
+// written after a host row: the model is sent the LATER one, once. The folded
+// view of raw rows, which no request is built from, keeps the first.
 // ---------------------------------------------------------------------------
 
-describe('decision 7: the first result per call is the one replayed', () => {
-  it('raw rows: a same-key result written after a host row is not sent; the first one is', () => {
+describe('two results stored for one call', () => {
+  it('raw rows: the folded view keeps the first of them', () => {
     const rows: JsonObject[] = [
       { type: 'user', content: 'Go' },
       { type: 'assistant', content: '', tool_calls: [{ id: 'f1', name: 'free', arguments: { n: 1 } }], additional_content: {}, tool_approval_requests: [] },
@@ -488,7 +487,7 @@ describe('decision 7: the first result per call is the one replayed', () => {
     expect(unansweredInOwnRun(replayView(rows))).toEqual([]);
   });
 
-  it('the request SENT after such a stored thread carries the first result, the one the readers count', async () => {
+  it('the request sent after such a stored thread carries the later result, once', async () => {
     const r = new Rig();
     await r.runtime.send(r.session(), 'Hello');
     await r.durable.raw(r.threadKey(), [
@@ -501,7 +500,7 @@ describe('decision 7: the first result per call is the one replayed', () => {
     r.queue.push({ text: 'Next.', finishReason: 'stop' });
     await r.runtime.send(r.session(), 'Next.');
     const sent = r.requests.at(-1)!.messages.filter((row) => row.type === 'tool_result').flatMap((row) => (row.tool_results ?? []) as JsonObject[]).filter((entry) => entry.tool_call_id === 'f1').map((entry) => entry.result);
-    expect(sent).toEqual(['first']);
+    expect(sent).toEqual(['later']);
     await everyRequestValid(r);
   });
 });

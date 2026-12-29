@@ -65,7 +65,7 @@ describe('G-402: the replay keeps a result for each call that shares an id', () 
       expect(named(results((await resumed()).sent))).toEqual(each);
     });
 
-    it(`${label}: the next request sends one result per call, and the stored rows hold exactly one result per call`, async () => {
+    it(`${label}: the next request sends one result per call, and the stored rows hold one for each, with the result a call had before once more beside them`, async () => {
       const { session, sent, ran } = await resumed();
       const shown = results(sent);
       expect(named(shown)).toEqual(each);
@@ -73,8 +73,8 @@ describe('G-402: the replay keeps a result for each call that shares an id', () 
       for (const call of calls.filter((candidate) => candidate.name === 'free')) {
         expect(shown.some((entry) => entry.result === `free:${String((call.arguments as JsonObject).n)}`)).toBe(true);
       }
-      // One stored outcome per call, each occurrence, never one per id.
-      expect(named(results((await session.thread().messages()).map((entry) => entry.message)))).toEqual(each);
+      // One stored outcome per call, each occurrence, never one per id. The row that ends a step repeats what its calls had before.
+      expect(named(results((await session.thread().messages()).map((entry) => entry.message)))).toEqual([...each, ...each.filter(([, name]) => name === 'free')].sort());
       // Two calls under one id: none that waits runs, and the other is not run again.
       expect(ran).toEqual([]);
     });

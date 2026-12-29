@@ -278,12 +278,21 @@ describe('a late result where an earlier and a later step have a call with the s
     expect(await reads(r)).toEqual(twice(['BOB'], 'NO', 'paid BOB'));
   });
 
-  it('with the arguments of two earlier calls: neither reads it', async () => {
+  it('with the arguments of an earlier call the application recorded twice: the copy is no call of its own, and the call reads it', async () => {
     const r = app();
     await r.records(user('go'), asks(ALICE, 'a1'), asks(ALICE, 'a3'));
     await laterRuns(r);
     await r.records(late(ALICE));
-    expect(await reads(r)).toEqual(twice(['BOB'], MAY_HAVE_RUN, MAY_HAVE_RUN, 'paid BOB'));
+    expect(await reads(r)).toEqual(twice(['BOB'], APP, 'paid BOB'));
+  });
+
+  it('the application recorded a second call with other arguments: its yes is taken, it runs once, and each call reads its own result', async () => {
+    const r = app();
+    await r.records(user('go'), asks(ALICE, 'a1'), asks({ to: 'CAROL' }, 'a3'));
+    await recordApproval(r.session, 'a3', true);
+    await r.send();
+    await r.records(late(ALICE));
+    expect(await reads(r)).toEqual(twice(['CAROL'], APP, 'paid CAROL'));
   });
 
   it('stored before the later step: the earlier call reads it, also without arguments', async () => {

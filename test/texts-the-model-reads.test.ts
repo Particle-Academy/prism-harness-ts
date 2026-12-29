@@ -100,12 +100,12 @@ describe('a subagent that failed', () => {
     ['before it made a call', [down], FAILED_FIRST, 0],
     ['after a call it made', [work, down], FAILED, 1],
   ] as const) {
-    it(`${name}: the parent's model reads only that, and the app reads the error on its event`, async () => {
+    it(`${name}: the parent's model reads only that, and the app reads the class of the error on its event`, async () => {
       const r = rig([...child]);
       expect((await r.turn()).finishReason).toBe('stop');
       expect([r.read(), r.ran()]).toEqual([text, ran]);
       expect(await r.parentHolds()).not.toContain(OWN_WORDS);
-      expect(r.failures()).toEqual([OWN_WORDS]);
+      expect(r.failures()).toEqual(['The run failed (Error).']);
     });
   }
 
@@ -118,13 +118,13 @@ describe('a subagent that failed', () => {
     expect([r.read(), r.ran()]).toEqual([FAILED, 1]);
   });
 
-  it('while it was set up in the app\'s store: the parent\'s model reads that it made no call, and the app reads the error on one event', async () => {
+  it('while it was set up in the app\'s store: the parent\'s model reads that it made no call, and the app reads the class of the error on one event', async () => {
     const r = rig([]);
     r.store.refuse = true;
     expect((await r.turn()).finishReason).toBe('stop');
     expect(r.read()).toBe(FAILED_FIRST);
     expect(await r.parentHolds()).not.toContain(OWN_WORDS);
-    expect(r.failures()).toEqual([OWN_WORDS]);
+    expect(r.failures()).toEqual(['The run failed (Error).']);
   });
 
   it('control: one that answered: the parent\'s model reads its answer', async () => {

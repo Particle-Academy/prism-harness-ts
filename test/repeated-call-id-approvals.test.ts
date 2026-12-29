@@ -337,6 +337,8 @@ describe('the results of a step whose calls share an id go out in the order of i
 
   const [refused, first, second] = [echo('dup', 1), { ...free('dup'), arguments: { a: 1 } }, { ...free('dup'), arguments: { a: 2 } }] as const;
   const refusal = given(refused, { n: 1 }, REPEATED);
+  /** The refusal as it is stored: that the call did not run, and the question it was refused under. No model reads either. */
+  const notRun = (entry: Entry): unknown => ({ ...entry, not_run: 'repeated_call_id', approval_id: 'apr_old_1' });
   const THREE: [string, LlmToolCall[]][] = [
     ['the refused call first', [refused, first, second]],
     ['the refused call between them', [first, refused, second]],
@@ -356,7 +358,7 @@ describe('the results of a step whose calls share an id go out in the order of i
       await r.agent.send(r.session, prompt);
       goesOut(r, entries);
     }
-    expect(await resolved(r.session)).toEqual([gave1, gave2, refusal]);
+    expect(await resolved(r.session)).toEqual([gave1, gave2, notRun(refusal)]);
     expect([r.ran, r.free()]).toEqual([[], 0]);
   });
 
@@ -387,7 +389,7 @@ describe('the results of a step whose calls share an id go out in the order of i
       await r.agent.send(r.session, prompt);
       goesOut(r, [gave1, refusal, gave2]);
     }
-    expect(await resolved(r.session)).toEqual([gave1, gave2, refusal]);
+    expect(await resolved(r.session)).toEqual([gave1, gave2, notRun(refusal)]);
     expect([r.ran, r.free()]).toEqual([[], 0]);
   });
 
@@ -439,7 +441,7 @@ describe('the results of a step whose calls share an id go out in the order of i
     await r.session.usingMode('strict');
     await r.agent.send(r.session, '');
     goesOut(r, [...gave, refusal, extra]);
-    expect(await resolved(r.session)).toEqual([...gave, extra, refusal]);
+    expect(await resolved(r.session)).toEqual([...gave, notRun(extra), notRun(refusal)]);
     await r.agent.send(r.session, 'next');
     goesOut(r, [...gave, refusal, extra]);
     expect([r.ran, r.free()]).toEqual([[], 0]);

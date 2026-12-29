@@ -1123,7 +1123,12 @@ describe('upgrade: a thread the 0.11.x line wrote', () => {
       const sent = r.requests.at(-1)!.messages as JsonObject[];
       const s2 = sent.findIndex((row) => row.type === 'assistant' && JSON.stringify(row.tool_calls).includes('"n":3'));
       const replaced = sent.flatMap((row, index) => (row.type === 'tool_result' ? (row.tool_results as JsonObject[]).filter((entry) => entry.result === (answered ? REPLACED : 'Tool call was interrupted, it may have run')).map((entry) => [index, (entry.args as JsonObject).n]) : []));
-      expect(replaced.map(([, n]) => n).sort()).toEqual([1, 2]);
+      // The first call has a yes: beside the stored text the model reads of it that it may have run.
+      expect(replaced.map(([, n]) => n).sort()).toEqual(answered ? [2] : [1, 2]);
+      if (answered) {
+        const read = (n: number): unknown[] => sent.filter((row) => row.type === 'tool_result').flatMap((row) => row.tool_results as JsonObject[]).filter((entry) => (entry.args as JsonObject).n === n).map((entry) => entry.result);
+        expect(read(1)).toEqual(['Tool call was interrupted, it may have run']);
+      }
       for (const [index] of replaced) expect(index as number).toBeLessThan(s2);
     });
   }

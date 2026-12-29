@@ -210,7 +210,7 @@ describe('G-397: a parked step a later tool-call step replaced', () => {
     expect(await outcomesOf(r.session, 1)).toEqual([REPLACED]);
   });
 
-  it('the replaced denials never reach the provider in place of the later step\'s results', async () => {
+  it('the text of the replaced call stands at that call, never in place of the later step\'s result', async () => {
     const r = rig([echo('a', 1)]);
     const [only] = (await r.agent.send(r.session, 'go')).pendingApprovals;
     await recordStep(r.session, [[echo('a', 3), 'apr_a']]);
@@ -221,7 +221,7 @@ describe('G-397: a parked step a later tool-call step replaced', () => {
     expect(r.ran).toEqual([3]);
     const view = threadView((await r.session.thread().messages()).map((entry) => entry.message));
     const results = view.filter((row) => row.type === 'tool_result').flatMap((row) => row.tool_results as JsonObject[]);
-    expect(results.filter((entry) => entry.tool_call_id === 'a').map((entry) => entry.result)).toEqual(['ran:3']);
+    expect(results.filter((entry) => entry.tool_call_id === 'a').map((entry) => entry.result)).toEqual([REPLACED, 'ran:3']);
   });
 });
 

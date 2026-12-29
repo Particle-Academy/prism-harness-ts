@@ -392,19 +392,20 @@ describe('a waiting step the application stored itself', () => {
     await recordApproval(r.open(), 'apr_a', approve);
   };
 
-  it('control: its list names a tool nobody was asked about, and the mode asks nobody about it: a new call to it runs', async () => {
+  it('its list names a tool nobody was asked about: only the approved call runs, that tool is not offered, and a new call to it does not run', async () => {
     const r = rig([asks(['w', 'wide'])]);
     await stored(r, 'narrow', true);
-    await r.agent.send(r.open(), '');
-    expect(r.ran).toEqual(['narrow', 'wide']);
+    await expect(r.agent.send(r.open(), '')).rejects.toMatchObject({ code: 'tool_not_available' });
+    expect(r.ran).toEqual(['narrow']);
+    expect(offers(r)).toEqual([['narrow']]);
   });
 
-  it('control: a tool the mode asks nobody about was approved once: a new call to it runs without a question', async () => {
+  it('a tool the mode asks nobody about was approved once: that call runs, and a new call to it waits for a person', async () => {
     const r = rig([asks(['w', 'wide'])]);
     await stored(r, 'wide', true);
     const response = await r.agent.send(r.open(), '');
-    expect(r.ran).toEqual(['wide', 'wide']);
-    expect(response.pendingApprovals).toEqual([]);
+    expect(r.ran).toEqual(['wide']);
+    expect(response.pendingApprovals.map(({ toolCallId }) => toolCallId)).toEqual(['w']);
   });
 
   it('a no for the call stops it, also where the mode asks nobody about its tool', async () => {
@@ -414,12 +415,12 @@ describe('a waiting step the application stored itself', () => {
     expect(r.ran).toEqual([]);
   });
 
-  it('a tool of its list that the mode does not have never runs: neither the approved call nor a new one', async () => {
+  it('a tool of its list that the mode does not have never runs, neither the approved call nor a new one, and nothing else of the list is offered', async () => {
     const r = rig([asks(['w', 'wide'])]);
     await stored(r, 'wide', true);
     await r.open().usingMode('second');
     await ends(r.agent.send(r.open(), ''));
     expect(r.ran).toEqual([]);
-    expect(offers(r)).toEqual([['narrow']]);
+    expect(offers(r)).toEqual([[]]);
   });
 });

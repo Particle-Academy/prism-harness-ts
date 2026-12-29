@@ -112,7 +112,7 @@ describe('an approval stored before its question does not start the call', () =>
     const r = app();
     await bobRuns(r, async () => { await r.records(second); });
     await r.next();
-    expect({ ran: r.ran, stored: await r.answers('apr_r'), read: r.read('r') }).toEqual({ ran: ['BOB'], stored: ['yes'], read: [NO_ANSWER] });
+    expect({ ran: r.ran, stored: await r.answers('apr_r'), read: r.read('r') }).toEqual({ ran: ['BOB'], stored: ['yes'], read: [MAY_HAVE_RUN] });
   });
 
   it('nobody approves after the question, and the outcome of the first step does not repeat it', async () => {
@@ -121,13 +121,13 @@ describe('an approval stored before its question does not start the call', () =>
     entries[6] = left([])[6]!;
     await r.holds(entries);
     await r.next();
-    expect({ ran: r.ran, read: r.read('r') }).toEqual({ ran: [], read: [NO_ANSWER] });
+    expect({ ran: r.ran, read: r.read('r') }).toEqual({ ran: [], read: [MAY_HAVE_RUN] });
   });
 
-  it('the step with the question does not say which tools it had: the next request offers the model none', async () => {
+  it('the step with the question does not say which tools it had: the run ends there, and the model is not asked again', async () => {
     const r = app(8);
-    await bobRuns(r, async () => { await r.records(withoutTools(second)); });
-    expect(r.offers).toEqual([[]]);
+    await expect(bobRuns(r, async () => { await r.records(withoutTools(second)); })).rejects.toMatchObject({ code: 'parked_elsewhere' });
+    expect({ ran: r.ran, offers: r.offers }).toEqual({ ran: ['BOB'], offers: [] });
   });
 });
 
@@ -180,7 +180,7 @@ describe('an approval repeated in the row of another step does not start the cal
     delete entries.at(-1)![0].harness_answers_step;
     await r.holds(entries);
     await r.next();
-    expect({ ran: r.ran, read: r.read('r') }).toEqual({ ran: [], read: [NO_ANSWER] });
+    expect({ ran: r.ran, read: r.read('r') }).toEqual({ ran: [], read: [MAY_HAVE_RUN] });
   });
 
   it('an approval given after the question is stored and starts the call', async () => {
@@ -254,7 +254,7 @@ describe('an approval repeated in the row of another step does not start the cal
     await r.holds(left([], step([['r', 'CAROL']], [['apr_b', 'r']])));
     await expect(recordApproval(r.session, 'apr_b', true)).rejects.toMatchObject({ code: 'approval_not_pending' });
     await r.next();
-    expect({ ran: r.ran, read: r.read('r') }).toEqual({ ran: [], read: [NO_ANSWER] });
+    expect({ ran: r.ran, read: r.read('r') }).toEqual({ ran: [], read: [MAY_HAVE_RUN] });
   });
 
   it('the step asks two questions, and only the other one is approved after it was asked: only that call starts', async () => {
@@ -272,7 +272,7 @@ describe('a question in a row of its own, for a call of a step the application s
   const asked = (early: Entry): Entry[] => [[user, true], [withoutTools(step([['r', 'CAROL']], [])), false], early, [asks('r'), false]];
 
   it.each<[string, Entry, string]>([
-    ['by the harness', [outcome([], [['r', true]]), true], NO_ANSWER],
+    ['by the harness', [outcome([], [['r', true]]), true], MAY_HAVE_RUN],
     ['by the application, in a list', [outcome([], [['r', true]]), false], MAY_HAVE_RUN],
     ['by the application, on a row itself', [{ type: 'tool_approval_response', approval_id: 'r', approved: true, reason: null }, false], MAY_HAVE_RUN],
   ])('an approval stored before that row %s does not start the call', async (_who, early, text) => {
@@ -300,7 +300,7 @@ describe('a question in a row of its own, for a call of a step the application s
       [started('b', 'apr_b', 2), true], [asks('r'), false], [{ ...outcome([['b', 'BOB', 'paid BOB']], [['apr_b', true], ['r', true]]), harness_answers_step: { position: 2 } }, true],
     ]);
     await r.next();
-    expect({ ran: r.ran, read: [r.read('b'), r.read('r')] }).toEqual({ ran: [], read: [['paid BOB'], [NO_ANSWER]] });
+    expect({ ran: r.ran, read: [r.read('b'), r.read('r')] }).toEqual({ ran: [], read: [['paid BOB'], [MAY_HAVE_RUN]] });
   });
 });
 

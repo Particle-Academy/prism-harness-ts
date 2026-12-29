@@ -88,7 +88,7 @@ function answers(request: LlmRequest): { calls: string[]; results: [string, stri
 }
 
 describe('A3: ONE assignment of results to calls, for the readers and for what is sent', () => {
-  it('the review probe: calls A(x,{d:1}) and B(x,{d:2}); rows [(x,{d:9})] then [(x,{d:1})]: the second row is a repeat of A, never sent as B\'s; B, with no outcome, reads that it may have run', async () => {
+  it('the review probe: calls A(x,{d:1}) and B(x,{d:2}); rows [(x,{d:9})] then [(x,{d:1})]: the two results go out in the order they were stored, one with each call', async () => {
     const r = rig({ gated: [] });
     await r.session.thread().record([{ type: 'user', content: 'go' }, hostStep([['x', 'echo', { d: 1 }, null], ['x', 'echo', { d: 2 }, null]])]);
     await r.session.thread().record([result('x', 'echo', { d: 9 }, 'first')]);
@@ -98,10 +98,9 @@ describe('A3: ONE assignment of results to calls, for the readers and for what i
     await r.agent.send(r.session, 'next');
 
     expect(r.ran).toEqual([]);
-    // What is sent: A's first result; 'second' is A's again (its own
-    // arguments), so it is not sent; B has no outcome, and nothing
-    // shows whether the application ran it.
-    expect(answers(r.requests.at(-1)!)).toEqual([{ calls: ['x', 'x'], results: [['x', 'first'], ['x', INTERRUPTED]] }]);
+    // What is sent: every stored result, in stored order. The calls share an
+    // id, and the arguments of the first result are those of no call.
+    expect(answers(r.requests.at(-1)!)).toEqual([{ calls: ['x', 'x'], results: [['x', 'first'], ['x', 'second']] }]);
   });
 
   it('two identical gated calls without an id, a host result before the decision, a spent run: each call is sent ONE answer (the #108 shape on main)', async () => {
@@ -346,9 +345,9 @@ describe('ruling 6 exact pass: ONE canonicaliser for arguments, readers and repl
   // raw text nowhere, so two refused calls under one id are one stored form,
   // and the results answer them in row order. Before, the raw strings told
   // them apart; no raw text is kept to do that now. Nothing runs either way.
-  const cases: [string, JsonObject[], JsonObject[], [string, string][]][] = [
-    ['A unreadable string, B {}; the row answers B ({}) first, then A (its string)', [call('city=Paris', 'res_a'), call({}, 'res_b')], [entry({}, 'rB'), entry('city=Paris', 'rA')], [['rB', 'res_b'], ['rA', 'res_a']]],
-    ['two raw-string calls (Rome, Paris), both refused and stored as "]"; the row answers Paris first, then Rome: answered in row order', [call('city=Rome', 'res_a'), call('city=Paris', 'res_b')], [entry('city=Paris', 'rB'), entry('city=Rome', 'rA')], [['rB', 'res_a'], ['rA', 'res_b']]],
+  const cases: [string, JsonObject[], JsonObject[], [string, string | null][]][] = [
+    ['A unreadable string, B {}; the row answers B ({}) first, then A (its string)', [call('city=Paris', 'res_a'), call({}, 'res_b')], [entry({}, 'rB'), entry('city=Paris', 'rA')], [['rB', null], ['rA', null]]],
+    ['two raw-string calls (Rome, Paris), both refused and stored as "]"; the row answers Paris first, then Rome: answered in row order', [call('city=Rome', 'res_a'), call('city=Paris', 'res_b')], [entry('city=Paris', 'rB'), entry('city=Rome', 'rA')], [['rB', null], ['rA', null]]],
   ];
   for (const [label, calls, results, answered] of cases) {
     it(`${label}: each result answers a call by what is stored, and nothing runs (unreadable arguments are never {})`, async () => {

@@ -378,7 +378,7 @@ describe('A2 (PHP shape, F3): a denied or unanswered tool of a step with no trus
       expect(r.freed).toEqual([]);
       expect(r.requests[0]!.tools.map((tool) => tool.name).sort()).toEqual(['echo', 'free']);
       const h1 = (await r.rows()).flatMap((row) => (row.type === 'tool_result' ? row.tool_results as JsonObject[] : [])).filter((entry) => entry.tool_call_id === 'h1');
-      expect(h1.map((entry) => String(entry.result))).toEqual([echo === 'denied' ? 'User denied tool execution' : 'No approval response provided']);
+      expect(h1.map((entry) => String(entry.result))).toEqual([echo === 'denied' ? 'User denied tool execution' : 'Tool call was interrupted, it may have run']);
       expect(resumed.finishReason).toBe('awaiting_approval');
       expect(resumed.pendingApprovals.map((approval) => approval.toolCallId)).toEqual(['f3']);
       everyCallAnswered(r);

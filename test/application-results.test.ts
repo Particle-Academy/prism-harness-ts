@@ -136,14 +136,14 @@ describe('a result the application records for a call of a step that waited for 
     expect((await r.seen('c1', 'Paris')).stored).toHaveLength(1);
   });
 
-  it('in a step a later message replaced: the result stands', async () => {
+  it('in a step a later message replaced: the result is read, behind the text that was stored for the call before', async () => {
     const r = app();
     await r.session.thread().record([user, asked(['c2', 'Rome', 'a2'])], null, HARNESS_RECORDING);
     await r.session.thread().record([{ type: 'user', content: 'Never mind.' }]);
     r.store.before = async () => { await r.session.thread().record([result('c2', 'Rome')]); };
     await r.send();
     await r.send();
-    expect(await r.seen('c2', 'Rome')).toEqual({ ran: [], ...stands, told: [] });
+    expect(await r.seen('c2', 'Rome')).toEqual({ ran: [], stored: ['run: Tool call was not run because a later step replaced it', `application: ${APPLICATION}`], read: [APPLICATION], told: [] });
   });
 });
 
