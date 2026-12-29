@@ -1650,6 +1650,80 @@ describe('a stop after a person answered', () => {
     }
   });
 
+  describe('the run that is to carry the answer out has no record any more', () => {
+    const ASKERS = ['a run under a context of the application', 'the application, whose row names no run'] as const;
+    const WHERE = ['the record is gone', 'a later run that failed stands in its place'] as const;
+    /** One call a person said yes to, asked for by `asker`; its approval id. */
+    async function approved(r: Rig, asker: typeof ASKERS[number]): Promise<string> {
+      if (asker === ASKERS[0]) {
+        r.calls([['weather', { city: 'Detroit' }]]);
+        const [asked] = (await r.runtime.send(r.worker(), 'go', undefined, RunContext.root('host_run', new RunBudget(20)))).pendingApprovals;
+        await recordApproval(r.worker(), asked!.id, true);
+        return asked!.id;
+      }
+      await r.worker().thread().record([
+        { type: 'user', content: 'go' },
+        {
+          type: 'assistant', content: '', tool_calls: [{ id: 'own_1', name: 'weather', arguments: { city: 'Detroit' } }],
+          tool_approval_requests: [{ approval_id: 'own_apr_1', tool_call_id: 'own_1' }],
+        },
+      ]);
+      await recordApproval(r.worker(), 'own_apr_1', true);
+      return 'own_apr_1';
+    }
+    async function lose(r: Rig, where: typeof WHERE[number]): Promise<void> {
+      const store = new FileSessionStore(join(r.directory, 'ephemeral'));
+      const key = `${r.web().key()}:ephemeral`;
+      const later = { id: randomUUID(), status: 'failed', failure: 'the store is away', mode: 'chat', provider: 'offline', model: 'synthetic', started_at: new Date().toISOString(), finished_at: new Date().toISOString() };
+      await store.put(key, where === WHERE[0] ? {} : { ...((await store.get(key)) ?? {}), run: later });
+    }
+
+    it.each(ASKERS.flatMap((asker) => WHERE.map((where) => [asker, where] as const)))('a person stopped it before the call started: asked by %s, %s: the call never starts, and the model reads why', async (asker, where) => {
+      // The stop lands at the first, the second or the third look at it.
+      for (const look of [1, 2, 3]) {
+        const r = await Rig.make({ requiresApproval: ['weather'] });
+        const approval = await approved(r, asker);
+        const asking = (await r.web().run())?.id;
+        let looks = 0;
+        let outcome: string | null = null;
+        r.onCancelRead = async () => {
+          const run = (await r.web().state()).run as JsonObject | undefined;
+          if (typeof run?.id !== 'string' || run.id === asking || (looks += 1) < look) return false;
+          outcome = await cancel(r.web(), run.id);
+
+          return true;
+        };
+        expect(code(await r.turn('send', ''))).toBe('run_cancelled');
+        expect(outcome).toBe('ok');
+        expect(r.ran.weather).toBe(0);
+
+        await lose(r, where);
+        for (const [path, prompt] of [['send', ''], ['streamSteps', ''], ['send', 'Something else'], ['send', '']] as const) {
+          r.queue.length = 0;
+          r.text('Fine.');
+          await r.turn(path, prompt);
+          expect(r.ran.weather).toBe(0);
+        }
+        expect(Object.values(await r.outputs())).toEqual([REFUSAL]);
+        const read = (r.requests.at(-1)!.messages as JsonObject[]).flatMap((row) => (row.type === 'tool_result' ? (row.tool_results as JsonObject[]).map((entry) => entry.result) : []));
+        expect(read).toEqual([REFUSAL]);
+        if (asker === ASKERS[0]) expect(await approvalStatus(r.web(), approval)).toBe('cancelled');
+      }
+    });
+
+    it.each(ASKERS.flatMap((asker) => WHERE.map((where) => [asker, where] as const)))('nobody stopped it: asked by %s, %s: the call runs once', async (asker, where) => {
+      const r = await Rig.make({ requiresApproval: ['weather'] });
+      await approved(r, asker);
+      await lose(r, where);
+      for (const prompt of ['', '', 'Something else']) {
+        r.queue.length = 0;
+        r.text('Fine.');
+        await r.turn('send', prompt);
+        expect(r.ran.weather).toBe(1);
+      }
+    });
+  });
+
   it('the last run failed before it carried all answers out, and nobody stopped it: the next turn starts what still waits, once', async () => {
     const r = await Rig.make({ requiresApproval: ['search', 'weather'] });
     const asked = await answered(r, [['search', { query: 'tigers' }], ['weather', { city: 'Detroit' }]], [true, true]);
