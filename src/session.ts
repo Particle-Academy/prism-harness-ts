@@ -1337,14 +1337,15 @@ export class Session {
         && !Object.hasOwn(run, 'root_run_id') && RunTrees.memberOf(runId) === null
         && await this.#parkedOn(runId);
       if (run.status === 'running' && typeof run.parked_at !== 'string' && !legacyParked) {
-        // Twice is harmless: the flag is already set, and the run stops
-        // once. Only the first cancel announces it.
+        // Written again by a second cancel: a question of the application can
+        // have been answered since the first. The run stops once, and only the
+        // first cancel announces it.
+        // A runner start that has not recorded its task answers no step
+        // yet: what its session waits on stays as it is. Unless it began to
+        // carry a person's answers out: those it would have started end with it.
+        await this.#recordCancel(runId, !Object.hasOwn(run, 'provisional') || Object.hasOwn(run, 'carries_answers') || await this.#taskRecorded(runId));
+        await this.#cancelTreeOf(runId);
         if (!requested) {
-          // A runner start that has not recorded its task answers no step
-          // yet: what its session waits on stays as it is. Unless it began to
-          // carry a person's answers out: those it would have started end with it.
-          await this.#recordCancel(runId, !Object.hasOwn(run, 'provisional') || Object.hasOwn(run, 'carries_answers') || await this.#taskRecorded(runId));
-          await this.#cancelTreeOf(runId);
           events.push({ type: 'run.cancel_requested', ...tags, state: 'running', at: new Date().toISOString() });
         }
 

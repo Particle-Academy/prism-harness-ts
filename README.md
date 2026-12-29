@@ -1186,7 +1186,7 @@ const outcome = await session.cancel(runId); // 'ok' | 'not-running' | 'no-turn'
   run, is blocked with `run_cancelled`, and `resume()` continues it with a new
   run.
 - **The outcome.** `ok`: the flag is set (a second cancel of a run still running
-  is `ok` too, and announces nothing again). `not-running`: one of this
+  is `ok` too, ends what was answered since, and announces nothing again). `not-running`: one of this
   session's runs (the current one, or one of its last 20) that has already
   ended; nothing changed, and cancelling a finished run twice is `ok` then
   `not-running`. `no-turn`: the session has no run. `unsupported`: the session

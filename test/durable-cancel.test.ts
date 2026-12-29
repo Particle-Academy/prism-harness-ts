@@ -1767,6 +1767,35 @@ describe('a stop that reaches a step by another way', () => {
     await r.runtime.send(child, '').catch(() => undefined);
     expect(r.ran.weather).toBe(stops ? 0 : 1);
   });
+
+  it.each([['twice, the second time after the yes', 2, 0], ['once, before the yes', 1, 1], ['not at all', 0, 1]])('a run is stopped %s, given to a question the application stored meanwhile', async (_when, stops, runs) => {
+    const r = await Rig.make({ requiresApproval: ['weather'] });
+    const outcomes: string[] = [];
+    r.onRequest = async () => {
+      r.onRequest = null;
+      await r.web().thread().record([{
+        type: 'assistant', content: '', tool_calls: [{ id: 'own_1', name: 'weather', arguments: { city: 'Detroit' } }],
+        tool_approval_requests: [{ approval_id: 'own_apr_1', tool_call_id: 'own_1' }],
+      }]);
+      if (stops > 0) outcomes.push(await cancel(r.web(), await r.runId()));
+      // The run holds the session: whatever the caller of the yes reads, it is stored.
+      await recordApproval(r.web(), 'own_apr_1', true).catch(() => undefined);
+      expect(await r.threadText()).toContain('"approved":true');
+      if (stops > 1) outcomes.push(await cancel(r.web(), await r.runId()));
+      throw new Error('The provider is away.');
+    };
+    expect(await r.turn('send')).not.toBeNull();
+    expect(outcomes).toEqual(Array.from({ length: stops }, () => 'ok'));
+    expect(r.names().filter((name) => name === 'run.cancel_requested')).toHaveLength(Math.min(stops, 1));
+    expect(r.ran.weather).toBe(0);
+
+    for (const prompt of ['Something else', 'And more']) {
+      r.text('Fine.');
+      expect(await r.turn('send', prompt)).toBeNull();
+      expect(r.ran.weather).toBe(runs);
+    }
+    expect((await r.outputs()).own_1).toBe(runs === 0 ? REFUSAL : 'Sunny');
+  });
 });
 
 describe('a stop of a plan step a person answered', () => {
