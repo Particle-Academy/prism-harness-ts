@@ -135,6 +135,10 @@ export class SubagentRunner {
       // outcome a thrown object states.
       if (isStartRefused(error)) {
         const refusal = startRefusal(error);
+        // Stopped while it carried out the answers to its earlier questions.
+        if (refusal !== null && context.ledger.calls > calls) {
+          return ended(subagent.name, runId, parentRunId, refusal.outcome, `The [${subagent.name}] subagent did not start its task: ${startRefusalText(refusal.code, MAX_DEPTH)}. Calls it made may have run.`);
+        }
         return refusal === null
           ? refused(subagent.name, runId, parentRunId, 'failed', `it failed (${failureName(error)})`)
           : refused(subagent.name, runId, parentRunId, refusal.outcome, startRefusalText(refusal.code, MAX_DEPTH));

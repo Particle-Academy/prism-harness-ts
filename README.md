@@ -468,9 +468,11 @@ cannot make an approved call run again. Stored arguments are compared as
 what they encode: a string holding a JSON object is that object, and an empty
 string is no arguments (`{}`), so a call stored as `""` and its copy stored as
 `{}` are one call; an empty string is sent as `{}`. A start that completed is never undone by its own cleanup: a store
-read that fails after its task row only ends its own view. A decision a person recorded that a resume
-could still act on refuses the start, as an approval waiting on a person
-does, so a re-delegation never ends a call a person decided. While its
+read that fails after its task row only ends its own view. A subagent that is called again while one of its own questions is open is not
+started. Once a person has answered every question, the next start carries the
+answers out first, and then the subagent reads its new task. A start that is
+cancelled or out of time before that stores no task, and the answers stay, unless
+a person stopped it with `cancel()`. While its
 records are provisional the child keeps the run tree and plan budget it was
 last confirmed with, so no later start or turn detaches it from them. A tool
 provider may read the child's session state while a start resolves its

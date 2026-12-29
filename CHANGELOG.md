@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Changed: a subagent called again after all answers
+
+- Behaviour change: when a person has answered every question of a subagent and
+  the subagent is called again, the start carries the answers out first: an
+  approved call runs, a denied one reads the reason, and then the subagent reads
+  its new task. Before, such a start was refused until the subagent's own session
+  was resumed. While one question is open, the subagent is still not started.
+- A start that is cancelled or out of time before it carried the answers out
+  stores no task, and the answers stay for a later turn. A person's `cancel()` of
+  the run that was starting, or of the run that called it, ends them.
+
 ### Changed: a new message after an approval
 
 - Behaviour change: when a call a person approved is still waiting and a new
@@ -653,12 +664,12 @@
   context it was wired with) keeps them, so every later turn on the child
   stays in the root's run tree, bounded by it, and spends from the same plan
   budget. A child with nothing confirmed before still reads as having none.
-- A decision a person recorded that no resume has acted on yet refuses a
-  runner start exactly as an undecided approval does (`denied`, waiting on a
-  person, nothing written), at the gate and in the locked re-check of the
-  child's records: a model re-delegating can no longer end a call a person
-  decided. A resume then acts on the decision as before. A decision nobody
-  can act on any more (its binding gone, too deep) still does not block.
+- A subagent that is called again while a person can still answer one of its
+  questions is not started (`denied`, waiting on a person, nothing written), at
+  the gate and in the locked re-check of the child's records. Once every question
+  is answered, the start carries the answers out first (see "A subagent called
+  again after all answers"). A decision nobody can act on any more (its binding
+  gone, too deep) does not block, and is not acted on.
 - A host `ToolProvider`, factory or offer policy may read the child's session
   state (`run()`, `childBinding()`, `childRefs()`, `childDepth()`,
   `childCeiling()`, `mode()`) while a runner start resolves its tools: the

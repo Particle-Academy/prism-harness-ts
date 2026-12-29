@@ -826,9 +826,18 @@ export class AgentRuntime {
       // approval a person could answer that parked since the read (round 8).
       const refs = RunTrees.keptRefs(membership, membership.spends === null ? null : plans?.ledgerOf(membership.spends) ?? null,
         savedRefs.tree, savedRefs.planLedger, await RunTrees.treeCancelled(session, savedRefs.tree));
+      // Read before this start's own records replace the child's: what the child
+      // was started under says whether an answer to it still counts.
+      let answers = false;
       const committed = await session.rememberChildStart(runnerBinding, membership.depth, own.ceiling,
         { runId, steps: own.own_left, at: now }, holdTtl, refs, start.mode,
-        async () => (await pendingState(session, (await session.thread().readerRows()))) === 'answerable', fence);
+        async () => {
+          const now = await session.thread().readerRows();
+          const waits = await pendingState(session, now);
+          answers = waits === 'none' && unresolvedApprovalIds(now).length > 0 && await decisionsAnswerable(session);
+
+          return waits === 'answerable';
+        }, fence);
       if (committed === 'busy') throw new StartRefused('child_busy', 'denied');
       if (committed === 'waiting') throw new StartRefused('child_waiting', 'denied');
       const steps = run.ledger.steps, cost = run.ledger.costUsd, unmetered = run.ledger.unmeteredRuns;
@@ -847,7 +856,7 @@ export class AgentRuntime {
         }
       };
 
-      return { run: planned.run, facts, readSteps: readSteps ?? run.ledger.steps, treeLeft: tree?.steps ?? null, planLeft: planned.planLeft, refs, recorded: runnerBinding !== null, undo };
+      return { run: planned.run, facts, readSteps: readSteps ?? run.ledger.steps, treeLeft: tree?.steps ?? null, planLeft: planned.planLeft, refs, recorded: runnerBinding !== null, answers, undo };
     } catch (error) {
       await release();
       throw error;
@@ -1614,7 +1623,7 @@ export class AgentRuntime {
       // A runner start wrote the child's mode with its records (b).
       // A runner start's run is provisional until its task row (round 9).
       await session.beginRun(runId, mode.name, provider, model, membership.tree, membership.depth, started !== null,
-        { parentRunId: run.parentRunId, rootRunId: run.rootRunId, turnId: context?.turnId ?? null },
+        { parentRunId: run.parentRunId, rootRunId: run.rootRunId, turnId: context?.turnId ?? null, answers: started?.answers === true },
         this.#setting(session, 'lock_ttl') ?? RESOLUTION_LOCK_SECONDS);
     } catch (error) {
       // The run never began: a runner start is undone (its child records,
@@ -1788,7 +1797,9 @@ export class AgentRuntime {
       run = run.withBudget(new RunBudget(narrowBase + allowance.allowance, run.budget.maxCostUsd, run.budget.maxSeconds, run.budget.maxOutputTokensPerCall));
       RunTrees.allowed(runId, { ...facts, treeLeft: held.treeLeft, planLeft: planned.planLeft }, startSteps, run);
       // A call a person said yes to is carried out before the message is taken.
-      const carries = started === null && prompt !== '' && await this.#approvedCallWaits(session, mode);
+      // A subagent that is called again carries out every answer it was given, a no included, before its task.
+      const answers = started?.answers === true;
+      const carries = answers || (started === null && prompt !== '' && await this.#approvedCallWaits(session, mode));
       // A NEW prompt that carries no decision out: with no step to take it is
       // refused before anything is recorded. A turn left no step still acts on
       // its decisions, without a model step.
@@ -1853,15 +1864,15 @@ export class AgentRuntime {
         // (the loop then stops the run before any model step), and the
         // decisions are left recorded for a later resume that can act.
         //
-        // A RUNNER START acts on none of them (G-387 round 9): its gate only
-        // lets it start onto approvals nobody could answer, and a decision
-        // recorded on one since (or while an earlier binding was alive) is
-        // not this delegation's to act on. Its task row ends them: each
-        // pending call is recorded as not run, in the same write as the task.
+        // A RUNNER START acts on them only when every question of the child
+        // was answered, and could be, as it began (`answers`). A question
+        // nobody can answer any more, and a decision recorded on one since, are
+        // not this delegation's to act on: its task row ends each call that is
+        // still open as not run, in the same write as the task.
         const outOfTime = turn.budget.maxSeconds !== null && turn.ledger.elapsedSeconds() >= turn.budget.maxSeconds;
         // What a person's Stop ended is said first, whatever turn this is.
         await this.#endCancelledCalls(session, mode, runId);
-        const ended = started !== null ? await this.#endApprovals(session, mode, runId, steps) : null;
+        let ended = started !== null && !answers ? await this.#endApprovals(session, mode, runId, steps) : null;
         // A NEW message supersedes the paused step (DECISION B, G-387 round
         // 13): each of its calls that is still open is denied, and no later
         // decision is accepted for it. The denial is written in the SAME
@@ -1894,6 +1905,15 @@ export class AgentRuntime {
             } finally {
               this.#resumeGates.delete(runId);
             }
+          }
+          if (answers) {
+            if (left.open) {
+              // Stopped before it carried an answer out: its task would end the call, so
+              // it is not stored, and the answer stays, except where a person stopped it.
+              if (await cancelRequested()) await session.stopAnswers(runId);
+              throw turn.ledger.cancelled ? new StartRefused('cancelled', 'cancelled') : new StartRefused('time', 'exhausted');
+            }
+            ended = await this.#endApprovals(session, mode, runId, steps);
           }
         }
 
@@ -3611,6 +3631,8 @@ interface RunnerStart {
   readSteps: number;
   /** Whether the child's records (and its count's hold) were written. */
   recorded: boolean;
+  /** Whether a person has answered every question the child waited on, and nothing has carried the answers out: this start does, before its task. */
+  answers: boolean;
   /** Undo a start that failed before its task row: its child records, mode and holds. */
   undo: () => Promise<void>;
 }
@@ -3838,15 +3860,14 @@ export async function decisionsAnswerable(session: Session): Promise<boolean> {
 }
 
 /**
- * A parked child's approvals, as the start gate and (b)'s locked re-check
- * read them. A decision a person recorded that no resume has acted on yet
- * counts as an approval a person can answer (G-387 round 10): a runner start
- * would end its call as not run, so a model re-delegating could void a
- * person's decision. While a resume could still act on it, the start is
- * refused `child_waiting`, exactly as for an undecided one.
+ * A parked child's open questions, as the start gate and (b)'s locked re-check
+ * read them: while a person can still answer one, the start is refused
+ * `child_waiting`. Once all are answered nothing waits: the start carries the
+ * answers out itself, so a model that delegates again never ends a call a
+ * person decided.
  */
 async function pendingState(session: Session, rows: readonly JsonObject[]): Promise<'none' | 'answerable' | 'unanswerable'> {
-  if (pendingApprovalIds(rows).length === 0 && unresolvedApprovalIds(rows).length === 0) return 'none';
+  if (pendingApprovalIds(rows).length === 0) return 'none';
 
   return await decisionsAnswerable(session) ? 'answerable' : 'unanswerable';
 }

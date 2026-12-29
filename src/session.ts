@@ -78,6 +78,8 @@ export interface RunTags {
   parentRunId?: string | null;
   rootRunId?: string | null;
   turnId?: string | null;
+  /** Whether a runner start carries a person's answers out before its task: a Stop of it ends them too. */
+  answers?: boolean;
 }
 
 /**
@@ -966,16 +968,17 @@ export class Session {
 
   /**
    * The durable run tree a recent run of this session began in (G-381), or
-   * null for a run in the host's tree, in none, or not remembered.
+   * null for a run in the host's tree, in none, or not remembered. `acted`:
+   * the run is known to have started a call, so it needs no task row to count.
    *
    * @internal Read by the runtime.
    */
-  async runTree(runId: string): Promise<{ session: string; run: string } | null> {
+  async runTree(runId: string, acted = false): Promise<{ session: string; run: string } | null> {
     const stored = (await this.#durable.get(this.#runTreesKey())) ?? {};
     const runs = stored.runs;
     const entry = isJsonObject(runs) && Object.hasOwn(runs, runId) ? runs[runId] : undefined;
     // A runner start's entry is absent until its task row (G-387 round 9).
-    if (isJsonObject(entry) && Object.hasOwn(entry, 'provisional') && !await this.#taskRecorded(runId)) return null;
+    if (!acted && isJsonObject(entry) && Object.hasOwn(entry, 'provisional') && !await this.#taskRecorded(runId)) return null;
     const tree = isJsonObject(entry) ? entry.tree : undefined;
     if (!isJsonObject(tree)) return null;
     const { session, run } = tree;
@@ -1226,6 +1229,7 @@ export class Session {
         parent_run_id: tags.parentRunId ?? null,
         root_run_id: tags.rootRunId ?? null,
         turn_id: tags.turnId ?? null,
+        ...(tags.answers === true ? { carries_answers: true } : {}),
       },
       run_history: history };
       // The run's own write: it lands only while the run holds its lease.
@@ -1324,8 +1328,9 @@ export class Session {
         // once. Only the first cancel announces it.
         if (!requested) {
           // A runner start that has not recorded its task answers no step
-          // yet: what its session waits on stays as it is.
-          await this.#recordCancel(runId, !Object.hasOwn(run, 'provisional') || await this.#taskRecorded(runId));
+          // yet: what its session waits on stays as it is. Unless it began to
+          // carry a person's answers out: those it would have started end with it.
+          await this.#recordCancel(runId, !Object.hasOwn(run, 'provisional') || Object.hasOwn(run, 'carries_answers') || await this.#taskRecorded(runId));
           await this.#cancelTreeOf(runId);
           events.push({ type: 'run.cancel_requested', ...tags, state: 'running', at: new Date().toISOString() });
         }
@@ -1573,9 +1578,21 @@ export class Session {
     // only holds an answer names the run that was current then, not one that acted on it.
     const began = new Set(entries.slice((pausedStepIndex(rows) ?? entries.length) + 1)
       .flatMap((entry) => (entry.harness === true && typeof entry.runId === 'string' && entry.runId !== '' && isStartedRow(entry.message) ? [entry.runId] : [])));
-    for (const runId of began) if (await this.cancelRequestedFor(runId)) return true;
+    // Its tree too, whether or not that run stored a task: it started a call.
+    for (const runId of began) if (await this.cancelRequestedFor(runId) || await RunTrees.treeCancelled(this, await this.runTree(runId, true))) return true;
 
     return false;
+  }
+
+  /**
+   * A person's Stop reached run `runId`, a runner start, before it carried out
+   * the answers its session holds: they end with it, as with any stopped run.
+   *
+   * @internal Called by the runtime.
+   */
+  async stopAnswers(runId: string): Promise<void> {
+    this.#assertWritable();
+    await this.#underCancelLock(async () => { await this.#recordCancel(runId); });
   }
 
   /** Whether the call of this approval was ended because a person cancelled the run, and never started. */
