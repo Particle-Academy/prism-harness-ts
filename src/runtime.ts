@@ -2960,7 +2960,8 @@ export class AgentRuntime {
     // first recorded, and runs nothing. If it cannot get the lock it throws
     // SessionLocked, and nothing runs. A streamed turn already holds that lock
     // for the whole turn, and the lock is not reentrant, so it resolves in place.
-    const resolve = async (live: Session): Promise<HarnessTool[]> => {
+    // `seen`: how many rows the pass before this one read, where one sent the turn here again.
+    const resolve = async (live: Session, seen = -1): Promise<HarnessTool[]> => {
       const work = await this.#unresolved(live, mode);
 
       if (work === null) {
@@ -2969,6 +2970,9 @@ export class AgentRuntime {
         await recordingInRun(runId, () => live.thread().record([toolResultRow([])], runId, { build: (rows, stored) => ungatedAnswers(rows, mode, stored()) }));
         return offered;
       }
+
+      // Nothing was stored since that pass, so this one would come to the same: the turn ends instead of starting over.
+      if (work.read <= seen) throw HarnessError.runNotPermitted('This run may not go on: nothing was stored since it last looked, and the stored rows still do not say whether a waiting call was answered. That call was not started.');
 
       // Work can change while waiting. Its calls, decisions AND scope must
       // come from the same locked snapshot, and bound the continuation too.
@@ -3258,8 +3262,8 @@ export class AgentRuntime {
         build: (rows, storedNow) => {
           const messages = storedNow();
           // A yes or a no stored since for a call nobody had answered is not lost: nothing is recorded for the call here.
-          const given = new Set(withOwnYeses(messages).slice(work.stepIndex + 1).flatMap(({ message }) => threadView([message]))
-            .flatMap((row) => (row.type === 'tool_result' ? (row as ToolResultRow).tool_approval_responses : [])).map(({ approval_id }) => approval_id));
+          // Read by the rule the decisions were read by, or an answer that decides nothing here would open the call again each time.
+          const given = new Set(answersThatCount(messages, work.stepIndex, work.asksFirst).map(({ approval_id }) => approval_id));
           const reopened = new Set([...unanswered.keys()].filter((at) => {
             const question = work.approvalIds[work.indices.indexOf(at)];
             return question !== undefined && given.has(question);
@@ -3304,8 +3308,8 @@ export class AgentRuntime {
       // here, before any further provider request.
       if (revoked !== null) throw revoked;
       // Read, bounded and run like any other: the mode, the limits and a cancel are looked at again. It ends, because
-      // every further pass needs an answer that was not there before.
-      if (answeredSince) return await resolve(live);
+      // every further pass needs a row that was not there before.
+      if (answeredSince) return await resolve(live, work.read);
       return bounded;
     };
 
@@ -3489,6 +3493,8 @@ export class AgentRuntime {
     /** Every result recorded after the step, as the replay view holds them (each occurrence). */
     results: ToolResultEntry[];
     decisions: Map<string, ApprovalDecisionEntry>;
+    /** The approval ids this step was the first to ask under: a yes to any other is not for one of its calls. */
+    asksFirst: ReadonlySet<string>;
     /** Each call's own approval id, by position in `calls` (G-392). */
     approvalIds: (string | undefined)[];
     /** The step repeats a tool call id: none of its gated calls may run (G-392). */
@@ -3548,13 +3554,7 @@ export class AgentRuntime {
     // for an approval decides it, from a racing writer or a row recorded before
     // the rule too. Read row by row, as stored: the replay view folds rows.
     const decisions = new Map<string, ApprovalDecisionEntry>();
-    for (const row of withOwnYeses(messages).slice(stored + 1).flatMap(({ message }) => threadView([message]))) {
-      if (row.type !== 'tool_result') continue;
-      for (const entry of (row as ToolResultRow).tool_approval_responses) {
-        if (entry.approved && !asksFirst.has(entry.approval_id)) continue;
-        decisions.set(entry.approval_id, standingDecision(decisions.get(entry.approval_id), entry));
-      }
-    }
+    for (const entry of answersThatCount(messages, stored, asksFirst)) decisions.set(entry.approval_id, standingDecision(decisions.get(entry.approval_id), entry));
     // A started call keeps the decision it started under: a decision written
     // after it started (straight into the thread) is not recorded beside its
     // outcome (G-411).
@@ -3622,7 +3622,7 @@ export class AgentRuntime {
     const others = repeated ? results : results.filter(({ tool_call_id }) => !calls.some(({ id }) => id === tool_call_id));
 
     return {
-      step: assistant, calls, results: others, decisions, approvalIds, repeated: repeated || pairing.repeated, unclear, refusedAlso, read: messages.length,
+      step: assistant, calls, results: others, decisions, asksFirst, approvalIds, repeated: repeated || pairing.repeated, unclear, refusedAlso, read: messages.length,
       scope: approvalToolScope(rows), unusable: new Set([...storedArgumentsRefused([messages[stored]!.message]), ...unusableStoredCalls(rows)]), ambiguous: ambiguousCalls(assistant),
       stepIndex: stored, position, indices, unbound,
       // By identity, never by position: the view drops a host's copied calls (G-493).
@@ -3902,6 +3902,17 @@ function questionsDenied(decision: ApprovalDecision, asked: ReadonlyMap<string, 
   if (decision.approved || asked.has(decision.approvalId) || showsNothing(decision.approvalId)) return [decision];
   const meant = [...asked.keys()].filter((id) => looksLike(id, decision.approvalId) || losesDigits(id, decision.approvalId));
   return meant.length === 0 ? [decision] : meant.map((approvalId) => ({ ...decision, approvalId }));
+}
+
+/**
+ * The answers behind the step at `index` that count for its calls, in the order
+ * they were stored: every no, and a yes only to a question the step was the
+ * first to ask (`asksFirst`).
+ */
+function answersThatCount(messages: readonly ThreadMessage[], index: number, asksFirst: ReadonlySet<string>): ApprovalDecisionEntry[] {
+  return withOwnYeses(messages).slice(index + 1).flatMap(({ message }) => threadView([message]))
+    .flatMap((row) => (row.type === 'tool_result' ? (row as ToolResultRow).tool_approval_responses : []))
+    .filter((entry) => !entry.approved || asksFirst.has(entry.approval_id));
 }
 
 type RefusedDecision = Parameters<typeof HarnessError.decisionsNotRecorded>[0][number];
