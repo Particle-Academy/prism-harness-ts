@@ -12,6 +12,7 @@ import {
   type Session,
 } from '../src/index.js';
 import { requestView } from '../src/stored-outcomes.js';
+import { HARNESS_RECORDING } from '../src/thread.js';
 import { ARGUMENTS_AS_SENT, toolResultEntry, toolResultRow } from '../src/thread-rows.js';
 
 // G-397, absolute segment ownership: a result counts only for calls of the
@@ -157,16 +158,21 @@ describe('G-397: a result counts only for the step whose segment holds it', () =
     expect(await read(r.session, 0)).toEqual([MAY_HAVE_RUN]);
   });
 
-  it('arguments whose keys are in another order are the same arguments: the approved call runs once', async () => {
+  it.each([
+    ['a step the application recorded copies the earlier call: its approval is refused and nothing runs', false],
+    ['a step the harness recorded is a call of its own: the approved call runs once', true],
+  ])('arguments whose keys are in another order are the same arguments: %s', async (_what, own) => {
     const r = rig(1);
     await r.session.thread().record([{ type: 'user', content: 'one' },
       step([['c1', { n: 1, m: 2 }, 'apr_e']]),
       toolResultRow([toolResultEntry({ id: 'c1', name: 'echo', arguments: { m: 2, n: 1 } }, 'ran:old')], [{ approval_id: 'apr_e', approved: true, reason: null }]),
-      { type: 'user', content: 'two' },
-      step([['c1', '{"m":2,"n":1}', 'apr_s']])], 'run_x');
-    await recordApproval(r.session, 'apr_s', true);
+      { type: 'user', content: 'two' }], 'run_x');
+    await r.session.thread().record([step([['c1', '{"m":2,"n":1}', 'apr_s']])], 'run_x', own ? HARNESS_RECORDING : undefined);
+    const stored = (await r.session.thread().messages()).length;
+    expect(await recordApproval(r.session, 'apr_s', true).then(() => 'recorded', (error: unknown) => String((error as { code?: string }).code))).toBe(own ? 'recorded' : 'approval_not_pending');
+    expect((await r.session.thread().messages()).length).toBe(own ? stored + 1 : stored);
     for (let i = 0; i < 3; i += 1) await r.agent.send(r.session, '');
 
-    expect(r.ran).toEqual([1]);
+    expect(r.ran).toEqual(own ? [1] : []);
   });
 });
