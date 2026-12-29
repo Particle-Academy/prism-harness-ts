@@ -1531,7 +1531,8 @@ interface RowIndex {
    * while its call had NO outcome (no started row, no result), except that
    * a later denial recorded while it still had none revokes an approval
    * (prevails(), G-401). A decision recorded once its call has an outcome is
-   * never the answer, whoever wrote it.
+   * never the answer, whoever wrote it. Nor is an approval recorded before
+   * the step that asks for it.
    */
   standing: Map<string, { entry: ApprovalDecisionEntry; at: number }>;
 }
@@ -1634,7 +1635,11 @@ function buildIndex(rows: readonly JsonObject[]): RowIndex {
       for (const request of stepRequests(row)) {
         const id = request.approval_id;
         if (typeof id !== 'string') { own.push(request); continue; }
-        if (!firstAsker.has(id)) firstAsker.set(id, at);
+        if (!firstAsker.has(id)) {
+          firstAsker.set(id, at);
+          // A yes from before anybody asked answers nothing (withOwnYeses): the one given now counts. A no stays.
+          if (standing.get(id)?.entry.approved === true) standing.delete(id);
+        }
         if (firstAsker.get(id) === at) own.push(request);
         if (typeof request.tool_call_id === 'string' && !markAsker.has(id)) markAsker.set(id, at);
       }
