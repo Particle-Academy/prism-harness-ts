@@ -266,6 +266,19 @@ describe('approvals a failed run took up', () => {
     expect(denied.map(event => event.type === 'tool_denied' ? `${event.tool}:${event.decidedBy}` : event.type)).toEqual(['bravo:policy', 'charlie:policy']);
   });
 
+  it('a right withdrawn and granted again before the next turn, no answer of the first stored: the refused call and the one behind it start once each', async () => {
+    const r = await rig();
+    await failed(r);
+    expect(r.handlers).toEqual({alpha: 1, bravo: 0, charlie: 0});
+    r.state.granted = true;
+
+    expect(await r.resume()).toBeNull();
+    expect(r.handlers).toEqual({alpha: 1, bravo: 1, charlie: 1});
+    await r.resume();
+    expect(r.handlers).toEqual({alpha: 1, bravo: 1, charlie: 1});
+    expect(await lastResults(r)).toMatchObject({bravo: 'ran:bravo', charlie: 'ran:charlie'});
+  });
+
   it('keeps the pinned runs bounded however many failed resumes follow', async () => {
     const r = await rig();
     const ids = await failed(r, 25);
