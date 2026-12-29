@@ -169,7 +169,7 @@ function startersOf(entries: readonly ThreadMessage[], rows: readonly JsonObject
 }
 
 /** The newest `count` of `flags` by their time, and every one whose key is in `kept`. An object lists ids that are numbers first, so its order says nothing. */
-function newest(flags: ReadonlyMap<string, JsonValue>, count: number, kept: ReadonlySet<string | null>): [string, JsonValue][] {
+function newest<T>(flags: ReadonlyMap<string, T>, count: number, kept: ReadonlySet<string | null>): [string, T][] {
   return [...flags].sort(([, one], [, other]) => String(one) < String(other) ? -1 : String(one) > String(other) ? 1 : 0).filter(([key], at) => at >= flags.size - count || kept.has(key));
 }
 

@@ -13,6 +13,7 @@ import {
   recordDecisions,
   type AgentResponse,
   type ApprovalDecision,
+  type JsonObject,
   type LlmRequest,
   type LlmResponse,
   type RunStep,

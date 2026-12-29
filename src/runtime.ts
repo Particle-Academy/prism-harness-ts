@@ -2967,7 +2967,8 @@ export class AgentRuntime {
             // decided. Marked, so the step reads settled and no later decision
             // or resume revives it, and the plan never reads it as approved.
             this.#toolDecision('tool_denied', live, runId, input, declared, 'policy');
-            answer({ ...toolResultEntry(input, REPEATED_CALL_ID_RESULT), [NOT_RUN_KEY]: REPEATED_CALL_ID, ...(approvalId === undefined ? {} : { approval_id: approvalId }) }, denied);
+            const entry = { ...toolResultEntry(input, REPEATED_CALL_ID_RESULT), [NOT_RUN_KEY]: REPEATED_CALL_ID, ...(approvalId === undefined ? {} : { approval_id: approvalId }) };
+            answer(entry, denied);
           } else if (work.unsupplied.has(at) || ((listed(mode, call.name) || !this.#tools.names().includes(call.name)) && !offered.some((tool) => tool.name === call.name) && (requested === undefined || requested.includes(call.name)))) {
             // A call whose tool no source supplied when its step parked (G-493)
             // is answered the same way, whatever was decided or registered since.
