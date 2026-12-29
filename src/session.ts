@@ -1562,7 +1562,9 @@ export class Session {
     if (decided !== undefined) {
       if (supersededApprovals(rows).has(approvalId) || endedByStart(rows).has(approvalId)) {
         // A person stopped it first: what ended the call after that changes nothing of it.
-        return decided.approved && (await this.approvalCancelled(approvalId) || await this.#endedByCancel(approvalId)) ? 'cancelled' : 'superseded';
+        if (decided.approved) return await this.approvalCancelled(approvalId) || await this.#endedByCancel(approvalId) ? 'cancelled' : 'superseded';
+        // Nor of a no that came in time.
+        return lateNo(storedRows(await this.#threadOf().messages()), approvalId) === null ? 'denied' : 'superseded';
       }
       // Approved, never started, in a run a person then cancelled: it never
       // ran and now never will, so it is not `approved`. Also once the call

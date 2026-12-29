@@ -1,5 +1,5 @@
 import type { JsonObject, JsonValue } from '../json.js';
-import { endedByStart, pairStepApprovals, pausedStepIndex, pendingApprovalIds, repeatedIdDenials, repeatedStepApprovals, ownRequests, replacedStepApprovals, standingDecisions, stepCalls, stepResultsByPosition, supersededApprovals, turnDecisions, isReplacedStepRow } from '../thread-rows.js';
+import { endedByStart, pairStepApprovals, pausedStepIndex, pendingApprovalIds, repeatedIdDenials, repeatedStepApprovals, ownRequests, replacedOpenApprovals, replacedStepApprovals, standingDecisions, stepCalls, stepResultsByPosition, supersededApprovals, turnDecisions, isReplacedStepRow } from '../thread-rows.js';
 import { argsDigest } from '../tool-policy.js';
 import type { PendingCall } from './machine.js';
 
@@ -57,8 +57,9 @@ export function approvalDecisions(rows: readonly JsonObject[]): Map<string, bool
   // Calls denied because their step repeats a call id (G-392) were never
   // acted on either: never approved work.
   // Superseded by a later step with the call open (DECISION B): never acted on.
-  // So were a 0.11.x replaced-step answer's calls (an older thread, round 15).
-  const ended = new Set([...endedByStart(rows), ...repeatedIdDenials(rows), ...supersededApprovals(rows), ...replacedStepApprovals(rows)]);
+  // So were a 0.11.x replaced-step answer's calls (an older thread, round 15),
+  // and those of a replaced step for which nothing is stored.
+  const ended = new Set([...endedByStart(rows), ...repeatedIdDenials(rows), ...supersededApprovals(rows), ...replacedStepApprovals(rows), ...replacedOpenApprovals(rows)]);
   // A yes on a step that repeats an id starts nothing, so it is not approved work from the moment it is stored.
   const never = repeatedStepApprovals(rows);
   for (const [id, entry] of standingDecisions(rows)) if (!ended.has(id)) decided.set(id, entry.approved && !never.has(id));

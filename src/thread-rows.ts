@@ -2395,6 +2395,24 @@ function stepResultsByPosition$(rows: readonly JsonObject[], index: number): boo
 }
 
 /**
+ * The approval ids asked by a step that is not the paused one any more, for a
+ * call with no result and no start: a later row replaced the step, so whatever a
+ * person decided about the call, it never starts. Nothing is stored for a call of
+ * a step the application recorded, so no mark says this of it.
+ *
+ * @internal
+ */
+function replacedOpenApprovals$(rows: readonly JsonObject[]): Set<string> {
+  const paused = pausedStepIndex(rows);
+  return new Set(rows.flatMap((row, step) => {
+    if (step === paused || !isToolStep(row)) return [];
+    const answers = stepAnswers(rows, step);
+    const { approvalIds } = pairStepApprovals(stepCalls(row), ownRequests(rows, step), (_call, position) => answers[position] === null);
+    return approvalIds.flatMap((id, position) => (id !== undefined && answers[position] === null ? [id] : []));
+  }));
+}
+
+/**
  * The approval ids asked by a step that repeats a call id among its calls, or
  * an approval id among its requests (G-392), in the whole thread: whatever a
  * person decided about one, its call never runs.
@@ -2628,6 +2646,7 @@ export const unusableStoredCalls = ((...args: Parameters<typeof unusableStoredCa
 export const newResults = ((...args: Parameters<typeof newResults$>) => reading(() => (newResults$ as (...a: unknown[]) => unknown)(...args))) as typeof newResults$;
 export const stepResultsByPosition = ((...args: Parameters<typeof stepResultsByPosition$>) => reading(() => (stepResultsByPosition$ as (...a: unknown[]) => unknown)(...args))) as typeof stepResultsByPosition$;
 export const repeatedStepApprovals = ((...args: Parameters<typeof repeatedStepApprovals$>) => reading(() => (repeatedStepApprovals$ as (...a: unknown[]) => unknown)(...args))) as typeof repeatedStepApprovals$;
+export const replacedOpenApprovals = ((...args: Parameters<typeof replacedOpenApprovals$>) => reading(() => (replacedOpenApprovals$ as (...a: unknown[]) => unknown)(...args))) as typeof replacedOpenApprovals$;
 export const repeatedStepSettled = ((...args: Parameters<typeof repeatedStepSettled$>) => reading(() => (repeatedStepSettled$ as (...a: unknown[]) => unknown)(...args))) as typeof repeatedStepSettled$;
 export const repeatedIdDenials = ((...args: Parameters<typeof repeatedIdDenials$>) => reading(() => (repeatedIdDenials$ as (...a: unknown[]) => unknown)(...args))) as typeof repeatedIdDenials$;
 export const markedOwners = ((...args: Parameters<typeof markedOwners$>) => reading(() => markedOwners$(...args))) as typeof markedOwners$;
