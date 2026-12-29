@@ -26,7 +26,8 @@ import {
   type Session,
 } from '../src/index.js';
 import { RunTrees } from '../src/run-trees.js';
-import { pendingApprovalIds, unresolvedApprovalIds } from '../src/thread-rows.js';
+import { HARNESS_RECORDING } from '../src/thread.js';
+import { answeringStep, endedByStartRow, pendingApprovalIds, unresolvedApprovalIds } from '../src/thread-rows.js';
 
 // G-285: a durable, cross-process cancel (the TS port of the PHP reference's
 // tests/DurableCancelTest.php). Every test drives the public API
@@ -1538,6 +1539,22 @@ describe('a stop after a person answered', () => {
     await r.runtime.send(r.worker(), 'again').catch(() => undefined);
     expect(r.ran.weather).toBe(0);
     expect(await approvalStatus(child, asked!)).toBe('cancelled');
+  });
+
+  it.each([['stopped before it', true, 'cancelled'], ['not stopped', false, 'superseded']])('a runner start of another process ended the approved call: %s', async (_when, stops, reads) => {
+    const r = await Rig.make({ requiresApproval: ['weather'] });
+    const [asked] = await answered(r, [['weather', { city: 'Detroit' }]]);
+    if (stops) expect(await cancel(r.web(), await r.runId())).toBe('ok');
+    const thread = r.worker().thread();
+    const step = (await thread.messages()).find((entry) => Array.isArray(entry.message.tool_calls) && entry.message.tool_calls.length > 0)!;
+    const ended = endedByStartRow([{ id: 'call_g285_1', name: 'weather', arguments: { city: 'Detroit' }, resultId: null }], [asked]);
+    await thread.record([answeringStep(ended as unknown as JsonObject, step.position), { type: 'user', content: 'New task' }], randomUUID(), HARNESS_RECORDING);
+
+    expect(await approvalStatus(r.web(), asked!)).toBe(reads);
+    r.text('Fine.');
+    await r.turn('send', 'Something else');
+    expect(r.ran.weather).toBe(0);
+    expect(await approvalStatus(r.web(), asked!)).toBe(reads);
   });
 
   it.each(['the run', 'the approval'])('the stop of a step that still waits stays, however many runs are cancelled later: %s', async (flag) => {
