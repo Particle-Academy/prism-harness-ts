@@ -1335,7 +1335,8 @@ export function startedRow(call: { id: string; name: string }, approvalId: strin
     type: 'tool_result',
     tool_results: [],
     tool_approval_responses: [],
-    [STARTED_KEY]: { tool_call_id: call.id, tool_name: call.name, approval_id: approvalId },
+    // As text, as every reader compares it: a reply can give a call no id, or a number.
+    [STARTED_KEY]: { tool_call_id: text(call.id), tool_name: call.name, approval_id: approvalId },
     [ANSWERS_STEP_KEY]: { position },
   };
 }

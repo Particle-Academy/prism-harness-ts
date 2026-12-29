@@ -2898,7 +2898,7 @@ export class AgentRuntime {
       if (work === null) {
         // Nothing gated to resolve, but the paused step has an UNGATED call
         // with no outcome (round 17): answered interrupted, once.
-        await recordingInRun(runId, () => live.thread().record([toolResultRow([])], runId, { build: (rows) => ungatedAnswers(rows, mode) }));
+        await recordingInRun(runId, () => live.thread().record([toolResultRow([])], runId, { build: (rows, stored) => ungatedAnswers(rows, mode, stored()) }));
         return offered;
       }
 
@@ -3174,8 +3174,8 @@ export class AgentRuntime {
           // own: each is answered interrupted, so the next request answers
           // every call.
           const index = indexAt(rows, position);
-          // Nothing is stored for one of an application's step, which may have run.
-          const ungated = failure !== undefined || pausedStepIndex(rows) !== index || rows[index]?.harness !== true ? [] : unansweredUngatedCalls(rows, (name) => mode.needsApproval(name)).map((at) => interruptedEntry(stepCalls(rows[index])[at]!));
+          // Nothing is stored for one of an application's step, which may have run, nor for one with a result of its own.
+          const ungated = failure !== undefined || pausedStepIndex(rows) !== index || rows[index]?.harness !== true ? [] : unansweredUngatedCalls(rows, (name) => mode.needsApproval(name)).filter((at) => answered?.has(at) !== true).map((at) => interruptedEntry(stepCalls(rows[index])[at]!));
           // Nor is an earlier result repeated after a newer one for the same call.
           const newer = new Set(messages.slice(work.read).flatMap(({ message }) => threadView([message]))
             .flatMap((row) => (row.type === 'tool_result' ? (row as ToolResultRow).tool_results : [])).map(({ tool_call_id }) => tool_call_id));
@@ -4137,14 +4137,16 @@ function withoutOwnStarts(messages: readonly ThreadMessage[], position: number):
  * none. A call of a step the application recorded may have run in the
  * application: nothing is stored for it, so its result can still land.
  */
-function ungatedAnswers(rows: readonly JsonObject[], mode: AgentMode): JsonObject[] {
+function ungatedAnswers(rows: readonly JsonObject[], mode: AgentMode, messages: readonly ThreadMessage[] = []): JsonObject[] {
   const step = pausedStepIndex(rows);
   if (step === null) return [];
   const calls = stepCalls(rows[step]);
   // A call whose tool no source supplied when its step parked (G-493) is not offered.
   const unsupplied = unsuppliedAtPark(rows[step]);
+  const answered = resultOwners(messages).get(messages.findIndex(({ position }) => position === positionAt(rows, step)));
   const absent = (at: number): boolean => unsupplied(typeof calls[at]!.id === 'string' ? calls[at]!.id as string : '');
-  const open = unansweredUngatedCalls(rows, (name) => mode.needsApproval(name)).filter((at) => rows[step]!.harness === true || absent(at));
+  const open = unansweredUngatedCalls(rows, (name) => mode.needsApproval(name)).filter((at) => rows[step]!.harness === true || absent(at))
+    .filter((at) => answered?.has(at) !== true);
   if (open.length === 0) return [];
   return [answeringStep(toolResultRow(open.map((at) => (absent(at) ? notOfferedEntry(calls[at]!) : interruptedEntry(calls[at]!)))) as unknown as JsonObject, positionAt(rows, step))];
 }
