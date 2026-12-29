@@ -2883,7 +2883,7 @@ export class AgentRuntime {
   ): Promise<HarnessTool[]> {
     // A read without the lock first: nearly every send() has nothing to resolve
     // and should not wait on the session lock to find that out.
-    const ungatedOpen = async (live: Session): Promise<boolean> => unansweredUngatedCalls(await live.thread().readerRows(), (name) => mode.needsApproval(name)).length > 0;
+    const ungatedOpen = async (live: Session): Promise<boolean> => ungatedAnswers(await live.thread().readerRows(), mode).length > 0;
     if ((await this.#unresolved(session, mode)) === null && !(await ungatedOpen(session))) return offered;
 
     // Then under the session lock, reading again inside it. Two workers resuming
@@ -3174,7 +3174,8 @@ export class AgentRuntime {
           // own: each is answered interrupted, so the next request answers
           // every call.
           const index = indexAt(rows, position);
-          const ungated = failure !== undefined || pausedStepIndex(rows) !== index ? [] : unansweredUngatedCalls(rows, (name) => mode.needsApproval(name)).map((at) => interruptedEntry(stepCalls(rows[index])[at]!));
+          // Nothing is stored for one of an application's step, which may have run.
+          const ungated = failure !== undefined || pausedStepIndex(rows) !== index || rows[index]?.harness !== true ? [] : unansweredUngatedCalls(rows, (name) => mode.needsApproval(name)).map((at) => interruptedEntry(stepCalls(rows[index])[at]!));
           // Nor is an earlier result repeated after a newer one for the same call.
           const newer = new Set(messages.slice(work.read).flatMap(({ message }) => threadView([message]))
             .flatMap((row) => (row.type === 'tool_result' ? (row as ToolResultRow).tool_results : [])).map(({ tool_call_id }) => tool_call_id));
@@ -4129,17 +4130,19 @@ function withoutOwnStarts(messages: readonly ThreadMessage[], position: number):
 /**
  * The row answering the paused step's UNGATED calls that have no outcome
  * (round 17): each interrupted, the row naming its step; none when there are
- * none.
+ * none. A call of a step the application recorded may have run in the
+ * application: nothing is stored for it, so its result can still land.
  */
 function ungatedAnswers(rows: readonly JsonObject[], mode: AgentMode): JsonObject[] {
   const step = pausedStepIndex(rows);
   if (step === null) return [];
-  const open = unansweredUngatedCalls(rows, (name) => mode.needsApproval(name));
-  if (open.length === 0) return [];
   const calls = stepCalls(rows[step]);
   // A call whose tool no source supplied when its step parked (G-493) is not offered.
   const unsupplied = unsuppliedAtPark(rows[step]);
-  return [answeringStep(toolResultRow(open.map((at) => (unsupplied(typeof calls[at]!.id === 'string' ? calls[at]!.id as string : '') ? notOfferedEntry(calls[at]!) : interruptedEntry(calls[at]!)))) as unknown as JsonObject, positionAt(rows, step))];
+  const absent = (at: number): boolean => unsupplied(typeof calls[at]!.id === 'string' ? calls[at]!.id as string : '');
+  const open = unansweredUngatedCalls(rows, (name) => mode.needsApproval(name)).filter((at) => rows[step]!.harness === true || absent(at));
+  if (open.length === 0) return [];
+  return [answeringStep(toolResultRow(open.map((at) => (absent(at) ? notOfferedEntry(calls[at]!) : interruptedEntry(calls[at]!)))) as unknown as JsonObject, positionAt(rows, step))];
 }
 
 /** Whether an error is the harness's own run_cancelled, read guarded: a code getter that throws, or an object whose prototype read throws, is not a cancel. */
