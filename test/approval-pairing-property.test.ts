@@ -1577,18 +1577,25 @@ describe('G-392 property: approval pairing invariants over generated steps', () 
       ? Array.from({ length: EXAMPLES }, (_unused, index) => caseSeed(BASE_SEED, index))
       : [REPLAY];
     const started = Date.now();
+    // Every seed is run: a first failure hides no other. One case is shrunk for each invariant, for the first five.
+    const failed = new Map<string, { report: string[]; seeds: number[] }>();
     for (const seed of seeds) {
       const c = generate(seed);
       const why = await failure(c);
       if (why === null) continue;
-      const small = await shrink(c, why);
-      const report = [
+      const known = failed.get(invariant(why));
+      if (known !== undefined) { known.seeds.push(seed); continue; }
+      const small = failed.size < 5 ? await shrink(c, why) : { c, reason: why };
+      failed.set(invariant(why), { seeds: [seed], report: [
         `Property failed at seed ${seed} (replay: PRISM_PROPERTY_SEED=${seed}).`,
         `Invariant: ${small.reason}`,
         `Shrunk case: ${describeCase(small.c)}`,
         `Original failure: ${why}`,
         `Full case: ${describeCase(c)}`,
-      ].join('\n');
+      ] });
+    }
+    if (failed.size > 0) {
+      const report = [...failed.values()].map((one) => [...one.report, `Seeds that fail this way (${one.seeds.length}): ${one.seeds.slice(0, 20).join(', ')}`].join('\n')).join('\n\n');
       console.error(report);
       throw new Error(report);
     }
