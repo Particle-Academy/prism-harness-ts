@@ -66,7 +66,7 @@ function app({ asks, entry = 'send()', guard = 'runtime', wrap }: { asks: boolea
     session, ran, asked, policy, send, turn,
     stored: async () => results(await rows()),
     /** The ids of the approved calls whose start is stored. */
-    starts: async (): Promise<unknown[]> => (await rows()).flatMap((row) => Object.values(row)).filter((value): value is JsonObject => typeof value === 'object' && value !== null && 'approval_id' in value && 'tool_name' in value).map((mark) => mark.tool_call_id),
+    starts: async (): Promise<unknown[]> => (await rows()).flatMap((row) => Object.values(row)).filter((value): value is JsonObject => typeof value === 'object' && value !== null && 'approval_id' in value && 'tool_name' in value && value.approval_id !== null).map((mark) => mark.tool_call_id),
     read: (): Record<string, unknown> => results(requests.at(-1)!.messages as unknown as JsonObject[]),
     /** Everything the model was sent and everything stored in the thread. */
     held: async (): Promise<string> => JSON.stringify([requests, await rows()]),

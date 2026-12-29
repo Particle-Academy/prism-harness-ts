@@ -53,7 +53,7 @@ async function app({ asks, guard, which, during }: { asks: boolean; guard: Guard
     ran, asked,
     again: async () => { await runtime.send(open(), ''); },
     /** The ids of the approved calls whose start is stored. */
-    starts: async (): Promise<unknown[]> => (await rows()).flatMap((row) => Object.values(row)).filter((value): value is JsonObject => typeof value === 'object' && value !== null && 'approval_id' in value && 'tool_name' in value).map((mark) => mark.tool_call_id),
+    starts: async (): Promise<unknown[]> => (await rows()).flatMap((row) => Object.values(row)).filter((value): value is JsonObject => typeof value === 'object' && value !== null && 'approval_id' in value && 'tool_name' in value && value.approval_id !== null).map((mark) => mark.tool_call_id),
     read: (): unknown => (requests.at(-1)!.messages as unknown as JsonObject[]).flatMap((row) => (row.type === 'tool_result' ? row.tool_results as JsonObject[] : [])).find((one) => one.tool_call_id === 'c2')?.result,
   };
 }
