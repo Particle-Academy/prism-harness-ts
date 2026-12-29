@@ -1907,13 +1907,14 @@ export function lateNo(messages: readonly StoredRow[], approvalId: string): { ap
  * Whether in one of the steps `approvalId` was asked in, every call it could mean
  * already has a result, one the harness stored or one the application recorded
  * for its step, or it names no call of that step, so that a first yes to it runs
- * nothing. Also where the assistant row it belongs to holds no call: a text, or a
- * row whose calls only copy earlier ones.
+ * nothing. Also where the assistant row that asked under it first, whose question
+ * it is, holds no call: a text, or a row whose calls only copy earlier ones.
  *
  * @internal
  */
 export function answeredWithout(messages: readonly StoredRow[], approvalId: string): boolean {
-  if (questionsAsked(messages).some((question) => question.approvalId === approvalId && !isToolCallStep(messages[question.step]!.message))) return true;
+  const asked = questionsAsked(messages).find((question) => question.approvalId === approvalId);
+  if (asked !== undefined && !isToolCallStep(messages[asked.step]!.message)) return true;
   const done = resultOwners(messages);
   return meantBy(messages, approvalId).some(({ step, places }) => places.every((place) => done.get(step)?.has(place) === true));
 }

@@ -313,6 +313,30 @@ describe('G-418 fourth edition: a host repeat is a copy only when its row shows 
     await r.agent.send(r.session, 'next');
     expect(r.ran).toEqual([{ tool: 'echo', n: 1 }]);
   });
+
+  const question: JsonObject = { type: 'tool_approval_request', approvals: [{ id: 'c1', tool: 'echo', arguments: { n: 1 } }] };
+  const waits = hostStep([['c1', 'echo', { n: 1 }, null]]);
+  it.each<[string, string, JsonObject[]]>([
+    // One call asked about twice runs on no answer, as in every other form of the two questions.
+    ['the question, a copy, the question again: the approval is taken', 'recorded', [waits, question, waits, question]],
+    // The text reply replaced the step that asked.
+    ['the question, a text reply, the question again: the approval is refused', 'approval_not_pending', [waits, question, reply, question]],
+    // The approval belongs to the first row that asked under its id, and that one holds no call.
+    ['a text reply, the question, the call, the question again: the approval is refused', 'approval_not_pending', [reply, question, waits, question]],
+  ])('a question in a row of its own stored twice for a call that waits: %s, and the call does not run', async (_what, answer, rows) => {
+    const r = rig({ tools: ['echo'], gated: ['echo'] });
+    await r.session.thread().record([{ type: 'user', content: 'go' }, ...rows]);
+    const count = async (): Promise<number> => (await r.session.thread().messages()).length;
+    const given = async (): Promise<string> => await recordApproval(r.session, 'c1', true).then(() => 'recorded', (error: unknown) => String((error as { code?: string }).code));
+    const stored = await count();
+    expect(await given()).toBe(answer);
+    expect(await count()).toBe(stored + (answer === 'recorded' ? 1 : 0));
+    expect(await given()).toBe(answer);
+    expect(await count()).toBe(stored + (answer === 'recorded' ? 1 : 0));
+
+    for (const prompt of ['', 'next']) await r.agent.send(r.session, prompt);
+    expect(r.ran).toEqual([]);
+  });
 });
 
 describe('ruling 6 exact pass: ONE canonicaliser for arguments, readers and replay alike (coordinator ruling)', () => {
