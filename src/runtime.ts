@@ -3412,7 +3412,8 @@ export class AgentRuntime {
       : pairStepApprovals(assistant.tool_calls, assistant.tool_approval_requests.filter((request) => !asked!.has(request.approval_id)), (_call, place) => !answeredAt[place]);
     const settled = same !== null && pairing.repeated && repeatedStepSettled(rows, same);
     const standing = turnDecisions(rows);
-    const approvalOf = (id: string, at: number): string | undefined => byCall.get(id) ?? pairing.approvalIds[at];
+    // Where calls share an id, only the pairing by position tells their questions apart.
+    const approvalOf = (id: string, at: number): string | undefined => (repeated ? pairing.approvalIds[at] : undefined) ?? byCall.get(id) ?? pairing.approvalIds[at];
 
     const open = assistant.tool_calls.map((call, at) => ({ call, at })).filter(({ call, at }) => !done.has(at) && !started.has(at) && !unstored.has(at) && !settled && (repeated
       ? asks(call.name, at)
