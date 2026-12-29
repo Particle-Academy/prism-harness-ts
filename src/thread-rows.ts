@@ -2395,17 +2395,18 @@ function stepResultsByPosition$(rows: readonly JsonObject[], index: number): boo
 }
 
 /**
- * Whether the step the run paused at the transcript tail (the last assistant
- * row, unless a user row comes after it) repeats a call id among its calls, or
- * an approval id among its requests (G-392). Every decision recorded for such a step
- * is recorded as a denial (round 13, as the PHP reference records it).
+ * The approval ids asked by a step that repeats a call id among its calls, or
+ * an approval id among its requests (G-392), in the whole thread: whatever a
+ * person decided about one, its call never runs.
  *
  * @internal
  */
-function pausedStepRepeatsCallIds$(rows: readonly JsonObject[]): boolean {
-  const step = pausedStepIndex(rows);
-
-  return step !== null && pairStepApprovals(stepCalls(rows[step]), ownRequests(rows, step)).repeated;
+function repeatedStepApprovals$(rows: readonly JsonObject[]): Set<string> {
+  return new Set(rows.flatMap((row, step) => {
+    if (!isToolStep(row)) return [];
+    const requests = ownRequests(rows, step);
+    return pairStepApprovals(stepCalls(row), requests).repeated ? requests.map((request) => text(request.approval_id)) : [];
+  }));
 }
 
 /**
@@ -2626,7 +2627,7 @@ export const pausedRunState = ((...args: Parameters<typeof pausedRunState$>) => 
 export const unusableStoredCalls = ((...args: Parameters<typeof unusableStoredCalls$>) => reading(() => (unusableStoredCalls$ as (...a: unknown[]) => unknown)(...args))) as typeof unusableStoredCalls$;
 export const newResults = ((...args: Parameters<typeof newResults$>) => reading(() => (newResults$ as (...a: unknown[]) => unknown)(...args))) as typeof newResults$;
 export const stepResultsByPosition = ((...args: Parameters<typeof stepResultsByPosition$>) => reading(() => (stepResultsByPosition$ as (...a: unknown[]) => unknown)(...args))) as typeof stepResultsByPosition$;
-export const pausedStepRepeatsCallIds = ((...args: Parameters<typeof pausedStepRepeatsCallIds$>) => reading(() => (pausedStepRepeatsCallIds$ as (...a: unknown[]) => unknown)(...args))) as typeof pausedStepRepeatsCallIds$;
+export const repeatedStepApprovals = ((...args: Parameters<typeof repeatedStepApprovals$>) => reading(() => (repeatedStepApprovals$ as (...a: unknown[]) => unknown)(...args))) as typeof repeatedStepApprovals$;
 export const repeatedStepSettled = ((...args: Parameters<typeof repeatedStepSettled$>) => reading(() => (repeatedStepSettled$ as (...a: unknown[]) => unknown)(...args))) as typeof repeatedStepSettled$;
 export const repeatedIdDenials = ((...args: Parameters<typeof repeatedIdDenials$>) => reading(() => (repeatedIdDenials$ as (...a: unknown[]) => unknown)(...args))) as typeof repeatedIdDenials$;
 export const markedOwners = ((...args: Parameters<typeof markedOwners$>) => reading(() => markedOwners$(...args))) as typeof markedOwners$;

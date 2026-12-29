@@ -603,11 +603,10 @@ describe('G-392: ended entries carry their own approval id', () => {
       .flatMap((row) => (row.harness_ended_by_start as { approval_ids: string[] }).approval_ids);
     expect(ended).toEqual(ids);
     const step = await r.step();
-    // Round 13: both decisions were RECORDED as the repeated-id denial (as
-    // the PHP reference records them), so the step never counted them
+    // Both decisions were recorded as given; the step never counted them
     // approved, before the start or after it.
     for (const id of ids) expect(step.approvedIds).not.toContain(id);
-    expect(storedDecisionsOf(await r.rows(), ids)).toEqual(ids.map(() => [false, 'Tool call was not run because another call in this step has the same id']));
+    expect(storedDecisionsOf(await r.rows(), ids)).toEqual(ids.map(() => [true, null]));
   });
 
   it('unique ids in a step a start ends: each ended entry names its own approval (control)', async () => {

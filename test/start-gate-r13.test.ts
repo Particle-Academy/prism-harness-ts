@@ -325,7 +325,7 @@ describe('item 1: an approval a start ended reads ended however its step repeats
 // are paired with calls by position, never by id.
 // ---------------------------------------------------------------------------
 
-describe('item 3: decisions on a repeated-id step are recorded as denials; results pair by position', () => {
+describe('item 3: decisions on a repeated-id step are recorded as given and start nothing; results pair by position', () => {
   // A new reply with two calls under one id is refused; two calls without an id are the repeated step a run can still park on.
   for (const id of [''] as const) {
     for (const order of ['gated first', 'ungated first'] as const) {
@@ -333,7 +333,7 @@ describe('item 3: decisions on a repeated-id step are recorded as denials; resul
         ? [['echo', { n: 1 }, id], ['free', { n: 9 }, id]]
         : [['free', { n: 9 }, id], ['echo', { n: 1 }, id]];
 
-      it(`P3 (id ${JSON.stringify(id)}, ${order}): the person's approval is recorded as the repeated-id denial; the plan's pending call is echo's; a start then ends it`, async () => {
+      it(`P3 (id ${JSON.stringify(id)}, ${order}): the person's approval is recorded as given and is no approved work; the plan's pending call is echo's; a start then ends it`, async () => {
         const r = new Rig();
         const [echo] = await r.parked(steps());
         expect(r.free).toBe(1);
@@ -343,7 +343,7 @@ describe('item 3: decisions on a repeated-id step are recorded as denials; resul
         await recordApproval(r.child(), echo!, true);
 
         const stored = storedDecisions(await r.rows()).get(echo!);
-        expect(stored).toEqual({ approval_id: echo, approved: false, reason: REPEATED_CALL_ID_RESULT });
+        expect(stored).toEqual({ approval_id: echo, approved: true, reason: null });
         expect(approvalDecisions(await r.rows()).get(echo!)).toBe(false);
 
         await r.unanswerable();
@@ -372,7 +372,7 @@ describe('item 3: decisions on a repeated-id step are recorded as denials; resul
     }
   }
 
-  it('every decision path records the denial: recordDecisions, decide and streamDecision (its decision step reports the decision as given)', async () => {
+  it('every decision path records the decision as given, and no call runs: recordDecisions, decide and streamDecision', async () => {
     for (const path of ['recordDecisions', 'decide', 'streamDecision'] as const) {
       const r = new Rig();
       const ids = await r.parked([['echo', { n: 1 }, ''], ['echo', { n: 2 }, '']]);
@@ -385,11 +385,10 @@ describe('item 3: decisions on a repeated-id step are recorded as denials; resul
         r.text('Resumed.');
         for await (const step of r.runtime.streamDecision(r.child(), decisions)) steps.push(step as unknown as JsonObject);
         const recorded = steps.filter((step) => step.type === 'decision_recorded');
-        // The step reports the decision as given, as the PHP reference streams it; the row holds the denial.
         expect(recorded.map((step) => [step.verdict, step.reason]), path).toEqual(ids.map(() => ['approved', 'Fine by me.']));
       }
       const stored = storedDecisions(await r.rows());
-      for (const approvalId of ids) expect(stored.get(approvalId), path).toEqual({ approval_id: approvalId, approved: false, reason: REPEATED_CALL_ID_RESULT });
+      for (const approvalId of ids) expect(stored.get(approvalId), path).toEqual({ approval_id: approvalId, approved: true, reason: 'Fine by me.' });
       expect(r.echoed, path).toEqual([]);
     }
   });
@@ -990,7 +989,7 @@ describe('release-line alignment', () => {
     await expect(recordApproval(other, 'apr_2', true)).rejects.toMatchObject({ code: 'approval_not_pending' });
   });
 
-  it('a repeated APPROVAL id across two distinct calls fails closed: the decision is recorded as the repeated-id denial and nothing runs', async () => {
+  it('a repeated APPROVAL id across two distinct calls fails closed: the decision is recorded as given and nothing runs', async () => {
     const r = new Rig();
     const root = r.session('dup-approval');
     await root.usingMode('work');
@@ -999,7 +998,7 @@ describe('release-line alignment', () => {
       { type: 'assistant', content: '', tool_calls: [{ id: 'c1', name: 'echo', arguments: { n: 1 } }, { id: 'c2', name: 'echo', arguments: { n: 2 } }], additional_content: {}, tool_approval_requests: [{ approval_id: 'apr_same', tool_call_id: 'c1', arguments_format: 1 }, { approval_id: 'apr_same', tool_call_id: 'c2', arguments_format: 1 }], harness_tool_names: ['echo', 'free'] },
     ]);
     await recordApproval(root, 'apr_same', true);
-    expect(storedDecisions((await root.thread().messages()).map((entry) => entry.message)).get('apr_same')).toEqual({ approval_id: 'apr_same', approved: false, reason: REPEATED_CALL_ID_RESULT });
+    expect(storedDecisions((await root.thread().messages()).map((entry) => entry.message)).get('apr_same')).toEqual({ approval_id: 'apr_same', approved: true, reason: null });
     r.text('Resumed.');
     await r.runtime.send(root, '');
     expect(r.echoed).toEqual([]);

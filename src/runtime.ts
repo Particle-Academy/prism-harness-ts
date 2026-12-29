@@ -28,7 +28,6 @@ import {
   positionAt,
   repeatedStepSettled,
   stepResultsByPosition,
-  pausedStepRepeatsCallIds,
   pausedStepIndex,
   REPEATED_CALL_ID,
   NOT_RUN_KEY,
@@ -3824,15 +3823,10 @@ async function writeDecisionsIn(session: Session, decisions: readonly ApprovalDe
   // fence of its own, so a holder whose lock lapsed writes nothing.
   const fence = locked === true ? await session.takeWriteFence() : undefined;
   const rows = await thread.readerRows();
-  // A step whose call ids repeat runs none of its gated calls (G-392), so
-  // every decision on it is RECORDED as a denial with that reason (round
-  // 13, as the PHP reference records it): what the thread says was decided
-  // is what was acted on, and no reader can take it for approved work.
-  const repeated = pausedStepRepeatsCallIds(rows);
-  const list: readonly ApprovalDecision[] = repeated
-    ? decisions.map((decision) => ({ approvalId: decision.approvalId, approved: false, reason: REPEATED_CALL_ID_RESULT }))
-    : decisions;
-  const first = weigh(await thread.read(), list, only);
+  // On a step that repeats an id every decision is stored as it was given. None
+  // of its gated calls runs all the same (`#resolveApprovals`), and no plan reads
+  // a yes there as approved work (`approvalDecisions`).
+  const first = weigh(await thread.read(), decisions, only);
   const taken = first.given.filter((decision) => !first.refused.some((one) => one.approvalId === decision.approvalId));
   // Settled-cancelled, never pending: a cancelled run never resumes (G-285).
   // Every decision on it, a denial included, is refused with nothing written.
@@ -3856,7 +3850,7 @@ async function writeDecisionsIn(session: Session, decisions: readonly ApprovalDe
     origin: HARNESS_RECORDING,
     ...(fence === undefined ? {} : { fence }),
     build: async (_rows, stored) => {
-      weighed = weigh(stored(), list, only);
+      weighed = weigh(stored(), decisions, only);
       // Asked again beside the write: a cancel can have landed since.
       await refuseCancelled();
       const fresh = [...weighed.denials, ...(weighed.refused.length > 0 || only !== undefined ? [] : weighed.approvals)];
@@ -3880,8 +3874,7 @@ async function writeDecisionsIn(session: Session, decisions: readonly ApprovalDe
     throw HarnessError.decisionsNotRecorded(refused, ids(approvals), ids(denied));
   }
 
-  // Each decision on a repeated-id step as it was given, as the PHP reference streams it; what the thread recorded is in its rows.
-  return repeated ? [...decisions] : given.map((decision) => standing.get(decision.approvalId) ?? decision);
+  return given.map((decision) => standing.get(decision.approvalId) ?? decision);
 }
 
 /**
