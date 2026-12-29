@@ -516,6 +516,34 @@ describe('item 6: a decision from inside a running tool on its own session', () 
     for (const secret of [session.key(), r.threadKey(), 'User', 'chat']) expect(message).not.toContain(secret);
     expect(message).not.toMatch(/\[/);
   });
+
+  it('waits the configured lock_wait (not 30 s) and its error names no session key, thread key, participant or session name', async () => {
+    const r = new Rig(8, { lock_wait: 1 });
+    const [a1, a2] = await r.parked([['echo', { n: 1 }, 'c1'], ['echo', { n: 2 }, 'c2']]);
+    await recordDecisions(r.session(), [{ approvalId: a1!, approved: true }, { approvalId: a2!, approved: true }]);
+    const waits: number[] = [];
+    const lock = Session.prototype.lock;
+    vi.spyOn(Session.prototype, 'lock').mockImplementation(async function (this: Session, callback: never, ttl?: number, wait?: number) {
+      waits.push(wait ?? -1);
+      return lock.call(this, callback, ttl, wait);
+    } as never);
+    let message = '';
+    r.duringEcho = async () => {
+      r.duringEcho = null;
+      waits.length = 0;
+      // A decision that also goes on with the turn waits for the session, for as long as the settings say.
+      try { await r.runtime.streamDecision(r.session(), [{ approvalId: a2!, approved: true }]).next(); r.during.push('accepted'); } catch (error) { r.during.push(code(error as HarnessError)); message = (error as Error).message; }
+    };
+    await r.runtime.send(r.session(), '');
+    vi.restoreAllMocks();
+    expect(r.during).toEqual(['session_locked']);
+    expect(waits).toEqual([1]);
+    expect(r.echoed).toEqual([1, 2]);
+    expect(message).not.toBe('');
+    const session = r.session();
+    for (const secret of [session.key(), r.threadKey(), 'User', 'chat']) expect(message).not.toContain(secret);
+    expect(message).not.toMatch(/\[/);
+  });
 });
 
 // ---------------------------------------------------------------------------

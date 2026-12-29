@@ -66,6 +66,21 @@ describe('a decision recorded through the runtime', () => {
     expect(ran).toEqual([]);
   });
 
+  it('honours lock_wait: refused at once with session_locked while another holder has the lock, recording nothing', async () => {
+    // Answering and going on in one call: the approval is recorded only under the session's lock.
+    const {session, holder, runtime, ran, approvalId} = await parked({lock_wait: 0});
+    const before = await session.thread().count();
+    const started = Date.now();
+
+    await holder.lock(async () => {
+      await expect(runtime.streamDecision(session, [{approvalId, approved: true}]).next()).rejects.toMatchObject({code: 'session_locked'});
+    }, 30, 0);
+
+    expect(Date.now() - started).toBeLessThan(5000);
+    expect(await session.thread().count()).toBe(before);
+    expect(ran).toEqual([]);
+  });
+
   it('records the decision once the lock is free, and the next send() acts on it', async () => {
     const {session, runtime, ran, approvalId} = await parked({lock_wait: 0});
 

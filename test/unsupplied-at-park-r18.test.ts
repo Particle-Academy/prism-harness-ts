@@ -147,7 +147,7 @@ describe('G-493: a call whose tool no source supplied when its step parked never
   });
 
   for (const then of ['(i) a resume', '(ii) a new message'] as const) {
-    it(`case B, ${then}: an approved call whose tool was registered only after its step parked never runs, and a message stores nothing for a call of a step the application recorded`, async () => {
+    it(`case B, ${then}: an approved call whose tool was registered only after its step parked is answered once and never runs`, async () => {
       const r = rig();
       await unsuppliedPark(r, (step) => r.session().thread().record([step]));
       const outcome = await r.runtime.send(r.session(), then === '(i) a resume' ? '' : 'Something else.').then((response) => response.finishReason, (error: { code?: string }) => String(error.code));
