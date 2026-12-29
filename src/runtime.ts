@@ -3759,13 +3759,15 @@ function weigh(messages: readonly ThreadMessage[], decisions: readonly ApprovalD
     }
   }
   const stored = new Map(standing);
+  // The denials of this very list may be stored already: an approval beside one of them loses to it, and is no late one.
+  const deniedHere = new Set(given.filter((decision) => !decision.approved).map((decision) => decision.approvalId));
   for (const decision of ordered) {
     const { approvalId, approved } = decision;
     const previous = standing.get(approvalId);
     if (refused.some((one) => one.approvalId === approvalId) || (!approved && previous?.approved === false)) continue;
     // A denial whose id shows nothing is stored: it stops the whole step.
     const why = previous === undefined && !asked.has(approvalId) && (approved || !showsNothing(approvalId)) ? 'never asked' as const : approvalSuperseded(messages, approvalId) ? 'replaced' as const
-      : approved && stored.get(approvalId)?.approved === false ? 'denied' as const
+      : approved && stored.get(approvalId)?.approved === false && !deniedHere.has(approvalId) ? 'denied' as const
         : !approved && noComesTooLate(messages, approvalId) ? 'too late' as const
           : approved && previous === undefined && answeredWithout(messages, approvalId) ? 'answered' as const
             : approved && mayHaveRunUnasked(messages, approvalId) ? 'may have run' as const : null;
