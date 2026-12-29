@@ -544,10 +544,7 @@ export class AgentRuntime {
    */
   readonly #resumeGates = new Map<string, { person: ReadonlySet<string>; ordinary: ReadonlySet<string> }>();
 
-  /** The turns of this runtime that the code running now is inside of, innermost first. */
-  readonly #inside = new AsyncLocalStorage<EnclosingTurn>();
-
-  /** The same, by the id of each live run. */
+  /** The turns of this runtime that run now (`enclosingTurns`), by run id. */
   readonly #enclosing = new Map<string, EnclosingTurn>();
 
   constructor(options: AgentRuntimeOptions) {
@@ -1374,8 +1371,8 @@ export class AgentRuntime {
   async #refuseOwnMessage(session: Session, prompt: string, context: RunContext | undefined): Promise<void> {
     if (prompt === '' || RunTrees.contextKind(context) === 'runner') return;
     let within = false;
-    for (let turn = this.#inside.getStore(); turn !== undefined; turn = turn.outer) {
-      if (!turn.live || turn.sessionKey !== session.key()) continue;
+    for (let turn = enclosingTurns.getStore(); turn !== undefined; turn = turn.outer) {
+      if (turn.runtime !== this || !turn.live || turn.sessionKey !== session.key()) continue;
       if (turn.approved > 0) throw HarnessError.sessionLocked(session.key(), 0);
       within = true;
     }
@@ -1873,9 +1870,9 @@ export class AgentRuntime {
       // outside this scope an approved subagent would run in no tree, at the
       // depth and on the budget of the context the host wired its tool with.
       const turn = run;
-      const enclosing: EnclosingTurn = { sessionKey: session.key(), live: true, approved: 0, outer: this.#inside.getStore() };
+      const enclosing: EnclosingTurn = { runtime: this, sessionKey: session.key(), live: true, approved: 0, outer: enclosingTurns.getStore() };
       this.#enclosing.set(runId, enclosing);
-      return await this.#inside.run(enclosing, () => activeTurns.run({ sessionKey: session.key(), runId, run: turn, fence: runFence, renew: renewLease, member: runId }, async () => {
+      return await enclosingTurns.run(enclosing, () => activeTurns.run({ sessionKey: session.key(), runId, run: turn, fence: runFence, renew: renewLease, member: runId }, async () => {
         // A RESUME (an empty prompt) acts on the decisions recorded since the
         // run stopped, before any model call, so the results land after the
         // calls they answer. A new message does the same first where a call a
@@ -4022,8 +4019,15 @@ function assertDecisions(decisions: unknown): ApprovalDecision[] {
 /** The turn whose tools are running, for the code those tools call. */
 const activeTurns = new AsyncLocalStorage<{ sessionKey: string; runId: string; run: RunContext; fence: RunWriteFence | null; renew: (() => Promise<void>) | null; member: string }>();
 
-/** A turn whose tools are running, and the turn it was started from. `approved`: how many approved calls it runs now. */
-interface EnclosingTurn { readonly sessionKey: string; live: boolean; approved: number; readonly outer: EnclosingTurn | undefined }
+/**
+ * The turns the code running now is inside of, innermost first, of every runtime.
+ * One for the module, never one for each runtime: on a Node without
+ * AsyncContextFrame each one that was entered costs on every promise from then on.
+ */
+const enclosingTurns = new AsyncLocalStorage<EnclosingTurn>();
+
+/** A turn of `runtime` whose tools are running, and the turn it was started from. `approved`: how many approved calls it runs now. */
+interface EnclosingTurn { readonly runtime: AgentRuntime; readonly sessionKey: string; live: boolean; approved: number; readonly outer: EnclosingTurn | undefined }
 
 /**
  * The run id and run context of the turn running on this session whose tool
