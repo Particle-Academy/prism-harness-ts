@@ -921,6 +921,35 @@ function sameSet(a: Iterable<number>, b: Iterable<number>): boolean {
   return JSON.stringify(x) === JSON.stringify(y);
 }
 
+/** The tokens of the calls a tool_result row holds a result of. */
+function answeredBy(row: JsonObject): number[] {
+  return row.type === 'tool_result' ? ((row.tool_results ?? []) as JsonObject[]).map((entry) => Number((entry.args as JsonObject).n)) : [];
+}
+
+/**
+ * The turn with a new message, sent after the decisions, against what was
+ * stored and what ran only: nothing here asks the oracle. `before`: the rows
+ * stored when the message was sent. `ran`: the calls that ran in its turn.
+ */
+function messageAfterDecision(before: readonly JsonObject[], after: readonly JsonObject[], ran: readonly number[]): void {
+  const answers = before.flatMap((row) => (row.tool_approval_responses ?? []) as JsonObject[]);
+  const had = new Set(before.flatMap(answeredBy));
+  const message = after.findIndex((row, index) => index >= before.length && row.type === 'user' && row.content === 'Something else.');
+  check(message !== -1, 'M: the message is stored');
+  for (const token of ran) {
+    const steps = before.filter((row) => isStepRow(row) && (row.tool_calls as unknown[]).filter(isCall).some((call) => Number((call.arguments as JsonObject).n) === token));
+    check(steps.length === 1, 'M: a call that ran is a call of one stored step', { token, steps: steps.length });
+    const id = (steps[0]!.tool_calls as JsonObject[]).find((call) => Number((call.arguments as JsonObject).n) === token)!.id;
+    const asked = ((steps[0]!.tool_approval_requests ?? []) as JsonObject[]).filter((request) => request.tool_call_id === id);
+    check(asked.length === 1, 'M: a call that ran has one question of its own', { token, asked });
+    const said = answers.filter((answer) => answer.approval_id === asked[0]!.approval_id).map((answer) => answer.approved);
+    check(said.length > 0 && said.every((approved) => approved === true), 'M: a call that ran has a stored yes to its question, and no no', { token, said });
+    check(!had.has(token), 'M: a call that had a stored result does not run', { token });
+    const results = after.flatMap((row, index) => (index >= before.length && answeredBy(row).includes(token) ? [index] : []));
+    check(results.length > 0 && results.every((index) => index < message), 'M: the message stands behind every result of the calls that ran in its turn', { token, results, message });
+  }
+}
+
 async function runCase(c: Case): Promise<void> {
   const oracle = withDuringOutcomes(c, expected(c));
   const r = rig(c);
@@ -1078,7 +1107,13 @@ async function runCase(c: Case): Promise<void> {
     }
   }
   // G-397 / G-399: a row recorded between the decision and the resume.
-  if (c.insert?.when === 'after_decision') await insertRow(r, c);
+  if (c.insert?.when === 'after_decision') {
+    const before = await rows(r.session);
+    const ranBefore = r.ran.length;
+    await insertRow(r, c);
+    // That no call runs twice, over this turn and every resume after it, is invariant 3 below.
+    if (c.insert.kind === 'new_message') messageAfterDecision(before, await rows(r.session), r.ran.slice(ranBefore));
+  }
   // The turn with a new message carried out what was approved before it.
   const ranByMessage = r.ran.length;
   // G-408 / #92: the host's junk row, right before the resume, keeping the
@@ -1607,6 +1642,9 @@ describe('G-392 property: approval pairing invariants over generated steps', () 
     expect(has((c) => (c.insert?.kind === 'system' || c.insert?.kind === 'tool_empty') && c.insert.when === 'after_decision' && c.spent && expected(c).runs.size > 0 && c.again.length > 0), 'G-399 spent').toBe(true);
     // A superseding row after an approval: nothing runs.
     expect(has((c) => c.insert !== null && SUPERSEDES.includes(c.insert.kind) && c.insert.when === 'after_decision' && c.requests.some((q) => q.verdict === 'approve')), 'superseded after an approve').toBe(true);
+    // A new message after a yes, in a step that can carry it out: no id twice, and one approved call with no result.
+    expect(has((c) => c.insert?.kind === 'new_message' && c.insert.when === 'after_decision' && c.later === null && new Set(c.calls.map((call) => call.id)).size === c.calls.length
+      && c.requests.every((q) => q.approval === undefined) && c.requests.some((q) => q.verdict === 'approve' && !c.prior.includes(q.call))), 'a new message after a yes').toBe(true);
     // G-397: a later tool-call step replaces the parked one, with approvals for both.
     expect(has((c) => c.later !== null && c.requests.some((q) => q.verdict === 'approve') && c.later.requests.some((q) => q.verdict === 'approve')), 'later step').toBe(true);
     expect(has((c) => c.later !== null && decideStep(c.later.calls, c.later.requests, []).repeated), 'later step repeating ids').toBe(true);
