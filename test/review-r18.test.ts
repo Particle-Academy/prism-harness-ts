@@ -291,6 +291,7 @@ describe('G-418 fourth edition: a host repeat is a copy only when its row shows 
 
   const reply: JsonObject = { type: 'assistant', content: 'One moment.', tool_calls: [], additional_content: {} };
   it.each<[string, string, JsonObject[]]>([
+    ['a copy', '', []],
     ['a copy, a text reply', '', [reply]],
     ['a copy with a text of its own', 'Once more.', []],
     ['a copy with a text of its own, a text reply', 'Once more.', [reply]],
